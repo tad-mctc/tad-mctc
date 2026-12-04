@@ -38,8 +38,8 @@ exactly one centre, once. A candidate is a triangle if its closing side is a
 pair of the list, too, which it finds by a binary search of the entries'
 keys.
 
-The number of triangles grows as the sixth power of the cutoff per atom, so
-they are never stored: the index is linear in the number of pairs, and a
+The number of triangles per atom grows as the sixth power of the cutoff (at
+a fixed density, in three dimensions), so they are never stored: the index is linear in the number of pairs, and a
 chunk of candidates is decoded from it as the consumer needs it, also again
 in the backward pass, inside a checkpoint.
 
@@ -54,6 +54,12 @@ The index is pure index math over the pairs: no three-body physics, which
 is the consumer's (e.g. the Axilrod-Teller-Muto dispersion term). It can also
 be built from bare pairs of other points than atoms
 (:meth:`Triangles.from_pairs`), e.g. of clusters of atoms.
+
+It replaces the triple list of earlier versions (``TripleList``,
+``TripleIndex``, ``TripleChunk`` and ``triples_from_neighborlist`` of
+``tad_mctc.neighbor.triples``), which stored the triples: build
+:meth:`Triangles.build` from the list instead, and evaluate the triples
+chunk by chunk, from :meth:`Triangles.chunk`.
 """
 
 from __future__ import annotations
@@ -67,8 +73,8 @@ from torch.utils import _pytree as pytree
 from ..tree import Node, child, context
 from ..tree.utils import combine
 from ..typing import Tensor
-from ._tiles import _ragged_runs
-from .list import NeighborList, _bucket
+from ._tiles import _rank
+from .list import _IDX_DTYPE, _IDX_MAX, NeighborList, _bucket_capacity
 
 if TYPE_CHECKING:
     from ..io.structure import Structure
@@ -78,16 +84,24 @@ __all__ = ["TriangleChunk", "Triangles"]
 
 class TriangleChunk(NamedTuple):
     """
-    A chunk of candidate triangles ``(centre, j, k)``, the centre their
-    smallest point, with their three sides as entries of the index: entry
-    ``e`` is the slot ``Triangles.slot[e]`` of the list, so values of the
-    slots, permuted to the entries once, are looked up directly. A candidate
-    that is not a triangle of the list, or only fills the chunk, is not
-    `valid`, and its sides are arbitrary entries.
+    A chunk of candidate triangles ``(c, j, k)``, the centre ``c`` their
+    smallest point and ``j`` smaller than ``k``, with their three sides as
+    entries of the index: entry ``e`` is the slot ``Triangles.slot[e]`` of
+    the list, so values of the slots, permuted to the entries once, are
+    looked up directly. A candidate that is not a triangle of the list, or
+    only fills the chunk, is not `valid`, and its sides are arbitrary
+    entries.
+
+    Each side's entry runs from its smaller point to its larger one, so the
+    closing side's from ``j`` to ``k``, and its shift is the difference of
+    the shifts of the other two. An entry's direction need not be that of
+    its slot of the list, which stores each pair in one direction of its
+    own: a consumer of directed values of the slots (e.g. displacement
+    vectors) orients them by :attr:`Triangles.centre`.
     """
 
-    centre: Tensor
-    """``(n,)``, the atom of the smallest point."""
+    idx_c: Tensor
+    """``(n,)``, the atom of the smallest point, the centre."""
     idx_j: Tensor
     """``(n,)``, the atom of the second point."""
     idx_k: Tensor
@@ -100,9 +114,6 @@ class TriangleChunk(NamedTuple):
     """``(n,)``, entry of the closing side, from ``j`` to ``k``."""
     valid: Tensor
     """``(n,)``, whether the candidate is a triangle of the list."""
-    flip: Tensor
-    """``(n,)``, whether the entry of the closing side runs from ``k`` to
-    ``j`` (``k`` is its smaller point), not from ``j`` to ``k``."""
 
 
 class Triangles(Node):
@@ -126,7 +137,9 @@ class Triangles(Node):
     of the list, so that the difference of two of them still has a code.
 
     A frozen :class:`~tad_mctc.tree.Node` of integer index data, without a
-    gradient. Built by :meth:`build`.
+    gradient. Built by :meth:`build`. Slots and atoms are ``int32``, as in
+    the list; codes, keys and candidates ``int64``, and so are the atoms and
+    entries of a chunk.
 
     Attributes
     ----------
@@ -153,8 +166,10 @@ class Triangles(Node):
     base : Tensor
         Scalar, the base of the codes, one for a molecule.
     capacity : int
-        The number of candidates a consumer enumerates, at least the real
-        ones.
+        The number of candidate triangles a consumer enumerates, at least
+        the real ones; not the capacity of the list (its slots). More than
+        the triangles: a candidate whose closing side is not in the list is
+        none (in a solid, about half of them).
     n_point : int
         The number of atoms (or other points) the pairs are between.
     periodic : bool
@@ -206,8 +221,10 @@ class Triangles(Node):
         Raises
         ------
         ValueError
-            If `capacity` is smaller than the number of candidates, or the
-            pairs cannot be numbered with 64-bit integers.
+            If `capacity` is smaller than the number of candidates, or
+            positive for a list without slots, or the points or slots
+            cannot be numbered with 32-bit integers, or the pairs with
+            64-bit ones.
         """
         stacked = nbl.idx_i.dim() == 2
         if stacked:
@@ -223,11 +240,11 @@ class Triangles(Node):
         system = torch.div(real, n_slot, rounding_mode="floor")
         shift = None
         if nbl.periodic:
-            shift = nbl.shift.reshape(-1, 3).index_select(0, real).long()
+            shift = nbl.shift.reshape(-1, 3).index_select(0, real)
 
         fields, capacity = _index(
-            nbl.idx_i.reshape(-1).index_select(0, real).long(),
-            nbl.idx_j.reshape(-1).index_select(0, real).long(),
+            nbl.idx_i.reshape(-1).index_select(0, real),
+            nbl.idx_j.reshape(-1).index_select(0, real),
             shift,
             slot=real - system * n_slot,  # the slot of each pair in its system
             system=system,
@@ -287,6 +304,11 @@ class Triangles(Node):
         -------
         Triangles
             The index, without a list.
+
+        Raises
+        ------
+        ValueError
+            See :meth:`build`.
         """
         n = idx_i.shape[0]
         fields, capacity = _index(
@@ -294,7 +316,7 @@ class Triangles(Node):
             idx_j,
             shift,
             slot=torch.arange(n, device=idx_i.device),
-            system=idx_i.new_zeros(n),
+            system=torch.zeros(n, dtype=torch.long, device=idx_i.device),
             n_system=1,
             n_point=n_point,
             n_slot=n,
@@ -310,9 +332,10 @@ class Triangles(Node):
 
     def chunk(self, start: int, size: int) -> TriangleChunk:
         """
-        The candidates ``start`` to ``start + size`` (at most
-        :attr:`capacity`), fixed in shape: tensor algebra on the index,
-        which survives ``vmap`` and ``torch.compile(fullgraph=True)``.
+        The candidates ``start`` to ``start + size``, fixed in shape: tensor
+        algebra on the index, which survives ``vmap`` and
+        ``torch.compile(fullgraph=True)``. Those beyond the real candidates,
+        also beyond :attr:`capacity`, are not `valid`.
 
         Parameters
         ----------
@@ -323,8 +346,25 @@ class Triangles(Node):
         -------
         TriangleChunk
             The candidates, with their sides as entries.
+
+        Raises
+        ------
+        ValueError
+            If `start` or `size` is negative, or `size` positive for an
+            index without entries.
         """
-        last = max(self.slot.shape[0] - 1, 0)
+        if start < 0 or size < 0:
+            raise ValueError(
+                f"A chunk needs a non-negative 'start' and 'size', not "
+                f"{start} and {size}."
+            )
+        n_entry = self.slot.shape[-1]
+        if n_entry == 0 and size > 0:
+            raise ValueError(
+                "An index without entries has no candidates: only an empty "
+                "chunk."
+            )
+        last = max(n_entry - 1, 0)
 
         flat = torch.arange(start, start + size, device=self.first.device)
         valid = flat < self.first[-1]
@@ -336,37 +376,36 @@ class Triangles(Node):
         a = a.clamp(0, last)
         b = (a + 1 + flat - self.first.index_select(0, a)).clamp(0, last)
 
-        centre = self.centre.index_select(0, a)
-        idx_j = self.other.index_select(0, a)
-        idx_k = self.other.index_select(0, b)
+        idx_c = self.centre.index_select(0, a).long()
+        idx_j = self.other.index_select(0, a).long()
+        idx_k = self.other.index_select(0, b).long()
 
-        # The closing side from its smaller point, as the entries are.
-        flip = idx_j > idx_k
-        if self.periodic:
-            # From `j` to `k`: `S_k - S_j`, by the linearity of the codes.
-            code = self.code.index_select(0, b) - self.code.index_select(0, a)
-            flip = flip | ((idx_j == idx_k) & (code < 0))
-            code = torch.where(flip, -code, code)
-        else:
-            code = None
-
-        low = torch.where(flip, idx_k, idx_j)
-        high = torch.where(flip, idx_j, idx_k)
-
-        n_code = self.base**3
-        key = _key(low, high, code, self.n_point, n_code)
+        # The closing side, from `j` to `k`: the entries of a centre are
+        # sorted by their other point, so `(j, S_j) < (k, S_k)`, and the
+        # side is already from its smaller point, with the shift
+        # `S_k - S_j`, by the linearity of the codes.
+        key = _key(
+            idx_j,
+            idx_k,
+            (
+                self.code.index_select(0, b) - self.code.index_select(0, a)
+                if self.periodic
+                else None
+            ),
+            self.n_point,
+            self.base,
+        )
         jk = torch.searchsorted(self.key, key).clamp(0, last)
         found = self.key.index_select(0, jk) == key
 
         return TriangleChunk(
-            centre=centre,
+            idx_c=idx_c,
             idx_j=idx_j,
             idx_k=idx_k,
             side_cj=a,
             side_ck=b,
             side_jk=jk,
             valid=valid & found,
-            flip=flip,
         )
 
     def check_compatible(self, structure: Structure, cutoff: float) -> None:
@@ -375,14 +414,20 @@ class Triangles(Node):
         consumer's `cutoff`, see
         :meth:`~tad_mctc.neighbor.list.NeighborList.check_compatible`.
         """
-        assert self.pairs is not None, "an index of bare pairs has no list"
-        self.pairs.check_compatible(structure, cutoff)
+        self._list().check_compatible(structure, cutoff)
 
     def stale(self, structure: Structure) -> Tensor:
         """Whether the list, and with it this index, should be rebuilt, see
         :meth:`~tad_mctc.neighbor.list.NeighborList.stale`."""
-        assert self.pairs is not None, "an index of bare pairs has no list"
-        return self.pairs.stale(structure)
+        return self._list().stale(structure)
+
+    def _list(self) -> NeighborList:
+        if self.pairs is None:
+            raise TypeError(
+                "An index built from bare pairs (`Triangles.from_pairs`) has "
+                "no neighbour list."
+            )
+        return self.pairs
 
 
 def _key(
@@ -390,14 +435,15 @@ def _key(
     high: Tensor,
     code: Tensor | None,
     n_point: int,
-    n_code: Tensor | int,
+    base: Tensor | int,
 ) -> Tensor:
     """The key of the pairs from `low` to `high` with the shift `code`,
-    ``None`` for a molecule. Unique for codes of the base of the index:
-    ``n_code`` is its cube."""
+    ``None`` for a molecule. Unique for codes of the `base` of the
+    index."""
     key = low * n_point + high
     if code is None:
         return key
+    n_code = base**3
     return key * n_code + (code + (n_code - 1) // 2)
 
 
@@ -420,16 +466,33 @@ def _index(
     value the index stores for it; the points of each system are numbered
     from zero, below `n_point`.
     """
+    # The list stores narrow integers; the keys need 64 bits.
+    idx_i, idx_j, slot, system = (
+        t.long() for t in (idx_i, idx_j, slot, system)
+    )
     device = idx_i.device
+    n_pair = idx_i.shape[0]
+    if n_slot == 0 and capacity:
+        raise ValueError(
+            f"The list has no slots, and no candidate triangles to fill the "
+            f"'capacity' of {capacity}."
+        )
+
     base = 1
-    code = idx_i.new_zeros(idx_i.shape)
-    if shift is not None and idx_i.shape[0] > 0:
+    code = None
+    if shift is not None:
+        shift = shift.long()
         # Room for the difference of two shifts of the list.
-        base = 4 * int(shift.abs().max().item()) + 1
+        base = 4 * int(shift.abs().max().item()) + 1 if n_pair else 1
         code = (shift[:, 0] * base + shift[:, 1]) * base + shift[:, 2]
 
     n_code = base**3
     span = n_point * n_point * n_code
+    if max(n_point, n_slot) > _IDX_MAX:
+        raise ValueError(
+            f"{n_point} points or {n_slot} slots cannot be numbered with "
+            "32-bit integers, as in the list."
+        )
     if n_system * span >= 2**63:
         raise ValueError(
             f"The pairs of {n_point} atoms with shifts of up to "
@@ -440,39 +503,51 @@ def _index(
 
     # From the smaller point: `i < j`, or `i == j` with a forward shift
     # (an entry of an atom with itself has a non-zero one).
-    flip = (idx_i > idx_j) | ((idx_i == idx_j) & (code < 0))
+    flip = idx_i > idx_j
+    if code is not None:
+        flip = flip | ((idx_i == idx_j) & (code < 0))
+        code = torch.where(flip, -code, code)
     centre = torch.where(flip, idx_j, idx_i)
     other = torch.where(flip, idx_i, idx_j)
-    code = torch.where(flip, -code, code)
 
     # By system, then by key; the systems are already in order.
-    key = _key(centre, other, code, n_point, n_code)
+    key = _key(centre, other, code, n_point, base)
     order = torch.argsort(system * span + key)
-    key, centre, other, code, slot = (
-        values[order] for values in (key, centre, other, code, slot)
+    key, centre, other, slot = (
+        values[order] for values in (key, centre, other, slot)
     )
+    if code is not None:
+        code = code[order]
 
     # The entries of a centre are consecutive; entry `a` of a centre of
     # degree `d` pairs with the `d - 1 - a` entries after it.
     group = system * n_point + centre
     degree = torch.bincount(group, minlength=n_system * n_point)
-    _, local = _ragged_runs(degree)
-    count = degree[group] - 1 - local
+    count = degree[group] - 1 - _rank(group, degree)
 
-    # The entries of each system, from the first, padded to `n_slot`.
-    _, rank = _ragged_runs(torch.bincount(system, minlength=n_system))
+    # The entries of each system, from the first, padded to `n_slot`. For
+    # one system, they already are in order, from the first.
+    if n_system == 1:
 
-    def padded(values: Tensor, fill: int) -> Tensor:
-        out = values.new_full((n_system, n_slot), fill)
-        out[system, rank] = values
-        return out
+        def padded(values: Tensor, fill: int) -> Tensor:
+            # not `pad`, whose fill is a float: the largest key is not one
+            rest = values.new_full((n_slot - values.shape[0],), fill)
+            return torch.cat([values, rest])[None]
+
+    else:
+        rank = _rank(system, torch.bincount(system, minlength=n_system))
+
+        def padded(values: Tensor, fill: int) -> Tensor:
+            out = values.new_full((n_system, n_slot), fill)
+            out[system, rank] = values
+            return out
 
     first = torch.cumsum(padded(count, 0), dim=-1)
     first = torch.cat([first.new_zeros(n_system, 1), first], dim=-1)
 
     total = int(first[:, -1].max().item())
     if capacity is None:
-        capacity = _bucket(total)
+        capacity = _bucket_capacity(total)
     elif capacity < total:
         raise ValueError(
             f"The list has {total} candidate triangles, more than the "
@@ -480,13 +555,13 @@ def _index(
         )
 
     fields = {
-        "slot": padded(slot, 0),
-        "centre": padded(centre, 0),
-        "other": padded(other, 0),
+        "slot": padded(slot, 0).to(_IDX_DTYPE),
+        "centre": padded(centre, 0).to(_IDX_DTYPE),
+        "other": padded(other, 0).to(_IDX_DTYPE),
         "code": (
             padded(code, 0)
-            if shift is not None
-            else code.new_zeros(1, 1).expand(n_system, n_slot)
+            if code is not None
+            else idx_i.new_zeros(1, 1).expand(n_system, n_slot)
         ),
         "key": padded(key, torch.iinfo(torch.long).max),
         "first": first,

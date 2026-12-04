@@ -97,7 +97,14 @@ from ..tree.utils import combine
 from ..typing import DD, Tensor
 from . import _distance_kernels, _native
 from ._distance_kernels import squared_threshold
-from ._tiles import Tiles, _integer_box, _is_forward, _ragged_runs, tile_pairs
+from ._tiles import (
+    Tiles,
+    _integer_box,
+    _is_forward,
+    _ragged_runs,
+    _rank,
+    tile_pairs,
+)
 from .images import (
     _image_rings,
     _validate_lattice_periodic,
@@ -2388,7 +2395,7 @@ def build_neighborlist(
     return neighbor_list
 
 
-def _bucket(n: int) -> int:
+def _bucket_capacity(n: int) -> int:
     """`n` rounded up to a sixteenth of its power of two, so that a count
     that varies by a few percent between rebuilds keeps its capacity."""
     step = max(1, 1 << max(0, n.bit_length() - 5))
@@ -2430,35 +2437,45 @@ def split_by_system(
     -------
     NeighborList
         The lists of the systems, every tensor with a leading dimension of
-        ``batch``.
+        ``batch``. Only inside ``vmap`` over that dimension (or for each
+        system, indexed, see :func:`torch.utils._pytree.tree_map`) is it
+        a list: its metadata are those of one system, so outside, methods
+        that read the shapes of its tensors (e.g.
+        :meth:`NeighborList.real_entries`) do not apply. Only
+        :meth:`~tad_mctc.neighbor.triangles.Triangles.build` takes the stack
+        as a whole.
 
     Raises
     ------
     ValueError
-        If `nbl` is not the list of a batch.
+        If `nbl` is not the list of a batch, or `capacity` is negative.
     """
     if len(nbl.numbers_shape) != 2 or nbl.numbers_shape[0] == 0:
         raise ValueError(
             "`split_by_system` needs the list of a batch, `numbers` of shape "
             f"(batch, nat), not {nbl.numbers_shape}."
         )
+    if capacity is not None and capacity < 0:
+        raise ValueError(f"'capacity' must not be negative, not {capacity}.")
     n_system, nat = nbl.numbers_shape
     device = nbl.idx_i.device
 
     # The real pairs, grouped by system (stable: in the order of the list),
     # and the slot of each in its system's list; beyond `capacity`, dropped.
     real = nbl.mask.nonzero().squeeze(-1)
-    of_system = torch.div(
+    system = torch.div(
         nbl.idx_i.index_select(0, real), nat, rounding_mode="floor"
-    )
-    source = real.index_select(0, torch.argsort(of_system, stable=True))
-    count = torch.bincount(of_system, minlength=n_system)
+    ).long()
+    order = torch.argsort(system, stable=True)
+    system, source = system[order], real[order]
+    count = torch.bincount(system, minlength=n_system)
+    slot = _rank(system, count)
     most = int(count.max().item())
     if capacity is None:
-        capacity = _bucket(most)
-    system, slot = _ragged_runs(count)
-    keep = slot < capacity
-    system, slot, source = system[keep], slot[keep], source[keep]
+        capacity = _bucket_capacity(most)
+    elif capacity < most:
+        keep = slot < capacity
+        system, slot, source = system[keep], slot[keep], source[keep]
 
     def scattered(values: Tensor, fill: int) -> Tensor:
         out = values.new_full((n_system, capacity, *values.shape[1:]), fill)
@@ -2469,7 +2486,7 @@ def split_by_system(
     idx_i = scattered(nbl.idx_i.index_select(0, source) - offset, nat)
     idx_j = scattered(nbl.idx_j.index_select(0, source) - offset, nat)
     slots = torch.arange(capacity, device=device)
-    mask = slots < count.clamp(max=capacity).unsqueeze(-1)
+    mask = slots < count.unsqueeze(-1)  # `slots` stop at `capacity`
 
     lattice = periodic_axes = None
     if nbl.periodic:

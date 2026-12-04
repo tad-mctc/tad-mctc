@@ -77,7 +77,7 @@ def _triangles(index: Triangles) -> list[Triple]:
     codes = index.code
     out = []
     for c, j, k, code_j, code_k in zip(
-        chunk.centre[valid].tolist(),
+        chunk.idx_c[valid].tolist(),
         chunk.idx_j[valid].tolist(),
         chunk.idx_k[valid].tolist(),
         codes.index_select(0, chunk.side_cj[valid]).tolist(),
@@ -125,7 +125,10 @@ def _brute_force(
         for b in range(-reach[1], reach[1] + 1)
         for c in range(-reach[2], reach[2] + 1)
     ]
-    translation = torch.tensor(shifts, dtype=positions.dtype) @ lattice.cpu()
+    translation = (
+        torch.tensor(shifts, dtype=positions.dtype, device="cpu")
+        @ lattice.cpu()
+    )
     points = positions.cpu()[:, None, :] + translation[None]  # (nat, n, 3)
 
     result: set[Triple] = set()
@@ -159,7 +162,8 @@ def _brute_force(
 def _random_positions(nat: int, density: float, seed: int, dd: DD) -> Tensor:
     edge = (nat / density) ** (1.0 / 3.0)
     generator = torch.Generator().manual_seed(seed)
-    return torch.rand(nat, 3, generator=generator).to(**dd) * edge
+    positions = torch.rand(nat, 3, generator=generator, device="cpu")
+    return positions.to(**dd) * edge
 
 
 def _fcc_cell(dd: DD) -> tuple[Tensor, Tensor]:
@@ -303,7 +307,8 @@ def _within(
 
     def point(atom: int, shift: Shift) -> Tensor:
         return (
-            positions[atom] + torch.tensor(shift, dtype=lattice.dtype) @ lattice
+            positions[atom]
+            + torch.tensor(shift, dtype=lattice.dtype, device="cpu") @ lattice
         )
 
     out = set()
@@ -410,18 +415,24 @@ def test_chunks_cover_the_candidates() -> None:
 
 def test_index_is_linear_in_the_pairs() -> None:
     """Every array of the index has the size of the list, whatever the
-    number of candidates."""
+    number of candidates; slots and atoms as narrow as the list's."""
     nbl, triangles = _index()
     n_slot = nbl.idx_i.shape[0]
     assert triangles.capacity > 3 * n_slot
     for name in ("slot", "centre", "other", "code", "key"):
         assert getattr(triangles, name).shape[0] == n_slot
     assert triangles.first.shape[0] == n_slot + 1
+    for name in ("slot", "centre", "other"):
+        assert getattr(triangles, name).dtype == nbl.idx_i.dtype
+    chunk = triangles.chunk(0, 8)
+    assert all(field.dtype == torch.long for field in chunk[:-1])
 
 
 def _jittered(structure: Structure, seed: int, size: float) -> Structure:
     generator = torch.Generator().manual_seed(seed)
-    noise = torch.randn(structure.positions.shape, generator=generator)
+    noise = torch.randn(
+        structure.positions.shape, generator=generator, device="cpu"
+    )
     return structure.replace(
         positions=structure.positions + size * noise.to(**DD64)
     )
@@ -433,7 +444,9 @@ def test_shape_kept_over_rebuilds() -> None:
     index has the same shape; the list keeps its capacity by itself (it is
     rounded up)."""
     _, lattice = _triclinic_cell(DD64)
-    fractions = torch.rand(16, 3, generator=torch.Generator().manual_seed(5))
+    fractions = torch.rand(
+        16, 3, generator=torch.Generator().manual_seed(5), device="cpu"
+    )
     structure = hydrogens(fractions.to(**DD64) @ lattice, lattice=lattice)
     first = Triangles.build(build_neighborlist(structure, 8.1))
     capacity = first.capacity + first.capacity // 8
@@ -460,24 +473,148 @@ def test_given_capacity() -> None:
 
 
 def test_from_bare_pairs() -> None:
-    """From the real pairs of a list, without it, the index has the same
-    triangles; its slots number the given pairs."""
+    """From the real pairs of a list, without it, in the list's own narrow
+    integer types, the index has the same triangles; its slots number the
+    given pairs."""
     nbl, triangles = _index()
     i, j, shift = nbl.real_entries()
-    bare = Triangles.from_pairs(
-        i.long(), j.long(), shift.long(), n_point=nbl.numbers_shape[-1]
-    )
+    assert i.dtype == torch.int32 and shift.dtype == torch.int16
+    bare = Triangles.from_pairs(i, j, shift, n_point=nbl.numbers_shape[-1])
     assert bare.pairs is None
     assert bare.slot.shape[0] == i.shape[0]
     assert sorted(_triangles(bare)) == sorted(_triangles(triangles))
+    with pytest.raises(TypeError, match="bare pairs"):
+        bare.stale(hydrogens(torch.zeros(2, 3, **DD64)))
+
+
+def test_reversed_pairs() -> None:
+    """A pair given the other way round, with the negated shift, is the
+    same pair: the same triangles."""
+    nbl, triangles = _index()
+    i, j, shift = nbl.real_entries()
+    generator = torch.Generator().manual_seed(3)
+    turn = torch.rand(i.shape, generator=generator, device="cpu") < 0.5
+    turn = turn.to(DEVICE)
+    assert bool(turn.any()) and not bool(turn.all())
+    turned = Triangles.from_pairs(
+        torch.where(turn, j, i),
+        torch.where(turn, i, j),
+        torch.where(turn[:, None], -shift, shift),
+        n_point=nbl.numbers_shape[-1],
+    )
+    assert sorted(_triangles(turned)) == sorted(_triangles(triangles))
+
+
+def test_keys_beyond_32_bits() -> None:
+    """Points numbered so high that the keys of their pairs exceed 32 bits,
+    from `int32` indices."""
+    n_point = 100_000
+    a, b, c = 50_000, 50_001, 99_999
+    assert a * n_point > 2**31
+    i = torch.tensor([a, a, b], dtype=torch.int32, device=DEVICE)
+    j = torch.tensor([c, b, c], dtype=torch.int32, device=DEVICE)
+    index = Triangles.from_pairs(i, j, None, n_point=n_point)
+    assert _triangles(index) == [(a, (b, (0, 0, 0)), (c, (0, 0, 0)))]
+
+
+def test_no_pairs() -> None:
+    """Without pairs there are no candidates: the default capacity is zero
+    and the chunk empty; a positive capacity, or a chunk of candidates,
+    raises."""
+    empty = torch.empty(0, dtype=torch.int32, device=DEVICE)
+    index = Triangles.from_pairs(empty, empty, None, n_point=3)
+    assert index.capacity == 0
+    assert index.chunk(0, 0).valid.shape == (0,)
+    with pytest.raises(ValueError, match="only an empty chunk"):
+        index.chunk(0, 4)
+    with pytest.raises(ValueError, match="no slots"):
+        Triangles.from_pairs(empty, empty, None, n_point=3, capacity=32)
+
+    apart = torch.tensor([[0.0, 0.0, 0.0], [50.0, 0.0, 0.0]], **DD64)
+    nbl = build_neighborlist(hydrogens(apart), 5.0)
+    assert nbl.idx_i.shape[0] == 0
+    assert Triangles.build(nbl).capacity == 0
+
+
+def test_chunk_bounds() -> None:
+    """Candidates past the end, also past the capacity, are not valid; a
+    negative start or size raises."""
+    _, triangles = _index()
+    beyond = triangles.chunk(triangles.capacity - 3, 10)
+    total = int(triangles.first[-1])
+    assert beyond.valid.tolist() == [
+        n < total for n in range(triangles.capacity - 3, triangles.capacity + 7)
+    ]
+    for start, size in ((-1, 4), (0, -1)):
+        with pytest.raises(ValueError, match="non-negative"):
+            triangles.chunk(start, size)
+
+
+def _sides_contract(nbl: NeighborList, index: Triangles) -> None:
+    """
+    What a consumer relies on: the sides of each triangle are the entries
+    of its pairs, from the smaller point, the closing side from ``j`` to
+    ``k`` at the difference of the shifts of the other two; and each entry
+    is its slot of the list, in one direction or the other.
+    """
+    chunk = index.chunk(0, index.capacity)
+    valid = chunk.valid
+    assert bool(valid.any())
+    c, j, k = chunk.idx_c[valid], chunk.idx_j[valid], chunk.idx_k[valid]
+    cj, ck, jk = (
+        chunk.side_cj[valid],
+        chunk.side_ck[valid],
+        chunk.side_jk[valid],
+    )
+    for side, low, high in ((cj, c, j), (ck, c, k), (jk, j, k)):
+        assert torch.equal(index.centre[side].long(), low)
+        assert torch.equal(index.other[side].long(), high)
+    if index.periodic:
+        assert torch.equal(index.code[jk], index.code[ck] - index.code[cj])
+    else:
+        assert bool((j < k).all())
+
+    # each real entry is its slot, as it is or reversed
+    real = index.key < torch.iinfo(torch.long).max
+    slot = index.slot[real]
+    i_of, j_of = nbl.idx_i[slot].long(), nbl.idx_j[slot].long()
+    base = int(index.base)
+    shift = nbl.shift[slot].long()
+    code = (shift[:, 0] * base + shift[:, 1]) * base + shift[:, 2]
+    centre, other, mine = (
+        index.centre[real],
+        index.other[real],
+        index.code[real],
+    )
+    as_is = (i_of == centre) & (j_of == other)
+    reversed_ = (i_of == other) & (j_of == centre)
+    if index.periodic:
+        as_is = as_is & (code == mine)
+        reversed_ = reversed_ & (code == -mine)
+    assert bool((as_is | reversed_).all())
+    assert int(real.sum()) == int(nbl.mask.sum())
+
+
+def test_sides_of_a_cell() -> None:
+    nbl, triangles = _index()
+    _sides_contract(nbl, triangles)
+
+
+def test_sides_of_a_molecule() -> None:
+    positions = _random_positions(20, 0.05, 1, DD64)
+    nbl = build_neighborlist(hydrogens(positions), 7.1)
+    _sides_contract(nbl, Triangles.build(nbl))
 
 
 def test_too_wide_shifts_raise() -> None:
-    """Keys that do not fit into 64 bits raise, instead of colliding."""
+    """Keys that do not fit into 64 bits raise, instead of colliding, and
+    points that do not fit into 32 bits, as in the list."""
     idx = torch.tensor([0], device=DEVICE)
     shift = torch.tensor([[100_000, 0, 0]], device=DEVICE)
     with pytest.raises(ValueError, match="64-bit"):
         Triangles.from_pairs(idx, idx + 1, shift, n_point=1_000_000)
+    with pytest.raises(ValueError, match="32-bit"):
+        Triangles.from_pairs(idx, idx + 1, None, n_point=2**31)
 
 
 def test_stale_and_compatible_are_the_lists() -> None:
@@ -542,6 +679,28 @@ def test_stacked_lists(kind: str) -> None:
     most = int(stacked.first[:, -1].max())
     with pytest.raises(ValueError, match="candidate triangles"):
         Triangles.build(split, capacity=most - 1)
+
+
+def test_stacked_with_a_system_without_pairs() -> None:
+    """A system without pairs next to a dense cell: no triangles of its
+    own, the cell's all."""
+    apart = hydrogens(
+        torch.tensor([[0.0, 0.0, 0.0], [30.0, 0.0, 0.0]], **DD64),
+        lattice=60.0 * torch.eye(3, **DD64),
+    )
+    _, cell = _small_and_larger_cell(DD64)
+    split = split_by_system(
+        build_neighborlist(pack_structures([apart, cell]), 7.1)
+    )
+    assert int(split.mask[0].sum()) == 0
+    stacked = Triangles.build(split)
+    empty, dense = (
+        pytree.tree_map(lambda t, b=b: t[b], stacked) for b in range(2)
+    )
+    assert _triangles(empty) == []
+    alone = Triangles.build(pytree.tree_map(lambda t: t[1], split))
+    assert sorted(_triangles(dense)) == sorted(_triangles(alone))
+    assert len(_triangles(alone)) > 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

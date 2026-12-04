@@ -152,6 +152,12 @@ def test_capacity() -> None:
 
     small = split_by_system(nbl, capacity=most - 1)
     assert small.overflow and small.idx_i.shape[-1] == most - 1
+    assert torch.equal(
+        small.mask.sum(-1), split.mask.sum(-1).clamp(max=most - 1)
+    )
+
+    with pytest.raises(ValueError, match="negative"):
+        split_by_system(nbl, capacity=-1)
 
 
 def test_vmap() -> None:

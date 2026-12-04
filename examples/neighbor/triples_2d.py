@@ -74,7 +74,7 @@ chunk = index.chunk(0, index.capacity)
 valid = chunk.valid
 kept_by_centre: dict[int, set[tuple[int, int]]] = {}
 for c, j, k in zip(
-    chunk.centre[valid].tolist(),
+    chunk.idx_c[valid].tolist(),
     chunk.idx_j[valid].tolist(),
     chunk.idx_k[valid].tolist(),
 ):
