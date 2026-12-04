@@ -102,7 +102,7 @@ def assert_close(x: Any, y: Any, tol: float = 1e-10) -> None:
             assert_close(xi, yi, tol)
         return
     assert x.shape == y.shape
-    torch.testing.assert_close(x.cpu(), y.cpu(), atol=tol, rtol=tol)
+    torch.testing.assert_close(x, y, atol=tol, rtol=tol)
 
 
 ########################################################################

@@ -96,9 +96,7 @@ def matrix(name: str, n: int, dd: DD, batch: tuple[int, ...] = ()) -> Tensor:
 def check_result(result: LinearSolveResult, a: Tensor, b: Tensor) -> None:
     """The reported residual is the true residual of the solution."""
     true = torch.linalg.vector_norm(b - matvec(result.solution, a), dim=-1)
-    torch.testing.assert_close(
-        result.residual.cpu(), true.cpu(), atol=1e-14, rtol=1e-6
-    )
+    torch.testing.assert_close(result.residual, true, atol=1e-14, rtol=1e-6)
     converged = result.residual <= result.target
     assert (converged == result.converged).all()
 
@@ -113,9 +111,7 @@ def test_single(name: str, dtype: torch.dtype) -> None:
     ref = torch.linalg.solve(a, b)
 
     tol = 1e-5 if dtype == torch.float else 1e-10
-    torch.testing.assert_close(
-        result.solution.cpu(), ref.cpu(), atol=tol, rtol=0
-    )
+    torch.testing.assert_close(result.solution, ref, atol=tol, rtol=0)
     assert result.converged.item()
     assert result.status.dtype == torch.int64
     assert result.iterations.shape == ()
@@ -134,9 +130,7 @@ def test_batch(name: str) -> None:
     result = SOLVERS[name](matvec, b, a)
     ref = torch.linalg.solve(a, b)
 
-    torch.testing.assert_close(
-        result.solution.cpu(), ref.cpu(), atol=1e-10, rtol=0
-    )
+    torch.testing.assert_close(result.solution, ref, atol=1e-10, rtol=0)
     assert result.status.shape == (2, 3)
     assert result.converged.all()
     assert result.iterations[0, 1] == 1
@@ -154,7 +148,7 @@ def test_batch_matches_loop(name: str) -> None:
     for i in range(4):
         single = SOLVERS[name](matvec, b[i], a[i])
         torch.testing.assert_close(
-            result.solution[i].cpu(), single.solution.cpu(), atol=1e-13, rtol=0
+            result.solution[i], single.solution, atol=1e-13, rtol=0
         )
         assert single.iterations == result.iterations[i]
 
@@ -168,9 +162,7 @@ def test_multiple_rhs(name: str) -> None:
     result = SOLVERS[name](matvec, b, a)  # `a` broadcasts over the rhs
     ref = torch.linalg.solve(a, b.mT).mT
 
-    torch.testing.assert_close(
-        result.solution.cpu(), ref.cpu(), atol=1e-10, rtol=0
-    )
+    torch.testing.assert_close(result.solution, ref, atol=1e-10, rtol=0)
     assert result.status.shape == (3,)
 
 
@@ -187,9 +179,7 @@ def test_vdims(name: str) -> None:
     result = SOLVERS[name](op, b, a, vdims=2)
     ref = torch.linalg.solve(a, b.flatten(-2).mT).mT.unflatten(-1, (3, 4))
 
-    torch.testing.assert_close(
-        result.solution.cpu(), ref.cpu(), atol=1e-10, rtol=0
-    )
+    torch.testing.assert_close(result.solution, ref, atol=1e-10, rtol=0)
     assert result.status.shape == (2,)
     assert result.converged.all()
 
@@ -231,9 +221,7 @@ def test_initial_guess(name: str) -> None:
     result = SOLVERS[name](matvec, b, a, x0=ref + 1e-3 * rhs((9,), dd, 5))
     cold = SOLVERS[name](matvec, b, a)
 
-    torch.testing.assert_close(
-        result.solution.cpu(), ref.cpu(), atol=1e-10, rtol=0
-    )
+    torch.testing.assert_close(result.solution, ref, atol=1e-10, rtol=0)
     assert result.iterations.item() <= cold.iterations.item()
 
 
@@ -388,9 +376,7 @@ def test_preconditioner(name: str) -> None:
 
     assert prec.converged.item()
     assert prec.iterations < plain.iterations
-    torch.testing.assert_close(
-        prec.solution.cpu(), ref.cpu(), atol=0, rtol=1e-6
-    )
+    torch.testing.assert_close(prec.solution, ref, atol=0, rtol=1e-6)
 
 
 def test_cg_indefinite() -> None:
@@ -425,9 +411,7 @@ def test_cg_bordered_eeq_like() -> None:
 
     if result.converged.item():  # pragma: no cover
         ref = torch.linalg.solve(kkt, b)
-        torch.testing.assert_close(
-            result.solution.cpu(), ref.cpu(), atol=1e-8, rtol=0
-        )
+        torch.testing.assert_close(result.solution, ref, atol=1e-8, rtol=0)
     else:
         assert result.status.item() in (STATUS_BREAKDOWN, STATUS_NOT_CONVERGED)
     check_result(result, kkt, b)
@@ -478,9 +462,7 @@ def test_nonfinite(name: str) -> None:
     assert result.status[0].item() == STATUS_NONFINITE
     assert result.status[1].item() == STATUS_CONVERGED
     ref = torch.linalg.solve(a[1], b[1])
-    torch.testing.assert_close(
-        result.solution[1].cpu(), ref.cpu(), atol=1e-10, rtol=0
-    )
+    torch.testing.assert_close(result.solution[1], ref, atol=1e-10, rtol=0)
 
 
 @pytest.mark.parametrize("name", SOLVERS)
@@ -498,9 +480,7 @@ def test_vmap(name: str) -> None:
     x, status, iterations = vmap(f)(a, b)
     batched = SOLVERS[name](matvec, b, a)
 
-    torch.testing.assert_close(
-        x[:2].cpu(), batched.solution[:2].cpu(), atol=1e-12, rtol=0
-    )
+    torch.testing.assert_close(x[:2], batched.solution[:2], atol=1e-12, rtol=0)
     assert (status == batched.status).all()
     assert (iterations == batched.iterations).all()
     assert status.tolist() == [STATUS_CONVERGED] * 2 + [STATUS_NONFINITE]
@@ -527,7 +507,7 @@ def test_unrolled_gradient() -> None:
 
     (grad,) = torch.autograd.grad(cg(matvec, b, a).solution.sum(), b)
     ref = torch.linalg.solve(a, torch.ones(6, **dd))
-    torch.testing.assert_close(grad.cpu(), ref.cpu(), atol=1e-8, rtol=0)
+    torch.testing.assert_close(grad, ref, atol=1e-8, rtol=0)
 
 
 ########################################################################

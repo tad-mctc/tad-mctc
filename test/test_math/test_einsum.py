@@ -103,6 +103,4 @@ def test_torch_compile_fullgraph_matches_eager() -> None:
     eager_value = f(*operands)
     compiled_value = run_compiled_or_skip(f, *operands)
 
-    torch.testing.assert_close(
-        compiled_value.cpu(), eager_value.cpu(), atol=1e-12, rtol=0
-    )
+    torch.testing.assert_close(compiled_value, eager_value, atol=1e-12, rtol=0)

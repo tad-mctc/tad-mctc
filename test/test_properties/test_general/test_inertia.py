@@ -50,14 +50,14 @@ def test_single(dtype: torch.dtype) -> None:
     )
 
     im = inertia_moment(masses, positions)
-    torch.testing.assert_close(im.cpu(), ref.cpu(), atol=1e-1, rtol=0)
+    torch.testing.assert_close(im, ref, atol=1e-1, rtol=0)
 
     # precompute center of mass
     com = center_of_mass(masses, positions)
     pos = positions - com
 
     im = inertia_moment(masses, pos, pos_already_com=True)
-    torch.testing.assert_close(im.cpu(), ref.cpu(), atol=1e-1, rtol=0)
+    torch.testing.assert_close(im, ref, atol=1e-1, rtol=0)
 
     # no centering w.r.t. principal axes
     im = inertia_moment(masses, pos, center_pa=False)
@@ -70,7 +70,7 @@ def test_single(dtype: torch.dtype) -> None:
         **dd,
     )
 
-    torch.testing.assert_close(im.cpu(), ref.cpu(), atol=1e-1, rtol=0)
+    torch.testing.assert_close(im, ref, atol=1e-1, rtol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -118,11 +118,11 @@ def test_batch(dtype: torch.dtype) -> None:
     )
 
     im = inertia_moment(masses, positions)
-    torch.testing.assert_close(im.cpu(), ref.cpu(), atol=1e-1, rtol=0)
+    torch.testing.assert_close(im, ref, atol=1e-1, rtol=0)
 
     # precompute center of mass
     com = center_of_mass(masses, positions)
     pos = positions - com.unsqueeze(-2)
 
     im = inertia_moment(masses, pos, pos_already_com=True)
-    torch.testing.assert_close(im.cpu(), ref.cpu(), atol=1e-1, rtol=0)
+    torch.testing.assert_close(im, ref, atol=1e-1, rtol=0)

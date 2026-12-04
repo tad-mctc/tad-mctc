@@ -152,7 +152,7 @@ def test_sparse_matches_dense_masked_at_same_cutoff(
     # bounded by float32 rounding over ~500 atoms' worth of terms, not by
     # the 1e-12 that float64 reaches.
     tol = 1e-12 if dtype == torch.double else 5e-4
-    torch.testing.assert_close(sparse.cpu(), dense.cpu(), atol=tol, rtol=0)
+    torch.testing.assert_close(sparse, dense, atol=tol, rtol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -177,12 +177,8 @@ def test_sparse_matches_dense_with_skin(dtype: torch.dtype) -> None:
     sparse_with_skin = model(structure, pairs=nbl_with_skin)
 
     tol = 1e-12 if dtype == torch.double else 5e-4
-    torch.testing.assert_close(
-        sparse_no_skin.cpu(), dense.cpu(), atol=tol, rtol=0
-    )
-    torch.testing.assert_close(
-        sparse_with_skin.cpu(), dense.cpu(), atol=tol, rtol=0
-    )
+    torch.testing.assert_close(sparse_no_skin, dense, atol=tol, rtol=0)
+    torch.testing.assert_close(sparse_with_skin, dense, atol=tol, rtol=0)
 
 
 ########################################################################
@@ -269,7 +265,7 @@ def test_jacrev_matches_dense_to_order(order: int, tolerance: float) -> None:
         sparse_value
     ).all()  # pyright: ignore[reportArgumentType]
     torch.testing.assert_close(
-        sparse_value.cpu(), dense_value.cpu(), atol=tolerance, rtol=0
+        sparse_value, dense_value, atol=tolerance, rtol=0
     )
 
 
@@ -313,7 +309,7 @@ def test_vmap_jacrev_matches_explicit_loop() -> None:
     batched = vmap(jacrev(f_sparse))(batch)
     looped = torch.stack([jacrev(f_sparse)(p) for p in batch])
 
-    torch.testing.assert_close(batched.cpu(), looped.cpu(), atol=1e-12, rtol=0)
+    torch.testing.assert_close(batched, looped, atol=1e-12, rtol=0)
 
 
 ########################################################################

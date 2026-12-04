@@ -75,7 +75,7 @@ def test_batch_vmap(
 
     pos = structure.positions.detach().clone().requires_grad_(True)
     jac: Tensor = vmap(jacrev(wrapper, argnums=1))(structure.numbers, pos)
-    torch.testing.assert_close(jac.cpu(), numdr.cpu(), atol=tol, rtol=0)
+    torch.testing.assert_close(jac, numdr, atol=tol, rtol=0)
 
 
 def _reference_atol(dtype: torch.dtype) -> float:

@@ -62,7 +62,7 @@ def _nest(f: Callable, modes: str) -> Callable:
 
 def assert_close(x: Tensor, y: Tensor, tol: float = 1e-9) -> None:
     assert x.shape == y.shape
-    torch.testing.assert_close(x.cpu(), y.detach().cpu(), atol=tol, rtol=tol)
+    torch.testing.assert_close(x, y.detach(), atol=tol, rtol=tol)
 
 
 ########################################################################

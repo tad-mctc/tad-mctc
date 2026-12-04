@@ -90,7 +90,7 @@ def test_all_nestings(symmetric: bool, vector: bool, order: int) -> None:
     for modes in itertools.product("rf", repeat=order):
         ref = _nest(_f(_inv, vector), modes)(t, *args)
         got = _nest(_f(dense_solve, vector), modes)(t, *args)
-        torch.testing.assert_close(got.cpu(), ref.cpu(), atol=1e-12, rtol=1e-10)
+        torch.testing.assert_close(got, ref, atol=1e-12, rtol=1e-10)
 
 
 @pytest.mark.parametrize("modes", ["r", "rr", "fr", "rf", "ff", "fff", "rrr"])
@@ -102,9 +102,7 @@ def test_vmap(modes: str) -> None:
     looped = torch.stack(
         [_nest(_f(_inv, False), modes)(t, a0[i], c[i], m[i]) for i in range(3)]
     )
-    torch.testing.assert_close(
-        batched.cpu(), looped.cpu(), atol=1e-12, rtol=1e-10
-    )
+    torch.testing.assert_close(batched, looped, atol=1e-12, rtol=1e-10)
 
 
 def test_value_and_shapes() -> None:
@@ -179,8 +177,8 @@ def test_hessian_vector_parameter(lead: bool, outer) -> None:
 
     ref = outer(jacrev(make(_inv)))(x)
     torch.testing.assert_close(
-        outer(jacrev(make(dense_solve)))(x).cpu(),
-        ref.cpu(),
+        outer(jacrev(make(dense_solve)))(x),
+        ref,
         atol=1e-12,
         rtol=1e-10,
     )
@@ -197,7 +195,7 @@ def test_compile_backward() -> None:
     f = _f(dense_solve, False)
     (grad,) = torch.autograd.grad(_compile(f)(t, a0[0], c[0], m[0]), t)
     ref = jacrev(_f(_inv, False))(t.detach(), a0[0], c[0], m[0])
-    torch.testing.assert_close(grad.cpu(), ref.cpu(), atol=0, rtol=1e-10)
+    torch.testing.assert_close(grad, ref, atol=0, rtol=1e-10)
 
 
 @requires_compile
@@ -209,7 +207,7 @@ def test_compile_jacrev() -> None:
     t = torch.tensor(0.1, **DD)
     got = _compile(jacrev(_f(dense_solve, False)))(t, a0[0], c[0], m[0])
     ref = jacrev(_f(_inv, False))(t, a0[0], c[0], m[0])
-    torch.testing.assert_close(got.cpu(), ref.cpu(), atol=0, rtol=1e-10)
+    torch.testing.assert_close(got, ref, atol=0, rtol=1e-10)
 
 
 @requires_compile
@@ -226,7 +224,7 @@ def test_compile_hessian_is_wrong() -> None:
     t = torch.tensor(0.1, **DD)
     got = _compile(jacrev(jacrev(_f(dense_solve, False))))(t, a0[0], c[0], m[0])
     ref = jacrev(jacrev(_f(_inv, False)))(t, a0[0], c[0], m[0])
-    torch.testing.assert_close(got.cpu(), ref.cpu(), atol=0, rtol=1e-10)
+    torch.testing.assert_close(got, ref, atol=0, rtol=1e-10)
 
 
 def _cholesky(a: Tensor, b: Tensor) -> Tensor:
@@ -242,7 +240,7 @@ def test_cholesky_all_nestings(vector: bool, order: int) -> None:
     for modes in itertools.product("rf", repeat=order):
         ref = _nest(_f(_inv, vector), modes)(t, *args)
         got = _nest(_f(_cholesky, vector), modes)(t, *args)
-        torch.testing.assert_close(got.cpu(), ref.cpu(), atol=1e-12, rtol=1e-10)
+        torch.testing.assert_close(got, ref, atol=1e-12, rtol=1e-10)
 
 
 @pytest.mark.parametrize("modes", ["r", "rr", "fr", "fff"])
@@ -254,9 +252,7 @@ def test_cholesky_vmap(modes: str) -> None:
     looped = torch.stack(
         [_nest(_f(_inv, False), modes)(t, a0[i], c[i], m[i]) for i in range(3)]
     )
-    torch.testing.assert_close(
-        batched.cpu(), looped.cpu(), atol=1e-12, rtol=1e-10
-    )
+    torch.testing.assert_close(batched, looped, atol=1e-12, rtol=1e-10)
 
 
 def test_cholesky_gradient_is_symmetric() -> None:
@@ -329,7 +325,7 @@ def test_shapes_as_linalg_solve(method, shapes) -> None:
 
     got = dense_solve(a, b, method=method)
     assert got.shape == ref.shape
-    torch.testing.assert_close(got.cpu(), ref.cpu(), atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(got, ref, atol=1e-12, rtol=1e-12)
 
 
 def test_vmap_shared_vector() -> None:

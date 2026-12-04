@@ -92,7 +92,7 @@ def solve(a: Tensor, b: Tensor, c: Tensor, d: Tensor, **kwargs) -> Tensor:
 
 def assert_close(x: Tensor, y: Tensor, tol: float = 1e-8) -> None:
     assert x.shape == y.shape
-    torch.testing.assert_close(x.cpu(), y.cpu(), atol=tol, rtol=tol)
+    torch.testing.assert_close(x, y, atol=tol, rtol=tol)
 
 
 @pytest.mark.parametrize("m", [1, 2])

@@ -94,9 +94,7 @@ def test_iterations() -> None:
     }
     for result in results.values():
         assert result.converged.item()
-        torch.testing.assert_close(
-            result.solution.cpu(), ref.cpu(), atol=1e-8, rtol=0
-        )
+        torch.testing.assert_close(result.solution, ref, atol=1e-8, rtol=0)
     assert results["bnn"].iterations < 0.6 * results["plain"].iterations
 
 
@@ -128,9 +126,7 @@ def test_coarse_space_exact() -> None:
     m = balancing(a.diagonal(), cells, cell_products(a, cells, k))
     z = torch.nn.functional.one_hot(cells, k).to(**DD)
     u = torch.linspace(-1, 1, k, **DD)
-    torch.testing.assert_close(
-        m(a @ (z @ u)).cpu(), (z @ u).cpu(), atol=1e-10, rtol=0
-    )
+    torch.testing.assert_close(m(a @ (z @ u)), z @ u, atol=1e-10, rtol=0)
 
 
 def test_float32_products() -> None:
@@ -184,7 +180,7 @@ def test_batch_padding_and_empty_cells() -> None:
     )
     assert result.converged.all()
     torch.testing.assert_close(
-        result.solution[1, :ns].cpu(), alone.solution.cpu(), atol=1e-9, rtol=0
+        result.solution[1, :ns], alone.solution, atol=1e-9, rtol=0
     )
     assert (result.solution[1, ns:] == 0).all()
 
@@ -213,11 +209,11 @@ def test_constrained_derivatives() -> None:
     out = jacrev(charges, argnums=(0, 1))(b, a, True)
     ref = jacrev(charges, argnums=(0, 1))(b, a, False)
     for x, y in zip(out, ref):
-        torch.testing.assert_close(x.cpu(), y.cpu(), atol=1e-9, rtol=0)
+        torch.testing.assert_close(x, y, atol=1e-9, rtol=0)
 
     batched = vmap(lambda b: charges(b, a, True))(torch.stack((b, 2 * b)))
     torch.testing.assert_close(
-        batched[1].cpu(), charges(2 * b, a, True).cpu(), atol=1e-10, rtol=0
+        batched[1], charges(2 * b, a, True), atol=1e-10, rtol=0
     )
 
 

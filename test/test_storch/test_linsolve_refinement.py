@@ -72,9 +72,7 @@ def matrix(method: str, n: int = 12, batch: tuple[int, ...] = ()) -> Tensor:
 
 def assert_close(x: Tensor, y: Tensor, tol: float) -> None:
     assert x.shape == y.shape
-    torch.testing.assert_close(
-        x.detach().cpu(), y.detach().cpu(), atol=tol, rtol=tol
-    )
+    torch.testing.assert_close(x.detach(), y.detach(), atol=tol, rtol=tol)
 
 
 @pytest.mark.parametrize("method", ["cg", "bicgstab", "gmres"])

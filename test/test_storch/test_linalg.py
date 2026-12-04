@@ -147,8 +147,8 @@ def test_gershgorin(dtype: torch.dtype) -> None:
     ref_min = torch.tensor([-1.4178, -1.0958], **dd)
     ref_max = torch.tensor([0.9272, 3.1334], **dd)
 
-    torch.testing.assert_close(_min.cpu(), ref_min.cpu(), atol=1e-4, rtol=1e-4)
-    torch.testing.assert_close(_max.cpu(), ref_max.cpu(), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(_min, ref_min, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(_max, ref_max, atol=1e-4, rtol=1e-4)
 
     evals = torch.linalg.eigh(amat)[0]
     _emin = evals.min(-1)[0]
@@ -157,13 +157,9 @@ def test_gershgorin(dtype: torch.dtype) -> None:
     ref_emin = torch.tensor([-1.1543, -0.5760], **dd)
     ref_emax = torch.tensor([0.7007, 2.4032], **dd)
 
-    torch.testing.assert_close(
-        _emin.cpu(), ref_emin.cpu(), atol=1e-4, rtol=1e-4
-    )
-    torch.testing.assert_close(
-        _emax.cpu(), ref_emax.cpu(), atol=1e-4, rtol=1e-4
-    )
+    torch.testing.assert_close(_emin, ref_emin, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(_emax, ref_emax, atol=1e-4, rtol=1e-4)
 
     # Gershgorin works?
-    torch.testing.assert_close(_min.cpu(), _emin.cpu(), atol=0.7, rtol=0.5)
-    torch.testing.assert_close(_emax.cpu(), _emax.cpu(), atol=0.7, rtol=0.5)
+    torch.testing.assert_close(_min, _emin, atol=0.7, rtol=0.5)
+    torch.testing.assert_close(_emax, _emax, atol=0.7, rtol=0.5)
