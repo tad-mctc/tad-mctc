@@ -469,29 +469,6 @@ def split_lattice(
     return None, cells
 
 
-def _image_translation(shift: Tensor, cell: Tensor) -> Tensor:
-    """
-    The Cartesian translation of each integer lattice shift.
-
-    Parameters
-    ----------
-    shift : Tensor
-        ``(n, 3)``, integer lattice translations.
-    cell : Tensor
-        One ``(3, 3)`` cell for every row, or one ``(n, 3, 3)`` cell per
-        row, lattice vectors as rows.
-
-    Returns
-    -------
-    Tensor
-        ``(n, 3)``, in the dtype of ``cell``.
-    """
-    displacement = shift.to(cell.dtype)
-    if cell.ndim == 2:
-        return displacement @ cell
-    return (displacement.unsqueeze(-2) @ cell).squeeze(-2)
-
-
 # Whether the backward pass of `index_select` and `index_add` (and the
 # batching rules of `vmap`, `jacrev` and `jacfwd`) accept an `int32` index.
 # Before PyTorch 2.8 they thread it through `gather`, which raises

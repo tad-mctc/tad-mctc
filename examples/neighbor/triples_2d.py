@@ -1,7 +1,7 @@
 # SPDX-Identifier: CC0-1.0
 """
-A 2D, visual walk through how `triples_from_neighborlist` turns a neighbour list
-into three-body candidates, one stage at a time -- the three-body follow-up
+A 2D, visual walk through how `Triangles` turns a neighbour list into
+three-body candidates, one stage at a time -- the three-body follow-up
 to `examples/neighbor/pairs_2d.py`, which builds the neighbour list this script
 starts from. Uses `get_structure("other", "C4H5NCS")` (the same real, planar
 molecule -- pyridine-2(1H)-thione -- hardcoded in
@@ -35,7 +35,7 @@ from matplotlib.patches import Polygon
 import tad_mctc as mctc
 from tad_mctc.data.structures import get_structure
 from tad_mctc.neighbor.list import build_neighborlist
-from tad_mctc.neighbor.triples import triples_from_neighborlist
+from tad_mctc.neighbor.triangles import Triangles
 
 # Categorical slots 1/2 (blue/orange) from the shared data-viz palette,
 # plus its muted ink/grid roles -- the same fixed assignment
@@ -64,15 +64,21 @@ real_i = nbl.idx_i[nbl.mask]
 real_j = nbl.idx_j[nbl.mask]
 edges = {tuple(sorted(pair)) for pair in zip(real_i.tolist(), real_j.tolist())}
 
-# `triples_from_neighborlist` is a chunked generator by contract (see its
-# docstring): a caller must concatenate every chunk, never just the first.
-# A molecule has no image shifts, so `chunk.shift_i`/`shift_k` are all zero.
+# `Triangles` never stores the triangles: it indexes the pairs of the list,
+# and `chunk` decodes a window of candidates `(centre, j, k)`, the centre
+# their lowest atom, of which the `valid` ones are triangles of the list.
+# One chunk over the whole capacity holds them all for a molecule this
+# small. A molecule has no image shifts, so every side is unshifted.
+index = Triangles.build(nbl)
+chunk = index.chunk(0, index.capacity)
+valid = chunk.valid
 kept_by_centre: dict[int, set[tuple[int, int]]] = {}
-for chunk in triples_from_neighborlist(nbl, structure, cutoff):
-    for i, j, k in zip(
-        chunk.idx_i.tolist(), chunk.idx_j.tolist(), chunk.idx_k.tolist()
-    ):
-        kept_by_centre.setdefault(j, set()).add(tuple(sorted((i, k))))
+for c, j, k in zip(
+    chunk.centre[valid].tolist(),
+    chunk.idx_j[valid].tolist(),
+    chunk.idx_k[valid].tolist(),
+):
+    kept_by_centre.setdefault(c, set()).add(tuple(sorted((j, k))))
 
 # `j` the centre atom, with a middling upward neighbour count (not so few
 # that step 2 is a single line, not so many that it is unreadable).
@@ -301,8 +307,7 @@ for ax in (ax_neigh, ax_cand, ax_trip):
         spine.set_color(GRID)
 
 fig.suptitle(
-    "tad_mctc.neighbor.triples_from_neighborlist: neighbours → candidate "
-    "pairs → triples",
+    "tad_mctc.neighbor.Triangles: neighbours → candidate pairs → triangles",
     color=INK,
     y=0.99,
 )
