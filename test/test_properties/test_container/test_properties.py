@@ -67,7 +67,7 @@ def test_mass_center(dtype: torch.dtype) -> None:
     com = center_of_mass(masses, positions)
 
     ref = torch.tensor([0.0, 0.0, 0.0], **dd)
-    assert pytest.approx(ref.cpu(), abs=1e-8) == com.cpu()
+    torch.testing.assert_close(com, ref, atol=1e-8, rtol=0)
 
 
 # H: 1.00797, O: 15.9994  (g/mol from the ATOMIC table)

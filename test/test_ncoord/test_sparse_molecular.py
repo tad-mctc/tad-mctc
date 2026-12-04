@@ -152,7 +152,7 @@ def test_sparse_matches_dense_masked_at_same_cutoff(
     # bounded by float32 rounding over ~500 atoms' worth of terms, not by
     # the 1e-12 that float64 reaches.
     tol = 1e-12 if dtype == torch.double else 5e-4
-    assert pytest.approx(dense.cpu(), abs=tol) == sparse.cpu()
+    torch.testing.assert_close(sparse, dense, atol=tol, rtol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -177,8 +177,8 @@ def test_sparse_matches_dense_with_skin(dtype: torch.dtype) -> None:
     sparse_with_skin = model(structure, pairs=nbl_with_skin)
 
     tol = 1e-12 if dtype == torch.double else 5e-4
-    assert pytest.approx(dense.cpu(), abs=tol) == sparse_no_skin.cpu()
-    assert pytest.approx(dense.cpu(), abs=tol) == sparse_with_skin.cpu()
+    torch.testing.assert_close(sparse_no_skin, dense, atol=tol, rtol=0)
+    torch.testing.assert_close(sparse_with_skin, dense, atol=tol, rtol=0)
 
 
 ########################################################################
@@ -264,9 +264,9 @@ def test_jacrev_matches_dense_to_order(order: int, tolerance: float) -> None:
     assert torch.isfinite(
         sparse_value
     ).all()  # pyright: ignore[reportArgumentType]
-    assert (
-        pytest.approx(dense_value.cpu(), abs=tolerance) == sparse_value.cpu()
-    )  # pyright: ignore[reportAttributeAccessIssue]
+    torch.testing.assert_close(
+        sparse_value, dense_value, atol=tolerance, rtol=0
+    )
 
 
 def _third_derivative_contraction(
@@ -309,7 +309,7 @@ def test_vmap_jacrev_matches_explicit_loop() -> None:
     batched = vmap(jacrev(f_sparse))(batch)
     looped = torch.stack([jacrev(f_sparse)(p) for p in batch])
 
-    assert pytest.approx(looped.cpu(), abs=1e-12) == batched.cpu()
+    torch.testing.assert_close(batched, looped, atol=1e-12, rtol=0)
 
 
 ########################################################################

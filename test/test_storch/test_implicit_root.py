@@ -62,7 +62,7 @@ def _nest(f: Callable, modes: str) -> Callable:
 
 def assert_close(x: Tensor, y: Tensor, tol: float = 1e-9) -> None:
     assert x.shape == y.shape
-    assert pytest.approx(y.detach().cpu(), abs=tol, rel=tol) == x.cpu()
+    torch.testing.assert_close(x, y.detach(), atol=tol, rtol=tol)
 
 
 ########################################################################
