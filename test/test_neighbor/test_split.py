@@ -171,7 +171,7 @@ def test_vmap() -> None:
 
     got = torch.func.vmap(cn)(batch, split_by_system(nbl))
     want = cn_d3(batch, nbl)
-    assert pytest.approx(want.cpu(), abs=1e-12) == got.cpu()
+    torch.testing.assert_close(got, want, atol=1e-12, rtol=0)
 
 
 def test_not_a_batch() -> None:
