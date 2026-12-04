@@ -505,6 +505,24 @@ def test_reversed_pairs() -> None:
     assert sorted(_triangles(turned)) == sorted(_triangles(triangles))
 
 
+def test_bare_pairs_are_checked() -> None:
+    """Points outside ``[0, n_point)`` raise: the key of ``(0, 5)`` of
+    three points is that of ``(1, 2)``, a false closing side. So do points
+    that are not integers."""
+    i = torch.tensor([0, 0, 0], device=DEVICE)
+    for j in ([1, 2, 5], [1, 2, -1]):
+        with pytest.raises(ValueError, match=r"in \[0, 3\)"):
+            Triangles.from_pairs(
+                i, torch.tensor(j, device=DEVICE), None, n_point=3
+            )
+    with pytest.raises(TypeError, match="'idx_j' must be integers"):
+        Triangles.from_pairs(i, i + 1.5, None, n_point=3)
+    with pytest.raises(TypeError, match="'shift' must be integers"):
+        Triangles.from_pairs(
+            i, i + 1, torch.zeros(3, 3, device=DEVICE), n_point=3
+        )
+
+
 def test_keys_beyond_32_bits() -> None:
     """Points numbered so high that the keys of their pairs exceed 32 bits,
     from `int32` indices."""
@@ -593,6 +611,12 @@ def _sides_contract(nbl: NeighborList, index: Triangles) -> None:
         reversed_ = reversed_ & (code == -mine)
     assert bool((as_is | reversed_).all())
     assert int(real.sum()) == int(nbl.mask.sum())
+
+    # the documented rule: as its slot exactly if the slot starts at the
+    # centre and, for an atom with its own image, its shift is forward
+    rule = (i_of == centre) & ((i_of != j_of) | (code > 0))
+    assert torch.equal(as_is, rule)
+    assert bool((i_of == j_of).any()) == index.periodic
 
 
 def test_sides_of_a_cell() -> None:

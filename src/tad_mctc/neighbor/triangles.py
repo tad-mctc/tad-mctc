@@ -90,14 +90,20 @@ class TriangleChunk(NamedTuple):
     the list, so values of the slots, permuted to the entries once, are
     looked up directly. A candidate that is not a triangle of the list, or
     only fills the chunk, is not `valid`, and its sides are arbitrary
-    entries.
+    entries, also padding slots of the list (e.g. at zero distance): a
+    differentiable consumer replaces the values of its sides before any
+    singular operation, not only masks its result, whose gradient would
+    otherwise be NaN.
 
     Each side's entry runs from its smaller point to its larger one, so the
     closing side's from ``j`` to ``k``, and its shift is the difference of
     the shifts of the other two. An entry's direction need not be that of
     its slot of the list, which stores each pair in one direction of its
-    own: a consumer of directed values of the slots (e.g. displacement
-    vectors) orients them by :attr:`Triangles.centre`.
+    own. For directed values of the slots (e.g. displacement vectors): the
+    entry runs as its slot exactly if the slot's first atom is the entry's
+    :attr:`~Triangles.centre` and, for a pair of an atom with its own image
+    (both atoms the same), the slot's shift is forward, as the entry's is;
+    otherwise in reverse, with the negated shift.
     """
 
     idx_c: Tensor
@@ -307,9 +313,12 @@ class Triangles(Node):
 
         Raises
         ------
+        TypeError
+            If the points or shifts are not integers.
         ValueError
-            See :meth:`build`.
+            If a point is not in ``[0, n_point)``, or see :meth:`build`.
         """
+        _check_points(idx_i, idx_j, shift, n_point)
         n = idx_i.shape[0]
         fields, capacity = _index(
             idx_i,
@@ -428,6 +437,30 @@ class Triangles(Node):
                 "no neighbour list."
             )
         return self.pairs
+
+
+def _check_points(
+    idx_i: Tensor, idx_j: Tensor, shift: Tensor | None, n_point: int
+) -> None:
+    """Raise unless bare pairs are integers, between points below
+    `n_point`: the key of a pair to a larger point could be that of
+    another pair."""
+    for name, values in (("idx_i", idx_i), ("idx_j", idx_j), ("shift", shift)):
+        if values is not None and (
+            values.is_floating_point()
+            or values.is_complex()
+            or values.dtype == torch.bool
+        ):
+            raise TypeError(f"'{name}' must be integers, not {values.dtype}.")
+    if idx_i.numel() == 0:
+        return
+    ends = (idx_i.min(), idx_j.min(), idx_i.max(), idx_j.max())
+    low_i, low_j, high_i, high_j = torch.stack(ends).tolist()
+    if min(low_i, low_j) < 0 or max(high_i, high_j) >= n_point:
+        raise ValueError(
+            f"The points of the pairs must be in [0, {n_point}), not "
+            f"[{min(low_i, low_j)}, {max(high_i, high_j)}]."
+        )
 
 
 def _key(
@@ -555,9 +588,9 @@ def _index(
         )
 
     fields = {
-        "slot": padded(slot, 0).to(_IDX_DTYPE),
-        "centre": padded(centre, 0).to(_IDX_DTYPE),
-        "other": padded(other, 0).to(_IDX_DTYPE),
+        "slot": padded(slot.to(_IDX_DTYPE), 0),
+        "centre": padded(centre.to(_IDX_DTYPE), 0),
+        "other": padded(other.to(_IDX_DTYPE), 0),
         "code": (
             padded(code, 0)
             if code is not None
