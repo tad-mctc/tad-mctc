@@ -63,7 +63,7 @@ def test_all(dtype: torch.dtype) -> None:
     d1, d2, d3 = d1[different].cpu(), d2[different].cpu(), d3[different].cpu()
 
     assert torch.equal(d1, d2)
-    assert pytest.approx(d2, abs=tol) == d3
+    torch.testing.assert_close(d3, d2, atol=tol, rtol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -130,7 +130,7 @@ def test_ps(dtype: torch.dtype, p: int) -> None:
     d1 = storch.cdist(x, y, p=p)
     d2 = torch.cdist(x, y, p=p)
 
-    assert pytest.approx(d1.cpu(), abs=tol) == d2.cpu()
+    torch.testing.assert_close(d2.cpu(), d1.cpu(), atol=tol, rtol=0)
 
 
 @requires_compile
@@ -155,7 +155,9 @@ def test_cdist_torch_compile_fullgraph() -> None:
 
     # The differences of a vector to itself are exactly zero in either, so
     # only the other distances can round differently in a fused kernel.
-    assert pytest.approx(eager_value.cpu(), abs=1e-12) == compiled_value.cpu()
+    torch.testing.assert_close(
+        compiled_value.cpu(), eager_value.cpu(), atol=1e-12, rtol=0
+    )
     assert torch.equal(
         torch.diagonal(eager_value, dim1=-2, dim2=-1),
         torch.diagonal(compiled_value, dim1=-2, dim2=-1),
@@ -189,8 +191,8 @@ def test_quadratic_expansion_torch_compile_fullgraph() -> None:
     # other distances have to agree tightly.
     diagonal = torch.eye(x.shape[-2], dtype=torch.bool, device=x.device)
     off = ~diagonal.expand_as(eager_value)
-    assert pytest.approx(eager_value[off].cpu(), abs=1e-12) == (
-        compiled_value[off].cpu()
+    torch.testing.assert_close(
+        compiled_value[off].cpu(), eager_value[off].cpu(), atol=1e-12, rtol=0
     )
     assert (eager_value[~off] < 1e-6).all()
     assert (compiled_value[~off] < 1e-6).all()

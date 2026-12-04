@@ -46,7 +46,7 @@ def test_single(dtype: torch.dtype, name: str) -> None:
     assert bond_order.dtype == dtype
 
     mask = bond_order[bond_order > 0.3]
-    assert pytest.approx(ref.cpu(), abs=1e-3) == mask.cpu()
+    torch.testing.assert_close(mask.cpu(), ref.cpu(), atol=1e-3, rtol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -64,7 +64,7 @@ def test_ghost(dtype: torch.dtype) -> None:
     assert bond_order.dtype == dtype
 
     mask = bond_order[bond_order > 0.3]
-    assert pytest.approx(ref.cpu(), abs=1e-3) == mask.cpu()
+    torch.testing.assert_close(mask.cpu(), ref.cpu(), atol=1e-3, rtol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -104,4 +104,4 @@ def test_batch(dtype: torch.dtype) -> None:
     assert bond_order.dtype == dtype
 
     mask = bond_order[bond_order > 0.3]
-    assert pytest.approx(ref.cpu(), abs=1e-3) == mask.cpu()
+    torch.testing.assert_close(mask.cpu(), ref.cpu(), atol=1e-3, rtol=0)

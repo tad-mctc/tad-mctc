@@ -49,7 +49,7 @@ def test_bond_length(dtype: torch.dtype) -> None:
     )
 
     bond_length = guess_bond_length(numbers, cn)
-    assert pytest.approx(ref.cpu(), abs=1e-4) == bond_length.cpu()
+    torch.testing.assert_close(bond_length.cpu(), ref.cpu(), atol=1e-4, rtol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -101,7 +101,7 @@ def test_bo_single(dtype: torch.dtype) -> None:
     )
 
     bo = guess_bond_order(numbers, positions, cn)
-    assert pytest.approx(ref.cpu(), abs=1e-4) == bo.cpu()
+    torch.testing.assert_close(bo.cpu(), ref.cpu(), atol=1e-4, rtol=0)
 
     ref_mask = bo > 0.3
     assert (mask == ref_mask).all()
@@ -174,4 +174,4 @@ def test_bo_batch(dtype: torch.dtype) -> None:
     )
 
     bond_order = guess_bond_order(numbers, positions, cn)
-    assert pytest.approx(ref.cpu(), abs=1e-4) == bond_order.cpu()
+    torch.testing.assert_close(bond_order.cpu(), ref.cpu(), atol=1e-4, rtol=0)

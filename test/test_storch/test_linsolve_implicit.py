@@ -102,7 +102,7 @@ def assert_close(x: Any, y: Any, tol: float = 1e-10) -> None:
             assert_close(xi, yi, tol)
         return
     assert x.shape == y.shape
-    assert pytest.approx(y.cpu(), abs=tol, rel=tol) == x.cpu()
+    torch.testing.assert_close(x.cpu(), y.cpu(), atol=tol, rtol=tol)
 
 
 ########################################################################
@@ -565,7 +565,7 @@ def test_vmap_unused_param() -> None:
 
     ref = torch.linalg.solve(a, b)
     assert_close(vmap(f)(q), ref.expand(3, -1))
-    assert_close(jacrev(lambda q: vmap(f)(q).sum())(q), torch.zeros(3))
+    assert_close(jacrev(lambda q: vmap(f)(q).sum())(q), torch.zeros_like(q))
 
 
 @pytest.mark.parametrize("dtype", [torch.cdouble, torch.int64])

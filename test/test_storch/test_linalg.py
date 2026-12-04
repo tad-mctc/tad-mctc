@@ -147,8 +147,8 @@ def test_gershgorin(dtype: torch.dtype) -> None:
     ref_min = torch.tensor([-1.4178, -1.0958], **dd)
     ref_max = torch.tensor([0.9272, 3.1334], **dd)
 
-    assert pytest.approx(ref_min.cpu(), abs=1e-4, rel=1e-4) == _min.cpu()
-    assert pytest.approx(ref_max.cpu(), abs=1e-4, rel=1e-4) == _max.cpu()
+    torch.testing.assert_close(_min.cpu(), ref_min.cpu(), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(_max.cpu(), ref_max.cpu(), atol=1e-4, rtol=1e-4)
 
     evals = torch.linalg.eigh(amat)[0]
     _emin = evals.min(-1)[0]
@@ -157,9 +157,13 @@ def test_gershgorin(dtype: torch.dtype) -> None:
     ref_emin = torch.tensor([-1.1543, -0.5760], **dd)
     ref_emax = torch.tensor([0.7007, 2.4032], **dd)
 
-    assert pytest.approx(ref_emin.cpu(), abs=1e-4, rel=1e-4) == _emin.cpu()
-    assert pytest.approx(ref_emax.cpu(), abs=1e-4, rel=1e-4) == _emax.cpu()
+    torch.testing.assert_close(
+        _emin.cpu(), ref_emin.cpu(), atol=1e-4, rtol=1e-4
+    )
+    torch.testing.assert_close(
+        _emax.cpu(), ref_emax.cpu(), atol=1e-4, rtol=1e-4
+    )
 
     # Gershgorin works?
-    assert pytest.approx(_emin.cpu(), abs=0.7, rel=0.5) == _min.cpu()
-    assert pytest.approx(_emax.cpu(), abs=0.7, rel=0.5) == _emax.cpu()
+    torch.testing.assert_close(_min.cpu(), _emin.cpu(), atol=0.7, rtol=0.5)
+    torch.testing.assert_close(_emax.cpu(), _emax.cpu(), atol=0.7, rtol=0.5)

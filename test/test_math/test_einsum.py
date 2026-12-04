@@ -103,4 +103,6 @@ def test_torch_compile_fullgraph_matches_eager() -> None:
     eager_value = f(*operands)
     compiled_value = run_compiled_or_skip(f, *operands)
 
-    assert pytest.approx(eager_value.cpu(), abs=1e-12) == compiled_value.cpu()
+    torch.testing.assert_close(
+        compiled_value.cpu(), eager_value.cpu(), atol=1e-12, rtol=0
+    )

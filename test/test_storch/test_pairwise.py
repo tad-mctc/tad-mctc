@@ -86,7 +86,9 @@ def matmul(k: Tensor, x: Tensor) -> Tensor:
 
 def assert_close(x: Tensor, y: Tensor, tol: float = 1e-10) -> None:
     assert x.shape == y.shape
-    assert pytest.approx(y.detach().cpu(), abs=tol, rel=tol) == x.detach().cpu()
+    torch.testing.assert_close(
+        x.detach().cpu(), y.detach().cpu(), atol=tol, rtol=tol
+    )
 
 
 @pytest.mark.parametrize("tile", [None, 1, 3, 100])
