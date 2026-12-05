@@ -16,10 +16,11 @@
 # limitations under the License.
 """
 Test the gradcheck helpers `dgradgradgradcheck`, `jacfwd_matches_jacrev`,
-`no_vmap_fallback` and `positions_gradchecker`.
+`no_vmap_fallback`, `positions_gradchecker` and `vmap_matches_loop`.
 
 Each helper is run on a correct function (`torch.sin`) and on a function with
-a deliberately broken custom derivative.
+a deliberately broken custom derivative (for `vmap_matches_loop`, one that
+differs under `vmap`).
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ from tad_mctc.autograd import (
     jacfwd_matches_jacrev,
     no_vmap_fallback,
     positions_gradchecker,
+    vmap_matches_loop,
 )
 from tad_mctc.io.structure import Structure
 
@@ -254,3 +256,19 @@ def test_positions_gradchecker() -> None:
     assert not structure.positions.requires_grad
     assert torch.equal(func(positions), function(structure))
     assert dgradcheck(func, positions)
+
+
+def test_vmap_matches_loop_passes() -> None:
+    assert vmap_matches_loop(torch.sin, torch.rand(4, 3, dtype=torch.float64))
+
+
+def test_vmap_matches_loop_reports_mismatch() -> None:
+    calls: list[None] = []
+
+    def f(x: torch.Tensor) -> torch.Tensor:
+        # `vmap` calls this once, the loop once per element: offsets differ
+        calls.append(None)
+        return x + len(calls)
+
+    with pytest.raises(AssertionError, match="Mismatched elements: 12 / 12"):
+        vmap_matches_loop(f, torch.rand(4, 3, dtype=torch.float64))

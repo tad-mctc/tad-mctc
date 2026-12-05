@@ -360,15 +360,26 @@ def vmap_matches_loop(
     batch : Tensor
         Batch of inputs, stacked along the leading dimension.
     atol : float, optional
-        Absolute tolerance passed to `torch.allclose`. Defaults to `1e-12`.
+        Absolute tolerance passed to `torch.testing.assert_close`. Defaults
+        to `1e-12`.
     rtol : float, optional
-        Relative tolerance passed to `torch.allclose`. Defaults to `0.0`.
+        Relative tolerance passed to `torch.testing.assert_close`. Defaults
+        to `0.0`.
 
     Returns
     -------
     bool
-        Whether the vmapped and looped results agree within tolerance.
+        Always `True`, so that `assert vmap_matches_loop(...)` reads as a
+        check.
+
+    Raises
+    ------
+    AssertionError
+        If the vmapped and looped results differ beyond the tolerances. The
+        message gives the number of mismatched elements and the largest
+        absolute and relative difference.
     """
     batched: Tensor = vmap(f)(batch)
     looped = torch.stack([f(x) for x in batch])
-    return torch.allclose(batched, looped, atol=atol, rtol=rtol)
+    torch.testing.assert_close(batched, looped, atol=atol, rtol=rtol)
+    return True
