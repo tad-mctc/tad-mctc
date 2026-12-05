@@ -1,4 +1,5 @@
 # Throwaway diagnostic for the rare CN mismatches on CI. Not for main.
+# This branch: a pure-PyTorch reproducer of the MKL VML first-call issue.
 name: Diag CN flake
 
 on:
@@ -15,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         exclude:
           - { os: windows-latest, run: 3 }
           - { os: windows-latest, run: 4 }
@@ -25,6 +26,10 @@ jobs:
           - { os: windows-latest, run: 8 }
           - { os: windows-latest, run: 9 }
           - { os: windows-latest, run: 10 }
+          - { os: windows-latest, run: 11 }
+          - { os: windows-latest, run: 12 }
+          - { os: windows-latest, run: 13 }
+          - { os: windows-latest, run: 14 }
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -61,8 +66,8 @@ jobs:
           fi
           python -c "import torch, platform; print(platform.platform()); print(torch.__version__, torch.backends.cpu.get_cpu_capability(), torch.get_num_threads()); print(torch.__config__.parallel_info())"
 
-      - name: First divergent op, fresh processes 4 at a time
-        run: python tools/diag_first_op.py
+      - name: Pure-PyTorch VML reproducer, fresh processes 4 at a time
+        run: python tools/diag_vml_repro.py
         env:
           DIAG_SECONDS: "1200"
           PYTHONFAULTHANDLER: "1"
