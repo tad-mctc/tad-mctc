@@ -15,11 +15,16 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        run: [1, 2, 3, 4, 5, 6]
+        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         exclude:
+          - { os: windows-latest, run: 3 }
           - { os: windows-latest, run: 4 }
           - { os: windows-latest, run: 5 }
           - { os: windows-latest, run: 6 }
+          - { os: windows-latest, run: 7 }
+          - { os: windows-latest, run: 8 }
+          - { os: windows-latest, run: 9 }
+          - { os: windows-latest, run: 10 }
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -56,34 +61,8 @@ jobs:
           fi
           python -c "import torch, platform; print(platform.platform()); print(torch.__version__, torch.backends.cpu.get_cpu_capability(), torch.get_num_threads()); print(torch.__config__.parallel_info())"
 
-      - name: Fresh processes, 4 at a time
-        run: python tools/diag_cn_flake.py
+      - name: First divergent op, fresh processes 4 at a time
+        run: python tools/diag_first_op.py
         env:
-          DIAG_ROUNDS: "15"
+          DIAG_SECONDS: "1200"
           PYTHONFAULTHANDLER: "1"
-
-      - name: Upload probe results
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: diag-${{ matrix.os }}-${{ matrix.run }}
-          path: diag_cn_flake.json
-
-      - name: pytest test_ncoord like CI, 6 times
-        run: |
-          for i in 1 2 3 4 5 6; do
-            echo "=== test_ncoord run $i"
-            python -m pytest -q -n 4 --random-order-bucket=global \
-              --cov=tad_mctc --cov-report= -p no:cacheprovider \
-              test/test_ncoord > ncoord_$i.log 2>&1
-            grep -E "random-order-seed|^FAILED|Greatest|Mismatched|\] FAILED| passed| failed" ncoord_$i.log | tail -20
-          done
-          exit 0
-
-      - name: Full suite like CI, once
-        run: |
-          python -m pytest -vv -n 4 --random-order-bucket=global \
-            --cov=tad_mctc --cov-report= -p no:cacheprovider \
-            test > full.log 2>&1
-          grep -E "random-order-seed|^FAILED|Greatest|Mismatched|\] FAILED|^E  .*(assert|Error)| passed| failed" full.log | tail -40
-          exit 0
