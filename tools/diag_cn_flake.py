@@ -12,6 +12,7 @@ deviation above `THRESHOLD` with full-precision values.
 
 Child mode (`child <seed>`): run the probes, print one JSON line each.
 """
+
 from __future__ import annotations
 
 import json
@@ -31,8 +32,6 @@ VARIANTS_ENV = {
 
 
 def _probes():
-    import torch
-
     from test.test_ncoord import test_vmap_lists as vl
     from test.test_ncoord._paths import (
         bind_dense,
@@ -42,6 +41,9 @@ def _probes():
     from test.test_ncoord._variants import VARIANTS
     from test.test_ncoord.test_reference import _ref
     from test.utils import load_batch, load_structure
+
+    import torch
+
     from tad_mctc.batch import pack
     from tad_mctc.tree import stack
 
@@ -111,9 +113,9 @@ def _probes():
 
 def child(seed: int) -> None:
     t0 = time.perf_counter()
-    import torch
-
     import test.conftest  # noqa: F401  (seeds, deterministic algorithms)
+
+    import torch
 
     probes = _probes()
     names = list(probes)
@@ -188,8 +190,10 @@ def driver(rounds: int) -> int:
     for key in sorted(summary):
         vals = summary[key]
         over = sum(v > THRESHOLD for v in vals)
-        print(f"{key[0]:8s} {key[1]:32s} call{key[2]}  "
-              f"max={max(vals):.3e}  over={over}/{len(vals)}")
+        print(
+            f"{key[0]:8s} {key[1]:32s} call{key[2]}  "
+            f"max={max(vals):.3e}  over={over}/{len(vals)}"
+        )
 
     metas = [rec for rec in results if rec.get("meta")]
     caps = sorted({(m["capability"], m["threads"]) for m in metas})
