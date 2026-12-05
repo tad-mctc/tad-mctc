@@ -83,6 +83,7 @@ def partition(
         key = pytree.keystr(path)
         if isinstance(leaf, Tensor) and select(key, leaf):
             params[key] = leaf
+
     return params, tree
 
 
@@ -112,6 +113,7 @@ def combine(params: Mapping[str, Tensor], tree: Any) -> Any:
     unknown = sorted(set(params) - set(keys))
     if unknown:
         raise KeyError(f"No leaves with paths {unknown} in the tree.")
+
     new = [params.get(k, leaf) for k, (_, leaf) in zip(keys, leaves)]
     return pytree.tree_unflatten(new, spec)
 
@@ -137,6 +139,7 @@ def stack(trees: Sequence[Any]) -> Any:
     """
     if len(trees) == 0:
         raise ValueError("`stack` needs at least one tree.")
+
     flat = [pytree.tree_flatten(t) for t in trees]
     spec0 = flat[0][1]
     for i, (_, spec) in enumerate(flat[1:], start=1):
@@ -145,6 +148,7 @@ def stack(trees: Sequence[Any]) -> Any:
                 f"Tree {i} has a different structure than tree 0:\n"
                 f"{spec}\nvs\n{spec0}"
             )
+
     stacked = [
         torch.stack(list(leaves)) for leaves in zip(*(f[0] for f in flat))
     ]

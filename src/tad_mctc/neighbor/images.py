@@ -16,7 +16,7 @@
 # limitations under the License.
 """
 Neighbour search: periodic images
-===================================
+=================================
 
 Turns a lattice and a cutoff into the integer image shifts within reach
 of the cutoff (:func:`build_periodic_shifts`). The dense periodic

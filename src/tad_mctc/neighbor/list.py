@@ -93,10 +93,18 @@ from ..autograd.checks import is_functorch_tensor, is_vmapped
 from ..autograd.unwrap import unwrap_gradtracking
 from ..batch import real_atoms
 from ..tree import Node, child, context
+from ..tree.utils import combine
 from ..typing import DD, Tensor
 from . import _distance_kernels, _native
 from ._distance_kernels import squared_threshold
-from ._tiles import Tiles, _integer_box, _is_forward, _ragged_runs, tile_pairs
+from ._tiles import (
+    Tiles,
+    _integer_box,
+    _is_forward,
+    _ragged_runs,
+    _rank,
+    tile_pairs,
+)
 from .images import (
     _image_rings,
     _validate_lattice_periodic,
@@ -115,6 +123,7 @@ __all__ = [
     "build_neighborlist",
     "build_neighborlists",
     "estimate_neighborlist_memory",
+    "split_by_system",
 ]
 
 
@@ -208,7 +217,8 @@ class NeighborList(Node):
         :func:`_molecular_shift`), so it takes no memory per pair. Never
         reaches ``gather``/``index_add`` (it is read, not used as an
         index), so it is not widened like ``idx_i``/``idx_j``
-        and carries none of their ``int64`` constraint -- see :data:`_SHIFT_DTYPE` for its range.
+        and carries none of their ``int64`` constraint -- see
+        :data:`_SHIFT_DTYPE` for its range.
     mask : Tensor
         ``(capacity,)``, ``True`` for a real pair.
     periodic : bool
@@ -411,6 +421,7 @@ class NeighborList(Node):
                 # zero-stride for any leading (batch) dimensions
                 zero = torch.zeros(3, dtype=value.dtype, device=target)
                 return zero.expand(value.shape)
+
         return super()._convert_child(name, value, device, dtype)
 
     def check_compatible(self, structure: Structure, cutoff: float) -> None:
@@ -550,6 +561,7 @@ class NeighborList(Node):
             real_mask = real_atoms(structure.numbers)
             if tuple(real_mask.shape) != self.numbers_shape:
                 return torch.tensor(True, device=positions.device)
+
             if not is_functorch_tensor(real_mask):
                 build_real_mask = self.build_real_mask.to(real_mask.device)
                 real_mask_changed = (real_mask != build_real_mask).any()
@@ -611,6 +623,7 @@ class NeighborList(Node):
             shift = self.shift.index_select(0, real)
         else:
             shift = _molecular_shift(real.shape[0], self.device)
+
         return idx_i, idx_j, shift
 
 
@@ -678,6 +691,7 @@ def _stored_indices(idx: Tensor, name: str, build_positions: Tensor) -> Tensor:
             f"`{name}` must be a `{_IDX_DTYPE}` or `torch.long` tensor, but "
             f"dtype is '{idx.dtype}'."
         )
+
     n_flat = math.prod(build_positions.shape[:-1])
     largest = max(n_flat, int(idx.max()) if idx.numel() > 0 else 0)
     _check_index_range(largest)
@@ -2379,3 +2393,139 @@ def build_neighborlist(
         distance_kernel=distance_kernel,
     )
     return neighbor_list
+
+
+def _bucket_capacity(n: int) -> int:
+    """`n` rounded up to a sixteenth of its power of two, so that a count
+    that varies by a few percent between rebuilds keeps its capacity."""
+    step = max(1, 1 << max(0, n.bit_length() - 5))
+    return -(-n // step) * step
+
+
+@torch.no_grad()
+def split_by_system(
+    nbl: NeighborList, *, capacity: int | None = None
+) -> NeighborList:
+    """
+    The pairs of each system of the list of a batch, as the list of that
+    system on its own, padded to one capacity and stacked along a leading
+    dimension: for ``vmap`` over the systems, with the list as one of the
+    batched arguments.
+
+    The list of a batch numbers atom ``i`` of system ``b`` as
+    ``b * nat + i`` (see :class:`NeighborList`). Here each system's pairs
+    are numbered from zero, padding is routed to the index ``nat`` and
+    masked, and the lattice and periodic axes of the batch, shared or per
+    system, are given to each system, so that each entry along the leading
+    dimension holds the pairs :func:`build_neighborlist` finds for the
+    system alone (in another order, and at another capacity). No search: the
+    pairs of the one search of the batch are split.
+
+    Parameters
+    ----------
+    nbl : NeighborList
+        The list of a batch, ``numbers`` of shape ``(batch, nat)``.
+    capacity : int | None, optional
+        Fixed capacity of every system. ``None`` (default) rounds the pair
+        count of the system with the most pairs up to a sixteenth of its
+        power of two, so that it keeps its value while the counts vary by a
+        few percent (e.g. over a molecular dynamics). A smaller capacity
+        than a system's pair count truncates that system's pairs and sets
+        :attr:`NeighborList.overflow`.
+
+    Returns
+    -------
+    NeighborList
+        The lists of the systems, every tensor with a leading dimension of
+        ``batch``. Only inside ``vmap`` over that dimension (or for each
+        system, indexed, see :func:`torch.utils._pytree.tree_map`) is it
+        a list: its metadata are those of one system, so outside, methods
+        that read the shapes of its tensors (e.g.
+        :meth:`NeighborList.real_entries`) do not apply. Only
+        :meth:`~tad_mctc.neighbor.triangles.Triangles.build` takes the stack
+        as a whole.
+
+    Raises
+    ------
+    ValueError
+        If `nbl` is not the list of a batch, or `capacity` is negative.
+    """
+    if len(nbl.numbers_shape) != 2 or nbl.numbers_shape[0] == 0:
+        raise ValueError(
+            "`split_by_system` needs the list of a batch, `numbers` of shape "
+            f"(batch, nat), not {nbl.numbers_shape}."
+        )
+    if capacity is not None and capacity < 0:
+        raise ValueError(f"'capacity' must not be negative, not {capacity}.")
+    n_system, nat = nbl.numbers_shape
+    device = nbl.idx_i.device
+
+    # The real pairs, grouped by system (stable: in the order of the list),
+    # and the slot of each in its system's list; beyond `capacity`, dropped.
+    real = nbl.mask.nonzero().squeeze(-1)
+    system = torch.div(
+        nbl.idx_i.index_select(0, real), nat, rounding_mode="floor"
+    ).long()
+    order = torch.argsort(system, stable=True)
+    system, source = system[order], real[order]
+    count = torch.bincount(system, minlength=n_system)
+    slot = _rank(system, count)
+    most = int(count.max().item())
+    if capacity is None:
+        capacity = _bucket_capacity(most)
+    elif capacity < most:
+        keep = slot < capacity
+        system, slot, source = system[keep], slot[keep], source[keep]
+
+    def scattered(values: Tensor, fill: int) -> Tensor:
+        out = values.new_full((n_system, capacity, *values.shape[1:]), fill)
+        out[system, slot] = values
+        return out
+
+    offset = (system * nat).to(_IDX_DTYPE)
+    idx_i = scattered(nbl.idx_i.index_select(0, source) - offset, nat)
+    idx_j = scattered(nbl.idx_j.index_select(0, source) - offset, nat)
+    slots = torch.arange(capacity, device=device)
+    mask = slots < count.unsqueeze(-1)  # `slots` stop at `capacity`
+
+    lattice = periodic_axes = None
+    if nbl.periodic:
+        assert nbl.build_lattice is not None
+        shift = scattered(nbl.shift.index_select(0, source), 0)
+        lattice = nbl.build_lattice.expand(n_system, 3, 3).clone()
+        if nbl.periodic_axes is not None:
+            periodic_axes = nbl.periodic_axes.expand(n_system, 3).clone()
+    else:
+        zero = torch.zeros(3, dtype=_SHIFT_DTYPE, device=device)
+        shift = zero.expand(n_system, capacity, 3)
+
+    # The list of system 0 gives the layout, whose leaves are then replaced
+    # by those of all systems: constructing the stack itself would check
+    # it against the shapes of the list of one system.
+    real_mask = nbl.build_real_mask
+    template = NeighborList.create(
+        idx_i[0],
+        idx_j[0],
+        shift[0],
+        mask[0],
+        nbl.build_positions[0],
+        cutoff=nbl.cutoff,
+        skin=nbl.skin,
+        overflow=nbl.overflow or most > capacity,
+        lattice=None if lattice is None else lattice[0],
+        periodic_axes=None if periodic_axes is None else periodic_axes[0],
+        build_real_mask=None if real_mask is None else real_mask[0],
+    )
+    stacked = {
+        "idx_i": idx_i,
+        "idx_j": idx_j,
+        "shift": shift,
+        "mask": mask,
+        "build_positions": nbl.build_positions,
+        "build_real_mask": real_mask,
+        "build_lattice": lattice,
+        "periodic_axes": periodic_axes,
+    }
+    return combine(
+        {f".{k}": v for k, v in stacked.items() if v is not None}, template
+    )
