@@ -371,4 +371,6 @@ def vmap_matches_loop(
     """
     batched: Tensor = vmap(f)(batch)
     looped = torch.stack([f(x) for x in batch])
-    return torch.allclose(batched, looped, atol=atol, rtol=rtol)
+    # DIAGNOSTIC (diag/cn-flake only): raise with the magnitude.
+    torch.testing.assert_close(batched, looped, atol=atol, rtol=rtol)
+    return True

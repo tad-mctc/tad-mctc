@@ -1,0 +1,89 @@
+# Throwaway diagnostic for the rare CN mismatches on CI. Not for main.
+name: Diag CN flake
+
+on:
+  push:
+    branches:
+      - "diag/**"
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        run: [1, 2, 3, 4, 5, 6]
+        exclude:
+          - { os: windows-latest, run: 4 }
+          - { os: windows-latest, run: 5 }
+          - { os: windows-latest, run: 6 }
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+
+    defaults:
+      run:
+        shell: bash {0}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install ".[tox]"
+
+      - name: Hardware and PyTorch
+        run: |
+          if [ -r /proc/cpuinfo ]; then
+            grep -m1 "model name" /proc/cpuinfo
+            grep -m1 -o -w "avx512[a-z_]*" /proc/cpuinfo | sort -u | tr '\n' ' '; echo
+            nproc
+          else
+            powershell -Command "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors | Format-List"
+          fi
+          python -c "import torch, platform; print(platform.platform()); print(torch.__version__, torch.backends.cpu.get_cpu_capability(), torch.get_num_threads()); print(torch.__config__.parallel_info())"
+
+      - name: Fresh processes, 4 at a time
+        run: python tools/diag_cn_flake.py
+        env:
+          DIAG_ROUNDS: "15"
+          PYTHONFAULTHANDLER: "1"
+
+      - name: Upload probe results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diag-${{ matrix.os }}-${{ matrix.run }}
+          path: diag_cn_flake.json
+
+      - name: pytest test_ncoord like CI, 6 times
+        run: |
+          for i in 1 2 3 4 5 6; do
+            echo "=== test_ncoord run $i"
+            python -m pytest -q -n 4 --random-order-bucket=global \
+              --cov=tad_mctc --cov-report= -p no:cacheprovider \
+              test/test_ncoord > ncoord_$i.log 2>&1
+            grep -E "random-order-seed|^FAILED|Greatest|Mismatched|\] FAILED| passed| failed" ncoord_$i.log | tail -20
+          done
+          exit 0
+
+      - name: Full suite like CI, once
+        run: |
+          python -m pytest -vv -n 4 --random-order-bucket=global \
+            --cov=tad_mctc --cov-report= -p no:cacheprovider \
+            test > full.log 2>&1
+          grep -E "random-order-seed|^FAILED|Greatest|Mismatched|\] FAILED|^E  .*(assert|Error)| passed| failed" full.log | tail -40
+          exit 0

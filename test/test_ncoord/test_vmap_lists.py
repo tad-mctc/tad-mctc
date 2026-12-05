@@ -153,7 +153,7 @@ def test_vmap_over_stacked_lists_matches_manual_stacking(
     nbls = _lists(model, systems)
     out = torch.func.vmap(model, in_dims=0)(stack(systems), stack(nbls))
 
-    assert torch.allclose(out, manual, atol=1e-12, rtol=0)
+    torch.testing.assert_close(out, manual, atol=1e-12, rtol=0)
 
 
 @pytest.mark.parametrize("variant_name", list(VARIANTS))
