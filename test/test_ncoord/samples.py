@@ -125,7 +125,7 @@ MOLECULE_REFS: list[Source] = [
     ("mb16_43", "03"),
     ("mb16_43", "SiH4"),
     ("other", "C6H5I-CH3SH"),
-    ("other", "AmF3"),  # actinide (EEQBC2025 electronegativity override)
+    ("other", "AmF3"),  # actinide (EEQBC2025 / EEQBC g-xTB EN override)
 ]
 """The reference molecules."""
 

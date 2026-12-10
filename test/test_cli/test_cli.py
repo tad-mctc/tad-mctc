@@ -28,12 +28,13 @@ import pytest
 import torch
 
 from tad_mctc.cli import _timing, main
-from tad_mctc.cli._args import CN_MODELS
+from tad_mctc.cli._args import CN_MODELS, build_parser
 from tad_mctc.cli._main import _build_neighborlist, _coordination_number
 from tad_mctc.cli._output import print_native_build, print_system_info
 from tad_mctc.cli._timing import Timings
 from tad_mctc.exceptions import StructureWarning
 from tad_mctc.io.structure import Structure
+from tad_mctc.ncoord import cn_eeqbc, cn_eeqbc2025, cn_eeqbc_gxtb
 from tad_mctc.neighbor import _native
 from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.tools.testing import requires_compile
@@ -527,3 +528,39 @@ def test_compile_cannot_be_combined_with_recompute_mode(
 
     assert exc.value.code == 2
     assert "--compile needs '--mode graph'" in capsys.readouterr().err
+
+
+def test_cli_eeqbc_choices_and_en_omission() -> None:
+    """CLI exposes `eeqbc`, `eeqbc2025`, and `eeqbc_gxtb` mapped to their
+    presets and omits auxiliary `*_en` variants per CLI convention."""
+    assert CN_MODELS["eeqbc"] is cn_eeqbc
+    assert CN_MODELS["eeqbc2025"] is cn_eeqbc2025
+    assert CN_MODELS["eeqbc_gxtb"] is cn_eeqbc_gxtb
+
+    for omitted in ("eeq_en", "eeqbc_en", "eeqbc2025_en", "eeqbc_gxtb_en"):
+        assert omitted not in CN_MODELS
+
+    parser = build_parser()
+    for choice in ("eeqbc", "eeqbc2025", "eeqbc_gxtb"):
+        parsed = parser.parse_args(["--cn", choice, "water.xyz"])
+        assert parsed.cn == choice
+
+
+def test_cli_selects_distinct_eeqbc_parametrizations(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Running the CLI with `--cn` for `eeqbc`, `eeqbc2025`, and
+    `eeqbc_gxtb` evaluates each distinct parametrization cleanly."""
+    structure = tmp_path / "water.xyz"
+    structure.write_text(_WATER)
+
+    means: dict[str, float] = {}
+    for choice in ("eeqbc", "eeqbc2025", "eeqbc_gxtb"):
+        assert (
+            main(["--cn", choice, "--neighbor", "dense", str(structure)]) == 0
+        )
+        out = capsys.readouterr().out
+        assert f"cn_{choice}" in out
+        means[choice] = float(out.split("mean")[-1].split()[0])
+
+    assert len(set(means.values())) == 3

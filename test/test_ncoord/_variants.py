@@ -42,6 +42,8 @@ from tad_mctc.ncoord import (
     cn_eeqbc2025,
     cn_eeqbc2025_en,
     cn_eeqbc_en,
+    cn_eeqbc_gxtb,
+    cn_eeqbc_gxtb_en,
     cn_gfn2,
 )
 from tad_mctc.ncoord.common import CNModel
@@ -99,6 +101,8 @@ _VARIANT_ENTRIES: tuple[Variant, ...] = (
     Variant("cn_eeqbc_en", cn_eeqbc_en, abs_tol=1e-5),
     Variant("cn_eeqbc2025", cn_eeqbc2025, abs_tol=1e-5),
     Variant("cn_eeqbc2025_en", cn_eeqbc2025_en, abs_tol=1e-5),
+    Variant("cn_eeqbc_gxtb", cn_eeqbc_gxtb, abs_tol=1e-5),
+    Variant("cn_eeqbc_gxtb_en", cn_eeqbc_gxtb_en, abs_tol=1e-5),
 )
 
 VARIANTS: dict[str, Variant] = {
