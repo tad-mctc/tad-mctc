@@ -78,7 +78,7 @@ def test_all_nestings(order: int) -> None:
     for modes in itertools.product("rf", repeat=order):
         ref = _nest(_lse, modes)(x)
         got = _nest(_attached, modes)(x)
-        assert pytest.approx(ref.cpu().numpy(), abs=1e-12) == got.cpu().numpy()
+        torch.testing.assert_close(got, ref, atol=1e-12, rtol=0.0)
 
 
 @pytest.mark.parametrize("modes", ["r", "rr", "fr", "rf", "ff", "fff", "rfr"])
@@ -86,9 +86,7 @@ def test_vmap(modes: str) -> None:
     x = torch.randn(3, 4, **DD)
     batched = vmap(_nest(_attached, modes))(x)
     looped = torch.stack([_nest(_lse, modes)(xi) for xi in x])
-    assert (
-        pytest.approx(looped.cpu().numpy(), abs=1e-12) == batched.cpu().numpy()
-    )
+    torch.testing.assert_close(batched, looped, atol=1e-12, rtol=0.0)
 
 
 def test_elementwise() -> None:
@@ -96,7 +94,7 @@ def test_elementwise() -> None:
     for modes in ("r", "rf", "fff"):
         ref = _nest(_softplus, modes)(x)
         got = _nest(_attached_elementwise, modes)(x)
-        assert pytest.approx(ref.cpu().numpy(), abs=1e-12) == got.cpu().numpy()
+        torch.testing.assert_close(got, ref, atol=1e-12, rtol=0.0)
 
 
 def test_gradcheck() -> None:
@@ -111,8 +109,11 @@ def test_plain_forward_ad() -> None:
     with forward_ad.dual_level():
         out = _attached(forward_ad.make_dual(x, t))
         tangent = forward_ad.unpack_dual(out).tangent
-    assert (
-        pytest.approx((torch.softmax(x, -1) * t).sum().item()) == tangent.item()
+    torch.testing.assert_close(
+        tangent.item(),
+        (torch.softmax(x, -1) * t).sum().item(),
+        atol=1e-12,
+        rtol=1e-6,
     )
 
 
@@ -122,9 +123,8 @@ def test_function_is_not_differentiated() -> None:
 
     x = _point()
     got = jacrev(lambda y: attach_gradient(broken, y, torch.softmax(y, -1)))
-    assert (
-        pytest.approx(torch.softmax(x, -1).cpu().numpy())
-        == got(x).cpu().numpy()
+    torch.testing.assert_close(
+        got(x), torch.softmax(x, -1), atol=1e-12, rtol=1e-6
     )
 
 
@@ -139,9 +139,8 @@ def test_compile_backward() -> None:
     x = _point().requires_grad_(True)
     compiled = torch.compile(_attached, fullgraph=True, backend="aot_eager")
     (grad,) = torch.autograd.grad(compiled(x), x)
-    assert (
-        pytest.approx(torch.softmax(x, -1).detach().cpu().numpy())
-        == grad.cpu().numpy()
+    torch.testing.assert_close(
+        grad, torch.softmax(x, -1).detach(), atol=1e-12, rtol=1e-6
     )
 
 
@@ -154,9 +153,8 @@ def test_compile_jacrev() -> None:
     compiled = torch.compile(
         jacrev(_attached), fullgraph=True, backend="aot_eager"
     )
-    assert (
-        pytest.approx(torch.softmax(x, -1).cpu().numpy())
-        == compiled(x).cpu().numpy()
+    torch.testing.assert_close(
+        compiled(x), torch.softmax(x, -1), atol=1e-12, rtol=1e-6
     )
 
 
@@ -175,9 +173,7 @@ def test_compile_hessian_is_wrong() -> None:
         jacrev(jacrev(_attached)), fullgraph=True, backend="aot_eager"
     )
     ref = jacrev(jacrev(_lse))(x)
-    assert (
-        pytest.approx(ref.cpu().numpy(), abs=1e-12) == compiled(x).cpu().numpy()
-    )
+    torch.testing.assert_close(compiled(x), ref, atol=1e-12, rtol=0.0)
 
 
 def test_vmap_unbatched_gradient() -> None:
@@ -199,7 +195,7 @@ def test_compile_forward_mode_raises() -> None:
         return attach_gradient(value, x, 2 * x)
 
     x = torch.tensor([1.0, 2.0, 3.0], **DD)
-    assert pytest.approx((2 * x).cpu().numpy()) == jacfwd(f)(x).cpu().numpy()
+    torch.testing.assert_close(jacfwd(f)(x), (2 * x), atol=1e-12, rtol=1e-6)
 
     compiled = torch.compile(jacfwd(f), fullgraph=True, backend="aot_eager")
     with pytest.raises(

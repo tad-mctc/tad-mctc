@@ -24,7 +24,6 @@ import pytest
 import torch
 
 from tad_mctc.autograd.nonfunctorch import jac
-from tad_mctc.convert import tensor_to_numpy
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
@@ -52,7 +51,7 @@ def test_jacobian(dtype: torch.dtype, create_graph: bool | None) -> None:
     dAdx = jac(Ax, x, create_graph=create_graph)
 
     # Expected Jacobian for the quadratic function is A
-    assert pytest.approx(A.cpu()) == tensor_to_numpy(dAdx)
+    torch.testing.assert_close(dAdx, A, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -67,7 +66,9 @@ def test_zeros(dtype: torch.dtype) -> None:
     dAdx = jac(Ax, x)
 
     # Expected Jacobian for the quadratic function is A
-    assert pytest.approx(torch.zeros_like(dAdx).cpu()) == tensor_to_numpy(dAdx)
+    torch.testing.assert_close(
+        dAdx, torch.zeros_like(dAdx), atol=1e-12, rtol=1e-6
+    )
 
 
 # @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -81,7 +82,7 @@ def test_zeros(dtype: torch.dtype) -> None:
 #     hessian_matrix = hess(_quadratic, (A, x), argnums=1)
 
 #     # Expected Hessian for the quadratic function is 2A
-#     assert pytest.approx(2 * A.cpu()) == hessian_matrix.cpu()
+#     torch.testing.assert_close(hessian_matrix, 2 * A, atol=1e-12, rtol=1e-6)
 
 
 # @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -95,4 +96,4 @@ def test_zeros(dtype: torch.dtype) -> None:
 #     hessian_matrix = hess(_quadratic, (A, x), argnums=1, create_graph=True)
 
 #     # Expected Hessian for the quadratic function is 2A
-#     assert pytest.approx(2 * A.cpu()) == tensor_to_numpy(hessian_matrix)
+#     torch.testing.assert_close(hessian_matrix, 2 * A, atol=1e-12, rtol=1e-6)

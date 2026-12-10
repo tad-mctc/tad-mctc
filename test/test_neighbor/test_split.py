@@ -142,7 +142,7 @@ def test_each_system_is_its_own_list(kind: str) -> None:
 
 def test_capacity() -> None:
     """By default, room for the system with the most pairs; a smaller
-    capacity truncates and sets `overflow`."""
+    capacity truncates and sets `overflow`; a least capacity pads."""
     nbl = build_neighborlist(_batch("molecules"), CUTOFF)
     split = split_by_system(nbl)
     most = int(split.mask.sum(-1).max())
@@ -158,6 +158,13 @@ def test_capacity() -> None:
 
     with pytest.raises(ValueError, match="negative"):
         split_by_system(nbl, capacity=-1)
+
+    # a least capacity pads the lists out to it, a smaller one does nothing
+    wide = split_by_system(nbl, min_capacity=2 * most)
+    assert wide.idx_i.shape[-1] == 2 * most
+    assert torch.equal(wide.mask.sum(-1), split.mask.sum(-1))
+    narrow = split_by_system(nbl, min_capacity=1)
+    assert narrow.idx_i.shape[-1] == split.idx_i.shape[-1]
 
 
 def test_vmap() -> None:

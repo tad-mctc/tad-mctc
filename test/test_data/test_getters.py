@@ -85,14 +85,16 @@ def test_get_atomic_masses(
         side_effect=lambda dtype=torch.float64, device=None: mock_mass_tensor,
     ):
         ref = mock_mass_tensor[atomic_numbers]
-        assert (
-            pytest.approx(ref.cpu()) == get_atomic_masses(atomic_numbers).cpu()
+        torch.testing.assert_close(
+            get_atomic_masses(atomic_numbers), ref, atol=1e-12, rtol=1e-6
         )
 
         ref_no_au = mock_mass_tensor[atomic_numbers] / GMOL2AU
-        assert (
-            pytest.approx(ref_no_au.cpu())
-            == get_atomic_masses(atomic_numbers, atomic_units=False).cpu()
+        torch.testing.assert_close(
+            get_atomic_masses(atomic_numbers, atomic_units=False),
+            ref_no_au,
+            atol=1e-12,
+            rtol=1e-6,
         )
 
 
@@ -107,8 +109,8 @@ def test_get_atomic_radii(
         ref = mock_mass_tensor[atomic_numbers]
         from tad_mctc.data.getters import get_atomic_radii
 
-        assert (
-            pytest.approx(ref.cpu()) == get_atomic_radii(atomic_numbers).cpu()
+        torch.testing.assert_close(
+            get_atomic_radii(atomic_numbers), ref, atol=1e-12, rtol=1e-6
         )
 
 
@@ -120,7 +122,9 @@ def test_get_zvalence(
         side_effect=lambda dtype=torch.long, device=None: mock_zeff_tensor,
     ):
         ref = mock_zeff_tensor[atomic_numbers]
-        assert pytest.approx(ref.cpu()) == get_zvalence(atomic_numbers).cpu()
+        torch.testing.assert_close(
+            get_zvalence(atomic_numbers), ref, atol=1e-12, rtol=1e-6
+        )
 
 
 def test_get_ecore(
@@ -131,7 +135,9 @@ def test_get_ecore(
         side_effect=lambda dtype=torch.long, device=None: mock_zeff_tensor,
     ):
         ref = mock_zeff_tensor[atomic_numbers]
-        assert pytest.approx(ref.cpu()) == get_ecore(atomic_numbers).cpu()
+        torch.testing.assert_close(
+            get_ecore(atomic_numbers), ref, atol=1e-12, rtol=1e-6
+        )
 
 
 def test_get_hardness(
@@ -142,7 +148,9 @@ def test_get_hardness(
         side_effect=lambda dtype=torch.float64, device=None: mock_hardness_tensor,
     ):
         ref = mock_hardness_tensor[atomic_numbers]
-        assert pytest.approx(ref.cpu()) == get_hardness(atomic_numbers).cpu()
+        torch.testing.assert_close(
+            get_hardness(atomic_numbers), ref, atol=1e-12, rtol=1e-6
+        )
 
 
 def test_get_vdw_pairwise(
@@ -156,8 +164,8 @@ def test_get_vdw_pairwise(
         ref = mock_vdw_pairwise_tensor[
             atomic_numbers.unsqueeze(-1), atomic_numbers.unsqueeze(-2)
         ]
-        assert (
-            pytest.approx(ref.cpu()) == get_vdw_pairwise(atomic_numbers).cpu()
+        torch.testing.assert_close(
+            get_vdw_pairwise(atomic_numbers), ref, atol=1e-12, rtol=1e-6
         )
 
 

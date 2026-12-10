@@ -325,6 +325,58 @@ def test_sufficient_capacity_does_not_overflow() -> None:
     assert generous.overflow is False
 
 
+def _floor_structure(kind: str) -> Structure:
+    """A molecule, one with padding atoms, a cell and a batch of two
+    molecules, for the four paths that pad a list."""
+    generator = torch.Generator().manual_seed(4)
+    positions = (torch.rand(120, 3, generator=generator) * 14.0).to(DEVICE)
+    if kind == "cell":
+        lattice = torch.eye(3, device=DEVICE) * 14.0
+        return hydrogens(positions, lattice=lattice)
+    if kind == "batch":
+        return pack_structures(
+            [hydrogens(positions), hydrogens(positions[:90])]
+        )
+    structure = hydrogens(positions)
+    if kind == "padded molecule":
+        numbers = structure.numbers.clone()
+        numbers[-7:] = 0
+        structure = Structure(numbers=numbers, positions=positions)
+    return structure
+
+
+@pytest.mark.parametrize(
+    "kind", ["molecule", "padded molecule", "cell", "batch"]
+)
+def test_min_capacity(kind: str) -> None:
+    """A least capacity pads a list out to it, as to the capacity of the
+    list of a step before; a smaller one leaves the rounded capacity. The
+    pairs are those without, the slots beyond them padding."""
+    structure = _floor_structure(kind)
+    cutoffs = (4.0, 6.0)
+    plain = build_neighborlists(structure, cutoffs)
+    floor = (plain[0].idx_i.shape[-1] + 5000, 1)
+    got = build_neighborlists(structure, cutoffs, min_capacity=floor)
+
+    assert got[0].idx_i.shape[-1] == floor[0]
+    assert got[1].idx_i.shape[-1] == plain[1].idx_i.shape[-1]
+    phantom = structure.numbers.numel()
+    for new, old in zip(got, plain):
+        n = int(old.mask.sum())
+        assert int(new.mask.sum()) == n and not new.overflow
+        assert torch.equal(new.idx_i[:n], old.idx_i[:n])
+        assert torch.equal(new.idx_j[:n], old.idx_j[:n])
+        assert torch.equal(new.shift[:n], old.shift[:n])
+        assert bool((new.idx_i[n:] == phantom).all())
+        assert bool((new.shift[n:] == 0).all())
+
+    one = build_neighborlist(structure, cutoffs[0], min_capacity=floor[0])
+    assert one.idx_i.shape[-1] == floor[0]
+
+    with pytest.raises(ValueError, match="least capacities"):
+        build_neighborlists(structure, cutoffs, min_capacity=floor[:1])
+
+
 def test_stale_with_zero_skin_is_always_true() -> None:
     """With `skin == 0.0`, `stale` always returns `True`."""
     torch.manual_seed(2)

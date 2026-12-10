@@ -47,6 +47,7 @@ from tad_mctc.neighbor.list import (
     _IDX_DTYPE,
     NeighborList,
     _check_index_range,
+    _Padding,
     build_neighborlist,
 )
 from tad_mctc.typing import DD, Tensor
@@ -527,7 +528,7 @@ def test_the_native_kernel_refuses_a_padding_value_beyond_int32() -> None:
             positions,
             (4.0,),
             None,
-            (4096, _INT32_MAX + 1),
+            _Padding(4096, _INT32_MAX + 1),
             4096,
         )
 
@@ -548,7 +549,7 @@ def test_the_native_kernel_writes_int32() -> None:
         positions,
         (4.0,),
         None,
-        (4096, 40),
+        _Padding(4096, 40),
         4096,
     )
 

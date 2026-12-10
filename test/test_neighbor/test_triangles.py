@@ -35,7 +35,7 @@ from tad_mctc.neighbor.list import (
     build_neighborlist,
     split_by_system,
 )
-from tad_mctc.neighbor.triangles import Triangles
+from tad_mctc.neighbor.triangles import TriangleChunk, Triangles
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD, Tensor
 
@@ -213,6 +213,12 @@ def _small_and_larger_cell(dd: DD) -> tuple[Structure, Structure]:
 
 
 DD64: DD = {"device": DEVICE, "dtype": torch.double}
+
+
+# the native extension decodes on a CPU only
+cpu_only = pytest.mark.skipif(
+    DEVICE is not None, reason="The native extension is CPU-only."
+)
 
 
 def test_molecule_matches_brute_force() -> None:
@@ -475,14 +481,27 @@ def test_given_capacity() -> None:
 def test_from_bare_pairs() -> None:
     """From the real pairs of a list, without it, in the list's own narrow
     integer types, the index has the same triangles; its slots number the
-    given pairs."""
+    given pairs, padded as given, or rounded up, and fewer slots than pairs
+    raise."""
     nbl, triangles = _index()
     i, j, shift = nbl.real_entries()
     assert i.dtype == torch.int32 and shift.dtype == torch.int16
-    bare = Triangles.from_pairs(i, j, shift, n_point=nbl.numbers_shape[-1])
+    n_point = nbl.numbers_shape[-1]
+    bare = Triangles.from_pairs(i, j, shift, n_point=n_point)
     assert bare.pairs is None
-    assert bare.slot.shape[0] == i.shape[0]
+    assert bare.slot.shape[0] >= i.shape[0]
     assert sorted(_triangles(bare)) == sorted(_triangles(triangles))
+    assert sorted(bare.slot[: i.shape[0]].tolist()) == list(range(len(i)))
+
+    wider = Triangles.from_pairs(
+        i, j, shift, n_point=n_point, n_slot=i.shape[0] + 7
+    )
+    assert wider.slot.shape[0] == i.shape[0] + 7
+    assert sorted(_triangles(wider)) == sorted(_triangles(triangles))
+    with pytest.raises(ValueError, match="slots"):
+        Triangles.from_pairs(
+            i, j, shift, n_point=n_point, n_slot=i.shape[0] - 1
+        )
     with pytest.raises(TypeError, match="bare pairs"):
         bare.stale(hydrogens(torch.zeros(2, 3, **DD64)))
 
@@ -566,6 +585,125 @@ def test_chunk_bounds() -> None:
     for start, size in ((-1, 4), (0, -1)):
         with pytest.raises(ValueError, match="non-negative"):
             triangles.chunk(start, size)
+
+
+def _compact_index(name: str) -> Triangles:
+    if name == "cell":
+        return _index()[1]
+    if name == "bare pairs":
+        nbl, _ = _index()
+        i, j, shift = nbl.real_entries()
+        return Triangles.from_pairs(i, j, shift, n_point=nbl.numbers_shape[-1])
+    if name == "no pairs":
+        empty = torch.empty(0, dtype=torch.int32, device=DEVICE)
+        return Triangles.from_pairs(empty, empty, None, n_point=3)
+    positions = _random_positions(30, density=0.05, seed=1, dd=DD64)
+    nbl = build_neighborlist(hydrogens(positions), cutoff=8.0, tile=16)
+    return Triangles.build(nbl)
+
+
+@pytest.mark.parametrize(
+    "native", [False, pytest.param(True, marks=pytest.mark.native)]
+)
+@pytest.mark.parametrize("name", ["cell", "molecule", "bare pairs", "no pairs"])
+def test_compact_chunks(name: str, native: bool) -> None:
+    """
+    A compact chunk holds the valid candidates of the chunk, in their
+    order, on the Python path and decoded by the native extension: for
+    chunks from the start, from within the candidates of an entry, and at
+    and beyond the end. The cell has many entries of an atom with its own
+    images, and a closing side of such an entry for most candidates.
+    """
+    index = _compact_index(name)
+    total = int(index.first[-1])
+    ranges = [(0, 0)] + [
+        (start, size)
+        for size in (1, 7, 100, index.capacity + 10)
+        for start in (0, 5, total // 2 + 1, total - 3, total, total + 4)
+        if total > 0 and start >= 0
+    ]
+    for start, size in ranges:
+        candidates = index.chunk(start, size)
+        keep = candidates.valid.nonzero().squeeze(-1)
+        got = index.chunk(start, size, compact=True)
+        assert bool(got.valid.all())
+        for field, value in zip(TriangleChunk._fields, candidates):
+            assert torch.equal(getattr(got, field), value.index_select(0, keep))
+
+
+@cpu_only
+@pytest.mark.native
+@pytest.mark.parametrize("name", ["cell", "molecule", "bare pairs"])
+def test_native_chunks(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Decoded by the native extension, the candidates of a chunk, triangles
+    or not, are those of the Python path, value for value: from the start,
+    from within the candidates of an entry, and at and beyond the end.
+    """
+    index = _compact_index(name)
+    total = int(index.first[-1])
+    ranges = [(0, 0)] + [
+        (start, size)
+        for size in (1, 7, 100, index.capacity + 10)
+        for start in (0, 5, total // 2 + 1, total - 3, total, total + 4)
+        if start >= 0
+    ]
+    native = [index._native_candidates(start, size) for start, size in ranges]
+    monkeypatch.setenv("TAD_MCTC_DISABLE_NATIVE", "1")
+    assert index._native_candidates(0, 1) is None
+    for (start, size), got in zip(ranges, native):
+        assert got is not None
+        want = index.chunk(start, size)
+        for field in TriangleChunk._fields:
+            assert torch.equal(getattr(got, field), getattr(want, field))
+
+
+@cpu_only
+@pytest.mark.native
+def test_native_compact_chunk_on_threads() -> None:
+    """Decoded by the native extension on several threads, each writing a
+    part of the candidates, a compact chunk is the same as on one."""
+    positions = torch.tensor([[0.0, 0.0, 0.0], [1.1, 0.3, 0.2]], **DD64)
+    lattice = torch.tensor(
+        [[2.5, 0.0, 0.0], [0.7, 2.6, 0.0], [0.4, 0.5, 2.9]], **DD64
+    )
+    nbl = build_neighborlist(hydrogens(positions, lattice=lattice), 11.0)
+    index = Triangles.build(nbl)
+    assert int(index.first[-1]) > 4 * 16384, "too few for four threads"
+
+    threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        one = index.chunk(0, index.capacity, compact=True)
+        torch.set_num_threads(4)
+        several = index.chunk(0, index.capacity, compact=True)
+    finally:
+        torch.set_num_threads(threads)
+    for field in TriangleChunk._fields:
+        assert torch.equal(getattr(several, field), getattr(one, field))
+
+
+@cpu_only
+@pytest.mark.native
+def test_native_compact_chunk_under_jacrev() -> None:
+    """Built under ``torch.func.jacrev``, the index is wrapped like the
+    transform's tensors; the native extension decodes the triangles of the
+    plain index underneath, the same as outside the transform."""
+    nbl, index = _index()
+    expected = index.chunk(0, index.capacity, compact=True)
+    chunks = []
+
+    def f(x: Tensor) -> Tensor:
+        inner = Triangles.build(nbl)
+        assert torch._C._functorch.is_gradtrackingtensor(inner.first)
+        chunk = inner.chunk(0, inner.capacity, compact=True)
+        chunks.append(chunk)
+        return x * chunk.idx_c.sum()
+
+    x = torch.ones((), **DD64)
+    assert float(torch.func.jacrev(f)(x)) == float(expected.idx_c.sum())
+    for field in TriangleChunk._fields:
+        assert torch.equal(getattr(chunks[0], field), getattr(expected, field))
 
 
 def _sides_contract(nbl: NeighborList, index: Triangles) -> None:
@@ -668,6 +806,31 @@ def test_chunk_compiles() -> None:
         assert torch.equal(want, got)
 
 
+@cpu_only
+@requires_compile
+@pytest.mark.native
+@pytest.mark.usefixtures("reset_dynamo")
+def test_native_chunk_compiles() -> None:
+    """Under ``torch.compile(fullgraph=True)``, after eager code that used
+    the native extension, it decodes the chunk as a custom operator in the
+    graph, with the eager chunk."""
+    _, triangles = _index()
+    graphs: list[str] = []
+
+    def backend(gm: torch.fx.GraphModule, _: list[Tensor]) -> object:
+        graphs.append(str(gm.graph))
+        return gm.forward
+
+    def decode(index: Triangles) -> tuple[Tensor, ...]:
+        return tuple(index.chunk(0, index.capacity))
+
+    want = decode(triangles)
+    got = torch.compile(decode, backend=backend, fullgraph=True)(triangles)
+    assert any("tad_mctc.triangle_candidates" in graph for graph in graphs)
+    for value, expected in zip(got, want):
+        assert torch.equal(value, expected)
+
+
 def _stacked_batch(kind: str) -> Structure:
     if kind == "cells":
         return pack_structures(list(_small_and_larger_cell(DD64)))
@@ -703,6 +866,34 @@ def test_stacked_lists(kind: str) -> None:
     most = int(stacked.first[:, -1].max())
     with pytest.raises(ValueError, match="candidate triangles"):
         Triangles.build(split, capacity=most - 1)
+
+
+@pytest.mark.parametrize("kind", ["molecules", "cells"])
+def test_stacked_bare_pairs(kind: str) -> None:
+    """From bare pairs with the system of each, given out of order, the
+    index of each system holds the triangles of its own list; its slots
+    number the pairs of the system in the given order."""
+    split = split_by_system(build_neighborlist(_stacked_batch(kind), 7.1))
+    n_system, n_point = split.idx_i.shape[0], split.numbers_shape[-1]
+    real = split.mask.nonzero()
+    system = real[:, 0].flip(0)
+    i, j = (t[split.mask].flip(0) for t in (split.idx_i, split.idx_j))
+    shift = split.shift[split.mask].flip(0) if split.periodic else None
+    stacked = Triangles.from_pairs(
+        i, j, shift, n_point=n_point, system=system, n_system=n_system
+    )
+    for b in range(n_system):
+        alone = Triangles.build(pytree.tree_map(lambda t: t[b], split))
+        mine = pytree.tree_map(lambda t: t[b], stacked)
+        assert sorted(_triangles(mine)) == sorted(_triangles(alone))
+
+        # the real entries come first, each the pair its slot names
+        given = (system == b).nonzero().squeeze(-1)
+        n = given.shape[0]
+        pair = given[mine.slot[:n].long()]
+        ends = torch.stack([i[pair], j[pair]]).sort(0).values.to(mine.centre)
+        assert torch.equal(ends[0], mine.centre[:n])
+        assert torch.equal(ends[1], mine.other[:n])
 
 
 def test_stacked_with_a_system_without_pairs() -> None:

@@ -263,7 +263,9 @@ def test_tolerance(name: str) -> None:
     tight = SOLVERS[name](matvec, b, a, rtol=1e-12, atol=0.0)
 
     norm = torch.linalg.vector_norm(b)
-    assert pytest.approx(1e-3 * norm.item()) == loose.target.item()
+    torch.testing.assert_close(
+        loose.target.item(), 1e-3 * norm.item(), atol=1e-12, rtol=1e-6
+    )
     assert loose.residual <= 1e-3 * norm
     assert tight.residual <= 1e-12 * norm
     assert loose.iterations < tight.iterations
@@ -278,7 +280,9 @@ def test_tolerance_floor() -> None:
 
     eps = torch.finfo(torch.float).eps
     norm = torch.linalg.vector_norm(b)
-    assert pytest.approx(10 * eps * norm.item()) == result.target.item()
+    torch.testing.assert_close(
+        result.target.item(), 10 * eps * norm.item(), atol=1e-12, rtol=1e-6
+    )
     assert result.converged.item()
 
 
@@ -572,7 +576,7 @@ def test_require_convergence() -> None:
         return require_convergence(cg(matvec, b, a))
 
     out = torch.vmap(solve)(a, b)
-    assert pytest.approx(b[0].cpu()) == out[0].cpu()
+    torch.testing.assert_close(out[0], b[0], atol=1e-12, rtol=1e-6)
     assert torch.isnan(out[1]).all()
 
 
@@ -648,7 +652,9 @@ def test_integer_parameter(name: str) -> None:
     b = torch.ones(3, dtype=torch.double)
     k = torch.tensor(1)
     result = SOLVERS[name](lambda x, k: 2.0**k * x, b, k)
-    assert pytest.approx([0.5, 0.5, 0.5]) == result.solution.tolist()
+    torch.testing.assert_close(
+        result.solution.tolist(), [0.5, 0.5, 0.5], atol=1e-12, rtol=1e-6
+    )
 
 
 def test_rejects_operator_on_other_device() -> None:

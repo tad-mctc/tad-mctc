@@ -331,7 +331,7 @@ def test_types(dtype: torch.dtype, file: str) -> None:
     numbers, positions = structure.numbers, structure.positions
 
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 ################################################################################
@@ -368,8 +368,8 @@ def test_read_poscar_dispatch_by_filename(ftype: str | None) -> None:
 
     ref_numbers, ref_positions, ref_lattice = _poscar_reference()
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("suffix", ["poscar", "vasp", "contcar"])
@@ -392,8 +392,8 @@ def test_read_poscar_dispatch_by_extension(suffix: str) -> None:
 
     ref_numbers, ref_positions, ref_lattice = _poscar_reference()
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_structure_poscar_lattice() -> None:
@@ -442,7 +442,7 @@ def test_read_aims_dispatch_by_filename(ftype: str | None) -> None:
     ref_positions = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]) * (
         length.AA2AU
     )
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_structure_aims_periodic() -> None:
@@ -540,6 +540,6 @@ def test_read_structure_chrg_uhf_sidecars() -> None:
 
     assert isinstance(structure, Structure)
     assert structure.charge is not None
-    assert structure.charge.item() == pytest.approx(1.0)
+    assert structure.charge.item() == 1
     assert structure.uhf is not None
     assert structure.uhf.item() == 2

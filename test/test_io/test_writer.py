@@ -85,4 +85,4 @@ def test_write_and_read(
     assert read_numbers.dtype == numbers.dtype
     assert read_numbers.shape == numbers.shape
     assert (read_numbers == numbers).all()
-    assert pytest.approx(positions.cpu()) == read_positions.cpu()
+    torch.testing.assert_close(read_positions, positions, atol=1e-12, rtol=1e-6)

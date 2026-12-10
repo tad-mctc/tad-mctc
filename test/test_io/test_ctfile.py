@@ -174,10 +174,12 @@ def test_read_v2000_molfile() -> None:
     assert bonds.shape == (12, 2)
     # first bond record "2 1 4" -> 0-indexed (1, 0), aromatic (order 4)
     assert (bonds[0] == torch.tensor([1, 0])).all()
-    assert bond_orders[0].item() == pytest.approx(4.0)
+    torch.testing.assert_close(
+        bond_orders[0].item(), 4.0, atol=1e-12, rtol=1e-6
+    )
 
     ref_first = torch.tensor([-0.0090, -0.0157, -0.0000], **dd) * length.AA2AU
-    assert pytest.approx(ref_first.cpu()) == positions[0].cpu()
+    torch.testing.assert_close(positions[0], ref_first, atol=1e-12, rtol=1e-6)
 
 
 def test_read_v2000_symbol_quirks() -> None:
@@ -280,7 +282,9 @@ def test_read_v2000_short_property_columns() -> None:
     assert bonds.shape == (12, 2)
     assert positions.shape == (12, 3)
     assert (bonds[0] == torch.tensor([1, 0])).all()
-    assert bond_orders[0].item() == pytest.approx(4.0)
+    torch.testing.assert_close(
+        bond_orders[0].item(), 4.0, atol=1e-12, rtol=1e-6
+    )
 
 
 def test_read_v2000_fail_missing_header_line() -> None:
@@ -349,7 +353,9 @@ def test_read_v3000_molfile() -> None:
     # (mctc-lib's own field order is index/type/atom1/atom2) -> 0-indexed
     # (1, 0)
     assert (bonds[0] == torch.tensor([1, 0])).all()
-    assert bond_orders[0].item() == pytest.approx(1.0)
+    torch.testing.assert_close(
+        bond_orders[0].item(), 1.0, atol=1e-12, rtol=1e-6
+    )
 
 
 # Shared atom/bond blocks for mctc-lib's "Compound 11" V3000 fixture family

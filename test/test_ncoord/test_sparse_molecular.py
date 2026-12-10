@@ -244,9 +244,11 @@ def f_sparse(
 
 def test_value_matches_dense() -> None:
     """Sanity check before differentiating anything."""
-    assert (
-        pytest.approx(f_dense(POSITIONS).item(), abs=1e-12)
-        == f_sparse(POSITIONS).item()
+    torch.testing.assert_close(
+        f_sparse(POSITIONS).item(),
+        f_dense(POSITIONS).item(),
+        atol=1e-12,
+        rtol=0.0,
     )
 
 

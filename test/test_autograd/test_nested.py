@@ -102,20 +102,30 @@ def test_second_order(vmap_rule: bool) -> None:
     def f(x: Tensor) -> Tensor:
         return cube(x, c0)
 
-    assert pytest.approx(expected.item()) == jacfwd(jacfwd(f))(x0).item()
-    assert pytest.approx(expected.item()) == jacrev(jacfwd(f))(x0).item()
-    assert pytest.approx(expected.item()) == jacfwd(jacrev(f))(x0).item()
+    torch.testing.assert_close(
+        jacfwd(jacfwd(f))(x0).item(), expected.item(), atol=1e-12, rtol=1e-6
+    )
+    torch.testing.assert_close(
+        jacrev(jacfwd(f))(x0).item(), expected.item(), atol=1e-12, rtol=1e-6
+    )
+    torch.testing.assert_close(
+        jacfwd(jacrev(f))(x0).item(), expected.item(), atol=1e-12, rtol=1e-6
+    )
 
     nested = jvp(
         lambda x: jvp(f, (x,), (torch.ones_like(x),))[1],
         (x0,),
         (torch.ones_like(x0),),
     )[1]
-    assert pytest.approx(expected.item()) == nested.item()
+    torch.testing.assert_close(
+        nested.item(), expected.item(), atol=1e-12, rtol=1e-6
+    )
 
     # mixed with respect to the second argument
     mixed = jacfwd(jacfwd(cube, argnums=0), argnums=1)(x0, c0)
-    assert pytest.approx(3 * x0.item() ** 2) == mixed.item()
+    torch.testing.assert_close(
+        mixed.item(), 3 * x0.item() ** 2, atol=1e-12, rtol=1e-6
+    )
 
 
 def test_third_order_jvp() -> None:
@@ -127,14 +137,18 @@ def test_third_order_jvp() -> None:
         return lambda x: jvp(f, (x,), (one,))[1]
 
     third = d(d(d(lambda x: cube(x, c0))))(x0)
-    assert pytest.approx(6 * c0.item()) == third.item()
+    torch.testing.assert_close(
+        third.item(), 6 * c0.item(), atol=1e-12, rtol=1e-6
+    )
 
 
 def test_third_order_custom_vmap_rule() -> None:
     """With a custom `vmap` rule, `jacfwd` nests to any order."""
     cube = _cube(nested_jvp, vmap_rule=False)
     third = jacfwd(jacfwd(jacfwd(lambda x: cube(x, c0))))(x0)
-    assert pytest.approx(6 * c0.item()) == third.item()
+    torch.testing.assert_close(
+        third.item(), 6 * c0.item(), atol=1e-12, rtol=1e-6
+    )
 
 
 def test_third_order_through_generated_vmap_rule() -> None:
@@ -148,7 +162,9 @@ def test_third_order_through_generated_vmap_rule() -> None:
 
     # reverse mode for the outer derivatives works
     third = jacfwd(jacrev(jacrev(f)))(x0)
-    assert pytest.approx(6 * c0.item()) == third.item()
+    torch.testing.assert_close(
+        third.item(), 6 * c0.item(), atol=1e-12, rtol=1e-6
+    )
 
 
 def test_vmap() -> None:
@@ -156,7 +172,9 @@ def test_vmap() -> None:
     xs = torch.tensor([0.5, 1.0, 2.0], dtype=torch.double)
 
     out = vmap(jacfwd(jacfwd(lambda x: cube(x, c0))))(xs)
-    assert pytest.approx((6 * xs * c0).tolist()) == out.tolist()
+    torch.testing.assert_close(
+        out.tolist(), (6 * xs * c0).tolist(), atol=1e-12, rtol=1e-6
+    )
 
 
 def test_forward_ad() -> None:
@@ -168,4 +186,6 @@ def test_forward_ad() -> None:
         dual = fwad.make_dual(x0, torch.ones_like(x0))
         tangent = fwad.unpack_dual(cube(dual, c0)).tangent
 
-    assert pytest.approx(3 * x0.item() ** 2 * c0.item()) == tangent.item()
+    torch.testing.assert_close(
+        tangent.item(), 3 * x0.item() ** 2 * c0.item(), atol=1e-12, rtol=1e-6
+    )
