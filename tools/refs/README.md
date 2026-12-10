@@ -1,14 +1,15 @@
 # tools/refs
 
 Regenerates `test/references/`, one JSON file per molecule holding the
-coordination number and its Cartesian gradient for each of the seven
+coordination number and its Cartesian gradient for each of the nine
 counting functions `tad_mctc.ncoord` implements (`cn_d3`, `cn_d4`,
-`cn_eeq`, `cn_eeq_en`, `cn_gfn2`, `cn_eeqbc`, `cn_eeqbc_en`). The first
+`cn_eeq`, `cn_eeq_en`, `cn_gfn2`, `cn_eeqbc`, `cn_eeqbc_en`,
+`cn_eeqbc2025`, `cn_eeqbc2025_en`). The first
 five are computed by mctc-lib -- the Fortran library `tad_mctc.ncoord` is
 a PyTorch port of -- via its `mctc_ncoord` module, which exposes exactly
 five counting functions through one generic constructor (`new_ncoord`)
 and one generic accessor (`get_cn`, which also returns the analytic
-gradient). The two EEQBC variants reuse mctc-lib's `erf`/`erf_en`
+gradient). The four EEQBC variants reuse mctc-lib's `erf`/`erf_en`
 counting functions with EEQBC's own steepness, radii-sum normalization
 exponent and covalent radii (see `gen_refs_fortran.f90`'s
 `eeqbc_cov_radii` parameter, copied from `multicharge`'s
@@ -68,6 +69,13 @@ The EEQBC coordination number (Froitzheim, Müller, Hansen, Grimme,
 steepness (`kcn=2.0`), radii-sum normalization exponent (`norm_exp=0.75`)
 and covalent radii table -- none of which match EEQ's or mctc-lib's
 `erf`/`erf_en` defaults.
+
+The updated EEQBC coordination numbers of g-xTB (`cn_eeqbc2025` and
+`cn_eeqbc2025_en`) are set up as in `multicharge`'s `new_eeqbc2025_model`:
+`kcn=1.80`, the default `norm_exp=1.0`, `cutoff=35`, the updated covalent
+radii and, for `cn_eeqbc2025_en`, Pauling electronegativities normalized to
+fluorine with adjusted actinides. A build against the `v0.5.2` `mctc-lib`
+wrap reproduces all keys of all references to 2e-15.
 
 ## Periodic cells
 

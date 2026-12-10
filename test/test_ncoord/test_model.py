@@ -43,7 +43,12 @@ from tad_mctc.ncoord.count import erf_count
 from tad_mctc.ncoord.d3 import cn_d3
 from tad_mctc.ncoord.d4 import cn_d4, d4_en_weight
 from tad_mctc.ncoord.eeq import cn_eeq, cn_eeq_en
-from tad_mctc.ncoord.eeqbc import cn_eeqbc, cn_eeqbc_en
+from tad_mctc.ncoord.eeqbc import (
+    cn_eeqbc,
+    cn_eeqbc2025,
+    cn_eeqbc2025_en,
+    cn_eeqbc_en,
+)
 from tad_mctc.ncoord.gfn2 import cn_gfn2
 from tad_mctc.tools.testing import requires_compile
 
@@ -68,6 +73,9 @@ def test_preset_fields_match_spec() -> None:
     assert cn_eeqbc.cutoff == defaults.CUTOFF_EEQBC
     assert cn_eeqbc.cn_max is None
     assert cn_eeqbc_en.pair_weight is not None
+    assert cn_eeqbc2025.cutoff == defaults.CUTOFF_EEQBC2025
+    assert cn_eeqbc2025.cn_max is None
+    assert cn_eeqbc2025_en.pair_weight is not None
     assert cn_gfn2.cutoff == defaults.CUTOFF_GFN2
 
 

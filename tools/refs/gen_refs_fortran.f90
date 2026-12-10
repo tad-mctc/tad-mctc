@@ -16,16 +16,18 @@
 ! limitations under the License.
 
 !> Small standalone tool that dumps the coordination number and its Cartesian
-!> gradient, for the seven counting functions tad-mctc's ``ncoord``
+!> gradient, for the nine counting functions tad-mctc's ``ncoord``
 !> subpackage implements (``cn_d3``, ``cn_d4``, ``cn_eeq``, ``cn_eeq_en``,
-!> ``cn_gfn2``, ``cn_eeqbc``, ``cn_eeqbc_en``), computed by the mctc-lib
+!> ``cn_gfn2``, ``cn_eeqbc``, ``cn_eeqbc_en``, ``cn_eeqbc2025``,
+!> ``cn_eeqbc2025_en``), computed by the mctc-lib
 !> Fortran library itself -- mctc-lib's own ``mctc_ncoord`` module exposes
 !> exactly five counting functions (``cn_count%exp``, ``%dftd4``, ``%erf``,
 !> ``%erf_en``, ``%dexp``) through one generic constructor and one generic
-!> accessor; the two EEQBC variants reuse ``%erf``/``%erf_en`` with EEQBC's
-!> own steepness/normalization/radii (see the ``eeqbc_cov_radii`` parameter
-!> below), since mctc-lib itself has no EEQBC-specific counting function --
-!> EEQBC lives in ``multicharge``, one level up the Grimme-group stack.
+!> accessor; the four EEQBC variants reuse ``%erf``/``%erf_en`` with EEQBC's
+!> own steepness/normalization/radii (see the ``eeqbc_cov_radii`` and
+!> ``eeqbc2025_cov_radii`` parameters below), since mctc-lib itself has no
+!> EEQBC-specific counting function -- EEQBC lives in ``multicharge``, one
+!> level up the Grimme-group stack.
 !>
 !> The steepness/cutoff parameters passed to ``new_ncoord`` below for each
 !> variant were checked against tad-mctc's ``ncoord/defaults.py`` so that
@@ -69,7 +71,8 @@
 !>
 !>     {"cn_d3": [...], "dcn_d3dr": [[[...]]], "cn_d4": [...], ...,
 !>      "cn_eeqbc": [...], "dcn_eeqbcdr": [[[...]]], "cn_eeqbc_en": [...],
-!>      "dcn_eeqbc_endr": [[[...]]]}
+!>      "dcn_eeqbc_endr": [[[...]]], "cn_eeqbc2025": [...], ...,
+!>      "dcn_eeqbc2025_endr": [[[...]]]}
 !>
 !> ``dcn_*dr`` has shape (nat, nat, 3), written out nested (one JSON array
 !> per atom pair), which is the shape and order ``numpy.array(...)``/
@@ -78,6 +81,7 @@
 program gen_refs_fortran
    use, intrinsic :: iso_fortran_env, only : output_unit, error_unit, input_unit
    use mctc_cutoff, only : wrap_to_central_cell
+   use mctc_data, only : get_pauling_en
    use mctc_env, only : wp, error_type
    use mctc_io, only : structure_type, new
    use mctc_ncoord, only : new_ncoord, cn_count, ncoord_type
@@ -99,6 +103,9 @@ program gen_refs_fortran
 
    real(wp), allocatable :: cn_eeqbc(:), cn_eeqbc_en(:)
    real(wp), allocatable :: dcn_eeqbcdr(:, :, :), dcn_eeqbc_endr(:, :, :)
+
+   real(wp), allocatable :: cn_eeqbc2025(:), cn_eeqbc2025_en(:), en(:)
+   real(wp), allocatable :: dcn_eeqbc2025dr(:, :, :), dcn_eeqbc2025_endr(:, :, :)
 
    !> Element-specific covalent radii for the EEQBC coordination number,
    !> copied verbatim from ``multicharge``'s
@@ -133,6 +140,39 @@ program gen_refs_fortran
       &  3.4838982283_wp,  3.5107992105_wp,  3.4255592145_wp,  3.5581888894_wp, & !93-96
       &  3.3079867688_wp,  3.4972376288_wp,  3.4590842861_wp,  3.2327976004_wp, & !97-100
       &  3.4619632872_wp,  3.7360296053_wp,  3.5692246969_wp] !101-103
+
+   !> Element-specific covalent radii for the coordination numbers of the
+   !> updated EEQBC model of g-xTB, copied verbatim from ``multicharge``'s
+   !> ``multicharge_param_eeqbc2025`` (``eeqbc_cov_radii``).
+   !> tad_mctc.data.radii.EEQBC2025_COV_RADII is the same table, prefixed
+   !> with a dummy Z=0 entry.
+   real(wp), parameter :: eeqbc2025_cov_radii(103) = 0.5_wp*[&
+      & 0.5930850061_wp, 0.6828783524_wp, 2.5060627321_wp, 2.1530174721_wp, & ! H-Be
+      & 2.0808370973_wp, 2.1547612587_wp, 2.3825166136_wp, 2.3845548778_wp, & ! B-O
+      & 2.2785689025_wp, 1.5895245890_wp, 3.2262348700_wp, 3.0085723165_wp, & ! F-Mg
+      & 2.4255063979_wp, 2.8239473425_wp, 3.1186237627_wp, 3.3331763174_wp, & ! Al-S
+      & 3.1216907679_wp, 1.5732371114_wp, 3.2900208529_wp, 3.4202206471_wp, & ! Cl-Ca
+      & 2.9200724722_wp, 3.0066744258_wp, 2.8630113712_wp, 2.8148129713_wp, & ! Sc-Cr
+      & 2.4967937635_wp, 3.0257979292_wp, 3.1144574229_wp, 2.8415686668_wp, & ! Mn-Ni
+      & 2.3076713228_wp, 2.7929299468_wp, 2.9384555000_wp, 3.1211972610_wp, & ! Cu-Ge
+      & 3.3019239452_wp, 3.5482037468_wp, 3.5268705061_wp, 2.3017605635_wp, & ! As-Kr
+      & 3.6453427844_wp, 3.6627725418_wp, 3.1732780680_wp, 3.3336121647_wp, & ! Rb-Zr
+      & 3.1865126417_wp, 3.1583027293_wp, 2.9482110819_wp, 3.1853598435_wp, & ! Nb-Ru
+      & 3.2430942807_wp, 3.1951785079_wp, 2.9793621882_wp, 3.1543875559_wp, & ! Rh-Cd
+      & 3.1850367978_wp, 3.5529181164_wp, 3.4500895536_wp, 3.8418786490_wp, & ! In-Te
+      & 3.8953057563_wp, 2.8735372659_wp, 3.7155011702_wp, 3.9719089931_wp, & ! I-Ba
+      & 3.1569703924_wp, 3.4936913809_wp, 3.3335208117_wp, 3.9243845028_wp, & ! La-Nd
+      & 3.8732096780_wp, 3.1689369113_wp, 3.4987436252_wp, 3.5190884141_wp, & ! Pm-Gd
+      & 3.6663276643_wp, 3.7941855096_wp, 3.6947440641_wp, 3.7383619093_wp, & ! Tb-Er
+      & 3.7065668579_wp, 3.5989802683_wp, 3.5113445936_wp, 3.3622392888_wp, & ! Tm-Hf
+      & 3.0067203462_wp, 3.0264024510_wp, 2.8716706964_wp, 3.2964048554_wp, & ! Ta-Os
+      & 3.3131562414_wp, 3.4380505276_wp, 2.9801688586_wp, 3.6006573663_wp, & ! Ir-Hg
+      & 3.4878494275_wp, 4.0080167544_wp, 3.4867375894_wp, 3.8412537998_wp, & ! Tl-Po
+      & 4.0986699510_wp, 3.0264945260_wp, 4.1292282410_wp, 3.7772409489_wp, & ! At-Ra
+      & 1.8907313528_wp, 1.0395376590_wp, 1.9323562902_wp, 3.0573080720_wp, & ! Ac-U
+      & 2.7107637944_wp, 3.3756041761_wp, 3.2094752255_wp, 3.2207515613_wp, & ! Np-Cm
+      & 2.7188494129_wp, 2.7941335957_wp, 3.2020860461_wp, 1.5623494196_wp, & ! Bk-Fm
+      & 2.8208057454_wp, 2.8130190589_wp, 2.7482546063_wp] ! Md-Lr
 
    read(input_unit, *) nat
 
@@ -178,6 +218,9 @@ program gen_refs_fortran
    allocate(cn_eeqbc(nat), cn_eeqbc_en(nat))
    allocate(dcn_eeqbcdr(3, nat, nat), dcn_eeqbc_endr(3, nat, nat))
 
+   allocate(cn_eeqbc2025(nat), cn_eeqbc2025_en(nat))
+   allocate(dcn_eeqbc2025dr(3, nat, nat), dcn_eeqbc2025_endr(3, nat, nat))
+
    ! tad_mctc.ncoord.d3.cn_d3: exp counting, kcn=16, cutoff=25 (mctc-lib defaults)
    call eval(mol, cn_count%exp, cn_d3, dcn_d3dr)
 
@@ -209,14 +252,36 @@ program gen_refs_fortran
    call eval(mol, cn_count%erf_en, cn_eeqbc_en, dcn_eeqbc_endr, &
       & kcn=2.0_wp, norm_exp=0.75_wp, rcov=eeqbc_cov_radii(mol%num))
 
+   ! tad_mctc.ncoord.eeqbc.cn_eeqbc2025: erf counting as set up by
+   ! multicharge's new_eeqbc2025_model: kcn=1.80, cutoff=35, default
+   ! norm_exp=1, EEQBC2025 covalent radii, no cap.
+   call eval(mol, cn_count%erf, cn_eeqbc2025, dcn_eeqbc2025dr, &
+      & kcn=1.80_wp, cutoff=35.0_wp, rcov=eeqbc2025_cov_radii(mol%num))
+
+   ! tad_mctc.ncoord.eeqbc.cn_eeqbc2025_en: erf_en counting, same parameters,
+   ! with Pauling electronegativities normalized to fluorine and the
+   ! actinides adjusted exactly as in new_eeqbc2025_model.
+   en = get_pauling_en(mol%num)
+   en = merge(en, 1.30_wp, mol%num < 90)
+   en = merge(0.80_wp, en, mol%num == 87)
+   en = merge(1.00_wp, en, mol%num == 89)
+   en = merge(1.10_wp, en, mol%num == 90 .or. mol%num == 91 &
+      & .or. mol%num == 92 .or. mol%num == 95)
+   en = merge(1.20_wp, en, mol%num == 93 .or. mol%num == 94 &
+      & .or. mol%num == 97 .or. mol%num == 103)
+   en = en / 3.98_wp
+   call eval(mol, cn_count%erf_en, cn_eeqbc2025_en, dcn_eeqbc2025_endr, &
+      & kcn=1.80_wp, cutoff=35.0_wp, rcov=eeqbc2025_cov_radii(mol%num), en=en)
+
    call write_json(output_unit, cn_d3, dcn_d3dr, cn_d4, dcn_d4dr, cn_eeq, &
       & dcn_eeqdr, cn_gfn2, dcn_gfn2dr, cn_eeq_en, dcn_eeq_endr, &
-      & cn_eeqbc, dcn_eeqbcdr, cn_eeqbc_en, dcn_eeqbc_endr)
+      & cn_eeqbc, dcn_eeqbcdr, cn_eeqbc_en, dcn_eeqbc_endr, &
+      & cn_eeqbc2025, dcn_eeqbc2025dr, cn_eeqbc2025_en, dcn_eeqbc2025_endr)
 
 contains
 
    !> Build one coordination-number evaluator and evaluate CN + gradient.
-   subroutine eval(mol, cn_count_type, cn, dcndr, kcn, cutoff, cut, norm_exp, rcov)
+   subroutine eval(mol, cn_count_type, cn, dcndr, kcn, cutoff, cut, norm_exp, rcov, en)
       type(structure_type), intent(in) :: mol
       integer, intent(in) :: cn_count_type
       real(wp), intent(out) :: cn(:)
@@ -226,13 +291,14 @@ contains
       real(wp), intent(in), optional :: cut
       real(wp), intent(in), optional :: norm_exp
       real(wp), intent(in), optional :: rcov(:)
+      real(wp), intent(in), optional :: en(:)
 
       class(ncoord_type), allocatable :: ncoord
       type(error_type), allocatable :: error
       real(wp), allocatable :: dcndL(:, :, :)
 
       call new_ncoord(ncoord, mol, cn_count_type, error, kcn=kcn, cutoff=cutoff, &
-         & cut=cut, norm_exp=norm_exp, rcov=rcov)
+         & cut=cut, norm_exp=norm_exp, rcov=rcov, en=en)
       if (allocated(error)) then
          write(error_unit, "(a)") error%message
          error stop 1
@@ -246,10 +312,11 @@ contains
       call ncoord%get_cn(mol, cn, dcndr, dcndL)
    end subroutine eval
 
-   !> Write all fourteen arrays as one line of JSON, at full double precision.
+   !> Write all eighteen arrays as one line of JSON, at full double precision.
    subroutine write_json(unit, cn_d3, dcn_d3dr, cn_d4, dcn_d4dr, cn_eeq, &
          & dcn_eeqdr, cn_gfn2, dcn_gfn2dr, cn_eeq_en, dcn_eeq_endr, &
-         & cn_eeqbc, dcn_eeqbcdr, cn_eeqbc_en, dcn_eeqbc_endr)
+         & cn_eeqbc, dcn_eeqbcdr, cn_eeqbc_en, dcn_eeqbc_endr, &
+         & cn_eeqbc2025, dcn_eeqbc2025dr, cn_eeqbc2025_en, dcn_eeqbc2025_endr)
       integer, intent(in) :: unit
       real(wp), intent(in) :: cn_d3(:), dcn_d3dr(:, :, :)
       real(wp), intent(in) :: cn_d4(:), dcn_d4dr(:, :, :)
@@ -258,6 +325,8 @@ contains
       real(wp), intent(in) :: cn_eeq_en(:), dcn_eeq_endr(:, :, :)
       real(wp), intent(in) :: cn_eeqbc(:), dcn_eeqbcdr(:, :, :)
       real(wp), intent(in) :: cn_eeqbc_en(:), dcn_eeqbc_endr(:, :, :)
+      real(wp), intent(in) :: cn_eeqbc2025(:), dcn_eeqbc2025dr(:, :, :)
+      real(wp), intent(in) :: cn_eeqbc2025_en(:), dcn_eeqbc2025_endr(:, :, :)
 
       write(unit, "(a)", advance="no") '{"cn_d3": '
       call write_vector(unit, cn_d3)
@@ -293,6 +362,16 @@ contains
       call write_vector(unit, cn_eeqbc_en)
       write(unit, "(a)", advance="no") ', "dcn_eeqbc_endr": '
       call write_grad(unit, dcn_eeqbc_endr)
+
+      write(unit, "(a)", advance="no") ', "cn_eeqbc2025": '
+      call write_vector(unit, cn_eeqbc2025)
+      write(unit, "(a)", advance="no") ', "dcn_eeqbc2025dr": '
+      call write_grad(unit, dcn_eeqbc2025dr)
+
+      write(unit, "(a)", advance="no") ', "cn_eeqbc2025_en": '
+      call write_vector(unit, cn_eeqbc2025_en)
+      write(unit, "(a)", advance="no") ', "dcn_eeqbc2025_endr": '
+      call write_grad(unit, dcn_eeqbc2025_endr)
 
       write(unit, "(a)") "}"
    end subroutine write_json

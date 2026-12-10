@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import torch
 
-__all__ = ["PAULING"]
+__all__ = ["PAULING", "EEQBC2025_EN"]
 
 
 def PAULING(
@@ -68,3 +68,23 @@ def PAULING(
     return torch.tensor(
         _PAULING, dtype=dtype, device=device, requires_grad=False
     )
+
+
+def EEQBC2025_EN(
+    device: torch.device | None = None, dtype: torch.dtype = torch.double
+) -> torch.Tensor:
+    """
+    Electronegativities of the electronegativity-weighted coordination
+    number of the updated EEQBC charge model used by g-xTB
+    (``multicharge``'s ``new_eeqbc2025_model``): :func:`PAULING`
+    normalized to fluorine (3.98), with the actinides (Th-Lr) set to an
+    average of 1.30 and Fr (0.80), Ac (1.00), Th, Pa, U, Am (1.10) and
+    Np, Pu, Bk, Lr (1.20) adjusted. Up to Lr (Z = 103).
+    """
+    en = PAULING(device=device, dtype=dtype)[:104].clone()
+    en[90:] = 1.30
+    en[87] = 0.80
+    en[89] = 1.00
+    en[[90, 91, 92, 95]] = 1.10
+    en[[93, 94, 97, 103]] = 1.20
+    return en / 3.98

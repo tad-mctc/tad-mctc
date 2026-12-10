@@ -45,6 +45,7 @@ SAMPLE_LIST: list[tuple[str, str]] = [
     ("mb16_43", "SiH4"),
     ("heavy28", "pbh4_bih3"),
     ("other", "C6H5I-CH3SH"),
+    ("other", "AmF3"),
     ("mb16_43", "01"),
     ("mb16_43", "02"),
     ("mb16_43", "03"),

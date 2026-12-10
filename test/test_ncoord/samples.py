@@ -61,6 +61,10 @@ class Refs(TypedDict):
     dcn_eeqbcdr: Tensor
     cn_eeqbc_en: Tensor
     dcn_eeqbc_endr: Tensor
+    cn_eeqbc2025: Tensor
+    dcn_eeqbc2025dr: Tensor
+    cn_eeqbc2025_en: Tensor
+    dcn_eeqbc2025_endr: Tensor
 
 
 def _refs(path: Path) -> Refs:
@@ -78,6 +82,7 @@ MOLECULE_REFS: list[tuple[str, str]] = [
     ("mb16_43", "03"),
     ("mb16_43", "SiH4"),
     ("other", "C6H5I-CH3SH"),
+    ("other", "AmF3"),  # actinide (EEQBC2025 electronegativity override)
 ]
 """The reference molecules."""
 

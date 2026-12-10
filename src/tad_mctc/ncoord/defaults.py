@@ -32,6 +32,7 @@ __all__ = [
     "CUTOFF_EEQ",
     "CUTOFF_EEQ_MAX",
     "CUTOFF_EEQBC",
+    "CUTOFF_EEQBC2025",
     "CUTOFF_GFN2",
     "KCN_EEQ_EN",
     "KCN_D4",
@@ -40,6 +41,7 @@ __all__ = [
     "D4_K6",
     "KCN_EEQBC",
     "NORM_EXP_EEQBC",
+    "KCN_EEQBC2025",
 ]
 
 KCN_EEQ = 7.5
@@ -76,6 +78,10 @@ CUTOFF_EEQ_MAX = 8.0
 CUTOFF_EEQBC = 25.0
 """Coordination number cutoff within EEQBC (25.0)."""
 
+CUTOFF_EEQBC2025 = 35.0
+"""Coordination number cutoff within the updated EEQBC model of g-xTB
+(35.0)."""
+
 CUTOFF_GFN2 = 25.0
 """Coordination number cutoff within GFN2-xTB (25.0)."""
 
@@ -99,3 +105,7 @@ KCN_EEQBC = 2.0
 NORM_EXP_EEQBC = 0.75
 """Exponent applied to the radii-sum normalization in the EEQBC model's
 counting function (0.75)."""
+
+KCN_EEQBC2025 = 1.80
+"""Steepness of counting function in the updated EEQBC model of g-xTB
+(1.80). Its radii-sum normalization exponent is the default 1.0."""
