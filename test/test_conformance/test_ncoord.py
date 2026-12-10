@@ -43,6 +43,7 @@ Exclusions:
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Literal
 
 import pytest
 import torch
@@ -61,29 +62,35 @@ from tad_mctc.ncoord import (
     exp_count,
     gfn2_count,
 )
-from tad_mctc.ncoord.common import CNModel, cut_coordination_number
+from tad_mctc.ncoord.common import (
+    CNModel,
+    NeighborListMode,
+    cut_coordination_number,
+)
 from tad_mctc.neighbor.list import NeighborList, build_neighborlist
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.tree import stack
+from tad_mctc.typing import DD
 
 from ..conftest import DEVICE
 from ..test_ncoord._variants import PRESETS as NCOORD_PRESETS
 from ..utils import compile_fullgraph
 
-DD = {"device": DEVICE, "dtype": torch.float64}
+DD_DOUBLE: DD = {"device": DEVICE, "dtype": torch.float64}
 
 # nondeterministic `index_add` on CUDA, see `test_ncoord/_paths.py`
 NONDET_TOL = 1e-12
 
 Evaluation = Callable[[torch.Tensor], torch.Tensor]
+PathMode = Literal["dense"] | NeighborListMode
 
 PRESETS = [
     pytest.param(model, id=name) for name, model in NCOORD_PRESETS.items()
 ]
 
-PATHS = ["dense", "graph", "recompute"]
+PATHS: tuple[PathMode, ...] = ("dense", "graph", "recompute")
 # the paths that support `vmap`, which `jacfwd` is built on
-VMAP_PATHS = ["dense", "graph"]
+VMAP_PATHS: tuple[PathMode, ...] = ("dense", "graph")
 
 
 # -- systems --------------------------------------------------------------
@@ -93,7 +100,7 @@ def _molecule() -> Structure:
     return Structure(
         numbers=torch.tensor([8, 1, 1], device=DEVICE),
         positions=torch.tensor(
-            [[0.0, 0.0, 0.2], [0.0, 1.4, -1.0], [0.0, -1.4, -1.0]], **DD  # type: ignore[arg-type]
+            [[0.0, 0.0, 0.2], [0.0, 1.4, -1.0], [0.0, -1.4, -1.0]], **DD_DOUBLE
         ),
     )
 
@@ -107,7 +114,7 @@ def _padded_batch() -> Structure:
                 [[0.0, 0.0, 0.2], [0.0, 1.4, -1.0], [0.0, -1.4, -1.0]],
                 [[0.1, 0.0, 0.0], [0.0, 0.0, 1.8], [0.0, 0.0, 0.0]],
             ],
-            **DD,  # type: ignore[arg-type]
+            **DD_DOUBLE,
         ),
     )
 
@@ -125,7 +132,9 @@ def _list(model: CNModel, structure: Structure) -> NeighborList:
     return build_neighborlist(structure, model.cutoff, capacity=64)
 
 
-def _evaluation(model: CNModel, structure: Structure, path: str) -> Evaluation:
+def _evaluation(
+    model: CNModel, structure: Structure, path: PathMode
+) -> Evaluation:
     """``positions -> cn`` through one evaluation path."""
     if path == "dense":
 
@@ -137,7 +146,7 @@ def _evaluation(model: CNModel, structure: Structure, path: str) -> Evaluation:
     nbl = _list(model, structure)
 
     def sparse(positions: torch.Tensor) -> torch.Tensor:
-        return model(structure.replace(positions=positions), nbl, mode=path)  # type: ignore[arg-type]
+        return model(structure.replace(positions=positions), nbl, mode=path)
 
     return sparse
 
@@ -183,7 +192,7 @@ def test_vmap_graph_matches_loop(model: CNModel) -> None:
 @pytest.mark.grad
 @pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("model", PRESETS)
-def test_gradcheck_orders(model: CNModel, path: str) -> None:
+def test_gradcheck_orders(model: CNModel, path: PathMode) -> None:
     f = _evaluation(model, _molecule(), path)
 
     def positions() -> torch.Tensor:
@@ -199,7 +208,7 @@ def test_gradcheck_orders(model: CNModel, path: str) -> None:
 
 @pytest.mark.parametrize("path", VMAP_PATHS)
 @pytest.mark.parametrize("model", PRESETS)
-def test_forward_matches_reverse(model: CNModel, path: str) -> None:
+def test_forward_matches_reverse(model: CNModel, path: PathMode) -> None:
     f = _evaluation(model, _molecule(), path)
 
     assert jacfwd_matches_jacrev(f, _molecule().positions)
@@ -214,7 +223,7 @@ def test_forward_matches_reverse(model: CNModel, path: str) -> None:
 @requires_compile
 @pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("model", PRESETS)
-def test_compile_matches_eager(model: CNModel, path: str) -> None:
+def test_compile_matches_eager(model: CNModel, path: PathMode) -> None:
     f = _evaluation(model, _molecule(), path)
     positions = _molecule().positions
 
@@ -230,7 +239,9 @@ def test_compile_matches_eager(model: CNModel, path: str) -> None:
 
 @pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("model", PRESETS)
-def test_derivatives_finite_with_padding(model: CNModel, path: str) -> None:
+def test_derivatives_finite_with_padding(
+    model: CNModel, path: PathMode
+) -> None:
     structure = _padded_batch()
     f = _evaluation(model, structure, path)
 
@@ -246,11 +257,11 @@ def test_derivatives_finite_with_padding(model: CNModel, path: str) -> None:
 
 
 def _r() -> torch.Tensor:
-    return torch.tensor([0.5, 1.4, 2.0, 3.5, 6.0], **DD)  # type: ignore[arg-type]
+    return torch.tensor([0.5, 1.4, 2.0, 3.5, 6.0], **DD_DOUBLE)
 
 
 def _r0() -> torch.Tensor:
-    return torch.tensor([1.1, 1.8, 1.8, 2.4, 3.0], **DD)  # type: ignore[arg-type]
+    return torch.tensor([1.1, 1.8, 1.8, 2.4, 3.0], **DD_DOUBLE)
 
 
 def _exp(r: torch.Tensor) -> torch.Tensor:

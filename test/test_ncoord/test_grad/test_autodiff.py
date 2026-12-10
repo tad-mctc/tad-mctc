@@ -45,12 +45,14 @@ from .._paths import (
     bind_precomputed,
     bind_sparse,
 )
-from .._variants import VARIANTS
+from .._variants import PRESETS
 from ..samples import (
     CELL_PAIRS,
     MOLECULE_PAIRS,
     REPRESENTATIVE_CELLS,
     REPRESENTATIVE_MOLECULES,
+    Source,
+    SourcePair,
     pair_id,
     source_id,
 )
@@ -65,7 +67,7 @@ def gradchecker(
 ) -> tuple[Callable[[Tensor], Tensor], Tensor]:
     """The CN on the path `bind` sets up, as a function of positions
     alone, and the positions to differentiate it at."""
-    cn_function = bind(VARIANTS[variant_name].call, structure)
+    cn_function = bind(PRESETS[variant_name], structure)
     return positions_gradchecker(cn_function, structure)
 
 
@@ -74,7 +76,7 @@ def gradchecker(
 
 
 def _check_gradgrad(
-    bind: Bind, source: tuple[str, str], variant_name: str, nondet_tol: float
+    bind: Bind, source: Source, variant_name: str, nondet_tol: float
 ) -> None:
     structure = load_structure(*source, DD_DOUBLE)
     func, diffvars = gradchecker(bind, structure, variant_name)
@@ -85,19 +87,15 @@ def _check_gradgrad(
 @pytest.mark.parametrize(
     "source", REPRESENTATIVE_MOLECULES + REPRESENTATIVE_CELLS, ids=source_id
 )
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
-def test_gradgradcheck_dense(
-    source: tuple[str, str], variant_name: str
-) -> None:
+@pytest.mark.parametrize("variant_name", list(PRESETS))
+def test_gradgradcheck_dense(source: Source, variant_name: str) -> None:
     _check_gradgrad(bind_dense, source, variant_name, nondet_tol=0.0)
 
 
 @pytest.mark.grad
 @pytest.mark.parametrize("source", REPRESENTATIVE_CELLS, ids=source_id)
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
-def test_gradgradcheck_precomputed(
-    source: tuple[str, str], variant_name: str
-) -> None:
+@pytest.mark.parametrize("variant_name", list(PRESETS))
+def test_gradgradcheck_precomputed(source: Source, variant_name: str) -> None:
     _check_gradgrad(bind_precomputed, source, variant_name, nondet_tol=0.0)
 
 
@@ -105,10 +103,8 @@ def test_gradgradcheck_precomputed(
 @pytest.mark.parametrize(
     "source", REPRESENTATIVE_MOLECULES + REPRESENTATIVE_CELLS, ids=source_id
 )
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
-def test_gradgradcheck_sparse(
-    source: tuple[str, str], variant_name: str
-) -> None:
+@pytest.mark.parametrize("variant_name", list(PRESETS))
+def test_gradgradcheck_sparse(source: Source, variant_name: str) -> None:
     _check_gradgrad(bind_sparse, source, variant_name, SPARSE_NONDET_TOL)
 
 
@@ -118,7 +114,7 @@ def test_gradgradcheck_sparse(
 
 def _check_batch_grad(
     bind: Bind,
-    pair: tuple[tuple[str, str], tuple[str, str]],
+    pair: SourcePair,
     variant_name: str,
     nondet_tol: float,
 ) -> None:
@@ -131,7 +127,7 @@ def _check_batch_grad(
 
 def _check_batch_gradgrad(
     bind: Bind,
-    pair: tuple[tuple[str, str], tuple[str, str]],
+    pair: SourcePair,
     variant_name: str,
     nondet_tol: float,
 ) -> None:
@@ -142,53 +138,47 @@ def _check_batch_gradgrad(
 
 @pytest.mark.grad
 @pytest.mark.parametrize("pair", MOLECULE_PAIRS + CELL_PAIRS, ids=pair_id)
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
-def test_gradcheck_batch_dense(
-    pair: tuple[tuple[str, str], tuple[str, str]], variant_name: str
-) -> None:
+@pytest.mark.parametrize("variant_name", list(PRESETS))
+def test_gradcheck_batch_dense(pair: SourcePair, variant_name: str) -> None:
     _check_batch_grad(bind_dense, pair, variant_name, nondet_tol=0.0)
 
 
 @pytest.mark.grad
 @pytest.mark.parametrize("pair", CELL_PAIRS, ids=pair_id)
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 def test_gradcheck_batch_precomputed(
-    pair: tuple[tuple[str, str], tuple[str, str]], variant_name: str
+    pair: SourcePair, variant_name: str
 ) -> None:
     _check_batch_grad(bind_precomputed, pair, variant_name, nondet_tol=0.0)
 
 
 @pytest.mark.grad
 @pytest.mark.parametrize("pair", MOLECULE_PAIRS + CELL_PAIRS, ids=pair_id)
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
-def test_gradcheck_batch_sparse(
-    pair: tuple[tuple[str, str], tuple[str, str]], variant_name: str
-) -> None:
+@pytest.mark.parametrize("variant_name", list(PRESETS))
+def test_gradcheck_batch_sparse(pair: SourcePair, variant_name: str) -> None:
     _check_batch_grad(bind_sparse, pair, variant_name, SPARSE_NONDET_TOL)
 
 
 @pytest.mark.grad
 @pytest.mark.parametrize("pair", MOLECULE_PAIRS + CELL_PAIRS, ids=pair_id)
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
-def test_gradgradcheck_batch_dense(
-    pair: tuple[tuple[str, str], tuple[str, str]], variant_name: str
-) -> None:
+@pytest.mark.parametrize("variant_name", list(PRESETS))
+def test_gradgradcheck_batch_dense(pair: SourcePair, variant_name: str) -> None:
     _check_batch_gradgrad(bind_dense, pair, variant_name, nondet_tol=0.0)
 
 
 @pytest.mark.grad
 @pytest.mark.parametrize("pair", CELL_PAIRS, ids=pair_id)
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 def test_gradgradcheck_batch_precomputed(
-    pair: tuple[tuple[str, str], tuple[str, str]], variant_name: str
+    pair: SourcePair, variant_name: str
 ) -> None:
     _check_batch_gradgrad(bind_precomputed, pair, variant_name, nondet_tol=0.0)
 
 
 @pytest.mark.grad
 @pytest.mark.parametrize("pair", MOLECULE_PAIRS + CELL_PAIRS, ids=pair_id)
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 def test_gradgradcheck_batch_sparse(
-    pair: tuple[tuple[str, str], tuple[str, str]], variant_name: str
+    pair: SourcePair, variant_name: str
 ) -> None:
     _check_batch_gradgrad(bind_sparse, pair, variant_name, SPARSE_NONDET_TOL)

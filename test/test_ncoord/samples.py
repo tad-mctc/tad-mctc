@@ -39,7 +39,13 @@ from tad_mctc.typing import DD, Tensor
 from ..utils import load_structure
 from ._variants import VARIANTS
 
-_REFERENCES_DIR = Path(__file__).resolve().parents[1] / "references"
+REFERENCES_DIR = Path(__file__).resolve().parents[1] / "references"
+
+Source = tuple[str, str]
+"""One ``(collection, record)`` key accepted by `load_structure`."""
+
+SourcePair = tuple[Source, Source]
+"""Two structures paired for batched tests."""
 
 Refs = dict[str, Tensor]
 """One CN/dCN-dr pair per counting-function variant: ``cn_<variant>`` is
@@ -51,16 +57,68 @@ _REF_KEYS: tuple[str, ...] = tuple(
     for variant in VARIANTS.values()
     for key in (variant.ref_key, variant.dref_key)
 )
+_EXPECTED_KEYS: frozenset[str] = frozenset(_REF_KEYS)
 
 
-def _refs(path: Path) -> Refs:
+def load_refs(path: Path) -> Refs:
+    """Load and validate one Fortran reference JSON file."""
     data = json.loads(path.read_text())
-    return {
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"{path}: expected a JSON object, got {type(data).__name__}"
+        )
+
+    actual_keys = set(data)
+    missing = sorted(_EXPECTED_KEYS - actual_keys)
+    unexpected = sorted(actual_keys - _EXPECTED_KEYS)
+    if missing or unexpected:
+        details: list[str] = []
+        if missing:
+            details.append(f"missing keys: {missing}")
+        if unexpected:
+            details.append(f"unexpected keys: {unexpected}")
+        raise ValueError(
+            f"{path}: reference key mismatch ({'; '.join(details)})"
+        )
+
+    loaded: Refs = {
         key: torch.tensor(data[key], dtype=torch.double) for key in _REF_KEYS
     }
 
+    nat: int | None = None
+    for variant in VARIANTS.values():
+        cn = loaded[variant.ref_key]
+        dcn = loaded[variant.dref_key]
+        if cn.ndim != 1:
+            raise ValueError(
+                f"{path}: '{variant.ref_key}' must be 1D, "
+                f"got shape {tuple(cn.shape)}"
+            )
 
-MOLECULE_REFS: list[tuple[str, str]] = [
+        if nat is None:
+            nat = cn.shape[0]
+        elif cn.shape[0] != nat:
+            raise ValueError(
+                f"{path}: inconsistent atom count for '{variant.ref_key}' "
+                f"({cn.shape[0]} vs {nat})"
+            )
+
+        expected_dshape = (nat, nat, 3)
+        if tuple(dcn.shape) != expected_dshape:
+            raise ValueError(
+                f"{path}: '{variant.dref_key}' shape {tuple(dcn.shape)} "
+                f"does not match expected {expected_dshape}"
+            )
+
+        if not (torch.isfinite(cn).all() and torch.isfinite(dcn).all()):
+            raise ValueError(
+                f"{path}: non-finite reference values for '{variant.name}'"
+            )
+
+    return loaded
+
+
+MOLECULE_REFS: list[Source] = [
     ("heavy28", "pbh4_bih3"),
     ("mb16_43", "01"),
     ("mb16_43", "02"),
@@ -71,7 +129,7 @@ MOLECULE_REFS: list[tuple[str, str]] = [
 ]
 """The reference molecules."""
 
-LARGE_CRYSTALS: list[tuple[str, str]] = [
+LARGE_CRYSTALS: list[Source] = [
     ("x23", "acetic"),
     ("x23", "anthracene"),
 ]
@@ -80,7 +138,7 @@ milliseconds). Run through the all-pairs paths for every variant and
 dtype, they would be a third of the whole suite, and the smaller cells
 already cover the all-pairs periodic code."""
 
-SMALL_CELL_REFS: list[tuple[str, str]] = [
+SMALL_CELL_REFS: list[Source] = [
     ("other", "diamond"),
     ("other", "nacl"),
     ("other", "periodic_cubic"),
@@ -90,48 +148,53 @@ SMALL_CELL_REFS: list[tuple[str, str]] = [
 ]
 """The reference cells except the `LARGE_CRYSTALS`."""
 
-CELL_REFS: list[tuple[str, str]] = SMALL_CELL_REFS + LARGE_CRYSTALS
+CELL_REFS: list[Source] = SMALL_CELL_REFS + LARGE_CRYSTALS
 """The reference cells."""
 
-refs: dict[tuple[str, str], Refs] = {
-    (collection, record): _refs(_REFERENCES_DIR / collection / f"{record}.json")
+refs: dict[Source, Refs] = {
+    (collection, record): load_refs(
+        REFERENCES_DIR / collection / f"{record}.json"
+    )
     for collection, record in MOLECULE_REFS + CELL_REFS
 }
 
-REPRESENTATIVE_MOLECULES: list[tuple[str, str]] = [
+REPRESENTATIVE_MOLECULES: list[Source] = [
     ("mb16_43", "SiH4"),  # small molecule
     ("mb16_43", "01"),  # mid-size molecule, many elements
 ]
 """Molecules for the tests that do not need every `refs` entry
 (gradients, autograd checks)."""
 
-REPRESENTATIVE_CELLS: list[tuple[str, str]] = [
+REPRESENTATIVE_CELLS: list[Source] = [
     ("other", "periodic_one_atom"),  # interacts only with its own images
     ("other", "periodic_triclinic"),  # non-orthogonal cell
 ]
 """Cells for the tests that do not need every `refs` entry."""
 
-MOLECULE_PAIRS: list[tuple[tuple[str, str], tuple[str, str]]] = [
-    # different sizes, the smaller one padded
-    (("mb16_43", "01"), ("mb16_43", "SiH4")),
-]
+MOLECULE_PAIR: SourcePair = (("mb16_43", "01"), ("mb16_43", "SiH4"))
+"""Two molecules of different sizes (the smaller one padded in a batch)."""
+
+CELL_PAIR: SourcePair = (
+    ("other", "periodic_triclinic"),
+    ("other", "periodic_one_atom"),
+)
+"""Two cells of different sizes: the one-atom cell needs far more images,
+so a shared shift table must cover the more demanding lattice."""
+
+MOLECULE_PAIRS: list[SourcePair] = [MOLECULE_PAIR]
 """Molecules to batch. Molecules and periodic cells are never mixed, as
 `pack_structures` rejects that."""
 
-CELL_PAIRS: list[tuple[tuple[str, str], tuple[str, str]]] = [
-    # different cells: the one-atom cell needs far more images, so the
-    # shared shift table must cover the more demanding lattice
-    (("other", "periodic_triclinic"), ("other", "periodic_one_atom")),
-]
+CELL_PAIRS: list[SourcePair] = [CELL_PAIR]
 """Cells to batch."""
 
 
-def source_id(source: tuple[str, str]) -> str:
+def source_id(source: Source) -> str:
     """Readable pytest id for one sample, its record name."""
     return source[1]
 
 
-def pair_id(pair: tuple[tuple[str, str], tuple[str, str]]) -> str:
+def pair_id(pair: SourcePair) -> str:
     """Readable pytest id for a pair of samples, e.g. ``01+SiH4``."""
     (_, record1), (_, record2) = pair
     return f"{record1}+{record2}"

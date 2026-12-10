@@ -24,6 +24,7 @@ precomputed periodic shifts only cells.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -43,12 +44,20 @@ from ._paths import (
     bind_precomputed,
     bind_sparse,
 )
-from ._variants import PRESETS, VARIANTS
+from ._variants import _VARIANT_ENTRIES, PRESETS, VARIANTS
 from .samples import (
     CELL_PAIRS,
     CELL_REFS,
+    LARGE_CRYSTALS,
     MOLECULE_PAIRS,
     MOLECULE_REFS,
+    REFERENCES_DIR,
+    REPRESENTATIVE_CELLS,
+    REPRESENTATIVE_MOLECULES,
+    SMALL_CELL_REFS,
+    Source,
+    SourcePair,
+    load_refs,
     pair_id,
     refs,
     source_id,
@@ -97,7 +106,7 @@ def _assert_close(
         assert pytest.approx(ref.cpu(), abs=abs_tol) == cn.cpu()
 
 
-def _ref(source: tuple[str, str], key: str, dd: DD) -> Tensor:
+def _ref(source: Source, key: str, dd: DD) -> Tensor:
     """`refs[source][key]`, moved to `dd`."""
     return refs[source][key].to(**dd)
 
@@ -110,24 +119,132 @@ def _float_abs_tol(*tols: float | None) -> float | None:
 
 
 def test_every_reference_file_is_listed() -> None:
-    """Each reference file is a sample of exactly one list, and the lists
-    hold what their names say."""
-    references = Path(__file__).resolve().parents[1] / "references"
+    """Each reference file belongs to exactly one sample list, matches the
+    structure's periodicity and atom count, and representative sets are
+    valid subsets."""
     files = {
-        (path.parent.name, path.stem) for path in references.glob("*/*.json")
+        (path.parent.name, path.stem)
+        for path in REFERENCES_DIR.glob("*/*.json")
     }
+    assert set(MOLECULE_REFS).isdisjoint(CELL_REFS)
+    assert set(SMALL_CELL_REFS).isdisjoint(LARGE_CRYSTALS)
     assert files == set(MOLECULE_REFS) | set(CELL_REFS)
+    assert set(REPRESENTATIVE_MOLECULES) <= set(MOLECULE_REFS)
+    assert set(REPRESENTATIVE_CELLS) <= set(CELL_REFS)
 
+    first_key = next(iter(VARIANTS.values())).ref_key
     for source in MOLECULE_REFS:
-        assert get_structure(*source).lattice is None, source
+        structure = get_structure(*source)
+        assert structure.lattice is None, source
+        assert refs[source][first_key].shape[0] == structure.numbers.shape[0]
+
     for source in CELL_REFS:
-        assert get_structure(*source).lattice is not None, source
+        structure = get_structure(*source)
+        assert structure.lattice is not None, source
+        assert refs[source][first_key].shape[0] == structure.numbers.shape[0]
 
 
 def test_every_preset_is_listed() -> None:
     """Every public `CNModel` preset exported by `tad_mctc.ncoord` is
-    covered by `VARIANTS`."""
+    covered by `VARIANTS`, using the preset directly except where an
+    explicit uncapped reference model is required."""
+    assert len(VARIANTS) == len(_VARIANT_ENTRIES)
     assert set(VARIANTS) == set(PRESETS)
+
+    for name, preset in PRESETS.items():
+        assert not name.startswith("_")
+        variant = VARIANTS[name]
+        assert variant.name == name
+        assert variant.ref_key == name
+        assert variant.dref_key == f"d{name}dr"
+        assert variant.cutoff == variant.call.cutoff
+        if name == "cn_eeq":
+            assert variant.call is not preset
+            assert variant.call.cn_max is None
+            assert preset.cn_max is not None
+        else:
+            assert variant.call is preset
+
+
+def _minimal_ref_payload() -> dict[str, object]:
+    """Minimal valid 1-atom reference payload covering every variant."""
+    payload: dict[str, object] = {}
+    for variant in VARIANTS.values():
+        payload[variant.ref_key] = [0.0]
+        payload[variant.dref_key] = [[[0.0, 0.0, 0.0]]]
+    return payload
+
+
+def test_load_refs_rejects_missing_key(tmp_path: Path) -> None:
+    """Missing reference keys fail with an informative error naming path and key."""
+    payload = _minimal_ref_payload()
+    dropped = next(iter(VARIANTS.values())).ref_key
+    del payload[dropped]
+
+    path = tmp_path / "missing.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(ValueError, match=f"missing keys.*{dropped}"):
+        load_refs(path)
+
+
+def test_load_refs_rejects_unexpected_key(tmp_path: Path) -> None:
+    """Unexpected reference keys fail rather than being silently ignored."""
+    payload = _minimal_ref_payload()
+    payload["cn_stale_extra"] = [0.0]
+
+    path = tmp_path / "unexpected.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(ValueError, match="unexpected keys.*cn_stale_extra"):
+        load_refs(path)
+
+
+def test_load_refs_rejects_inconsistent_shapes(tmp_path: Path) -> None:
+    """Wrong dimensionality, mismatched atom counts, bad gradient shapes,
+    and non-finite entries fail with a clear error."""
+    variant = next(iter(VARIANTS.values()))
+
+    bad_cn = _minimal_ref_payload()
+    bad_cn[variant.ref_key] = [[0.0]]
+    cn_path = tmp_path / "bad_cn.json"
+    cn_path.write_text(json.dumps(bad_cn))
+    with pytest.raises(ValueError, match=f"{variant.ref_key}.*1D"):
+        load_refs(cn_path)
+
+    bad_grad = _minimal_ref_payload()
+    bad_grad[variant.dref_key] = [[0.0, 0.0, 0.0]]
+    grad_path = tmp_path / "bad_grad.json"
+    grad_path.write_text(json.dumps(bad_grad))
+    with pytest.raises(ValueError, match=f"{variant.dref_key}.*shape"):
+        load_refs(grad_path)
+
+    bad_nat = _minimal_ref_payload()
+    bad_nat[variant.ref_key] = [0.0, 0.0]
+    bad_nat[variant.dref_key] = [
+        [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+    ]
+    nat_path = tmp_path / "bad_nat.json"
+    nat_path.write_text(json.dumps(bad_nat))
+    with pytest.raises(ValueError, match="inconsistent atom count"):
+        load_refs(nat_path)
+
+    non_finite = _minimal_ref_payload()
+    non_finite[variant.ref_key] = [float("nan")]
+    nan_path = tmp_path / "nan.json"
+    nan_path.write_text(json.dumps(non_finite))
+    with pytest.raises(ValueError, match="non-finite"):
+        load_refs(nan_path)
+
+
+def test_load_refs_rejects_non_object_json(tmp_path: Path) -> None:
+    """A non-object JSON payload is rejected cleanly."""
+    path = tmp_path / "list.json"
+    path.write_text("[]")
+
+    with pytest.raises(ValueError, match="expected a JSON object"):
+        load_refs(path)
 
 
 ########################################################################
@@ -136,7 +253,7 @@ def test_every_preset_is_listed() -> None:
 
 def _check_single(
     bind: Bind,
-    source: tuple[str, str],
+    source: Source,
     variant_name: str,
     dtype: torch.dtype,
     path_float_abs_tol: float | None = None,
@@ -157,7 +274,7 @@ def _check_single(
 @pytest.mark.parametrize("variant_name", list(VARIANTS))
 @pytest.mark.parametrize("source", MOLECULE_REFS + CELL_REFS, ids=source_id)
 def test_single_dense(
-    variant_name: str, source: tuple[str, str], dtype: torch.dtype
+    variant_name: str, source: Source, dtype: torch.dtype
 ) -> None:
     _check_single(bind_dense, source, variant_name, dtype)
 
@@ -166,7 +283,7 @@ def test_single_dense(
 @pytest.mark.parametrize("variant_name", list(VARIANTS))
 @pytest.mark.parametrize("source", CELL_REFS, ids=source_id)
 def test_single_precomputed(
-    variant_name: str, source: tuple[str, str], dtype: torch.dtype
+    variant_name: str, source: Source, dtype: torch.dtype
 ) -> None:
     _check_single(bind_precomputed, source, variant_name, dtype)
 
@@ -175,7 +292,7 @@ def test_single_precomputed(
 @pytest.mark.parametrize("variant_name", list(VARIANTS))
 @pytest.mark.parametrize("source", MOLECULE_REFS + CELL_REFS, ids=source_id)
 def test_single_sparse(
-    variant_name: str, source: tuple[str, str], dtype: torch.dtype
+    variant_name: str, source: Source, dtype: torch.dtype
 ) -> None:
     _check_single(
         bind_sparse, source, variant_name, dtype, SPARSE_FLOAT_ABS_TOL
@@ -188,7 +305,7 @@ def test_single_sparse(
 
 def _check_batch(
     bind: Bind,
-    pair: tuple[tuple[str, str], tuple[str, str]],
+    pair: SourcePair,
     variant_name: str,
     dtype: torch.dtype,
     path_float_abs_tol: float | None = None,
@@ -210,7 +327,7 @@ def _check_batch(
 @pytest.mark.parametrize("pair", MOLECULE_PAIRS + CELL_PAIRS, ids=pair_id)
 def test_batch_dense(
     variant_name: str,
-    pair: tuple[tuple[str, str], tuple[str, str]],
+    pair: SourcePair,
     dtype: torch.dtype,
 ) -> None:
     _check_batch(bind_dense, pair, variant_name, dtype)
@@ -221,7 +338,7 @@ def test_batch_dense(
 @pytest.mark.parametrize("pair", CELL_PAIRS, ids=pair_id)
 def test_batch_precomputed(
     variant_name: str,
-    pair: tuple[tuple[str, str], tuple[str, str]],
+    pair: SourcePair,
     dtype: torch.dtype,
 ) -> None:
     _check_batch(bind_precomputed, pair, variant_name, dtype)
@@ -232,7 +349,7 @@ def test_batch_precomputed(
 @pytest.mark.parametrize("pair", MOLECULE_PAIRS + CELL_PAIRS, ids=pair_id)
 def test_batch_sparse(
     variant_name: str,
-    pair: tuple[tuple[str, str], tuple[str, str]],
+    pair: SourcePair,
     dtype: torch.dtype,
 ) -> None:
     _check_batch(bind_sparse, pair, variant_name, dtype, SPARSE_FLOAT_ABS_TOL)
