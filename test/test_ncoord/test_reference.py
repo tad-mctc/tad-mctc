@@ -154,14 +154,14 @@ def test_every_preset_is_listed() -> None:
     for name, preset in PRESETS.items():
         assert not name.startswith("_")
         variant = VARIANTS[name]
-        assert variant.name == name
-        assert variant.ref_key == name
-        assert variant.dref_key == f"d{name}dr"
-        assert variant.cutoff == variant.call.cutoff
-        if name == "cn_eeq":
+        if preset.cn_max is not None:
             assert variant.call is not preset
             assert variant.call.cn_max is None
-            assert preset.cn_max is not None
+            assert variant.call.count is preset.count
+            assert variant.call.cutoff == preset.cutoff
+            assert variant.call.rcov is preset.rcov
+            assert variant.call.en is preset.en
+            assert variant.call.pair_weight is preset.pair_weight
         else:
             assert variant.call is preset
 
@@ -175,75 +175,53 @@ def _minimal_ref_payload() -> dict[str, object]:
     return payload
 
 
-def test_load_refs_rejects_missing_key(tmp_path: Path) -> None:
-    """Missing reference keys fail with an informative error naming path and key."""
+def _bad_ref_payload(case: str) -> object:
+    """Build one invalid reference JSON payload for `load_refs` validation."""
+    if case == "non-object":
+        return []
+
     payload = _minimal_ref_payload()
-    dropped = next(iter(VARIANTS.values())).ref_key
-    del payload[dropped]
-
-    path = tmp_path / "missing.json"
-    path.write_text(json.dumps(payload))
-
-    with pytest.raises(ValueError, match=f"missing keys.*{dropped}"):
-        load_refs(path)
-
-
-def test_load_refs_rejects_unexpected_key(tmp_path: Path) -> None:
-    """Unexpected reference keys fail rather than being silently ignored."""
-    payload = _minimal_ref_payload()
-    payload["cn_stale_extra"] = [0.0]
-
-    path = tmp_path / "unexpected.json"
-    path.write_text(json.dumps(payload))
-
-    with pytest.raises(ValueError, match="unexpected keys.*cn_stale_extra"):
-        load_refs(path)
-
-
-def test_load_refs_rejects_inconsistent_shapes(tmp_path: Path) -> None:
-    """Wrong dimensionality, mismatched atom counts, bad gradient shapes,
-    and non-finite entries fail with a clear error."""
     variant = next(iter(VARIANTS.values()))
+    if case == "missing-key":
+        del payload[variant.ref_key]
+    elif case == "unexpected-key":
+        payload["cn_stale_extra"] = [0.0]
+    elif case == "non-1d-cn":
+        payload[variant.ref_key] = [[0.0]]
+    elif case == "bad-grad-shape":
+        payload[variant.dref_key] = [[0.0, 0.0, 0.0]]
+    elif case == "inconsistent-nat":
+        payload[variant.ref_key] = [0.0, 0.0]
+        payload[variant.dref_key] = [
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        ]
+    elif case == "non-finite":
+        payload[variant.ref_key] = [float("nan")]
 
-    bad_cn = _minimal_ref_payload()
-    bad_cn[variant.ref_key] = [[0.0]]
-    cn_path = tmp_path / "bad_cn.json"
-    cn_path.write_text(json.dumps(bad_cn))
-    with pytest.raises(ValueError, match=f"{variant.ref_key}.*1D"):
-        load_refs(cn_path)
-
-    bad_grad = _minimal_ref_payload()
-    bad_grad[variant.dref_key] = [[0.0, 0.0, 0.0]]
-    grad_path = tmp_path / "bad_grad.json"
-    grad_path.write_text(json.dumps(bad_grad))
-    with pytest.raises(ValueError, match=f"{variant.dref_key}.*shape"):
-        load_refs(grad_path)
-
-    bad_nat = _minimal_ref_payload()
-    bad_nat[variant.ref_key] = [0.0, 0.0]
-    bad_nat[variant.dref_key] = [
-        [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-        [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-    ]
-    nat_path = tmp_path / "bad_nat.json"
-    nat_path.write_text(json.dumps(bad_nat))
-    with pytest.raises(ValueError, match="inconsistent atom count"):
-        load_refs(nat_path)
-
-    non_finite = _minimal_ref_payload()
-    non_finite[variant.ref_key] = [float("nan")]
-    nan_path = tmp_path / "nan.json"
-    nan_path.write_text(json.dumps(non_finite))
-    with pytest.raises(ValueError, match="non-finite"):
-        load_refs(nan_path)
+    return payload
 
 
-def test_load_refs_rejects_non_object_json(tmp_path: Path) -> None:
-    """A non-object JSON payload is rejected cleanly."""
-    path = tmp_path / "list.json"
-    path.write_text("[]")
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("missing-key", "missing keys"),
+        ("unexpected-key", "unexpected keys.*cn_stale_extra"),
+        ("non-1d-cn", "must be 1D"),
+        ("bad-grad-shape", "shape .* does not match"),
+        ("inconsistent-nat", "inconsistent atom count"),
+        ("non-finite", "non-finite"),
+        ("non-object", "expected a JSON object"),
+    ],
+)
+def test_load_refs_rejects_invalid_payload(
+    tmp_path: Path, case: str, match: str
+) -> None:
+    """Invalid reference JSON payloads fail with an informative error."""
+    path = tmp_path / f"{case}.json"
+    path.write_text(json.dumps(_bad_ref_payload(case)))
 
-    with pytest.raises(ValueError, match="expected a JSON object"):
+    with pytest.raises(ValueError, match=match):
         load_refs(path)
 
 

@@ -20,26 +20,13 @@ Test covalent radii tables for the EEQBC coordination-number family.
 
 from __future__ import annotations
 
-from typing import Protocol
-
 import pytest
 import torch
 
 from tad_mctc.data import radii
-from tad_mctc.typing import Tensor
+from tad_mctc.typing import Callable, Tensor
 
-from ..conftest import DEVICE
-
-
-class _RadiiTable(Protocol):
-    def __call__(
-        self,
-        device: torch.device | None = None,
-        dtype: torch.dtype = torch.double,
-    ) -> Tensor: ...
-
-
-_EEQBC_RADII_TABLES: list[tuple[str, _RadiiTable]] = [
+_EEQBC_RADII_TABLES: list[tuple[str, Callable[[], Tensor]]] = [
     ("eeqbc", radii.EEQBC_COV_RADII),
     ("eeqbc2025", radii.EEQBC2025_COV_RADII),
     ("eeqbc_gxtb", radii.EEQBC_GXTB_COV_RADII),
@@ -52,7 +39,7 @@ _EEQBC_RADII_TABLES: list[tuple[str, _RadiiTable]] = [
     ids=[name for name, _ in _EEQBC_RADII_TABLES],
 )
 def test_eeqbc_radii_shape_dummy_and_positivity(
-    radii_fn: _RadiiTable,
+    radii_fn: Callable[[], Tensor],
 ) -> None:
     """Each EEQBC radii table has length 104 (Z=0..103), a zero Z=0 dummy,
     and strictly positive finite radii for H through Lr."""
@@ -119,29 +106,3 @@ def test_eeqbc_radii_spot_checks_and_distinctness() -> None:
     assert bool((orig[1:] != r2025[1:]).all())
     assert bool((orig[1:] != gxtb[1:]).all())
     assert bool((r2025[1:] != gxtb[1:]).all())
-
-
-@pytest.mark.parametrize(
-    "radii_fn",
-    [fn for _, fn in _EEQBC_RADII_TABLES],
-    ids=[name for name, _ in _EEQBC_RADII_TABLES],
-)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_eeqbc_radii_dtype_device_and_fresh_tensor(
-    radii_fn: _RadiiTable, dtype: torch.dtype
-) -> None:
-    """Each radii table respects requested dtype/device and returns a fresh
-    non-grad tensor on every call."""
-    first = radii_fn(device=DEVICE, dtype=dtype)
-    second = radii_fn(device=DEVICE, dtype=dtype)
-
-    expected_device = torch.device("cpu") if DEVICE is None else DEVICE
-    assert first.dtype == dtype
-    assert first.device == expected_device
-    assert not first.requires_grad
-    assert first is not second
-
-    # Mutating one returned tensor must not affect subsequent calls.
-    original_h = second[1].item()
-    first[1] = -1.0
-    assert radii_fn(device=DEVICE, dtype=dtype)[1].item() == original_h

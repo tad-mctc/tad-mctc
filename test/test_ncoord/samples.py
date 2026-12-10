@@ -29,6 +29,7 @@ Also the hand-built periodic structures that several tests share:
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import torch
@@ -151,12 +152,37 @@ SMALL_CELL_REFS: list[Source] = [
 CELL_REFS: list[Source] = SMALL_CELL_REFS + LARGE_CRYSTALS
 """The reference cells."""
 
-refs: dict[Source, Refs] = {
-    (collection, record): load_refs(
-        REFERENCES_DIR / collection / f"{record}.json"
-    )
-    for collection, record in MOLECULE_REFS + CELL_REFS
-}
+
+class _LazyRefs(Mapping[Source, Refs]):
+    """Lazy cache mapping ``(collection, record)`` to validated reference
+    tensors, avoiding JSON I/O on import for modules that do not touch
+    stored references."""
+
+    def __init__(self, sources: list[Source]) -> None:
+        self._sources = tuple(sources)
+        self._known = frozenset(sources)
+        self._cache: dict[Source, Refs] = {}
+
+    def __getitem__(self, source: Source) -> Refs:
+        if source not in self._known:
+            raise KeyError(source)
+
+        if source not in self._cache:
+            collection, record = source
+            self._cache[source] = load_refs(
+                REFERENCES_DIR / collection / f"{record}.json"
+            )
+
+        return self._cache[source]
+
+    def __iter__(self) -> Iterator[Source]:
+        return iter(self._sources)
+
+    def __len__(self) -> int:
+        return len(self._sources)
+
+
+refs: Mapping[Source, Refs] = _LazyRefs(MOLECULE_REFS + CELL_REFS)
 
 REPRESENTATIVE_MOLECULES: list[Source] = [
     ("mb16_43", "SiH4"),  # small molecule

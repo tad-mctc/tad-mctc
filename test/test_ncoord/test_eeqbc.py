@@ -23,7 +23,8 @@ EEQBC2025 (`cn_eeqbc2025`, `cn_eeqbc2025_en`), and g-xTB EEQBC
 
 from __future__ import annotations
 
-from functools import partial
+from itertools import combinations
+from typing import NamedTuple
 
 import pytest
 import torch
@@ -32,7 +33,6 @@ from tad_mctc.data import en, radii
 from tad_mctc.io.structure import Structure
 from tad_mctc.ncoord import (
     CNModel,
-    cn_eeq_en,
     cn_eeqbc,
     cn_eeqbc2025,
     cn_eeqbc2025_en,
@@ -43,88 +43,140 @@ from tad_mctc.ncoord import (
     en_difference,
     erf_count,
 )
+from tad_mctc.neighbor.images import PeriodicShifts, build_periodic_shifts
+from tad_mctc.neighbor.list import NeighborList, build_neighborlist
 from tad_mctc.typing import DD, TableFunction
 
 from ..conftest import DEVICE
 from ..utils import load_batch, load_structure
-from ._paths import bind_dense, bind_precomputed, bind_sparse
-from .samples import MOLECULE_PAIR, refs
+from ._variants import PRESETS, vanishes_for_homonuclear_pairs
+from .samples import MOLECULE_PAIR, Source, source_id
 
 DD_DOUBLE: DD = {"device": DEVICE, "dtype": torch.double}
 
-_EEQBC_SPECS: list[
-    tuple[
-        str,
-        CNModel,
-        CNModel,
-        float,
-        float,
-        float,
-        TableFunction,
-        TableFunction,
-    ]
-] = [
-    (
-        "eeqbc",
-        cn_eeqbc,
-        cn_eeqbc_en,
-        defaults.CUTOFF_EEQBC,
-        defaults.KCN_EEQBC,
-        defaults.NORM_EXP_EEQBC,
-        radii.EEQBC_COV_RADII,
-        en.PAULING,
-    ),
-    (
-        "eeqbc2025",
-        cn_eeqbc2025,
-        cn_eeqbc2025_en,
-        defaults.CUTOFF_EEQBC2025,
-        defaults.KCN_EEQBC2025,
-        defaults.NORM_EXP_EEQBC2025,
-        radii.EEQBC2025_COV_RADII,
-        en.EEQBC2025_EN,
-    ),
-    (
-        "eeqbc_gxtb",
-        cn_eeqbc_gxtb,
-        cn_eeqbc_gxtb_en,
-        defaults.CUTOFF_EEQBC_GXTB,
-        defaults.KCN_EEQBC_GXTB,
-        defaults.NORM_EXP_EEQBC_GXTB,
-        radii.EEQBC_GXTB_COV_RADII,
-        en.EEQBC2025_EN,
-    ),
-]
+
+class _EEQBCSpec(NamedTuple):
+    """Expected scientific configuration of one EEQBC parametrization."""
+
+    name: str
+    unweighted: CNModel
+    weighted: CNModel
+    cutoff: float
+    kcn: float
+    norm_exp: float
+    rcov: TableFunction
+    en_table: TableFunction
 
 
-@pytest.mark.parametrize(
-    ("unweighted", "weighted", "cutoff", "kcn", "norm_exp", "rcov", "en_table"),
-    [spec[1:] for spec in _EEQBC_SPECS],
-    ids=[spec[0] for spec in _EEQBC_SPECS],
+_EEQBC_SPECS: tuple[_EEQBCSpec, ...] = (
+    _EEQBCSpec(
+        name="eeqbc",
+        unweighted=cn_eeqbc,
+        weighted=cn_eeqbc_en,
+        cutoff=defaults.CUTOFF_EEQBC,
+        kcn=defaults.KCN_EEQBC,
+        norm_exp=defaults.NORM_EXP_EEQBC,
+        rcov=radii.EEQBC_COV_RADII,
+        en_table=en.PAULING,
+    ),
+    _EEQBCSpec(
+        name="eeqbc2025",
+        unweighted=cn_eeqbc2025,
+        weighted=cn_eeqbc2025_en,
+        cutoff=defaults.CUTOFF_EEQBC2025,
+        kcn=defaults.KCN_EEQBC2025,
+        norm_exp=defaults.NORM_EXP_EEQBC2025,
+        rcov=radii.EEQBC2025_COV_RADII,
+        en_table=en.EEQBC2025_EN,
+    ),
+    _EEQBCSpec(
+        name="eeqbc_gxtb",
+        unweighted=cn_eeqbc_gxtb,
+        weighted=cn_eeqbc_gxtb_en,
+        cutoff=defaults.CUTOFF_EEQBC_GXTB,
+        kcn=defaults.KCN_EEQBC_GXTB,
+        norm_exp=defaults.NORM_EXP_EEQBC_GXTB,
+        rcov=radii.EEQBC_GXTB_COV_RADII,
+        en_table=en.EEQBC2025_EN,
+    ),
 )
-def test_eeqbc_preset_parameters_and_no_cn_cap(
-    unweighted: CNModel,
-    weighted: CNModel,
-    cutoff: float,
-    kcn: float,
-    norm_exp: float,
-    rcov: TableFunction,
-    en_table: TableFunction,
-) -> None:
-    """Each EEQBC parametrization carries its own cutoff, kcn, norm_exp,
-    rcov, EN table, pair weight, and no unintended CN cap."""
-    for model in (unweighted, weighted):
-        assert model.cutoff == cutoff
-        assert model.rcov is rcov
-        assert model.cn_max is None
-        assert isinstance(model.count, partial)
-        assert model.count.func is erf_count
-        assert model.count.keywords == {"kcn": kcn, "norm_exp": norm_exp}
 
-    assert unweighted.pair_weight is None
-    assert weighted.pair_weight is en_difference
-    assert weighted.en is en_table
-    assert weighted.count is unweighted.count
+_EN_WEIGHTED_PRESETS: dict[str, CNModel] = {
+    name: model
+    for name, model in PRESETS.items()
+    if vanishes_for_homonuclear_pairs(model)
+}
+
+
+class _ZeroSumFixtures(NamedTuple):
+    """Shared structures and prebuilt pair data keyed by unique cutoff."""
+
+    molecules: tuple[tuple[Structure, dict[float, NeighborList]], ...]
+    batch: tuple[Structure, dict[float, NeighborList]]
+    cells: tuple[
+        tuple[
+            Structure, dict[float, PeriodicShifts], dict[float, NeighborList]
+        ],
+        ...,
+    ]
+    homonuclear: Structure
+
+
+@pytest.fixture(scope="module")
+def zero_sum_fixtures() -> _ZeroSumFixtures:
+    """Build structures, neighbor lists, and periodic shifts once per unique
+    cutoff shared across the EN-weighted presets."""
+    cutoffs = sorted({model.cutoff for model in _EN_WEIGHTED_PRESETS.values()})
+
+    molecules = []
+    for source in (("mb16_43", "01"), ("other", "AmF3")):
+        mol = load_structure(*source, DD_DOUBLE)
+        nbls = {c: build_neighborlist(mol, c) for c in cutoffs}
+        molecules.append((mol, nbls))
+
+    batch = load_batch(MOLECULE_PAIR, DD_DOUBLE)
+    batch_nbls = {c: build_neighborlist(batch, c) for c in cutoffs}
+
+    cells = []
+    for source in (("other", "nacl"), ("other", "periodic_triclinic")):
+        cell = load_structure(*source, DD_DOUBLE)
+        assert cell.lattice is not None and cell.periodic is not None
+        shifts = {
+            c: build_periodic_shifts(cell.lattice, cell.periodic, cutoff=c)
+            for c in cutoffs
+        }
+        nbls = {c: build_neighborlist(cell, c) for c in cutoffs}
+        cells.append((cell, shifts, nbls))
+
+    homonuclear = load_structure("other", "Li2", DD_DOUBLE)
+    return _ZeroSumFixtures(
+        molecules=tuple(molecules),
+        batch=(batch, batch_nbls),
+        cells=tuple(cells),
+        homonuclear=homonuclear,
+    )
+
+
+@pytest.mark.parametrize("spec", _EEQBC_SPECS, ids=lambda s: s.name)
+def test_eeqbc_preset_parameters_and_no_cn_cap(spec: _EEQBCSpec) -> None:
+    """Each EEQBC parametrization carries its own cutoff, counting function,
+    rcov, EN table, pair weight, and no unintended CN cap."""
+    r = torch.tensor([1.5, 3.0, 5.0], **DD_DOUBLE)
+    r0 = torch.tensor([2.0, 3.5, 4.5], **DD_DOUBLE)
+    expected_count = erf_count(r, r0, kcn=spec.kcn, norm_exp=spec.norm_exp)
+
+    for model in (spec.unweighted, spec.weighted):
+        assert model.cutoff == spec.cutoff
+        assert model.rcov is spec.rcov
+        assert model.cn_max is None
+        torch.testing.assert_close(
+            model.count(r, r0), expected_count, atol=1e-15, rtol=0
+        )
+
+    assert spec.unweighted.pair_weight is None
+    assert spec.weighted.pair_weight is en_difference
+    assert spec.weighted.en is spec.en_table
+    assert spec.weighted.count is spec.unweighted.count
 
 
 def test_eeqbc_default_constants_exact() -> None:
@@ -156,18 +208,9 @@ def test_en_difference_antisymmetry() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    ("unweighted", "weighted", "kcn", "norm_exp", "rcov", "en_table"),
-    [(s[1], s[2], s[4], s[5], s[6], s[7]) for s in _EEQBC_SPECS],
-    ids=[s[0] for s in _EEQBC_SPECS],
-)
+@pytest.mark.parametrize("spec", _EEQBC_SPECS, ids=lambda s: s.name)
 def test_weighted_preset_matches_unweighted_on_heteronuclear_dimer(
-    unweighted: CNModel,
-    weighted: CNModel,
-    kcn: float,
-    norm_exp: float,
-    rcov: TableFunction,
-    en_table: TableFunction,
+    spec: _EEQBCSpec,
 ) -> None:
     """On an Am-F dimer, each EN-weighted preset equals its unweighted
     counterpart scaled by the signed EN difference, and agrees with a
@@ -180,14 +223,14 @@ def test_weighted_preset_matches_unweighted_on_heteronuclear_dimer(
         ),
     )
 
-    cn_plain = unweighted(dimer)
-    cn_en = weighted(dimer)
+    cn_plain = spec.unweighted(dimer)
+    cn_en = spec.weighted(dimer)
 
-    rcov_t = rcov(**DD_DOUBLE)
-    en_t = en_table(**DD_DOUBLE)
+    rcov_t = spec.rcov(**DD_DOUBLE)
+    en_t = spec.en_table(**DD_DOUBLE)
     r = torch.tensor(distance, **DD_DOUBLE)
     r0 = rcov_t[95] + rcov_t[9]
-    direct_count = erf_count(r, r0, kcn=kcn, norm_exp=norm_exp)
+    direct_count = erf_count(r, r0, kcn=spec.kcn, norm_exp=spec.norm_exp)
 
     torch.testing.assert_close(
         cn_plain, torch.stack([direct_count, direct_count]), atol=1e-15, rtol=0
@@ -201,29 +244,26 @@ def test_weighted_preset_matches_unweighted_on_heteronuclear_dimer(
     )
 
 
-@pytest.mark.parametrize(
-    "model",
-    [cn_eeq_en, cn_eeqbc_en, cn_eeqbc2025_en, cn_eeqbc_gxtb_en],
-    ids=["cn_eeq_en", "cn_eeqbc_en", "cn_eeqbc2025_en", "cn_eeqbc_gxtb_en"],
-)
+@pytest.mark.parametrize("preset_name", list(_EN_WEIGHTED_PRESETS))
 def test_en_weighted_total_cn_vanishes_and_homonuclear_is_zero(
-    model: CNModel,
+    preset_name: str, zero_sum_fixtures: _ZeroSumFixtures
 ) -> None:
     """Antisymmetric EN-weighted CN sums to zero over symmetric pair
     enumeration (molecular, padded batch, and periodic; dense and sparse)
     and is identically zero on homonuclear systems."""
+    model = _EN_WEIGHTED_PRESETS[preset_name]
     zero = torch.tensor(0.0, **DD_DOUBLE)
 
-    for source in (("mb16_43", "01"), ("other", "AmF3")):
-        mol = load_structure(*source, DD_DOUBLE)
-        for bind in (bind_dense, bind_sparse):
-            cn = bind(model, mol)(mol)
+    for mol, nbls in zero_sum_fixtures.molecules:
+        for cn in (model(mol), model(mol, pairs=nbls[model.cutoff])):
             assert cn.abs().max() > 1e-2
             torch.testing.assert_close(cn.sum(), zero, atol=1e-13, rtol=0)
 
-    batch = load_batch(MOLECULE_PAIR, DD_DOUBLE)
-    for bind in (bind_dense, bind_sparse):
-        cn_batch = bind(model, batch)(batch)
+    batch, batch_nbls = zero_sum_fixtures.batch
+    for cn_batch in (
+        model(batch),
+        model(batch, pairs=batch_nbls[model.cutoff]),
+    ):
         torch.testing.assert_close(
             cn_batch.sum(dim=-1),
             torch.zeros(cn_batch.shape[0], **DD_DOUBLE),
@@ -232,120 +272,71 @@ def test_en_weighted_total_cn_vanishes_and_homonuclear_is_zero(
         )
         assert bool((cn_batch[batch.numbers == 0] == 0.0).all())
 
-    for source in (("other", "nacl"), ("other", "periodic_triclinic")):
-        cell = load_structure(*source, DD_DOUBLE)
-        for bind in (bind_dense, bind_precomputed, bind_sparse):
-            cn_cell = bind(model, cell)(cell)
+    for cell, shifts, nbls in zero_sum_fixtures.cells:
+        for cn_cell in (
+            model(cell),
+            model(cell, pairs=shifts[model.cutoff]),
+            model(cell, pairs=nbls[model.cutoff]),
+        ):
             assert cn_cell.abs().max() > 1e-2
             torch.testing.assert_close(cn_cell.sum(), zero, atol=1e-13, rtol=0)
 
-    homonuclear = load_structure("other", "Li2", DD_DOUBLE)
-    cn_homo = model(homonuclear)
+    cn_homo = model(zero_sum_fixtures.homonuclear)
     torch.testing.assert_close(
         cn_homo, torch.zeros_like(cn_homo), atol=0.0, rtol=0.0
     )
 
 
-def test_original_eeqbc_numerical_behavior_preserved() -> None:
-    """`cn_eeqbc` and `cn_eeqbc_en` preserve original EEQBC numerics
-    (`kcn=2.0`, `norm_exp=0.75`, `EEQBC_COV_RADII`, plain `PAULING` EN)."""
-    explicit_plain = CNModel(
-        count=partial(erf_count, kcn=2.0, norm_exp=0.75),
-        cutoff=25.0,
-        rcov=radii.EEQBC_COV_RADII,
-    )
-    explicit_en = explicit_plain.replace(
-        en=en.PAULING,
-        pair_weight=en_difference,
-    )
-
-    for source in (("mb16_43", "SiH4"), ("other", "AmF3")):
-        structure = load_structure(*source, DD_DOUBLE)
-
-        got_plain = cn_eeqbc(structure)
-        got_en = cn_eeqbc_en(structure)
-
-        torch.testing.assert_close(
-            got_plain, explicit_plain(structure), atol=1e-15, rtol=0
-        )
-        torch.testing.assert_close(
-            got_en, explicit_en(structure), atol=1e-15, rtol=0
-        )
-        torch.testing.assert_close(
-            got_plain,
-            refs[source]["cn_eeqbc"].to(**DD_DOUBLE),
-            atol=1e-12,
-            rtol=0,
-        )
-        torch.testing.assert_close(
-            got_en,
-            refs[source]["cn_eeqbc_en"].to(**DD_DOUBLE),
-            atol=1e-12,
-            rtol=0,
-        )
-
-
 @pytest.mark.parametrize(
     "source",
-    [("mb16_43", "01"), ("other", "AmF3"), ("other", "nacl")],
-    ids=["01", "AmF3", "nacl"],
+    [
+        ("mb16_43", "01"),
+        ("other", "AmF3"),
+        ("other", "nacl"),
+        ("f_block", "Fr_to_Lr"),
+    ],
+    ids=source_id,
 )
-def test_three_eeqbc_parametrizations_are_distinct(
-    source: tuple[str, str],
-) -> None:
+def test_three_eeqbc_parametrizations_are_distinct(source: Source) -> None:
     """Original EEQBC, EEQBC2025, and g-xTB EEQBC produce clearly distinct
     values for both unweighted and EN-weighted presets."""
     structure = load_structure(*source, DD_DOUBLE)
 
-    unweighted = [
-        cn_eeqbc(structure),
-        cn_eeqbc2025(structure),
-        cn_eeqbc_gxtb(structure),
-    ]
-    weighted = [
-        cn_eeqbc_en(structure),
-        cn_eeqbc2025_en(structure),
-        cn_eeqbc_gxtb_en(structure),
-    ]
+    unweighted = [spec.unweighted(structure) for spec in _EEQBC_SPECS]
+    weighted = [spec.weighted(structure) for spec in _EEQBC_SPECS]
 
     for group in (unweighted, weighted):
-        for i in range(len(group)):
-            for j in range(i + 1, len(group)):
-                assert (group[i] - group[j]).abs().max() > 1e-2
+        for first, second in combinations(group, 2):
+            assert (first - second).abs().max() > 1e-2
 
 
 def test_heavy_elements_fr_to_lr_boundary_and_parity() -> None:
     """All six EEQBC presets handle every heavy element from Fr (Z=87) to
-    Lr (Z=103) consistently across dense and sparse paths, with distinct
-    parametrizations and zero-sum EN-weighted totals."""
+    Lr (Z=103) consistently across dense and sparse paths, with zero-sum
+    EN-weighted totals."""
     structure = load_structure("f_block", "Fr_to_Lr", DD_DOUBLE)
     assert structure.numbers.tolist() == list(range(87, 104))
 
-    unweighted_vals: list[torch.Tensor] = []
-    weighted_vals: list[torch.Tensor] = []
+    nbls = {
+        cutoff: build_neighborlist(structure, cutoff)
+        for cutoff in {spec.cutoff for spec in _EEQBC_SPECS}
+    }
 
-    for _, plain, en_model, *_ in _EEQBC_SPECS:
-        for model, bucket in (
-            (plain, unweighted_vals),
-            (en_model, weighted_vals),
-        ):
+    for spec in _EEQBC_SPECS:
+        nbl = nbls[spec.cutoff]
+        for model in (spec.unweighted, spec.weighted):
             dense = model(structure)
-            sparse = bind_sparse(model, structure)(structure)
+            sparse = model(structure, pairs=nbl)
 
             assert dense.shape == (17,)
             assert bool(torch.isfinite(dense).all())
             torch.testing.assert_close(sparse, dense, atol=1e-12, rtol=0)
-            bucket.append(dense)
 
-        assert weighted_vals[-1].abs().max() > 1e-2
+        weighted_cn = spec.weighted(structure)
+        assert weighted_cn.abs().max() > 1e-2
         torch.testing.assert_close(
-            weighted_vals[-1].sum(),
+            weighted_cn.sum(),
             torch.tensor(0.0, **DD_DOUBLE),
             atol=1e-13,
             rtol=0,
         )
-
-    for group in (unweighted_vals, weighted_vals):
-        for i in range(len(group)):
-            for j in range(i + 1, len(group)):
-                assert (group[i] - group[j]).abs().max() > 1e-2

@@ -240,7 +240,8 @@ program gen_refs_fortran
    type(cn_workspace_type) :: work
 
    call read_input(input_unit, mol, max_z=max_z)
-   call alloc_workspace(work, mol%nat)
+   allocate(work%cn(mol%nat), work%dcndr(3, mol%nat, mol%nat), &
+      & work%dcndL(3, 3, mol%nat))
 
    call json_begin(writer, output_unit)
 
@@ -417,19 +418,6 @@ subroutine read_input(unit, mol, max_z)
 end subroutine read_input
 
 
-!> Allocate reusable coordination-number and gradient scratch buffers.
-subroutine alloc_workspace(work, nat)
-
-   !> Reusable scratch workspace
-   type(cn_workspace_type), intent(out) :: work
-
-   !> Number of atoms
-   integer, intent(in) :: nat
-
-   allocate(work%cn(nat), work%dcndr(3, nat, nat), work%dcndL(3, 3, nat))
-end subroutine alloc_workspace
-
-
 !> Compute the fluorine-normalized Pauling electronegativities shared by
 !> EEQBC2025 and EEQBC g-xTB. Identical in both upstream constructors:
 !> https://github.com/grimme-lab/multicharge/blob/21be57d94b46525eda7b978c8116020580a8d444/src/multicharge/param.f90#L107-L115
@@ -494,7 +482,7 @@ end function get_eeqbc2025_en
 !> gradient into reusable scratch buffers, and write them into the streaming
 !> JSON object under ``<name>`` and ``d<name>dr``.
 subroutine eval_and_write(writer, work, name, mol, cn_count_type, &
-      & kcn, cutoff, cut, norm_exp, rcov, en)
+      & kcn, cutoff, norm_exp, rcov, en)
 
    !> Streaming JSON writer state
    type(json_writer_type), intent(inout) :: writer
@@ -517,9 +505,6 @@ subroutine eval_and_write(writer, work, name, mol, cn_count_type, &
    !> Optional real-space cutoff (Bohr)
    real(wp), intent(in), optional :: cutoff
 
-   !> Optional maximum coordination-number cap
-   real(wp), intent(in), optional :: cut
-
    !> Optional radii-sum normalization exponent
    real(wp), intent(in), optional :: norm_exp
 
@@ -532,10 +517,8 @@ subroutine eval_and_write(writer, work, name, mol, cn_count_type, &
    class(ncoord_type), allocatable :: ncoord
    type(error_type), allocatable :: error
 
-   if (len_trim(name) == 0) call fail("Variant name must not be empty")
-
    call new_ncoord(ncoord, mol, cn_count_type, error, kcn=kcn, cutoff=cutoff, &
-      & cut=cut, norm_exp=norm_exp, rcov=rcov, en=en)
+      & norm_exp=norm_exp, rcov=rcov, en=en)
    if (allocated(error)) call fail(trim(name) // ": " // error%message)
 
    ! get_coordination_number only takes the gradient branch (vs. the

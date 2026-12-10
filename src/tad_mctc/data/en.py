@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import torch
 
-from ..typing import Tensor
+from ..typing import Sequence, Tensor
 
 __all__ = ["PAULING", "EEQBC2025_EN"]
 
@@ -78,15 +78,16 @@ _EEQBC2025_EN_OVERRIDES: dict[int, float] = {
 }
 
 
-def _build_eeqbc2025_en() -> tuple[float, ...]:
+def _build_eeqbc2025_en(
+    pauling: Sequence[float] = _PAULING,
+) -> tuple[float, ...]:
     """Build the fluorine-normalized EN table shared by EEQBC2025 and g-xTB."""
-    # 1. Restrict to supported elements (Z = 0 dummy + Z = 1..103, H-Lr).
-    values = list(_PAULING[: _EEQBC2025_MAX_Z + 1])
-
-    # 2. Explicitly set Th-Lr (Z = 90..103) to the actinide default rather
-    #    than relying implicitly on _PAULING's actinide entries.
-    for z in range(_EEQBC2025_ACTINIDE_Z_START, _EEQBC2025_MAX_Z + 1):
-        values[z] = _EEQBC2025_ACTINIDE_DEFAULT_EN
+    # 1. Restrict to supported elements (Z = 0 dummy + Z = 1..103, H-Lr) and
+    # 2. explicitly fill Th-Lr (Z = 90..103) with the actinide default so the
+    #    table is structurally independent of pauling[90:].
+    values = list(pauling[:_EEQBC2025_ACTINIDE_Z_START]) + [
+        _EEQBC2025_ACTINIDE_DEFAULT_EN
+    ] * (_EEQBC2025_MAX_Z + 1 - _EEQBC2025_ACTINIDE_Z_START)
 
     # 3. Apply the 10 upstream element-specific overrides.
     for z, en_val in _EEQBC2025_EN_OVERRIDES.items():

@@ -22,15 +22,17 @@ variants.
 exported by :mod:`tad_mctc.ncoord` (explicitly excluding private names).
 `VARIANTS` maps each variant name to the model evaluated against the stored
 Fortran references in :mod:`samples`, deriving the value key
-(``cn_<variant>``), gradient key (``dcn_<variant>dr``) and cutoff directly
-from the variant entry rather than duplicating strings. Every test that
-sweeps presets or reference variants takes them from here so a new variant
-cannot be silently missed by one file.
+(``cn_<variant>``) and gradient key (``dcn_<variant>dr``) directly from the
+variant entry rather than duplicating strings. Every test that sweeps presets
+or reference variants takes them from here so a new variant cannot be silently
+missed by one file.
 """
 
 from __future__ import annotations
 
 from typing import NamedTuple
+
+import torch
 
 from tad_mctc import ncoord
 from tad_mctc.ncoord import (
@@ -57,6 +59,17 @@ PRESETS: dict[str, CNModel] = {
 :mod:`tad_mctc.ncoord`, keyed by its public name."""
 
 
+def vanishes_for_homonuclear_pairs(model: CNModel) -> bool:
+    """Return True when ``model`` assigns zero weight to pairs of atoms with
+    equal electronegativity, making any homonuclear system or single-atom
+    periodic cell identically zero."""
+    if model.pair_weight is None:
+        return False
+
+    probe = torch.tensor([1.0, 2.5, 3.98], dtype=torch.double)
+    return bool(torch.all(model.pair_weight(probe, probe) == 0.0))
+
+
 class Variant(NamedTuple):
     """Reference-test entry binding a variant name to its evaluated model."""
 
@@ -73,11 +86,6 @@ class Variant(NamedTuple):
     def dref_key(self) -> str:
         """Fortran reference key for the Cartesian position Jacobian."""
         return f"d{self.name}dr"
-
-    @property
-    def cutoff(self) -> float:
-        """Real-space cutoff of the evaluated model."""
-        return self.call.cutoff
 
 
 # `cn_eeq`'s public preset caps at `cn_max=8`, but the stored Fortran

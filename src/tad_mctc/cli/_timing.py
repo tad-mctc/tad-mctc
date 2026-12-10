@@ -29,11 +29,13 @@ from collections.abc import Generator
 
 import torch
 
+from ._args import CN_MODELS
+
 __all__ = ["Timings"]
 
-# Column width of the step labels. The longest label the tool prints is
-# `cn_eeqbc_gxtb (sparse, recompute)`; a longer one only shifts its own line.
-_LABEL_WIDTH = 33
+# Column width of the live step labels, sized to the longest model label
+# (`cn_<name> (sparse, recompute)`); any longer one only shifts its own line.
+_LABEL_WIDTH = max(len(f"cn_{name} (sparse, recompute)") for name in CN_MODELS)
 
 
 def _format_duration(seconds: float) -> str:

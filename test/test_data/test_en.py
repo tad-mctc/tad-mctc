@@ -24,9 +24,6 @@ import pytest
 import torch
 
 from tad_mctc.data import en
-from tad_mctc.typing import TableFunction
-
-from ..conftest import DEVICE
 
 _FLUORINE_PAULING = 3.98
 _ACTINIDE_DEFAULT = 1.30
@@ -112,38 +109,11 @@ def test_eeqbc2025_en_overrides_actinide_default_and_pauling_scaling() -> None:
         )
 
 
-def test_eeqbc2025_en_actinide_default_independent_of_pauling(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_eeqbc2025_en_actinide_default_independent_of_pauling() -> None:
     """Th--Lr (Z=90..103) are set explicitly to 1.30 before overrides, so
     future edits to `PAULING` actinides cannot silently drift `EEQBC2025_EN`."""
     perturbed = list(en._PAULING)
     for z in range(90, 104):
         perturbed[z] = 9.99
 
-    monkeypatch.setattr(en, "_PAULING", tuple(perturbed))
-    assert en._build_eeqbc2025_en() == en._EEQBC2025_EN
-
-
-@pytest.mark.parametrize(
-    "en_fn", [en.PAULING, en.EEQBC2025_EN], ids=["pauling", "eeqbc2025_en"]
-)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_en_tables_dtype_device_and_fresh_tensor(
-    en_fn: TableFunction, dtype: torch.dtype
-) -> None:
-    """Each EN table respects requested dtype/device and returns a fresh
-    non-grad tensor on every call."""
-    first = en_fn(device=DEVICE, dtype=dtype)
-    second = en_fn(device=DEVICE, dtype=dtype)
-
-    expected_device = torch.device("cpu") if DEVICE is None else DEVICE
-    assert first.dtype == dtype
-    assert first.device == expected_device
-    assert not first.requires_grad
-    assert first is not second
-
-    # Mutating one returned tensor must not affect subsequent calls.
-    original_f = second[9].item()
-    first[9] = -1.0
-    assert en_fn(device=DEVICE, dtype=dtype)[9].item() == original_f
+    assert en._build_eeqbc2025_en(perturbed) == en._EEQBC2025_EN

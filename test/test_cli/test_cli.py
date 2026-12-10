@@ -34,13 +34,13 @@ from tad_mctc.cli._output import print_native_build, print_system_info
 from tad_mctc.cli._timing import Timings
 from tad_mctc.exceptions import StructureWarning
 from tad_mctc.io.structure import Structure
-from tad_mctc.ncoord import cn_eeqbc, cn_eeqbc2025, cn_eeqbc_gxtb
 from tad_mctc.neighbor import _native
 from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD
 
 from ..conftest import DEVICE
+from ..test_ncoord._variants import PRESETS
 from ..utils import COMPILE_BACKEND, load_structure
 
 _WATER = """3
@@ -531,17 +531,20 @@ def test_compile_cannot_be_combined_with_recompute_mode(
 
 
 def test_cli_eeqbc_choices_and_en_omission() -> None:
-    """CLI exposes `eeqbc`, `eeqbc2025`, and `eeqbc_gxtb` mapped to their
-    presets and omits auxiliary `*_en` variants per CLI convention."""
-    assert CN_MODELS["eeqbc"] is cn_eeqbc
-    assert CN_MODELS["eeqbc2025"] is cn_eeqbc2025
-    assert CN_MODELS["eeqbc_gxtb"] is cn_eeqbc_gxtb
-
-    for omitted in ("eeq_en", "eeqbc_en", "eeqbc2025_en", "eeqbc_gxtb_en"):
-        assert omitted not in CN_MODELS
+    """CLI exposes every non-`_en` public CN preset (including `eeqbc`,
+    `eeqbc2025`, and `eeqbc_gxtb`), omits auxiliary `*_en` presets, and
+    accepts every registered model via `--cn`."""
+    expected = {
+        name.removeprefix("cn_"): model
+        for name, model in PRESETS.items()
+        if not name.endswith("_en")
+    }
+    assert CN_MODELS.keys() == expected.keys()
+    for name, model in expected.items():
+        assert CN_MODELS[name] is model
 
     parser = build_parser()
-    for choice in ("eeqbc", "eeqbc2025", "eeqbc_gxtb"):
+    for choice in CN_MODELS:
         parsed = parser.parse_args(["--cn", choice, "water.xyz"])
         assert parsed.cn == choice
 

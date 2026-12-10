@@ -49,7 +49,7 @@ from ._paths import (
     bind_precomputed,
     bind_sparse,
 )
-from ._variants import PRESETS
+from ._variants import PRESETS, vanishes_for_homonuclear_pairs
 from .samples import (
     CELL_PAIR,
     MOLECULE_PAIR,
@@ -110,21 +110,10 @@ ONE_ATOM_CELL_CASES = [
 ]
 
 
-def _vanishes_for_homonuclear_pairs(model: CNModel) -> bool:
-    """Return True when ``model`` assigns zero weight to pairs of atoms
-    with equal electronegativity, making a single-atom periodic cell
-    identically zero."""
-    if model.pair_weight is None:
-        return False
-
-    probe = torch.tensor([1.0, 2.5, 3.98], dtype=torch.double)
-    return bool(torch.all(model.pair_weight(probe, probe) == 0.0))
-
-
 ONE_ATOM_PRESETS = [
     name
     for name, model in PRESETS.items()
-    if not _vanishes_for_homonuclear_pairs(model)
+    if not vanishes_for_homonuclear_pairs(model)
 ]
 
 BATCH_CASES = [

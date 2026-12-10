@@ -172,30 +172,21 @@ def test_vmap_over_systems_gradient_finite(variant_name: str) -> None:
     numbers = torch.stack([s.numbers for s in systems])
     positions = torch.stack([s.positions for s in systems])
 
-    def cn_of_positions(
-        pos: Tensor,
-        num: Tensor,
-        idx_i: Tensor,
-        idx_j: Tensor,
-        shift: Tensor,
-        mask: Tensor,
-    ) -> Tensor:
-        return f(num, pos, idx_i, idx_j, shift, mask)
-
     def total(
-        pos: Tensor,
         num: Tensor,
+        pos: Tensor,
         idx_i: Tensor,
         idx_j: Tensor,
         shift: Tensor,
         mask: Tensor,
     ) -> Tensor:
-        return cn_of_positions(pos, num, idx_i, idx_j, shift, mask).sum()
+        return f(num, pos, idx_i, idx_j, shift, mask).sum()
 
-    grad = torch.func.vmap(torch.func.grad(total))(positions, numbers, *stacked)
-    jac = torch.func.vmap(torch.func.jacrev(cn_of_positions))(
-        positions, numbers, *stacked
-    )
+    # argnums=1 differentiates with respect to `positions`.
+    grad_pos = torch.func.grad(total, argnums=1)
+    jac_pos = torch.func.jacrev(f, argnums=1)
+    grad = torch.func.vmap(grad_pos)(numbers, positions, *stacked)
+    jac = torch.func.vmap(jac_pos)(numbers, positions, *stacked)
 
     assert torch.isfinite(grad).all()
     assert torch.isfinite(jac).all()
@@ -310,9 +301,9 @@ def test_vmap_over_cells_gradients(variant_name: str) -> None:
     )
 
     def total(
+        num: Tensor,
         pos: Tensor,
         lat: Tensor,
-        num: Tensor,
         per: Tensor,
         idx_i: Tensor,
         idx_j: Tensor,
@@ -322,8 +313,10 @@ def test_vmap_over_cells_gradients(variant_name: str) -> None:
         return f(num, pos, lat, per, idx_i, idx_j, shift, mask).sum()
 
     grad = torch.func.grad
-    d_pos, d_lat = torch.func.vmap(grad(total, argnums=(0, 1)))(
-        positions, lattice, numbers, periodic, *stacked
+    # argnums=(1, 2) differentiates with respect to `positions` and `lattice`.
+    grad_pos_lat = grad(total, argnums=(1, 2))
+    d_pos, d_lat = torch.func.vmap(grad_pos_lat)(
+        numbers, positions, lattice, periodic, *stacked
     )
 
     assert torch.isfinite(d_pos).all() and torch.isfinite(d_lat).all()
