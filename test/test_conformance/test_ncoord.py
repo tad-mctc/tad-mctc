@@ -15,9 +15,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-Transform conformance of `tad_mctc.ncoord`: the presets (`cn_d3`, `cn_d4`,
-`cn_eeq`, `cn_eeq_en`, `cn_eeqbc`, `cn_eeqbc_en`, `cn_gfn2`), the counting
-functions (`exp_count`, `erf_count`, `gfn2_count`) and
+Transform conformance of `tad_mctc.ncoord`: all public `CNModel` presets,
+the counting functions (`exp_count`, `erf_count`, `gfn2_count`) and
 `cut_coordination_number`.
 
 The presets run on a 3-atom molecule and on a padded batch of two molecules,
@@ -58,13 +57,6 @@ from tad_mctc.autograd import (
 )
 from tad_mctc.io.structure import Structure
 from tad_mctc.ncoord import (
-    cn_d3,
-    cn_d4,
-    cn_eeq,
-    cn_eeq_en,
-    cn_eeqbc,
-    cn_eeqbc_en,
-    cn_gfn2,
     erf_count,
     exp_count,
     gfn2_count,
@@ -75,6 +67,7 @@ from tad_mctc.tools.testing import requires_compile
 from tad_mctc.tree import stack
 
 from ..conftest import DEVICE
+from ..test_ncoord._variants import PRESETS as NCOORD_PRESETS
 from ..utils import compile_fullgraph
 
 DD = {"device": DEVICE, "dtype": torch.float64}
@@ -85,13 +78,7 @@ NONDET_TOL = 1e-12
 Evaluation = Callable[[torch.Tensor], torch.Tensor]
 
 PRESETS = [
-    pytest.param(cn_d3, id="cn_d3"),
-    pytest.param(cn_d4, id="cn_d4"),
-    pytest.param(cn_eeq, id="cn_eeq"),
-    pytest.param(cn_eeq_en, id="cn_eeq_en"),
-    pytest.param(cn_eeqbc, id="cn_eeqbc"),
-    pytest.param(cn_eeqbc_en, id="cn_eeqbc_en"),
-    pytest.param(cn_gfn2, id="cn_gfn2"),
+    pytest.param(model, id=name) for name, model in NCOORD_PRESETS.items()
 ]
 
 PATHS = ["dense", "graph", "recompute"]

@@ -43,7 +43,7 @@ from ._paths import (
     bind_precomputed,
     bind_sparse,
 )
-from ._variants import VARIANTS
+from ._variants import PRESETS, VARIANTS
 from .samples import (
     CELL_PAIRS,
     CELL_REFS,
@@ -98,9 +98,8 @@ def _assert_close(
 
 
 def _ref(source: tuple[str, str], key: str, dd: DD) -> Tensor:
-    """`refs[source][key]`, moved to `dd`. `key` is a plain `str` (each
-    `Variant.ref_key`), not one of `Refs`' literal keys, hence the ignore."""
-    return refs[source][key].to(**dd)  # type: ignore[literal-required]
+    """`refs[source][key]`, moved to `dd`."""
+    return refs[source][key].to(**dd)
 
 
 def _float_abs_tol(*tols: float | None) -> float | None:
@@ -123,6 +122,12 @@ def test_every_reference_file_is_listed() -> None:
         assert get_structure(*source).lattice is None, source
     for source in CELL_REFS:
         assert get_structure(*source).lattice is not None, source
+
+
+def test_every_preset_is_listed() -> None:
+    """Every public `CNModel` preset exported by `tad_mctc.ncoord` is
+    covered by `VARIANTS`."""
+    assert set(VARIANTS) == set(PRESETS)
 
 
 ########################################################################

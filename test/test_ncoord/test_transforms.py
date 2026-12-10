@@ -39,6 +39,7 @@ import torch
 from tad_mctc.autograd import jacrev_matches_finite_diff, vmap_matches_loop
 from tad_mctc.io.structure import Structure
 from tad_mctc.ncoord.common import CNModel
+from tad_mctc.ncoord.eeq import en_difference
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
@@ -101,7 +102,11 @@ ONE_ATOM_CELL_CASES = [
         id="sparse-periodic_one_atom",
     ),
 ]
-ONE_ATOM_VARIANTS = ["cn_d3", "cn_d4", "cn_gfn2", "cn_eeq", "cn_eeqbc"]
+ONE_ATOM_VARIANTS = [
+    name
+    for name, variant in VARIANTS.items()
+    if variant.call.pair_weight is not en_difference
+]
 
 MOLECULE_PAIR = (("mb16_43", "01"), ("mb16_43", "SiH4"))
 CELL_PAIR = (("other", "periodic_triclinic"), ("other", "periodic_one_atom"))

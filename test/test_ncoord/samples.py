@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TypedDict
 
 import torch
 
@@ -38,41 +37,27 @@ from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.typing import DD, Tensor
 
 from ..utils import load_structure
+from ._variants import VARIANTS
 
 _REFERENCES_DIR = Path(__file__).resolve().parents[1] / "references"
 
+Refs = dict[str, Tensor]
+"""One CN/dCN-dr pair per counting-function variant: ``cn_<variant>`` is
+the coordination number, ``dcn_<variant>dr`` its derivative w.r.t.
+positions."""
 
-class Refs(TypedDict):
-    """One CN/dCN-dr pair per counting-function variant: `cn_<variant>` is
-    the coordination number, `dcn_<variant>dr` its derivative w.r.t.
-    positions."""
-
-    cn_d3: Tensor
-    dcn_d3dr: Tensor
-    cn_d4: Tensor
-    dcn_d4dr: Tensor
-    cn_eeq: Tensor
-    dcn_eeqdr: Tensor
-    cn_gfn2: Tensor
-    dcn_gfn2dr: Tensor
-    cn_eeq_en: Tensor
-    dcn_eeq_endr: Tensor
-    cn_eeqbc: Tensor
-    dcn_eeqbcdr: Tensor
-    cn_eeqbc_en: Tensor
-    dcn_eeqbc_endr: Tensor
-    cn_eeqbc2025: Tensor
-    dcn_eeqbc2025dr: Tensor
-    cn_eeqbc2025_en: Tensor
-    dcn_eeqbc2025_endr: Tensor
+_REF_KEYS: tuple[str, ...] = tuple(
+    key
+    for variant in VARIANTS.values()
+    for key in (variant.ref_key, variant.dref_key)
+)
 
 
 def _refs(path: Path) -> Refs:
     data = json.loads(path.read_text())
     return {
-        key: torch.tensor(data[key], dtype=torch.double)
-        for key in Refs.__annotations__
-    }  # type: ignore[return-value]
+        key: torch.tensor(data[key], dtype=torch.double) for key in _REF_KEYS
+    }
 
 
 MOLECULE_REFS: list[tuple[str, str]] = [

@@ -16,7 +16,7 @@
 # limitations under the License.
 """
 The one table naming every coordination-number variant this package ships,
-each against its own :class:`~tad_mctc.ncoord.common.CNModel`, cutoff, and the two
+each against its own :class:`~tad_mctc.ncoord.common.CNModel` and the two
 Fortran reference keys :mod:`samples`' ``Refs`` stores for it (the value
 ``cn_<variant>`` and the derivative ``dcn_<variant>dr``). Every test that
 runs over all variants takes them from this table rather than listing
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
+from tad_mctc import ncoord
 from tad_mctc.ncoord import (
     cn_d3,
     cn_d4,
@@ -37,16 +38,22 @@ from tad_mctc.ncoord import (
     cn_eeqbc2025_en,
     cn_eeqbc_en,
     cn_gfn2,
-    defaults,
 )
 from tad_mctc.ncoord.common import CNModel
+
+PRESETS: dict[str, CNModel] = {
+    name: obj
+    for name, obj in sorted(vars(ncoord).items())
+    if isinstance(obj, CNModel)
+}
+"""Every public :class:`~tad_mctc.ncoord.common.CNModel` preset exported by
+:mod:`tad_mctc.ncoord`, keyed by its public name."""
 
 
 class Variant(NamedTuple):
     call: CNModel
     ref_key: str
     dref_key: str
-    cutoff: float
     abs_tol: float | None = None
 
 
@@ -66,60 +73,51 @@ VARIANTS: dict[str, Variant] = {
         cn_d3,
         "cn_d3",
         "dcn_d3dr",
-        defaults.CUTOFF_D3,
     ),
     "cn_d4": Variant(
         cn_d4,
         "cn_d4",
         "dcn_d4dr",
-        defaults.CUTOFF_D4,
     ),
     "cn_gfn2": Variant(
         cn_gfn2,
         "cn_gfn2",
         "dcn_gfn2dr",
-        defaults.CUTOFF_GFN2,
         abs_tol=1e-5,
     ),
     "cn_eeq": Variant(
         _cn_eeq_uncapped,
         "cn_eeq",
         "dcn_eeqdr",
-        _cn_eeq_uncapped.cutoff,
     ),
     "cn_eeqbc": Variant(
         cn_eeqbc,
         "cn_eeqbc",
         "dcn_eeqbcdr",
-        defaults.CUTOFF_EEQBC,
         abs_tol=1e-5,
     ),
     "cn_eeq_en": Variant(
         cn_eeq_en,
         "cn_eeq_en",
         "dcn_eeq_endr",
-        _cn_eeq_uncapped.cutoff,
         abs_tol=1e-5,
     ),
     "cn_eeqbc_en": Variant(
         cn_eeqbc_en,
         "cn_eeqbc_en",
         "dcn_eeqbc_endr",
-        defaults.CUTOFF_EEQBC,
         abs_tol=1e-5,
     ),
     "cn_eeqbc2025": Variant(
         cn_eeqbc2025,
         "cn_eeqbc2025",
         "dcn_eeqbc2025dr",
-        defaults.CUTOFF_EEQBC2025,
         abs_tol=1e-5,
     ),
     "cn_eeqbc2025_en": Variant(
         cn_eeqbc2025_en,
         "cn_eeqbc2025_en",
         "dcn_eeqbc2025_endr",
-        defaults.CUTOFF_EEQBC2025,
         abs_tol=1e-5,
     ),
 }

@@ -116,7 +116,7 @@ def _check_matches_fortran_reference(
     variant = VARIANTS[variant_name]
 
     structure = load_structure(*source, dd)
-    ref = refs[source][variant.dref_key].to(**dd)  # type: ignore[literal-required]
+    ref = refs[source][variant.dref_key].to(**dd)
     cn = bind(variant.call, structure)
 
     def wrapper(pos: Tensor) -> Tensor:

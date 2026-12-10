@@ -195,21 +195,10 @@ def EEQBC_COV_RADII(
     return 0.5 * t
 
 
-def EEQBC2025_COV_RADII(
-    device: torch.device | None = None, dtype: torch.dtype = torch.double
-) -> Tensor:
-    """
-    Covalent radii for the coordination numbers of the updated EEQBC
-    charge model used by g-xTB (Froitzheim, Müller, Hansen, Grimme,
-    ChemRxiv 2025, DOI: 10.26434/chemrxiv-2025-bjxvt), taken from
-    ``multicharge``'s ``multicharge_param_eeqbc2025``
-    (``eeqbc_cov_radii``), including the factor 0.5 applied there. Used as
-    is with distances in Bohr, like :func:`EEQBC_COV_RADII`, whose values
-    (original EEQBC parametrization) differ.
-    """
-
-    # fmt: off
-    _EEQBC2025_COV_RADII = [
+# fmt: off
+_EEQBC2025_COV_RADII: tuple[float, ...] = tuple(
+    0.5 * r
+    for r in (
         0.0000000000,  # dummy
         0.5930850061,0.6828783524,2.5060627321,2.1530174721,  # H-Be
         2.0808370973,2.1547612587,2.3825166136,2.3845548778,  # B-O
@@ -237,13 +226,26 @@ def EEQBC2025_COV_RADII(
         2.7107637944,3.3756041761,3.2094752255,3.2207515613,  # Np-Cm
         2.7188494129,2.7941335957,3.2020860461,1.5623494196,  # Bk-Fm
         2.8208057454,2.8130190589,2.7482546063,  # Md-Lr
-    ]
-    # fmt: on
+    )
+)
+# fmt: on
 
-    t = torch.tensor(
+
+def EEQBC2025_COV_RADII(
+    device: torch.device | None = None, dtype: torch.dtype = torch.double
+) -> Tensor:
+    """
+    Covalent radii for the coordination numbers of the updated EEQBC
+    charge model used by g-xTB (Froitzheim, Müller, Hansen, Grimme,
+    ChemRxiv 2025, DOI: 10.26434/chemrxiv-2025-bjxvt), taken from
+    ``multicharge``'s ``multicharge_param_eeqbc2025``
+    (``eeqbc_cov_radii``), including the factor 0.5 applied there. Used as
+    is with distances in Bohr, like :func:`EEQBC_COV_RADII`, whose values
+    (original EEQBC parametrization) differ.
+    """
+    return torch.tensor(
         _EEQBC2025_COV_RADII, dtype=dtype, device=device, requires_grad=False
     )
-    return 0.5 * t
 
 
 ##############################################################################

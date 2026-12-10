@@ -10,4 +10,5 @@
    d4
    defaults
    eeq
+   eeqbc
    gfn2

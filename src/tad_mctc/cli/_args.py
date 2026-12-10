@@ -27,7 +27,7 @@ import argparse
 
 import torch
 
-from ..ncoord import cn_d3, cn_d4, cn_eeq, cn_eeqbc, cn_gfn2
+from ..ncoord import cn_d3, cn_d4, cn_eeq, cn_eeqbc, cn_eeqbc2025, cn_gfn2
 from ..ncoord.common import CNModel
 
 __all__ = ["CN_MODELS", "DTYPES", "build_parser"]
@@ -37,6 +37,7 @@ CN_MODELS: dict[str, CNModel] = {
     "d4": cn_d4,
     "eeq": cn_eeq,
     "eeqbc": cn_eeqbc,
+    "eeqbc2025": cn_eeqbc2025,
     "gfn2": cn_gfn2,
 }
 """Available ``--cn`` choices, keyed by the name used on the command line."""

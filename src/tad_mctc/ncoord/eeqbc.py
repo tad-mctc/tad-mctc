@@ -111,10 +111,7 @@ normalization, the covalent radii
 for how it differs from :data:`cn_eeqbc`.
 """
 
-cn_eeqbc2025_en = CNModel(
-    count=partial(erf_count, kcn=defaults.KCN_EEQBC2025),
-    cutoff=defaults.CUTOFF_EEQBC2025,
-    rcov=radii.EEQBC2025_COV_RADII,
+cn_eeqbc2025_en = cn_eeqbc2025.replace(
     en=en.EEQBC2025_EN,
     pair_weight=en_difference,
 )
