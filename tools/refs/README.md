@@ -56,6 +56,17 @@ new reference needs.
 entry is resolved through `tad_mctc.data.structures.get_structure` and
 written to the same `<collection>/<record>.json` shape.
 
+To keep repository size, file sizes (well below pre-commit's 2000 KiB limit),
+and future diffs small while remaining 100% standard JSON, `gen_refs.py` uses
+a hybrid one-atom-row-per-line layout (`format_reference_json`): top-level
+keys are indented by two spaces, 1D CN arrays occupy one compact line, and
+each `(nat, nat, 3)` gradient places one atom row (`nat` compact 3-vectors)
+per line. Before serializing, scalars with `abs(x) < SUB_ULP_TOL` (`1e-16`,
+including `0.0`/`-0.0`) are flushed to integer `0` (while non-finite values
+are rejected). This removes sub-ULP `erf`/`exp` tail noise (~52% of `dcndr`
+entries) while staying five orders of magnitude tighter than the float64
+reference tolerance (`ATOL_DOUBLE = 1e-11`, `rtol=0`).
+
 The steepness/cutoff parameters `gen_refs_fortran.f90` passes to each
 `new_ncoord` call were checked against `tad_mctc.ncoord.defaults` so that
 each reproduces tad-mctc's own formula exactly (see the comments next to
