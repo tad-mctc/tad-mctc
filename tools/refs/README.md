@@ -10,7 +10,7 @@ The first five are computed by mctc-lib -- the Fortran library
 which exposes five counting functions through one generic constructor
 (`new_ncoord`) and one generic accessor (`get_cn`, which also returns the
 analytic gradient). The six EEQBC variants reuse mctc-lib's `erf`/`erf_en`
-counting functions with commit-pinned covalent radii tables and model
+counting functions with self-contained covalent radii tables and model
 parameters for the three EEQBC parametrizations described below -- mctc-lib
 itself has no EEQBC-specific counting function, since EEQBC lives in
 `multicharge`, one level up the Grimme-group stack.
@@ -73,7 +73,7 @@ each reproduces tad-mctc's own formula exactly (see the comments next to
 each `eval_and_write(...)` call in that file), not just mctc-lib's own library
 defaults, which for `cn_d4`, `cn_eeq` and `cn_eeq_en` differ slightly.
 
-## EEQBC parametrizations and commit-pinned tables
+## EEQBC parametrizations and self-contained tables
 
 None of the six EEQBC variants apply a CN cap (`cut` omitted). Each uses
 mctc-lib's `erf` / `erf_en` counting function with its own parameters:
@@ -84,31 +84,21 @@ mctc-lib's `erf` / `erf_en` counting function with its own parameters:
 | EEQBC2025 | `cn_eeqbc2025`, `cn_eeqbc2025_en` | `2.0` | `0.75` | `25.0` | `eeqbc2025_cov_radii` | `get_eeqbc2025_en` |
 | EEQBC g-xTB | `cn_eeqbc_gxtb`, `cn_eeqbc_gxtb_en` | `1.80` | `1.0` | `35.0` | `eeqbc_gxtb_cov_radii` | `get_eeqbc2025_en` |
 
-Upstream provenance (pinned 40-character commits):
+References:
 
-- **Original EEQBC** (`tad-mctc` v0.11.3; radii match `thfroitzheim/multicharge`
-  branch `eeqbc2026`, commit `8abf1566a13c9c343d42f27ba9ab7d63b2da2454`):
-  - Radii: https://github.com/thfroitzheim/multicharge/blob/8abf1566a13c9c343d42f27ba9ab7d63b2da2454/src/multicharge/param/eeqbc2025.f90#L273-L299
-- **EEQBC2025** (Froitzheim, Müller, Hansen, Grimme, *J. Chem. Phys.* 2025,
-  162, 214109; `grimme-lab/multicharge`, commit
-  `21be57d94b46525eda7b978c8116020580a8d444`):
-  - Radii: https://github.com/grimme-lab/multicharge/blob/21be57d94b46525eda7b978c8116020580a8d444/src/multicharge/param/eeqbc2025.f90#L292-L318
-  - Model params & EN: https://github.com/grimme-lab/multicharge/blob/21be57d94b46525eda7b978c8116020580a8d444/src/multicharge/param.f90#L77-L129
-  - `new_ncoord` calls: https://github.com/grimme-lab/multicharge/blob/21be57d94b46525eda7b978c8116020580a8d444/src/multicharge/model/eeqbc.f90#L107-L185
-- **EEQBC g-xTB** (ChemRxiv 2025; `thfroitzheim/multicharge` branch
-  `eeqbc-gxtb`, commit `cefa92a17c708315b222d387df15d751ac75adea`):
-  - Radii: https://github.com/thfroitzheim/multicharge/blob/cefa92a17c708315b222d387df15d751ac75adea/src/multicharge/param/eeqbc2025.f90#L343-L369
-  - Model params & EN: https://github.com/thfroitzheim/multicharge/blob/cefa92a17c708315b222d387df15d751ac75adea/src/multicharge/param.f90#L78-L140
-  - `new_ncoord` calls: https://github.com/thfroitzheim/multicharge/blob/cefa92a17c708315b222d387df15d751ac75adea/src/multicharge/model/eeqbc.f90#L113-L192
-- **`mctc-lib` v0.5.2** (`grimme-lab/mctc-lib`, commit
-  `e9de066d89f250d1cfb6de3a33f0c27c0e2f855d`):
-  - `pauling_en`: https://github.com/grimme-lab/mctc-lib/blob/e9de066d89f250d1cfb6de3a33f0c27c0e2f855d/src/mctc/data/paulingen.f90#L38-L64
+- **Original EEQBC**: original `tad-mctc` EEQBC parametrization using
+  unnormalized Pauling electronegativities for `cn_eeqbc_en`.
+- **EEQBC2025**: published `multicharge` EEQBC2025 parametrization
+  (Froitzheim, Müller, Hansen, Grimme, *J. Chem. Phys.* 2025, 162, 214109;
+  DOI: `10.1063/5.0268978`).
+- **EEQBC g-xTB**: updated g-xTB EEQBC parametrization (ChemRxiv 2025;
+  DOI: `10.26434/chemrxiv-2025-bjxvt`).
 
-`gen_refs_fortran.f90` intentionally retains commit-pinned covalent radii
+`gen_refs_fortran.f90` intentionally retains self-contained covalent radii
 tables and depends only on `mctc-lib` rather than linking `multicharge`
 directly:
 
-1. All three upstream `multicharge` commits define the exact same Fortran
+1. The EEQBC parametrizations in `multicharge` share the same Fortran
    module names (`multicharge_param_eeqbc2025`, `multicharge_param`,
    `multicharge_model_eeqbc`) and exported symbol names
    (`get_eeqbc_cov_radii`, `new_eeqbc2025_model`), so a single Fortran binary
@@ -116,13 +106,13 @@ directly:
 2. `multicharge` does not export a standalone EN getter -- the fluorine-
    normalized Pauling EN table with actinide overrides is constructed inline
    inside `new_eeqbc2025_model` (identical in both EEQBC2025 and EEQBC g-xTB).
-3. Linking `multicharge` would pull in BLAS/LAPACK and an unpinned `mctc-lib`
-   HEAD dependency, whereas `mctc-lib` v0.5.2 already provides all counting
-   functions (`erf`/`erf_en` with `norm_exp`), `get_pauling_en`, and
-   `wrap_to_central_cell` with zero extra dependencies.
+3. Linking `multicharge` would pull in BLAS/LAPACK dependencies, whereas
+   `mctc-lib` v0.5.2 already provides all counting functions (`erf`/`erf_en`
+   with `norm_exp`), `get_pauling_en`, and `wrap_to_central_cell` with zero
+   extra dependencies.
 
-A build against the `v0.5.2` `mctc-lib` pin reproduces all keys of all
-references to within `2e-15`.
+A build against `mctc-lib` v0.5.2 reproduces all keys of all references to
+within `2e-15`.
 
 ## Periodic cells
 

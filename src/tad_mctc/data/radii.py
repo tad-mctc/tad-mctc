@@ -254,12 +254,9 @@ def EEQBC_COV_RADII(
     :data:`~tad_mctc.ncoord.eeqbc.cn_eeqbc_en`), covering ``Z = 1`` to ``103``
     (H--Lr) with a dummy ``0.0`` entry at ``Z = 0``.
 
-    Values are already in atomic units (Bohr) with the upstream ``0.5`` factor
-    applied once; no Angstrom-to-Bohr conversion is performed. Matches the
-    ``eeqbc_cov_radii`` table of ``thfroitzheim/multicharge`` (branch
-    ``eeqbc2026``, commit ``8abf1566a13c9c343d42f27ba9ab7d63b2da2454``;
-    `eeqbc2025.f90 <https://github.com/thfroitzheim/multicharge/blob/8abf1566a13c9c343d42f27ba9ab7d63b2da2454/src/multicharge/param/eeqbc2025.f90#L273-L299>`__).
-    See :mod:`tad_mctc.ncoord.eeqbc` for a comparison of all three EEQBC
+    Values are already in atomic units (Bohr) with the ``0.5`` factor applied
+    once; no Angstrom-to-Bohr conversion is performed. See
+    :mod:`tad_mctc.ncoord.eeqbc` for a comparison of all three EEQBC
     parametrizations.
 
     Parameters
@@ -289,12 +286,12 @@ def EEQBC2025_COV_RADII(
     :data:`~tad_mctc.ncoord.eeqbc.cn_eeqbc2025_en`), covering ``Z = 1`` to
     ``103`` (H--Lr) with a dummy ``0.0`` entry at ``Z = 0``.
 
-    Values are already in atomic units (Bohr) with the upstream ``0.5`` factor
-    applied once; no Angstrom-to-Bohr conversion is performed. Taken from
-    ``grimme-lab/multicharge`` (commit
-    ``21be57d94b46525eda7b978c8116020580a8d444``;
-    `eeqbc2025.f90 <https://github.com/grimme-lab/multicharge/blob/21be57d94b46525eda7b978c8116020580a8d444/src/multicharge/param/eeqbc2025.f90#L292-L318>`__).
-    See :mod:`tad_mctc.ncoord.eeqbc` for a comparison of all three EEQBC
+    Values are already in atomic units (Bohr) with the ``0.5`` factor applied
+    once; no Angstrom-to-Bohr conversion is performed. Corresponds to the
+    ``multicharge`` EEQBC2025 parametrization (*J. Chem. Phys.* **2025**,
+    *162*, 214109, DOI:
+    `10.1063/5.0268978 <https://doi.org/10.1063/5.0268978>`__). See
+    :mod:`tad_mctc.ncoord.eeqbc` for a comparison of all three EEQBC
     parametrizations.
 
     Parameters
@@ -324,11 +321,10 @@ def EEQBC_GXTB_COV_RADII(
     :data:`~tad_mctc.ncoord.eeqbc.cn_eeqbc_gxtb_en`), covering ``Z = 1`` to
     ``103`` (H--Lr) with a dummy ``0.0`` entry at ``Z = 0``.
 
-    Values are already in atomic units (Bohr) with the upstream ``0.5`` factor
-    applied once; no Angstrom-to-Bohr conversion is performed. Taken from
-    ``thfroitzheim/multicharge`` (branch ``eeqbc-gxtb``, commit
-    ``cefa92a17c708315b222d387df15d751ac75adea``;
-    `eeqbc2025.f90 <https://github.com/thfroitzheim/multicharge/blob/cefa92a17c708315b222d387df15d751ac75adea/src/multicharge/param/eeqbc2025.f90#L343-L369>`__).
+    Values are already in atomic units (Bohr) with the ``0.5`` factor applied
+    once; no Angstrom-to-Bohr conversion is performed. Corresponds to the
+    g-xTB EEQBC parametrization (*ChemRxiv* **2025**, DOI:
+    `10.26434/chemrxiv-2025-bjxvt <https://doi.org/10.26434/chemrxiv-2025-bjxvt>`__).
     See :mod:`tad_mctc.ncoord.eeqbc` for a comparison of all three EEQBC
     parametrizations.
 

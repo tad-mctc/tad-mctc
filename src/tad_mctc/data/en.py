@@ -25,12 +25,12 @@ from __future__ import annotations
 
 import torch
 
-from ..typing import Sequence, Tensor
+from ..typing import Tensor
 
 __all__ = ["PAULING", "EEQBC2025_EN"]
 
 # fmt: off
-_PAULING: tuple[float, ...] = (
+_PAULING_TO_RN: tuple[float, ...] = (
     0.00,  # None
     2.20, 3.00,  # H,He
     0.98, 1.57, 2.04, 2.55, 3.04, 3.44, 3.98, 4.50,  # Li-Ne
@@ -49,6 +49,9 @@ _PAULING: tuple[float, ...] = (
     1.27, 1.30, 1.50, 2.36, 1.90,  # Lu-
     2.20, 2.20, 2.28, 2.54, 2.00,  # -Hg
     1.62, 2.33, 2.02, 2.00, 2.20, 2.20,  # Tl-Rn
+)
+
+_PAULING: tuple[float, ...] = _PAULING_TO_RN + (
     0.79, 0.90,  # Fr,Ra
     1.10, 1.30, 1.50, 1.38, 1.36, 1.28, 1.30,  # Ac-Am
     1.30, 1.30, 1.30, 1.30, 1.30, 1.30, 1.30,  # Cm-No
@@ -58,46 +61,21 @@ _PAULING: tuple[float, ...] = (
     1.50, 1.50, 1.50, 1.50, 1.50,  # -Cn
     1.50, 1.50, 1.50, 1.50, 1.50, 1.50,  # Nh-Og
 )
-# fmt: on
 
-_EEQBC2025_MAX_Z = 103
-_EEQBC2025_ACTINIDE_Z_START = 90  # Th
-_EEQBC2025_ACTINIDE_DEFAULT_EN = 1.30
 _EEQBC2025_EN_NORM = 3.98  # Pauling electronegativity of fluorine (Z = 9)
-_EEQBC2025_EN_OVERRIDES: dict[int, float] = {
-    87: 0.80,  # Fr
-    89: 1.00,  # Ac
-    90: 1.10,  # Th
-    91: 1.10,  # Pa
-    92: 1.10,  # U
-    93: 1.20,  # Np
-    94: 1.20,  # Pu
-    95: 1.10,  # Am
-    97: 1.20,  # Bk
-    103: 1.20,  # Lr
-}
-
-
-def _build_eeqbc2025_en(
-    pauling: Sequence[float] = _PAULING,
-) -> tuple[float, ...]:
-    """Build the fluorine-normalized EN table shared by EEQBC2025 and g-xTB."""
-    # 1. Restrict to supported elements (Z = 0 dummy + Z = 1..103, H-Lr) and
-    # 2. explicitly fill Th-Lr (Z = 90..103) with the actinide default so the
-    #    table is structurally independent of pauling[90:].
-    values = list(pauling[:_EEQBC2025_ACTINIDE_Z_START]) + [
-        _EEQBC2025_ACTINIDE_DEFAULT_EN
-    ] * (_EEQBC2025_MAX_Z + 1 - _EEQBC2025_ACTINIDE_Z_START)
-
-    # 3. Apply the 10 upstream element-specific overrides.
-    for z, en_val in _EEQBC2025_EN_OVERRIDES.items():
-        values[z] = en_val
-
-    # 4. Normalize by fluorine's Pauling electronegativity (3.98).
-    return tuple(en_val / _EEQBC2025_EN_NORM for en_val in values)
-
-
-_EEQBC2025_EN: tuple[float, ...] = _build_eeqbc2025_en()
+_EEQBC2025_EN: tuple[float, ...] = tuple(
+    v / _EEQBC2025_EN_NORM
+    for v in (
+        _PAULING_TO_RN
+        + (
+            0.80, 0.90,  # Fr,Ra
+            1.00, 1.10, 1.10, 1.10, 1.20, 1.20, 1.10,  # Ac-Am
+            1.30, 1.20, 1.30, 1.30, 1.30, 1.30, 1.30,  # Cm-No
+            1.20,  # Lr
+        )
+    )
+)
+# fmt: on
 
 
 def PAULING(
@@ -125,13 +103,6 @@ def EEQBC2025_EN(
     set Th--Lr (``Z = 90`` to ``103``) to ``1.30``, apply the ten overrides
     for Fr (``0.80``), Ac (``1.00``), Th/Pa/U/Am (``1.10``), and Np/Pu/Bk/Lr
     (``1.20``), and divide by fluorine's Pauling electronegativity (``3.98``).
-
-    Identical in both upstream constructors:
-    ``grimme-lab/multicharge`` at ``21be57d94b46525eda7b978c8116020580a8d444``
-    (`param.f90 <https://github.com/grimme-lab/multicharge/blob/21be57d94b46525eda7b978c8116020580a8d444/src/multicharge/param.f90#L107-L115>`__)
-    and ``thfroitzheim/multicharge`` (branch ``eeqbc-gxtb``) at
-    ``cefa92a17c708315b222d387df15d751ac75adea``
-    (`param.f90 <https://github.com/thfroitzheim/multicharge/blob/cefa92a17c708315b222d387df15d751ac75adea/src/multicharge/param.f90#L111-L119>`__).
     See :mod:`tad_mctc.ncoord.eeqbc` for a comparison of all three EEQBC
     parametrizations.
 

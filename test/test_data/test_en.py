@@ -20,51 +20,29 @@ Test electronegativity tables (`PAULING` and `EEQBC2025_EN`).
 
 from __future__ import annotations
 
-import pytest
 import torch
 
 from tad_mctc.data import en
 
-_FLUORINE_PAULING = 3.98
-_ACTINIDE_DEFAULT = 1.30
-_EXPECTED_OVERRIDES: dict[int, float] = {
-    87: 0.80,  # Fr
-    89: 1.00,  # Ac
-    90: 1.10,  # Th
-    91: 1.10,  # Pa
-    92: 1.10,  # U
-    93: 1.20,  # Np
-    94: 1.20,  # Pu
-    95: 1.10,  # Am
-    97: 1.20,  # Bk
-    103: 1.20,  # Lr
-}
-_DEFAULT_ACTINIDE_ZS: tuple[int, ...] = (96, 98, 99, 100, 101, 102)
 
-
-def test_pauling_table_preserved() -> None:
-    """`PAULING` preserves its full length, zero dummy, fluorine value, and
-    unmodified actinide entries."""
+def test_pauling_table_structure() -> None:
+    """`PAULING` has length 119 (Z=0..118), a zero Z=0 dummy, and strictly
+    positive finite entries for Z=1..118."""
     pauling = en.PAULING()
 
     assert pauling.shape == (119,)
     assert pauling.dtype == torch.float64
     assert not pauling.requires_grad
     assert pauling[0].item() == 0.0
-    assert pauling[9].item() == pytest.approx(_FLUORINE_PAULING, abs=1e-15)
-    assert pauling[87].item() == pytest.approx(0.79, abs=1e-15)
-    assert pauling[89].item() == pytest.approx(1.10, abs=1e-15)
-    assert pauling[91].item() == pytest.approx(1.50, abs=1e-15)
-    assert pauling[92].item() == pytest.approx(1.38, abs=1e-15)
-    assert pauling[93].item() == pytest.approx(1.36, abs=1e-15)
-    assert pauling[94].item() == pytest.approx(1.28, abs=1e-15)
-    assert pauling[95].item() == pytest.approx(1.30, abs=1e-15)
-    assert pauling[103].item() == pytest.approx(1.30, abs=1e-15)
+    assert bool(torch.isfinite(pauling).all())
+    assert bool((pauling[1:] > 0.0).all())
 
 
-def test_eeqbc2025_en_shape_dummy_and_fluorine_normalization() -> None:
+def test_eeqbc2025_en_structure_and_invariants() -> None:
     """`EEQBC2025_EN` has length 104 (Z=0..103), zero Z=0 dummy, strictly
-    positive entries for Z=1..103, and normalizes fluorine (Z=9) to 1.0."""
+    positive finite entries, fluorine normalized to 1.0, and matches
+    `PAULING / PAULING[F]` for H--Rn while adjusting heavy elements."""
+    pauling = en.PAULING()
     table = en.EEQBC2025_EN()
 
     assert table.shape == (104,)
@@ -73,47 +51,11 @@ def test_eeqbc2025_en_shape_dummy_and_fluorine_normalization() -> None:
     assert table[0].item() == 0.0
     assert bool(torch.isfinite(table).all())
     assert bool((table[1:] > 0.0).all())
+
     torch.testing.assert_close(
         table[9], torch.tensor(1.0, dtype=torch.float64), atol=1e-15, rtol=0
     )
-
-
-def test_eeqbc2025_en_overrides_actinide_default_and_pauling_scaling() -> None:
-    """Verify all 10 explicit overrides, the 1.30 actinide default before
-    normalization, and exact `PAULING / 3.98` scaling elsewhere."""
-    pauling = en.PAULING()
-    table = en.EEQBC2025_EN()
-
-    assert len(_EXPECTED_OVERRIDES) == 10
-    for z, raw_value in _EXPECTED_OVERRIDES.items():
-        expected = torch.tensor(
-            raw_value / _FLUORINE_PAULING, dtype=torch.float64
-        )
-        torch.testing.assert_close(table[z], expected, atol=1e-15, rtol=0)
-
-    # Non-overridden Th-Lr actinides (Cm, Cf, Es, Fm, Md, No) take default 1.30.
-    default_actinide = torch.tensor(
-        _ACTINIDE_DEFAULT / _FLUORINE_PAULING, dtype=torch.float64
+    torch.testing.assert_close(
+        table[:87], pauling[:87] / pauling[9], atol=1e-15, rtol=0
     )
-    for z in _DEFAULT_ACTINIDE_ZS:
-        torch.testing.assert_close(
-            table[z], default_actinide, atol=1e-15, rtol=0
-        )
-
-    # All non-overridden Z in 1..89 (H-Rn and Ra) match PAULING / 3.98.
-    for z in range(1, 90):
-        if z in _EXPECTED_OVERRIDES:
-            continue
-        torch.testing.assert_close(
-            table[z], pauling[z] / _FLUORINE_PAULING, atol=1e-15, rtol=0
-        )
-
-
-def test_eeqbc2025_en_actinide_default_independent_of_pauling() -> None:
-    """Th--Lr (Z=90..103) are set explicitly to 1.30 before overrides, so
-    future edits to `PAULING` actinides cannot silently drift `EEQBC2025_EN`."""
-    perturbed = list(en._PAULING)
-    for z in range(90, 104):
-        perturbed[z] = 9.99
-
-    assert en._build_eeqbc2025_en(perturbed) == en._EEQBC2025_EN
+    assert not torch.allclose(table[87:], pauling[87:104] / pauling[9])

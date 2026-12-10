@@ -25,30 +25,27 @@
 !> mctc-lib's own ``mctc_ncoord`` module exposes five counting functions
 !> (``cn_count%exp``, ``%dftd4``, ``%erf``, ``%erf_en``, ``%dexp``) through
 !> one generic constructor and one generic accessor. The six EEQBC variants
-!> reuse ``%erf``/``%erf_en`` with commit-pinned covalent radii tables and
-!> model parameters for three upstream EEQBC parametrizations:
+!> reuse ``%erf``/``%erf_en`` with self-contained covalent radii tables and
+!> model parameters for three EEQBC parametrizations:
 !>
-!> - Original EEQBC (``cn_eeqbc``, ``cn_eeqbc_en``): matches ``tad-mctc``
-!>   v0.11.3 and ``thfroitzheim/multicharge`` branch ``eeqbc2026`` at
-!>   ``8abf1566a13c9c343d42f27ba9ab7d63b2da2454``.
-!> - EEQBC2025 (``cn_eeqbc2025``, ``cn_eeqbc2025_en``): ``grimme-lab/multicharge``
-!>   at ``21be57d94b46525eda7b978c8116020580a8d444`` (J. Chem. Phys. 2025,
-!>   162, 214109).
-!> - EEQBC g-xTB (``cn_eeqbc_gxtb``, ``cn_eeqbc_gxtb_en``):
-!>   ``thfroitzheim/multicharge`` branch ``eeqbc-gxtb`` at
-!>   ``cefa92a17c708315b222d387df15d751ac75adea`` (ChemRxiv 2025).
+!> - Original EEQBC (``cn_eeqbc``, ``cn_eeqbc_en``): original ``tad-mctc``
+!>   EEQBC parametrization with unnormalized Pauling electronegativities.
+!> - EEQBC2025 (``cn_eeqbc2025``, ``cn_eeqbc2025_en``): published EEQBC2025
+!>   parametrization from ``multicharge`` (J. Chem. Phys. 2025, 162, 214109;
+!>   DOI: 10.1063/5.0268978).
+!> - EEQBC g-xTB (``cn_eeqbc_gxtb``, ``cn_eeqbc_gxtb_en``): updated g-xTB
+!>   EEQBC parametrization (ChemRxiv 2025; DOI: 10.26434/chemrxiv-2025-bjxvt).
 !>
-!> Commit-pinned parameter tables are retained here instead of linking
-!> ``multicharge`` directly because all three upstream commits define the
-!> same Fortran module names (``multicharge_param_eeqbc2025``,
+!> Self-contained parameter tables are retained here instead of linking
+!> ``multicharge`` directly because the EEQBC parametrizations share the same
+!> Fortran module names (``multicharge_param_eeqbc2025``,
 !> ``multicharge_param``, ``multicharge_model_eeqbc``) and exported symbols
 !> (``get_eeqbc_cov_radii``, ``new_eeqbc2025_model``), preventing a single
-!> executable from linking conflicting commits simultaneously. Furthermore,
-!> ``multicharge`` exposes no standalone EN getter (the EN adjustments live
-!> inline in ``new_eeqbc2025_model``) and would pull in BLAS/LAPACK and an
-!> unpinned ``mctc-lib`` HEAD dependency, whereas ``mctc-lib`` v0.5.2 already
-!> provides every counting function, ``get_pauling_en``, and
-!> ``wrap_to_central_cell``.
+!> executable from linking multiple parametrizations simultaneously.
+!> Furthermore, ``multicharge`` exposes no standalone EN getter (the EN
+!> adjustments live inline in ``new_eeqbc2025_model``) and would pull in
+!> BLAS/LAPACK dependencies, whereas ``mctc-lib`` already provides every
+!> counting function, ``get_pauling_en``, and ``wrap_to_central_cell``.
 !>
 !> The steepness/cutoff parameters passed to ``new_ncoord`` below for each
 !> variant reproduce tad-mctc's own formulas exactly, not just mctc-lib's
@@ -138,10 +135,7 @@ program gen_refs_fortran
    integer, parameter :: max_z = 103
 
    !> Element-specific covalent radii (Bohr) for original EEQBC (``cn_eeqbc``
-   !> and ``cn_eeqbc_en``), matching tad-mctc v0.11.3 and
-   !> ``thfroitzheim/multicharge`` branch ``eeqbc2026`` at
-   !> ``8abf1566a13c9c343d42f27ba9ab7d63b2da2454``:
-   !> https://github.com/thfroitzheim/multicharge/blob/8abf1566a13c9c343d42f27ba9ab7d63b2da2454/src/multicharge/param/eeqbc2025.f90#L273-L299
+   !> and ``cn_eeqbc_en``).
    real(wp), parameter :: eeqbc_cov_radii(max_z) = 0.5_wp*[&
       &  1.0873678902_wp,  0.0045628280_wp,  2.8385414023_wp,  2.2369359793_wp, & !1-4
       &  2.2631432568_wp,  2.5556464299_wp,  2.6528219471_wp,  2.5471166478_wp, & !5-8
@@ -171,9 +165,7 @@ program gen_refs_fortran
       &  3.4619632872_wp,  3.7360296053_wp,  3.5692246969_wp] !101-103
 
    !> Element-specific covalent radii (Bohr) for EEQBC2025 (``cn_eeqbc2025``
-   !> and ``cn_eeqbc2025_en``), copied verbatim from ``grimme-lab/multicharge``
-   !> at ``21be57d94b46525eda7b978c8116020580a8d444``:
-   !> https://github.com/grimme-lab/multicharge/blob/21be57d94b46525eda7b978c8116020580a8d444/src/multicharge/param/eeqbc2025.f90#L292-L318
+   !> and ``cn_eeqbc2025_en``; J. Chem. Phys. 2025, 162, 214109).
    real(wp), parameter :: eeqbc2025_cov_radii(max_z) = 0.5_wp*[&
       &  1.1980006149_wp,  2.2610217725_wp,  2.3787175190_wp,  2.4632164676_wp, & !1-4
       &  2.4613895807_wp,  2.6763007964_wp,  2.7655085211_wp,  2.6466398902_wp, & !5-8
@@ -203,10 +195,7 @@ program gen_refs_fortran
       &  3.6286874194_wp,  3.3216305273_wp,  2.9392265506_wp] !101-103
 
    !> Element-specific covalent radii (Bohr) for EEQBC g-xTB
-   !> (``cn_eeqbc_gxtb`` and ``cn_eeqbc_gxtb_en``), copied verbatim from
-   !> ``thfroitzheim/multicharge`` branch ``eeqbc-gxtb`` at
-   !> ``cefa92a17c708315b222d387df15d751ac75adea``:
-   !> https://github.com/thfroitzheim/multicharge/blob/cefa92a17c708315b222d387df15d751ac75adea/src/multicharge/param/eeqbc2025.f90#L343-L369
+   !> (``cn_eeqbc_gxtb`` and ``cn_eeqbc_gxtb_en``; ChemRxiv 2025).
    real(wp), parameter :: eeqbc_gxtb_cov_radii(max_z) = 0.5_wp*[&
       &  0.5930850061_wp,  0.6828783524_wp,  2.5060627321_wp,  2.1530174721_wp, & !1-4
       &  2.0808370973_wp,  2.1547612587_wp,  2.3825166136_wp,  2.3845548778_wp, & !5-8
@@ -266,8 +255,8 @@ program gen_refs_fortran
    call eval_and_write(writer, work, "cn_eeq_en", mol, cn_count%erf_en, &
       & kcn=2.60_wp)
 
-   ! Original EEQBC (tad-mctc v0.11.3): erf counting, kcn=2.0, norm_exp=0.75,
-   ! cutoff=25, eeqbc_cov_radii, no CN cap.
+   ! Original EEQBC: erf counting, kcn=2.0, norm_exp=0.75, cutoff=25,
+   ! eeqbc_cov_radii, no CN cap.
    call eval_and_write(writer, work, "cn_eeqbc", mol, cn_count%erf, &
       & kcn=2.0_wp, norm_exp=0.75_wp, cutoff=25.0_wp, &
       & rcov=eeqbc_cov_radii(mol%num))
@@ -278,8 +267,7 @@ program gen_refs_fortran
       & kcn=2.0_wp, norm_exp=0.75_wp, cutoff=25.0_wp, &
       & rcov=eeqbc_cov_radii(mol%num))
 
-   ! EEQBC2025 (grimme-lab/multicharge @ 21be57d94b46525eda7b978c8116020580a8d444,
-   ! param.f90#L87-L89, model/eeqbc.f90#L175-L183): erf counting, kcn=2.0,
+   ! EEQBC2025 (J. Chem. Phys. 2025, 162, 214109): erf counting, kcn=2.0,
    ! norm_exp=0.75, cutoff=25, eeqbc2025_cov_radii, no CN cap.
    call eval_and_write(writer, work, "cn_eeqbc2025", mol, cn_count%erf, &
       & kcn=2.0_wp, norm_exp=0.75_wp, cutoff=25.0_wp, &
@@ -291,9 +279,8 @@ program gen_refs_fortran
       & kcn=2.0_wp, norm_exp=0.75_wp, cutoff=25.0_wp, &
       & rcov=eeqbc2025_cov_radii(mol%num), en=get_eeqbc2025_en(mol%num))
 
-   ! EEQBC g-xTB (thfroitzheim/multicharge @ cefa92a17c708315b222d387df15d751ac75adea,
-   ! param.f90#L87-L88, model/eeqbc.f90#L184-L190): erf counting, kcn=1.80,
-   ! norm_exp=1.0, cutoff=35, eeqbc_gxtb_cov_radii, no CN cap.
+   ! EEQBC g-xTB (ChemRxiv 2025): erf counting, kcn=1.80, norm_exp=1.0,
+   ! cutoff=35, eeqbc_gxtb_cov_radii, no CN cap.
    call eval_and_write(writer, work, "cn_eeqbc_gxtb", mol, cn_count%erf, &
       & kcn=1.80_wp, norm_exp=1.0_wp, cutoff=35.0_wp, &
       & rcov=eeqbc_gxtb_cov_radii(mol%num))
@@ -419,15 +406,13 @@ end subroutine read_input
 
 
 !> Compute the fluorine-normalized Pauling electronegativities shared by
-!> EEQBC2025 and EEQBC g-xTB. Identical in both upstream constructors:
-!> https://github.com/grimme-lab/multicharge/blob/21be57d94b46525eda7b978c8116020580a8d444/src/multicharge/param.f90#L107-L115
-!> https://github.com/thfroitzheim/multicharge/blob/cefa92a17c708315b222d387df15d751ac75adea/src/multicharge/param.f90#L111-L119
+!> EEQBC2025 and EEQBC g-xTB (``multicharge``'s ``new_eeqbc2025_model``).
 !>
 !> Performs four explicit steps independent of any future actinide updates in
 !> mctc-lib's ``pauling_en`` table:
 !>   1. Restrict atomic numbers to ``1..max_z`` (H..Lr) using ``get_pauling_en``.
 !>   2. Overwrite all actinides (Z = 90..103, Th..Lr) with ``1.30``.
-!>   3. Apply the 10 upstream Fr/Ac/actinide overrides.
+!>   3. Apply the 10 Fr/Ac/actinide overrides.
 !>   4. Normalize by the fluorine Pauling electronegativity (``3.98``).
 function get_eeqbc2025_en(num) result(en)
 

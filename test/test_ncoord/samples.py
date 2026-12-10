@@ -40,6 +40,30 @@ from tad_mctc.typing import DD, Tensor
 from ..utils import load_structure
 from ._variants import VARIANTS
 
+__all__ = [
+    "CELL_PAIR",
+    "CELL_PAIRS",
+    "CELL_REFS",
+    "LARGE_CRYSTALS",
+    "MOLECULE_PAIR",
+    "MOLECULE_PAIRS",
+    "MOLECULE_REFS",
+    "PLACEHOLDER",
+    "REFERENCES_DIR",
+    "REPRESENTATIVE_CELLS",
+    "REPRESENTATIVE_MOLECULES",
+    "Refs",
+    "SMALL_CELL_REFS",
+    "Source",
+    "SourcePair",
+    "bulk_and_slab",
+    "carbon_pair",
+    "load_refs",
+    "pair_id",
+    "refs",
+    "source_id",
+]
+
 REFERENCES_DIR = Path(__file__).resolve().parents[1] / "references"
 
 Source = tuple[str, str]

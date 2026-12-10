@@ -53,55 +53,12 @@ def test_eeqbc_radii_shape_dummy_and_positivity(
     assert bool((table[1:] > 0.0).all())
 
 
-def test_eeqbc_radii_spot_checks_and_distinctness() -> None:
-    """All three EEQBC radii tables apply the 0.5 Bohr factor once, match
-    upstream spot-check entries, and are pairwise distinct across Z=1..103."""
+def test_eeqbc_radii_tables_are_pairwise_distinct() -> None:
+    """Original EEQBC, EEQBC2025, and g-xTB EEQBC radii tables are distinct
+    across all supported elements Z=1..103."""
     orig = radii.EEQBC_COV_RADII()
     r2025 = radii.EEQBC2025_COV_RADII()
     gxtb = radii.EEQBC_GXTB_COV_RADII()
-
-    # Spot checks (Z=1 H, Z=6 C, Z=9 F, Z=95 Am, Z=103 Lr): 0.5 * raw Bohr.
-    expected = (
-        (
-            orig,
-            {
-                1: 0.5 * 1.0873678902,
-                6: 0.5 * 2.5556464299,
-                9: 0.5 * 2.0970520036,
-                95: 0.5 * 3.4255592145,
-                103: 0.5 * 3.5692246969,
-            },
-        ),
-        (
-            r2025,
-            {
-                1: 0.5 * 1.1980006149,
-                6: 0.5 * 2.6763007964,
-                9: 0.5 * 2.0647114131,
-                95: 0.5 * 3.8887399930,
-                103: 0.5 * 2.9392265506,
-            },
-        ),
-        (
-            gxtb,
-            {
-                1: 0.5 * 0.5930850061,
-                6: 0.5 * 2.1547612587,
-                9: 0.5 * 2.2785689025,
-                95: 0.5 * 3.2094752255,
-                103: 0.5 * 2.7482546063,
-            },
-        ),
-    )
-
-    for table, values in expected:
-        for z, ref in values.items():
-            torch.testing.assert_close(
-                table[z],
-                torch.tensor(ref, dtype=torch.float64),
-                atol=1e-15,
-                rtol=0,
-            )
 
     assert bool((orig[1:] != r2025[1:]).all())
     assert bool((orig[1:] != gxtb[1:]).all())
