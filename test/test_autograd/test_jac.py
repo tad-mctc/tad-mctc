@@ -47,4 +47,4 @@ def test_jacobian(dtype: torch.dtype) -> None:
     jacobian: Tensor = f(A, x)
 
     # Expected Jacobian for the quadratic function is A
-    assert pytest.approx(A.cpu()) == jacobian.cpu()
+    torch.testing.assert_close(jacobian, A, atol=1e-12, rtol=1e-6)

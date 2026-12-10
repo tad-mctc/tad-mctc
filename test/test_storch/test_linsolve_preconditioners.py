@@ -109,8 +109,8 @@ def test_symmetric_positive() -> None:
     )
     x, y = x.to(DEVICE), y.to(DEVICE)
 
-    assert pytest.approx((x * m(y)).sum().item(), rel=1e-12) == (
-        (y * m(x)).sum().item()
+    torch.testing.assert_close(
+        (y * m(x)).sum().item(), (x * m(y)).sum().item(), atol=1e-12, rtol=1e-12
     )
     assert (x * m(x)).sum() > 0
 
@@ -142,8 +142,8 @@ def test_float32_products() -> None:
     result = cg(matvec, b, a, preconditioner=m)
     assert result.converged.item()
     x = torch.ones_like(b)
-    assert pytest.approx((x * m(b)).sum().item(), rel=1e-6) == (
-        (b * m(x)).sum().item()
+    torch.testing.assert_close(
+        (b * m(x)).sum().item(), (x * m(b)).sum().item(), atol=1e-12, rtol=1e-6
     )
 
 

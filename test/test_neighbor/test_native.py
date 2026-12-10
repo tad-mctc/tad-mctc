@@ -560,10 +560,26 @@ def test_undersized_capacity_truncation_matches() -> None:
     )
 
     native_nbl = _pad_to_capacity(
-        [native_i], [native_j], nat, cutoff, 0.0, small_capacity, positions, dd
+        [native_i],
+        [native_j],
+        nat,
+        cutoff,
+        0.0,
+        small_capacity,
+        0,
+        positions,
+        dd,
     )
     python_nbl = _pad_to_capacity(
-        [python_i], [python_j], nat, cutoff, 0.0, small_capacity, positions, dd
+        [python_i],
+        [python_j],
+        nat,
+        cutoff,
+        0.0,
+        small_capacity,
+        0,
+        positions,
+        dd,
     )
     assert native_nbl.overflow
     assert python_nbl.overflow
@@ -574,10 +590,17 @@ def test_undersized_capacity_truncation_matches() -> None:
 
 @pytest.mark.native
 @pytest.mark.parametrize(
-    "capacity",
-    [None, 10_000, 100],  # rounded up; fixed and large; fixed and too small
+    "capacity, minimum",
+    [
+        (None, ()),  # rounded up
+        (None, (8193, 1)),  # rounded up, to at least a floor (of the first)
+        (10_000, ()),  # fixed and large
+        (100, ()),  # fixed and too small
+    ],
 )
-def test_padded_output_matches_python_path(capacity: int | None) -> None:
+def test_padded_output_matches_python_path(
+    capacity: int | None, minimum: tuple[int, ...]
+) -> None:
     """With `padding`, the native path writes its pairs straight into the
     padded buffer. It must give exactly what the Python path gives: the
     same capacity, the pairs first (truncated if the capacity is too
@@ -586,7 +609,7 @@ def test_padded_output_matches_python_path(capacity: int | None) -> None:
     torch.manual_seed(3)
     positions = torch.randn(300, 3, dtype=torch.float64, device="cpu") * 12.0
     thresholds = (3.0, 4.0)
-    padding = _Padding(capacity=capacity, value=300)
+    padding = _Padding(capacity=capacity, value=300, minimum=minimum)
 
     tiles = Tiles(positions, tile=16)
     tile_a, tile_b = tile_pairs(tiles, max(thresholds))
@@ -614,8 +637,8 @@ def test_padded_output_matches_python_path(capacity: int | None) -> None:
         tiles, tile_a, tile_b, positions, thresholds, pair_filter="native"
     )
 
-    for native, python, unpadded in zip(
-        native_results, python_results, unpadded_results
+    for k, (native, python, unpadded) in enumerate(
+        zip(native_results, python_results, unpadded_results)
     ):
         assert torch.equal(native.idx_i, python.idx_i)
         assert torch.equal(native.idx_j, python.idx_j)
@@ -625,7 +648,8 @@ def test_padded_output_matches_python_path(capacity: int | None) -> None:
         assert torch.equal(native.idx_i[:n_kept], unpadded.idx_i[:n_kept])
         assert bool((native.idx_i[n_kept:] == 300).all())
         if capacity is None:
-            assert native.idx_i.shape[0] % 4096 == 0
+            rounded = -(-native.n_found // 4096) * 4096
+            assert native.idx_i.shape[0] == max(rounded, padding.least(k))
         else:
             assert native.idx_i.shape[0] == capacity
 

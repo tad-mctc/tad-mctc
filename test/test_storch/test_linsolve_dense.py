@@ -108,19 +108,23 @@ def test_vmap(modes: str) -> None:
 def test_value_and_shapes() -> None:
     a0, _, m = _system()
     # bitwise equal in PyTorch 2.14, roundoff-level differences in 2.7
-    tol = {"rel": 1e-13, "abs": 1e-15}
-    ref = torch.linalg.solve(a0, m).cpu()
-    assert pytest.approx(ref, **tol) == dense_solve(a0, m).cpu()
+    atol, rtol = 1e-15, 1e-13
+    ref = torch.linalg.solve(a0, m)
+    torch.testing.assert_close(dense_solve(a0, m), ref, atol=atol, rtol=rtol)
     v = m[..., 0]
-    ref = torch.linalg.solve(a0, v).cpu()
-    assert pytest.approx(ref, **tol) == dense_solve(a0, v).cpu()
+    ref = torch.linalg.solve(a0, v)
+    torch.testing.assert_close(dense_solve(a0, v), ref, atol=atol, rtol=rtol)
     # broadcast: one matrix, batch of right-hand sides and vice versa
     out = dense_solve(a0[0], m)
     assert out.shape == m.shape
-    assert pytest.approx(torch.linalg.solve(a0[0], m).cpu()) == out.cpu()
+    torch.testing.assert_close(
+        out, torch.linalg.solve(a0[0], m), atol=1e-12, rtol=1e-6
+    )
     out = dense_solve(a0, m[0])
     assert out.shape == m.shape
-    assert pytest.approx(torch.linalg.solve(a0, m[0]).cpu()) == out.cpu()
+    torch.testing.assert_close(
+        out, torch.linalg.solve(a0, m[0]), atol=1e-12, rtol=1e-6
+    )
 
 
 def test_ill_conditioned() -> None:
@@ -261,7 +265,9 @@ def test_cholesky_gradient_is_symmetric() -> None:
     a = a0[0].clone().requires_grad_(True)
     (grad,) = torch.autograd.grad(_cholesky(a, m[0]).sum(), a)
     (ref,) = torch.autograd.grad(_inv(a, m[0]).sum(), a)
-    assert pytest.approx(0.5 * (ref + ref.mT).cpu()) == grad.cpu()
+    torch.testing.assert_close(
+        grad, 0.5 * (ref + ref.mT), atol=1e-12, rtol=1e-6
+    )
 
     s = a0[0].clone().requires_grad_(True)
     sym = lambda s: _cholesky(0.5 * (s + s.mT), m[0])  # noqa: E731
@@ -332,12 +338,14 @@ def test_vmap_shared_vector() -> None:
     a0, c, m = _system()
     b = m[0, :, 0]
     got = vmap(dense_solve, in_dims=(0, None))(a0, b)
-    assert pytest.approx(torch.linalg.solve(a0, b).cpu()) == got.cpu()
+    torch.testing.assert_close(
+        got, torch.linalg.solve(a0, b), atol=1e-12, rtol=1e-6
+    )
 
     # the matrix gradient through the shared vector
     f = lambda a: dense_solve(a, b).pow(2).sum()  # noqa: E731
     ref = jacrev(lambda a: _inv(a, b.expand(3, -1)).pow(2).sum())(a0)
-    assert pytest.approx(ref.cpu()) == jacrev(f)(a0).cpu()
+    torch.testing.assert_close(jacrev(f)(a0), ref, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [torch.cdouble, torch.int64])
@@ -370,7 +378,7 @@ def test_rhs_only_derivatives(method) -> None:
 
     _b = b.clone().requires_grad_(True)
     (grad,) = torch.autograd.grad(dense_solve(a, _b, method).sum(), _b)
-    assert pytest.approx((inv.mT @ ones).cpu()) == grad.cpu()
+    torch.testing.assert_close(grad, (inv.mT @ ones), atol=1e-12, rtol=1e-6)
 
     tangent = torch.func.jvp(lambda b: dense_solve(a, b, method), (b,), (ones,))
-    assert pytest.approx((inv @ ones).cpu()) == tangent[1].cpu()
+    torch.testing.assert_close(tangent[1], (inv @ ones), atol=1e-12, rtol=1e-6)

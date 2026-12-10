@@ -80,10 +80,10 @@ def _assert_close(
     ~1e-5 absolute errors on CNs of order 1, which once masked a reference
     generated from an unwrapped periodic cell (``x23/acetic``).
 
-    In single precision, the default `pytest.approx` (1e-6 relative)
-    suffices for d3/d4/eeq. `gfn2` multiplies two sigmoids and `eeqbc`
-    takes an extra `r0**norm_exp`, so they (and the EN-weighted variants)
-    compound more roundoff, up to ~1e-5, and pass `abs_tol` instead.
+    In single precision, 1e-6 relative suffices for d3/d4/eeq. `gfn2`
+    multiplies two sigmoids and `eeqbc` takes an extra `r0**norm_exp`, so
+    they (and the EN-weighted variants) compound more roundoff, up to
+    ~1e-5, and pass `abs_tol` instead.
     """
     if dtype == torch.double:
         # `assert_close` over `allclose`: on failure it reports the max
@@ -92,7 +92,7 @@ def _assert_close(
         # needs to be diagnosed rather than re-guessed at.
         torch.testing.assert_close(cn, ref, atol=atol, rtol=0)
     elif abs_tol is None:
-        assert pytest.approx(ref.cpu()) == cn.cpu()
+        torch.testing.assert_close(cn, ref, atol=1e-12, rtol=1e-6)
     else:
         torch.testing.assert_close(cn, ref, atol=abs_tol, rtol=0)
 

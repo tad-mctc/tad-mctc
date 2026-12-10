@@ -43,7 +43,9 @@ def test_memory_tensor(dtype: torch.dtype, byte_size: int) -> None:
     expected_memory_mb = (10 * 10 * 10 * byte_size) / (1024**2)
 
     estimated_memory = memory_tensor(size, dtype)
-    assert pytest.approx(estimated_memory, 0.0001) == expected_memory_mb
+    torch.testing.assert_close(
+        expected_memory_mb, estimated_memory, atol=1e-12, rtol=0.0001
+    )
 
 
 def test_unsupported_dtype() -> None:

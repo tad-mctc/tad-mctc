@@ -63,7 +63,9 @@ def test_sqrt_torch_compile_fullgraph_default_eps() -> None:
     eager_value = f(x)
     compiled_value = compiled(x)
 
-    assert pytest.approx(eager_value.cpu()) == compiled_value.cpu()
+    torch.testing.assert_close(
+        compiled_value, eager_value, atol=1e-12, rtol=1e-6
+    )
 
 
 @requires_compile

@@ -174,6 +174,42 @@ pairs, so this order is observable, not an internal detail:
 mid-size system both ways and assert ``torch.equal`` on every
 ``idx_i``/``idx_j``, plus an explicit undersized-``capacity`` case so the
 truncation path is exercised.
+
+Triangles
+---------
+The extension also decodes the triangles of a triangle index, for
+:meth:`tad_mctc.neighbor.triangles.Triangles.chunk` with ``compact=True``
+(see :func:`triangles_native`). The Python path decodes every candidate
+and finds its closing side by a binary search over all keys, then keeps
+the triangles with ``nonzero``. The native op finds the closing sides of
+the candidates of one pair by a single binary search and a walk along the
+sorted keys, and writes only the triangles: more than ten times faster on
+one thread. It returns exactly the triangles of the Python path, in the order
+of the candidates, which ``test/test_neighbor/test_triangles.py`` checks
+with ``torch.equal``. It is index math without a gradient, so a consumer
+differentiates exactly what it would on the Python path. It is used
+whenever the extension is requested and loads, for an index on the CPU.
+
+Without ``compact``, the same walk decodes all candidates of a chunk, the
+triangles and the others, value for value as the Python path does
+(:func:`triangle_candidates`): a fixed shape, so also under
+``torch.compile``, which keeps it in its graph as a custom operator. The
+compiled code cannot load the extension or read the environment, so it
+uses it if the eager code before did (:func:`loaded`), as the build of the
+neighbour list does.
+
+Three-body sums
+---------------
+For the Axilrod-Teller-Muto term with averaged zero damping (D3's and
+D4's), the extension also sums the energies of the triangles of an index
+from factors of its pairs, forward and backward, in one pass over the
+triangles each, keeping nothing per triangle (see
+:mod:`tad_mctc.neighbor.atm`, which says why). The threads take whole
+centres; in the backward pass, the derivatives by the closing sides are
+added atomically, in an order that varies from run to run, unless
+``torch.use_deterministic_algorithms`` is on, which takes one thread.
+Its results are those of a PyTorch sum up to the order of summation,
+which ``test/test_neighbor/test_atm.py`` checks.
 """
 
 from __future__ import annotations
@@ -204,6 +240,9 @@ __all__ = [
     "atom_pairs_within_thresholds_native",
     "build_info",
     "is_available",
+    "loaded",
+    "triangle_candidates",
+    "triangles_native",
 ]
 
 _SOURCE_NAME = "_native_pairs.cpp"
@@ -486,14 +525,31 @@ def _with_version(program: str | None) -> str | None:
     return f"{program} ({lines[0]})" if lines else program
 
 
+_loaded: Any | None = None
+"""The extension as the last call of :func:`_load` found it, see
+:func:`loaded`."""
+
+
 def _load(selected: bool = False) -> Any | None:
     """The native extension if it is requested (also by ``selected``) and
     loads, else ``None`` (see :func:`_not_requested` and
     :func:`_load_with_info`)."""
-    if _not_requested(selected) is not None:
-        return None
-    module, _ = _load_with_info(selected or _jit_requested())
-    return module
+    global _loaded
+    _loaded = None
+    if _not_requested(selected) is None:
+        _loaded, _ = _load_with_info(selected or _jit_requested())
+    return _loaded
+
+
+def loaded() -> Any | None:
+    """
+    The native extension as the last eager use found it, ``None`` before
+    any, without loading it or reading the environment. Code that
+    ``torch.compile`` traces asks this instead of :func:`_load`, which it
+    cannot trace: the extension is used there if the eager code before,
+    such as the build of the neighbour list, used it.
+    """
+    return _loaded
 
 
 def is_available() -> bool:
@@ -522,7 +578,7 @@ def atom_pairs_within_thresholds_native(
     positions: Tensor,
     thresholds: tuple[float, ...],
     anchor_atoms: Tensor | None = None,
-    padding: tuple[int | None, int] | None = None,
+    padding: tuple[int | None, int, tuple[int, ...]] | None = None,
     capacity_bucket: int = 1,
     selected: bool = False,
 ) -> list[tuple[Tensor, Tensor, int]] | None:
@@ -532,9 +588,10 @@ def atom_pairs_within_thresholds_native(
 
     Parameters mirror that function's own ``tiles.index``, ``tiles.valid``,
     ``tile_a``, ``tile_b``, ``reference_positions``, ``thresholds`` and
-    ``anchor_atoms``. ``padding`` is ``(capacity, value)``, as in that
-    function's ``_Padding``, and ``capacity_bucket`` is the multiple a
-    ``None`` capacity is rounded up to. ``selected`` requests the extension
+    ``anchor_atoms``. ``padding`` is ``(capacity, value, minimum)``, as in
+    that function's ``_Padding``, and ``capacity_bucket`` is the multiple a
+    ``None`` capacity is rounded up to, to at least the ``minimum`` of its
+    threshold (if given). ``selected`` requests the extension
     for a caller that selects it explicitly (see :func:`_not_requested`).
 
     Returns
@@ -552,7 +609,9 @@ def atom_pairs_within_thresholds_native(
     if module is None:
         return None
 
-    capacity, pad_value = (None, None) if padding is None else padding
+    capacity, pad_value, minimum = (
+        (None, None, ()) if padding is None else padding
+    )
     thresholds_sq = [squared_threshold(t, positions.dtype) for t in thresholds]
     result = module.atom_pairs_within_thresholds_cpu(
         index,
@@ -565,5 +624,143 @@ def atom_pairs_within_thresholds_native(
         pad_value=pad_value,
         capacity=capacity,
         capacity_bucket=capacity_bucket,
+        min_capacity=list(minimum),
     )
     return list(result)
+
+
+def triangles_native(
+    first: Tensor,
+    centre: Tensor,
+    other: Tensor,
+    code: Tensor | None,
+    key: Tensor,
+    *,
+    n_point: int,
+    n_code: int,
+    start: int,
+    size: int,
+) -> Tensor | None:
+    """
+    Native (OpenMP, CPU-only) decoding of the triangles among the
+    candidates ``start`` to ``start + size`` of a triangle index, the
+    fields of :class:`~tad_mctc.neighbor.triangles.Triangles` (`code`
+    ``None`` for a molecule, `n_code` the cube of its base).
+
+    Returns
+    -------
+    Tensor | None
+        ``(6, n)``, ``torch.int64``: the atoms ``idx_c``, ``idx_j``,
+        ``idx_k`` and entries ``side_cj``, ``side_ck``, ``side_jk`` of
+        the `n` triangles, in the order of the candidates -- or ``None``
+        if the extension is not requested or did not load, or the index
+        is not on the CPU; the caller then decodes them in Python.
+    """
+    if first.device.type != "cpu":
+        return None
+    module = _load()
+    if module is None:
+        return None
+    return module.triangles_cpu(
+        first, centre, other, code, key, n_point, n_code, start, size
+    )
+
+
+@torch.library.custom_op(
+    "tad_mctc::triangle_candidates",
+    mutates_args=(),
+    schema=(
+        "(Tensor first, Tensor centre, Tensor other, Tensor? code, "
+        "Tensor key, Tensor base, int n_point, int start, int size) "
+        "-> (Tensor, Tensor)"
+    ),
+)
+def triangle_candidates(
+    first: Tensor,
+    centre: Tensor,
+    other: Tensor,
+    code: Tensor | None,
+    key: Tensor,
+    base: Tensor,
+    n_point: int,
+    start: int,
+    size: int,
+) -> tuple[Tensor, Tensor]:
+    """
+    Native (OpenMP, CPU-only) decoding of all candidates ``start`` to
+    ``start + size`` of a triangle index, the fields of
+    :class:`~tad_mctc.neighbor.triangles.Triangles` (`code` ``None`` for a
+    molecule): what :meth:`~tad_mctc.neighbor.triangles.Triangles.chunk`
+    computes without ``compact``, value for value. A custom operator, so
+    that ``torch.compile`` keeps it in its graph; it runs the extension
+    that :func:`loaded` returns, which the caller has checked.
+
+    Returns
+    -------
+    tuple[Tensor, Tensor]
+        ``(6, size)``, ``torch.int64``: the atoms ``idx_c``, ``idx_j``,
+        ``idx_k`` and entries ``side_cj``, ``side_ck``, ``side_jk`` of the
+        candidates; and their ``valid``, ``(size,)``.
+    """
+    module = loaded()
+    assert module is not None, "checked by the caller"
+    return module.triangle_candidates_cpu(
+        first,
+        centre,
+        other,
+        code,
+        key,
+        n_point,
+        int(base.item()) ** 3,
+        start,
+        size,
+    )
+
+
+@triangle_candidates.register_fake
+def _(
+    first: Tensor,
+    centre: Tensor,
+    other: Tensor,
+    code: Tensor | None,
+    key: Tensor,
+    base: Tensor,
+    n_point: int,
+    start: int,
+    size: int,
+) -> tuple[Tensor, Tensor]:
+    return first.new_empty((6, size)), first.new_empty(size, dtype=torch.bool)
+
+
+@triangle_candidates.register_vmap
+def _(
+    info: Any,
+    in_dims: tuple[int | None, ...],
+    first: Tensor,
+    centre: Tensor,
+    other: Tensor,
+    code: Tensor | None,
+    key: Tensor,
+    base: Tensor,
+    n_point: int,
+    start: int,
+    size: int,
+) -> tuple[tuple[Tensor, Tensor], tuple[int, int]]:
+    # A stacked index (one per system, see `Triangles.build` on a stacked
+    # list), traced under `torch.compile`: each system's candidates in turn.
+    def system(t: Tensor | None, dim: int | None, i: int) -> Tensor | None:
+        return t if t is None or dim is None else t.select(dim, i)
+
+    tensors = (first, centre, other, code, key, base)
+    rows, valid = zip(
+        *(
+            triangle_candidates(
+                *(system(t, d, i) for t, d in zip(tensors, in_dims[:6])),
+                n_point,
+                start,
+                size,
+            )
+            for i in range(info.batch_size)
+        )
+    )
+    return (torch.stack(rows), torch.stack(valid)), (0, 0)

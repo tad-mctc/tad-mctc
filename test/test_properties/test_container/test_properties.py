@@ -53,7 +53,12 @@ def test_enn(dtype: torch.dtype) -> None:
     numbers = _structure("H2").numbers.to(DEVICE)
     positions = _structure("H2").positions.to(**dd)
 
-    assert pytest.approx(1 / (2 * 0.702529)) == enn(numbers, positions).cpu()
+    torch.testing.assert_close(
+        enn(numbers, positions).item(),
+        1 / (2 * 0.702529),
+        atol=1e-12,
+        rtol=1e-6,
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -89,7 +94,7 @@ def test_mass_gmol(name: str, dtype: torch.dtype) -> None:
     mass = get_atomic_masses(numbers, atomic_units=False, **dd).sum()
 
     ref = _MASS_GMOL[name]
-    assert pytest.approx(ref, rel=tol) == mass.item()
+    torch.testing.assert_close(mass.item(), ref, atol=1e-12, rtol=tol)
 
 
 @pytest.mark.parametrize("name", ["H2", "H2O"])
@@ -104,4 +109,4 @@ def test_mass_au(name: str, dtype: torch.dtype) -> None:
     mass = get_atomic_masses(numbers, atomic_units=True, **dd).sum()
 
     ref = _MASS_GMOL[name] * GMOL2AU
-    assert pytest.approx(ref, rel=tol) == mass.item()
+    torch.testing.assert_close(mass.item(), ref, atol=1e-12, rtol=tol)

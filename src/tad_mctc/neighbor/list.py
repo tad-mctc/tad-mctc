@@ -91,7 +91,7 @@ import torch
 
 from ..autograd.checks import is_functorch_tensor, is_vmapped
 from ..autograd.unwrap import unwrap_gradtracking
-from ..batch import real_atoms
+from ..batch import rank_in_groups, real_atoms
 from ..tree import Node, child, context
 from ..tree.utils import combine
 from ..typing import DD, Tensor
@@ -102,7 +102,6 @@ from ._tiles import (
     _integer_box,
     _is_forward,
     _ragged_runs,
-    _rank,
     tile_pairs,
 )
 from .images import (
@@ -901,12 +900,18 @@ def _separate_systems(
 class _Padding(NamedTuple):
     """
     How to pad the pairs of a list: to ``capacity`` slots (``None``: the pair count
-    rounded up to a multiple of :data:`_CAPACITY_BUCKET`), with ``value``,
-    the phantom atom index, in every padded slot.
+    rounded up to a multiple of :data:`_CAPACITY_BUCKET`, but to at least
+    the ``minimum`` of its threshold, if given), with ``value``, the
+    phantom atom index, in every padded slot.
     """
 
     capacity: int | None
     value: int
+    minimum: tuple[int, ...] = ()
+
+    def least(self, k: int) -> int:
+        """The least capacity of the list of threshold `k`."""
+        return self.minimum[k] if self.minimum else 0
 
 
 class _Pairs(NamedTuple):
@@ -924,16 +929,16 @@ class _Pairs(NamedTuple):
     n_found: int
 
 
-def _capacity_for(n_found: int, capacity: int | None) -> int:
+def _capacity_for(n_found: int, capacity: int | None, minimum: int = 0) -> int:
     """
     Number of slots of a padded list that holds ``n_found`` pairs:
     ``capacity`` if fixed, otherwise ``n_found`` rounded up to a multiple
-    of :data:`_CAPACITY_BUCKET`. ``_native_pairs.cpp`` applies the same
-    rule.
+    of :data:`_CAPACITY_BUCKET`, but at least ``minimum``.
+    ``_native_pairs.cpp`` applies the same rule.
     """
     if capacity is not None:
         return capacity
-    return -(-n_found // _CAPACITY_BUCKET) * _CAPACITY_BUCKET
+    return max(-(-n_found // _CAPACITY_BUCKET) * _CAPACITY_BUCKET, minimum)
 
 
 def _join_pairs(
@@ -941,10 +946,12 @@ def _join_pairs(
     fragments_j: list[Tensor],
     padding: _Padding | None,
     device: torch.device,
+    minimum: int = 0,
 ) -> _Pairs:
     """
     Concatenate fragments of a list's pairs into one :class:`_Pairs`, padded
-    to its capacity if ``padding`` is given.
+    to its capacity if ``padding`` is given, at least ``minimum`` if it is
+    not fixed.
 
     The padding is part of the same concatenation, so every pair is copied
     once. Each fragment list is emptied as soon as it is joined, to lower
@@ -962,7 +969,7 @@ def _join_pairs(
     if padding is None:
         tail, n_kept = empty, n_found
     else:
-        capacity = _capacity_for(n_found, padding.capacity)
+        capacity = _capacity_for(n_found, padding.capacity, minimum)
         n_kept = min(n_found, capacity)
         tail = torch.full(
             (capacity - n_kept,), padding.value, dtype=_IDX_DTYPE, device=device
@@ -1220,10 +1227,16 @@ def _atom_pairs_within_thresholds(
             collected_j[k].append(atoms_b[block_sel, col_sel].to(_IDX_DTYPE))
 
     results = []
-    for fragments_i, fragments_j in zip(collected_i, collected_j):
+    for k, (fragments_i, fragments_j) in enumerate(
+        zip(collected_i, collected_j)
+    ):
         results.append(
             _join_pairs(
-                fragments_i, fragments_j, padding, reference_positions.device
+                fragments_i,
+                fragments_j,
+                padding,
+                reference_positions.device,
+                0 if padding is None else padding.least(k),
             )
         )
 
@@ -1286,6 +1299,7 @@ def _pad_to_capacity(
     cutoff: float,
     skin: float,
     capacity: int | None,
+    minimum: int,
     build_positions: Tensor,
     dd: DD,
     shift_raw: Tensor | None = None,
@@ -1295,14 +1309,16 @@ def _pad_to_capacity(
 ) -> NeighborList:
     """
     Pad raw, exact pairs, given as fragments (see :func:`_join_pairs`), out
-    to a fixed capacity, with padded slots routed to the phantom atom
-    ``nat``. See :func:`_neighbor_list` for the other parameters.
+    to a fixed capacity, or at least ``minimum``, with padded slots routed
+    to the phantom atom ``nat``. See :func:`_neighbor_list` for the other
+    parameters.
     """
     pairs = _join_pairs(
         fragments_i,
         fragments_j,
         _Padding(capacity, nat),
         build_positions.device,
+        minimum,
     )
     return _neighbor_list(
         pairs,
@@ -1810,9 +1826,7 @@ def _search_cells(
 
     # The ghost pairs are written as `_IDX_DTYPE`, padding value included.
     _check_index_range(n_ghost, "ghost pool")
-    ghost_padding = (
-        None if padding is None else _Padding(padding.capacity, n_ghost)
-    )
+    ghost_padding = None if padding is None else padding._replace(value=n_ghost)
     with stage("pair filter"):
         per_threshold_ghost_pairs = _atom_pairs_within_thresholds(
             tiles,
@@ -1893,6 +1907,7 @@ def _build_single_neighborlists(
     tile: int,
     skin: float,
     capacity: int | None,
+    min_capacity: tuple[int, ...],
     distance_kernel: SearchKernelName | None,
     stage: StageHook,
 ) -> tuple[NeighborList, ...]:
@@ -1918,7 +1933,7 @@ def _build_single_neighborlists(
                 tile=tile,
                 distance_kernel=distance_kernel,
                 stage=stage,
-                padding=_Padding(capacity, nat),
+                padding=_Padding(capacity, nat, min_capacity),
             )
             with stage("finalize"):
                 return tuple(
@@ -1954,11 +1969,14 @@ def _build_single_neighborlists(
                     cutoff,
                     skin,
                     capacity,
+                    minimum,
                     positions,
                     dd,
                     build_real_mask=is_real,
                 )
-                for cutoff, pairs in zip(cutoffs, per_threshold_pairs)
+                for cutoff, pairs, minimum in zip(
+                    cutoffs, per_threshold_pairs, min_capacity
+                )
             )
 
     # `Structure` fills in a mask whenever it has a lattice.
@@ -1978,7 +1996,7 @@ def _build_single_neighborlists(
         tile=tile,
         distance_kernel=distance_kernel,
         stage=stage,
-        padding=_Padding(capacity, nat),
+        padding=_Padding(capacity, nat, min_capacity),
     )
 
     with stage("finalize"):
@@ -2005,6 +2023,7 @@ def _build_batched_neighborlists(
     tile: int,
     skin: float,
     capacity: int | None,
+    min_capacity: tuple[int, ...],
     distance_kernel: SearchKernelName | None,
     stage: StageHook,
 ) -> tuple[NeighborList, ...]:
@@ -2110,6 +2129,7 @@ def _build_batched_neighborlists(
                 cutoff,
                 skin,
                 capacity,
+                minimum,
                 structure.positions,
                 dd,
                 shift_raw=shift,
@@ -2117,8 +2137,8 @@ def _build_batched_neighborlists(
                 periodic_axes=structure.periodic,
                 build_real_mask=is_real,
             )
-            for cutoff, (fragments_i, fragments_j, shift) in zip(
-                cutoffs, per_threshold_pairs
+            for cutoff, (fragments_i, fragments_j, shift), minimum in zip(
+                cutoffs, per_threshold_pairs, min_capacity
             )
         )
 
@@ -2221,6 +2241,7 @@ def build_neighborlists(
     tile: int = 32,
     skin: float = 0.0,
     capacity: int | None = None,
+    min_capacity: tuple[int, ...] = (),
     distance_kernel: SearchKernelName | None = None,
     stage: StageHook = _no_stage_hook,
 ) -> tuple[NeighborList, ...]:
@@ -2275,6 +2296,13 @@ def build_neighborlists(
     capacity : int | None, optional
         Fixed capacity for every returned list. ``None`` (default) rounds
         each list's own pair count up to a multiple of 4096 instead.
+    min_capacity : tuple[int, ...], optional
+        The least capacity of each list, one per entry of ``cutoffs``, where
+        ``capacity`` is not fixed: its pair count is rounded up as without,
+        but to at least this, e.g. the capacities of the lists of the step
+        before in a molecular dynamics, so that the shapes stay while the
+        counts go down (and a compiled step is not traced again). Empty
+        (default) for none.
     distance_kernel : SearchKernelName | None, optional
         Force the exact-distance filter to use one named kernel instead
         of the automatic, device/dtype/tile-based choice: one of the
@@ -2305,8 +2333,9 @@ def build_neighborlists(
     ------
     ValueError
         ``structure`` has more than one batch dimension; a cutoff or
-        ``skin`` is negative; ``tile < 1``; or a batched
-        ``structure`` is searched with ``max(cutoffs) + skin == 0``.
+        ``skin`` is negative; ``tile < 1``; a batched ``structure`` is
+        searched with ``max(cutoffs) + skin == 0``; or ``min_capacity`` is
+        not one per cutoff.
     RuntimeError
         ``structure`` is batched by ``torch.func.vmap``. Inside ``jacrev``,
         ``jacfwd``, ``hessian``, ``jvp`` and ``grad`` the build works: it
@@ -2318,6 +2347,11 @@ def build_neighborlists(
         when ``f`` has any graph break; use ``grad``, or build outside.
     """
     _check_search_arguments(cutoffs, skin, tile)
+    if min_capacity and len(min_capacity) != len(cutoffs):
+        raise ValueError(
+            f"{len(min_capacity)} least capacities given for "
+            f"{len(cutoffs)} cutoffs."
+        )
     if structure.numbers.ndim > 2:
         raise ValueError(
             "A structure has at most one batch dimension, got `numbers` of "
@@ -2340,6 +2374,7 @@ def build_neighborlists(
             tile=tile,
             skin=skin,
             capacity=capacity,
+            min_capacity=min_capacity or (0,) * len(cutoffs),
             distance_kernel=distance_kernel,
             stage=stage,
         )
@@ -2352,6 +2387,7 @@ def build_neighborlist(
     tile: int = 32,
     skin: float = 0.0,
     capacity: int | None = None,
+    min_capacity: int = 0,
     distance_kernel: SearchKernelName | None = None,
 ) -> NeighborList:
     """
@@ -2375,6 +2411,9 @@ def build_neighborlist(
     capacity : int | None, optional
         Fixed capacity. ``None`` (default) rounds the pair count up to a
         multiple of 4096 instead.
+    min_capacity : int, optional
+        The least capacity where it is not fixed, see
+        :func:`build_neighborlists`. Defaults to zero.
     distance_kernel : SearchKernelName | None, optional
         Force the exact-distance filter to use one named kernel, including
         the native extension (``"native"``), instead of the automatic
@@ -2390,6 +2429,7 @@ def build_neighborlist(
         tile=tile,
         skin=skin,
         capacity=capacity,
+        min_capacity=(min_capacity,),
         distance_kernel=distance_kernel,
     )
     return neighbor_list
@@ -2404,7 +2444,7 @@ def _bucket_capacity(n: int) -> int:
 
 @torch.no_grad()
 def split_by_system(
-    nbl: NeighborList, *, capacity: int | None = None
+    nbl: NeighborList, *, capacity: int | None = None, min_capacity: int = 0
 ) -> NeighborList:
     """
     The pairs of each system of the list of a batch, as the list of that
@@ -2432,6 +2472,10 @@ def split_by_system(
         few percent (e.g. over a molecular dynamics). A smaller capacity
         than a system's pair count truncates that system's pairs and sets
         :attr:`NeighborList.overflow`.
+    min_capacity : int, optional
+        The least capacity where it is not fixed, e.g. that of the lists of
+        the step before in a molecular dynamics, so that the shapes stay
+        while the counts go down. Defaults to zero.
 
     Returns
     -------
@@ -2469,10 +2513,10 @@ def split_by_system(
     order = torch.argsort(system, stable=True)
     system, source = system[order], real[order]
     count = torch.bincount(system, minlength=n_system)
-    slot = _rank(system, count)
+    slot = rank_in_groups(system, count)
     most = int(count.max().item())
     if capacity is None:
-        capacity = _bucket_capacity(most)
+        capacity = max(_bucket_capacity(most), min_capacity)
     elif capacity < most:
         keep = slot < capacity
         system, slot, source = system[keep], slot[keep], source[keep]

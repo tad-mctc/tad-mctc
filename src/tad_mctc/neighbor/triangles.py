@@ -51,7 +51,8 @@ not traced again. Its evaluation is fixed-shape tensor algebra (a
 and ``torch.compile(fullgraph=True)``. Only the build is data dependent.
 
 The index is pure index math over the pairs: no three-body physics, which
-is the consumer's (e.g. the Axilrod-Teller-Muto dispersion term). It can also
+is the consumer's (e.g. the Axilrod-Teller-Muto dispersion term; one form of
+it has an optional native evaluation, :mod:`tad_mctc.neighbor.atm`). It can also
 be built from bare pairs of other points than atoms
 (:meth:`Triangles.from_pairs`), e.g. of clusters of atoms.
 
@@ -70,11 +71,20 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import torch
 from torch.utils import _pytree as pytree
 
+from ..autograd.checks import is_vmapped
+from ..autograd.unwrap import unwrap_gradtracking
+from ..batch.sorting import rank_in_groups
 from ..tree import Node, child, context
 from ..tree.utils import combine
 from ..typing import Tensor
-from ._tiles import _rank
-from .list import _IDX_DTYPE, _IDX_MAX, NeighborList, _bucket_capacity
+from . import _native
+from .list import (
+    _IDX_DTYPE,
+    _IDX_MAX,
+    NeighborList,
+    _bucket_capacity,
+    _pop_transform_layers,
+)
 
 if TYPE_CHECKING:
     from ..io.structure import Structure
@@ -288,12 +298,19 @@ class Triangles(Node):
         *,
         n_point: int,
         capacity: int | None = None,
+        n_slot: int | None = None,
+        system: Tensor | None = None,
+        n_system: int = 1,
     ) -> Triangles:
         """
         The index of the triangles of bare pairs ``(idx_i, idx_j, shift)``,
         each stored once (see :class:`~tad_mctc.neighbor.list.NeighborList`),
         e.g. of clusters of atoms rather than of atoms. :attr:`slot` then
-        numbers the given pairs.
+        numbers the given pairs (of each system).
+
+        The entries beyond the pairs are padding, as those of a list's
+        empty slots: slot, centre and other zero, never a side of a
+        candidate.
 
         Parameters
         ----------
@@ -302,54 +319,108 @@ class Triangles(Node):
         shift : Tensor | None
             The image shift of each pair, ``(n, 3)``, ``None`` without.
         n_point : int
-            The number of points.
+            The number of points (of each system).
         capacity : int | None, optional
             See :meth:`build`.
+        n_slot : int | None, optional
+            The number of entries (of every system), at least that of the
+            pairs, fixed, e.g. to keep the shapes over a molecular
+            dynamics. Defaults to the number of pairs (of the system with
+            the most), rounded up as the capacity is.
+        system : Tensor | None, optional
+            The system of each pair, ``(n,)``, for the index of each system
+            of a batch, stacked along a leading dimension as :meth:`build`
+            gives them for stacked lists (for ``vmap``); the points of each
+            system are numbered from zero. ``None`` for one system.
+        n_system : int, optional
+            The number of systems, with `system`. Defaults to one.
 
         Returns
         -------
         Triangles
-            The index, without a list.
+            The index, or the stacked indices of the systems, without a
+            list.
 
         Raises
         ------
         TypeError
             If the points or shifts are not integers.
         ValueError
-            If a point is not in ``[0, n_point)``, or see :meth:`build`.
+            If a point is not in ``[0, n_point)``, the pairs (of a system)
+            are more than `n_slot`, or see :meth:`build`.
         """
         _check_points(idx_i, idx_j, shift, n_point)
-        n = idx_i.shape[0]
+        stacked = system is not None
+        if system is None:
+            system = torch.zeros_like(idx_i, dtype=torch.long)
+        else:
+            # by system, as the index stores them, in the given order within
+            # each, which the slots number
+            order = torch.argsort(system, stable=True)
+            idx_i, idx_j, system = idx_i[order], idx_j[order], system[order]
+            if shift is not None:
+                shift = shift[order]
+
+        counts = torch.bincount(system, minlength=n_system)
+        most = int(counts.max()) if counts.numel() else 0
+        if n_slot is None:
+            n_slot = _bucket_capacity(most)
+        elif n_slot < most:
+            raise ValueError(
+                f"{most} pairs (of a system) do not fit into {n_slot} slots."
+            )
+
+        # the pairs of each system, numbered from zero in the given order
+        slot = rank_in_groups(system, counts)
+
         fields, capacity = _index(
             idx_i,
             idx_j,
             shift,
-            slot=torch.arange(n, device=idx_i.device),
-            system=torch.zeros(n, dtype=torch.long, device=idx_i.device),
-            n_system=1,
+            slot=slot,
+            system=system,
+            n_system=n_system,
             n_point=n_point,
-            n_slot=n,
+            n_slot=n_slot,
             capacity=capacity,
         )
-        return cls(
+        index = cls(
             pairs=None,
             **_row(fields, 0),
             capacity=capacity,
             n_point=n_point,
             periodic=shift is not None,
         )
+        if not stacked:
+            return index
 
-    def chunk(self, start: int, size: int) -> TriangleChunk:
+        # stacked, as in `build`
+        leaves = {f".{name}": value for name, value in fields.items()}
+        return combine(leaves, index)
+
+    def chunk(
+        self, start: int, size: int, *, compact: bool = False
+    ) -> TriangleChunk:
         """
         The candidates ``start`` to ``start + size``, fixed in shape: tensor
         algebra on the index, which survives ``vmap`` and
         ``torch.compile(fullgraph=True)``. Those beyond the real candidates,
-        also beyond :attr:`capacity`, are not `valid`.
+        also beyond :attr:`capacity`, are not `valid`. On a CPU, not under
+        ``vmap``, the native extension decodes them if it is requested and
+        loads, value for value the same; under ``torch.compile`` if the
+        eager code before used it (see :func:`._native.loaded`).
 
         Parameters
         ----------
         start, size : int
             The first candidate and the number of candidates.
+        compact : bool, optional
+            Only the triangles among the candidates, all `valid`, in the
+            order of the candidates. Their number depends on the data, so
+            eagerly only, not under ``vmap`` or ``torch.compile``. On a
+            CPU, the native extension decodes them if it is requested and
+            loads (see :mod:`tad_mctc.neighbor._native`), with the same
+            result. Defaults to ``False``.
 
         Returns
         -------
@@ -373,6 +444,13 @@ class Triangles(Node):
                 "An index without entries has no candidates: only an empty "
                 "chunk."
             )
+        if compact:
+            return self._compact(start, size)
+
+        native = self._native_candidates(start, size)
+        if native is not None:
+            return native
+
         last = max(n_entry - 1, 0)
 
         flat = torch.arange(start, start + size, device=self.first.device)
@@ -417,6 +495,88 @@ class Triangles(Node):
             valid=valid & found,
         )
 
+    def _plain(self) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor]:
+        """
+        ``first``, ``centre``, ``other``, ``code`` (``None`` for a molecule)
+        and ``key``, for the native extension. Index data without a
+        gradient: under ``jacrev`` or ``jacfwd``, the extension reads the
+        plain tensors under the grad-tracking wrappers, with the transforms
+        set aside (:func:`~tad_mctc.neighbor.list._pop_transform_layers`), as
+        a list build does (see ``_outside_transforms``).
+        """
+        first, centre, other, code, key = (
+            unwrap_gradtracking(t)
+            for t in (self.first, self.centre, self.other, self.code, self.key)
+        )
+        return first, centre, other, code if self.periodic else None, key
+
+    def _native_candidates(self, start: int, size: int) -> TriangleChunk | None:
+        """All candidates ``start`` to ``start + size`` by the native
+        extension, or ``None`` where it does not run, see :meth:`chunk`."""
+        if self.first.device.type != "cpu":
+            return None
+
+        if torch.compiler.is_compiling():
+            if _native.loaded() is None:
+                return None
+
+            rows, valid = _native.triangle_candidates(
+                self.first,
+                self.centre,
+                self.other,
+                self.code if self.periodic else None,
+                self.key,
+                self.base,
+                self.n_point,
+                start,
+                size,
+            )
+        else:
+            if is_vmapped(self.first) or _native._load() is None:
+                return None
+
+            with _pop_transform_layers():
+                rows, valid = _native.triangle_candidates(
+                    *self._plain(), self.base, self.n_point, start, size
+                )
+
+        idx_c, idx_j, idx_k, side_cj, side_ck, side_jk = rows.unbind(0)
+        return TriangleChunk(
+            idx_c, idx_j, idx_k, side_cj, side_ck, side_jk, valid
+        )
+
+    def _compact(self, start: int, size: int) -> TriangleChunk:
+        """The triangles among the candidates ``start`` to ``start +
+        size``, see :meth:`chunk`."""
+        rows = None
+        if self.first.device.type == "cpu" and not is_vmapped(self.first):
+            first, centre, other, code, key = self._plain()
+            with _pop_transform_layers():
+                rows = _native.triangles_native(
+                    first,
+                    centre,
+                    other,
+                    code,
+                    key,
+                    n_point=self.n_point,
+                    n_code=int(self.base.item()) ** 3,
+                    start=start,
+                    size=size,
+                )
+
+        if rows is None:
+            candidates = self.chunk(start, size)
+            keep = candidates.valid.nonzero().squeeze(-1)
+            return TriangleChunk(
+                *(field.index_select(0, keep) for field in candidates)
+            )
+
+        idx_c, idx_j, idx_k, side_cj, side_ck, side_jk = rows
+        valid = torch.ones_like(idx_c, dtype=torch.bool)
+        return TriangleChunk(
+            idx_c, idx_j, idx_k, side_cj, side_ck, side_jk, valid
+        )
+
     def check_compatible(self, structure: Structure, cutoff: float) -> None:
         """
         Raise unless the list is compatible with `structure` and a
@@ -452,8 +612,10 @@ def _check_points(
             or values.dtype == torch.bool
         ):
             raise TypeError(f"'{name}' must be integers, not {values.dtype}.")
+
     if idx_i.numel() == 0:
         return
+
     ends = (idx_i.min(), idx_j.min(), idx_i.max(), idx_j.max())
     low_i, low_j, high_i, high_j = torch.stack(ends).tolist()
     if min(low_i, low_j) < 0 or max(high_i, high_j) >= n_point:
@@ -556,7 +718,7 @@ def _index(
     # degree `d` pairs with the `d - 1 - a` entries after it.
     group = system * n_point + centre
     degree = torch.bincount(group, minlength=n_system * n_point)
-    count = degree[group] - 1 - _rank(group, degree)
+    count = degree[group] - 1 - rank_in_groups(group, degree)
 
     # The entries of each system, from the first, padded to `n_slot`. For
     # one system, they already are in order, from the first.
@@ -568,7 +730,9 @@ def _index(
             return torch.cat([values, rest])[None]
 
     else:
-        rank = _rank(system, torch.bincount(system, minlength=n_system))
+        rank = rank_in_groups(
+            system, torch.bincount(system, minlength=n_system)
+        )
 
         def padded(values: Tensor, fill: int) -> Tensor:
             out = values.new_full((n_system, n_slot), fill)

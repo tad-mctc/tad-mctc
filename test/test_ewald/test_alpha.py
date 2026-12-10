@@ -100,15 +100,17 @@ def test_matches_fortran(cell: tuple[str, str]) -> None:
     assert lattice is not None
     alpha = get_alpha(lattice)
     assert alpha.shape == ()
-    assert alpha.item() == pytest.approx(_fortran_alpha(lattice), abs=1e-15)
+    torch.testing.assert_close(
+        alpha.item(), _fortran_alpha(lattice), atol=1e-15, rtol=0.0
+    )
 
 
 def test_triclinic() -> None:
     lattice = torch.tensor(
         [[5.5, 0.0, 0.0], [1.0, 6.0, 0.0], [0.5, -0.7, 6.5]], **dd
     )
-    assert get_alpha(lattice).item() == pytest.approx(
-        _fortran_alpha(lattice), abs=1e-15
+    torch.testing.assert_close(
+        get_alpha(lattice).item(), _fortran_alpha(lattice), atol=1e-15, rtol=0.0
     )
 
 
@@ -119,8 +121,11 @@ def test_scales_inversely() -> None:
     lattice = get_structure("x23", "urea", **dd).lattice
     assert lattice is not None
     alpha = get_alpha(lattice)
-    assert (2.0 * get_alpha(2.0 * lattice)).item() == pytest.approx(
-        alpha.item(), rel=1e-6
+    torch.testing.assert_close(
+        (2.0 * get_alpha(2.0 * lattice)).item(),
+        alpha.item(),
+        atol=1e-12,
+        rtol=1e-6,
     )
 
 
@@ -139,7 +144,9 @@ def test_batch() -> None:
     alpha = get_alpha(lattices)
     assert alpha.shape == (len(CELLS),)
     for a, lattice in zip(alpha, lattices):
-        assert a.item() == pytest.approx(_fortran_alpha(lattice), abs=1e-15)
+        torch.testing.assert_close(
+            a.item(), _fortran_alpha(lattice), atol=1e-15, rtol=0.0
+        )
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -150,7 +157,9 @@ def test_dtype(dtype: torch.dtype) -> None:
     assert lattice is not None
     alpha = get_alpha(lattice.to(dtype))
     assert alpha.dtype == dtype
-    assert alpha.item() == pytest.approx(_fortran_alpha(lattice), rel=1e-6)
+    torch.testing.assert_close(
+        alpha.item(), _fortran_alpha(lattice), atol=1e-12, rtol=1e-6
+    )
 
 
 def test_no_gradient() -> None:

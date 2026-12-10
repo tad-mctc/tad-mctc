@@ -87,5 +87,5 @@ def test_read_tblite_engrad(dtype: torch.dtype, file: str) -> None:
         **dd
     )
 
-    assert pytest.approx(ref_e.cpu()) == energies.cpu()
-    assert pytest.approx(ref_g.cpu()) == gradients.cpu()
+    torch.testing.assert_close(energies, ref_e, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(gradients, ref_g, atol=1e-12, rtol=1e-6)

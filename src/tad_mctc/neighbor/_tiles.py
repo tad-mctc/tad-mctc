@@ -59,6 +59,7 @@ import math
 
 import torch
 
+from ..batch.sorting import rank_in_groups
 from ..typing import Tensor
 
 __all__ = ["Tiles", "tile_pairs"]
@@ -322,17 +323,7 @@ def _ragged_runs(lengths: Tensor) -> tuple[Tensor, Tensor]:
         run of each entry, and its position within that run.
     """
     owner = torch.repeat_interleave(lengths)
-    return owner, _rank(owner, lengths)
-
-
-def _rank(owner: Tensor, lengths: Tensor) -> Tensor:
-    """
-    The position of each entry within its run, for entries sorted by their
-    run `owner`, run ``r`` being ``lengths[r]`` entries long: as
-    :func:`_ragged_runs`, from an `owner` at hand.
-    """
-    run_start = torch.cumsum(lengths, dim=0) - lengths
-    return torch.arange(owner.shape[0], device=owner.device) - run_start[owner]
+    return owner, rank_in_groups(owner, lengths)
 
 
 def _is_forward(shifts: Tensor) -> Tensor:

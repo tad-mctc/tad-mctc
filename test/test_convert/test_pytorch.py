@@ -80,7 +80,7 @@ def test_any_to_tensor_with_tensor(dtype: torch.dtype) -> None:
 
     assert torch.is_tensor(result)
     assert result.dtype == dtype
-    assert pytest.approx(ref.cpu()) == result.cpu()
+    torch.testing.assert_close(result, ref, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -90,7 +90,7 @@ def test_any_to_tensor_with_list(dtype: torch.dtype) -> None:
 
     assert torch.is_tensor(result)
     assert result.dtype == dtype
-    assert pytest.approx(ref.cpu()) == result.cpu()
+    torch.testing.assert_close(result, ref, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -100,7 +100,7 @@ def test_any_to_tensor_with_list_2(dtype: torch.dtype) -> None:
 
     assert torch.is_tensor(result)
     assert result.dtype == dtype
-    assert pytest.approx(ref.cpu()) == result.cpu()
+    torch.testing.assert_close(result, ref, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -108,7 +108,7 @@ def test_any_to_tensor_with_float(dtype: torch.dtype) -> None:
     result = convert.any_to_tensor(3.14, dtype=dtype)
     assert torch.is_tensor(result)
     assert result.dtype == dtype
-    assert pytest.approx(3.14) == result.cpu().item()
+    torch.testing.assert_close(result.item(), 3.14, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [torch.int64, torch.double])
@@ -116,7 +116,9 @@ def test_any_to_tensor_with_int(dtype: torch.dtype) -> None:
     result = convert.any_to_tensor(42, dtype=dtype)
     assert torch.is_tensor(result)
     assert result.dtype == dtype
-    assert pytest.approx(42.0) == result.cpu().item()
+    torch.testing.assert_close(
+        result, torch.tensor(42, dtype=dtype), atol=1e-12, rtol=1e-6
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -134,7 +136,7 @@ def test_any_to_tensor_with_string(dtype: torch.dtype) -> None:
     result = convert.any_to_tensor("2.718", dtype=dtype)
     assert torch.is_tensor(result)
     assert result.dtype == dtype
-    assert pytest.approx(2.718) == result.cpu().item()
+    torch.testing.assert_close(result.item(), 2.718, atol=1e-12, rtol=1e-6)
 
 
 def test_any_to_tensor_with_invalid_string() -> None:

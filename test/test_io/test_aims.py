@@ -77,7 +77,7 @@ def test_read_cartesian_no_lattice() -> None:
     )
 
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_comments_and_blank_lines_ignored() -> None:
@@ -138,8 +138,8 @@ def test_read_full_3d_lattice_cartesian() -> None:
 
     assert (ref_numbers == numbers).all()
     assert (periodic == torch.tensor([True, True, True])).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_mixed_cartesian_and_fractional() -> None:
@@ -167,8 +167,12 @@ def test_read_mixed_cartesian_and_fractional() -> None:
 
     assert (numbers == torch.tensor([6, 6])).all()
     assert (periodic == torch.tensor([True, True, True])).all()
-    assert pytest.approx(torch.zeros(3, **dd).cpu()) == positions[0].cpu()
-    assert pytest.approx(second_atom_ref.cpu()) == positions[1].cpu()
+    torch.testing.assert_close(
+        positions[0], torch.zeros(3, **dd), atol=1e-12, rtol=1e-6
+    )
+    torch.testing.assert_close(
+        positions[1], second_atom_ref, atol=1e-12, rtol=1e-6
+    )
 
 
 def test_read_fractional_equals_cartesian() -> None:
@@ -218,7 +222,7 @@ def test_read_fractional_equals_cartesian() -> None:
         structure = read.read_aims(filepath2, **dd)
         positions2 = structure.positions
 
-    assert pytest.approx(positions1.cpu()) == positions2.cpu()
+    torch.testing.assert_close(positions2, positions1, atol=1e-12, rtol=1e-6)
 
 
 def test_read_partial_periodicity() -> None:
