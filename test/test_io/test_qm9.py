@@ -72,7 +72,7 @@ def test_read(dtype: torch.dtype) -> None:
     assert read_numbers.dtype == numbers.dtype
     assert read_numbers.shape == numbers.shape
     assert (numbers == read_numbers).all()
-    assert pytest.approx(positions.cpu()) == read_positions.cpu()
+    torch.testing.assert_close(read_positions, positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_fortran_exponent() -> None:
@@ -106,4 +106,4 @@ def test_read_fortran_exponent() -> None:
 
     assert (numbers == read_numbers).all()
     ref = positions * length.AA2AU
-    assert pytest.approx(ref.cpu()) == read_positions.cpu()
+    torch.testing.assert_close(read_positions, ref, atol=1e-12, rtol=1e-6)

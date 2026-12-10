@@ -133,8 +133,12 @@ pip install .
 ```
 
 An optional, OpenMP-parallel C++ extension accelerates the CPU neighbour
-list for very large systems. It is opt-in; by default, the neighbour search
-runs in pure Python and nothing is compiled. Set `TAD_MCTC_NATIVE=1` to
+list for very large systems, the decoding of the triangles of a list for
+a three-body term (`Triangles.chunk`, also under `torch.compile`), and the
+sum of the Axilrod-Teller-Muto term over them, with a damping
+`1 / (1 + b z z z)` such as D3's and D4's or none
+(`tad_mctc.neighbor.atm.atm_energy`, forward and backward). It is
+opt-in; by default, all of them run in pure Python and nothing is compiled. Set `TAD_MCTC_NATIVE=1` to
 compile it just-in-time on first use (a C++ compiler with OpenMP is
 needed), or set `TAD_MCTC_BUILD_NATIVE=1` before `pip install .` to build
 it ahead of time instead, so no run pays that one-off compile cost; such an

@@ -21,7 +21,8 @@
 Batch Utility: Sorting
 ======================
 
-Sort a packed ``tensor`` while ignoring any padding values.
+Sort a packed ``tensor`` while ignoring any padding values, and number the
+entries of each group of a sorted one.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ import torch
 
 from tad_mctc.typing import Tensor
 
-__all__ = ["pargsort", "psort"]
+__all__ = ["pargsort", "psort", "rank_in_groups"]
 
 
 class _SortResult(NamedTuple):
@@ -123,3 +124,34 @@ def psort(
     indices = pargsort(tensor, mask, dim)
     sorted_tensor = tensor.gather(dim, indices)
     return _SortResult(values=sorted_tensor, indices=indices)
+
+
+def rank_in_groups(group: Tensor, counts: Tensor) -> Tensor:
+    """
+    The position of each entry within its group, for entries sorted by
+    their `group`, group ``g`` holding ``counts[g]`` entries.
+
+    Parameters
+    ----------
+    group : Tensor
+        The group of each entry, ``(n,)``, in ascending order.
+    counts : Tensor
+        The number of entries of each group, e.g.
+        ``torch.bincount(group)``.
+
+    Returns
+    -------
+    Tensor
+        The position of each entry within its group, ``(n,)``, counted from
+        zero.
+
+    Examples
+    --------
+    >>> import torch
+    >>> from tad_mctc.batch import rank_in_groups
+    >>> group = torch.tensor([0, 0, 0, 2, 2])
+    >>> rank_in_groups(group, torch.bincount(group))
+    tensor([0, 1, 2, 0, 1])
+    """
+    start = torch.cumsum(counts, dim=0) - counts
+    return torch.arange(group.shape[0], device=group.device) - start[group]

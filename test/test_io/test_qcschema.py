@@ -109,7 +109,7 @@ def test_read(dtype: torch.dtype) -> None:
     assert read_numbers.dtype == numbers.dtype
     assert read_numbers.shape == numbers.shape
     assert (numbers == read_numbers).all()
-    assert pytest.approx(positions.cpu()) == read_positions.cpu()
+    torch.testing.assert_close(read_positions, positions, atol=1e-12, rtol=1e-6)
 
 
 def test_valid1_qcschema() -> None:
@@ -150,7 +150,7 @@ def test_valid1_qcschema() -> None:
         ],
         device=DEVICE,
     )
-    assert pytest.approx(ref.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref, atol=1e-12, rtol=1e-6)
 
 
 def test_valid2_qcschema() -> None:
@@ -544,7 +544,7 @@ def test_extras1_qcschema() -> None:
         device=DEVICE,
     )
     assert lattice.shape == (3, 3)
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
     assert periodic.dtype == torch.bool
     assert periodic.all()
 

@@ -198,7 +198,7 @@ def test_read_molecule() -> None:
     ref_first = torch.tensor([1.1847029, 1.1150792, -0.0344641], **dd) * (
         length.AA2AU
     )
-    assert pytest.approx(ref_first.cpu()) == positions[0].cpu()
+    torch.testing.assert_close(positions[0], ref_first, atol=1e-12, rtol=1e-6)
 
 
 def test_read_structure() -> None:
@@ -225,7 +225,7 @@ def test_read_structure() -> None:
         ).unsqueeze(-1)
         * length.AA2AU
     )
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
 
     ref_second = (
         torch.tensor(
@@ -233,7 +233,7 @@ def test_read_structure() -> None:
         )
         * length.AA2AU
     )
-    assert pytest.approx(ref_second.cpu()) == positions[1].cpu()
+    torch.testing.assert_close(positions[1], ref_second, atol=1e-12, rtol=1e-6)
 
 
 def test_read_fail_notfound() -> None:

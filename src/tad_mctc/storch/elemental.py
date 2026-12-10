@@ -65,13 +65,13 @@ def safe_divide(
     TypeError
         Value for addition to denominator has wrong type.
     """
+    # A Python number stays one: as a tensor on a GPU, it would be copied
+    # there first, which waits for the device.
     if eps is None:
-        eps = get_eps(x)
-    elif isinstance(eps, (float, int)):
-        eps = torch.tensor(eps, device=x.device, dtype=x.dtype)
+        eps = torch.finfo(x.dtype).eps
     elif isinstance(eps, Tensor):
         eps = eps.to(device=x.device, dtype=x.dtype)
-    else:
+    elif not isinstance(eps, (float, int)):
         raise TypeError(
             "Value for clamping must be None (default), Tensor, float, or int, "
             f"but {type(eps)} was given."
@@ -297,32 +297,34 @@ def safe_sqrt(x: Tensor, *, eps: Tensor | float | int | None = None) -> Tensor:
     TypeError
         Value for clamping has wrong type.
     """
+    # A Python number stays one: as a tensor on a GPU, it would be copied
+    # there first, and its check read back, both of which wait for the
+    # device. It is a constant to Dynamo, so the check also runs under
+    # `torch.compile`.
     if eps is None:
-        eps = get_eps(x)
+        eps = torch.finfo(x.dtype).eps
     elif isinstance(eps, (float, int)):
-        # A Python number is a constant to Dynamo, so this check also runs
-        # under `torch.compile`.
         if eps < 0.0:
             raise ValueError(
                 "Value for clamping must be larger than 0.0, but "
                 f"{eps} was given."
             )
-        eps = torch.tensor(eps, device=x.device, dtype=x.dtype)
     elif isinstance(eps, Tensor):
         eps = eps.to(device=x.device, dtype=x.dtype)
+
+        # `eps < 0.0` reads a tensor's value, which is data-dependent
+        # control flow that `torch.compile(fullgraph=True)` (Dynamo)
+        # rejects. Skip the domain check of a `Tensor` eps while compiling;
+        # eager mode still validates.
+        if not is_compiling() and eps < 0.0:
+            raise ValueError(
+                "Value for clamping must be larger than 0.0, but "
+                f"{eps} was given."
+            )
     else:
         raise TypeError(
             "Value for clamping must be None (default), Tensor, float, or int, "
             f"but {type(eps)} was given."
-        )
-
-    # `eps < 0.0` reads a tensor's value, which is data-dependent control
-    # flow that `torch.compile(fullgraph=True)` (Dynamo) rejects. Skip the
-    # domain check of a `Tensor` eps while compiling; eager mode still
-    # validates.
-    if not is_compiling() and eps < 0.0:
-        raise ValueError(
-            f"Value for clamping must be larger than 0.0, but {eps} was given."
         )
 
     return torch.sqrt(torch.clamp(x, min=eps))

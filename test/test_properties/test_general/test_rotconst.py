@@ -47,4 +47,4 @@ Test the calculation of the rotational constants.
 
 #     ref = torch.tensor([2.0 / 3, 0.0, 0.0], **dd)
 #     a = property.rot_consts(masses, positions)
-#     assert pytest.approx(ref) == a * AU2RCM
+#     torch.testing.assert_close(a * AU2RCM, ref, atol=1e-12, rtol=1e-6)

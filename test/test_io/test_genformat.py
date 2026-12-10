@@ -78,7 +78,7 @@ def test_read_cluster() -> None:
     )
 
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_cluster_multi_species() -> None:
@@ -128,7 +128,7 @@ def test_read_cluster_multi_species() -> None:
 
     assert numbers.unique().numel() == 4
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_supercell() -> None:
@@ -181,8 +181,8 @@ def test_read_supercell() -> None:
 
     assert (numbers == torch.tensor([6] * 8)).all()
     assert (periodic == torch.tensor([True, True, True])).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_supercell_nonzero_origin() -> None:
@@ -207,7 +207,7 @@ def test_read_supercell_nonzero_origin() -> None:
 
     # position (0,0,0)*AA2AU minus the (also AA2AU-converted) origin (1.0, 0, 0)
     ref_positions = torch.tensor([[-length.AA2AU, 0.0, 0.0]], **dd)
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_fractional() -> None:
@@ -248,8 +248,8 @@ def test_read_fractional() -> None:
 
     assert (numbers == torch.tensor([31, 33])).all()
     assert (periodic == torch.tensor([True, True, True])).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_fail_notfound() -> None:

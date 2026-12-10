@@ -142,7 +142,7 @@ def test_write_and_read(
     assert read_numbers.dtype == numbers.dtype
     assert read_numbers.shape == numbers.shape
     assert (read_numbers == numbers).all()
-    assert pytest.approx(positions.cpu()) == read_positions.cpu()
+    torch.testing.assert_close(read_positions, positions, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -179,7 +179,9 @@ def test_write_and_read_batch(
 
     # Check if the read data matches the written data
     assert (read_numbers == numbers_batch).all()
-    assert pytest.approx(positions_batch.cpu()) == read_positions.cpu()
+    torch.testing.assert_close(
+        read_positions, positions_batch, atol=1e-12, rtol=1e-6
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -213,7 +215,7 @@ def test_write_batch_and_read_batch(
     assert read_numbers.dtype == numbers.dtype
     assert read_numbers.shape == numbers.shape
     assert (read_numbers == numbers).all()
-    assert pytest.approx(positions.cpu()) == read_positions.cpu()
+    torch.testing.assert_close(read_positions, positions, atol=1e-12, rtol=1e-6)
 
 
 def test_parse_atom_block_zero_atoms() -> None:
@@ -283,7 +285,7 @@ def test_valid1_xyz() -> None:
 
     assert numbers.shape == (9,)
     assert (numbers == ref_numbers).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_valid2_xyz_exotic_symbols() -> None:
@@ -429,7 +431,7 @@ def test_valid4_xyz_trajectory() -> None:
 
     assert numbers.shape == (3, 3)
     assert (numbers == ref_numbers).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_valid5_xyz_numeric_symbol() -> None:
@@ -601,8 +603,8 @@ def test_valid6_extxyz_forces_column_before_species() -> None:
     assert (numbers == torch.tensor([1, 8])).all()
     assert periodic.dtype == torch.bool
     assert (periodic == torch.tensor([True, False, True])).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_valid7_extxyz_z_column_bracket_pbc_all_false() -> None:
@@ -626,7 +628,7 @@ def test_valid7_extxyz_z_column_bracket_pbc_all_false() -> None:
     )
     assert numbers.shape == (2,)
     assert (numbers == torch.tensor([1, 8])).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_invalid1_extxyz_bad_lattice_value_count() -> None:
@@ -826,7 +828,7 @@ def test_extxyz_lattice_three_values_is_diagonal() -> None:
     assert positions.shape == (1, 3)
     assert periodic is not None and periodic.all()
     ref_lattice = torch.diag(torch.tensor([1.0, 2.0, 3.0])) * length.AA2AU
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
 
 
 def test_invalid_extxyz_pbc_invalid_token() -> None:

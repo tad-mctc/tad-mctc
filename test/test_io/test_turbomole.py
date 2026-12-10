@@ -119,7 +119,7 @@ def test_write_and_read(
     assert read_numbers.dtype == numbers.dtype
     assert read_numbers.shape == numbers.shape
     assert (read_numbers == numbers).all()
-    assert pytest.approx(positions.cpu()) == read_positions.cpu()
+    torch.testing.assert_close(read_positions, positions, atol=1e-12, rtol=1e-6)
 
 
 def prepend_to_file(file_path: PathLike, text_to_prepend: str) -> None:
@@ -313,4 +313,4 @@ def test_read_turbomole_energy(dtype: torch.dtype, file: str) -> None:
     assert isinstance(e, torch.Tensor)
 
     ref = torch.tensor(-291.856093690170, **dd)
-    assert pytest.approx(ref.cpu()) == e.cpu()
+    torch.testing.assert_close(e, ref, atol=1e-12, rtol=1e-6)
