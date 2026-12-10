@@ -91,24 +91,23 @@ def erf_count(
         :data:`tad_mctc.ncoord.defaults.KCN_D4`.
     norm_exp : Tensor | float | int, optional
         Exponent applied to ``r0`` in the normalization (``0.75`` in the
-        original EEQBC and EEQBC2025 models; ``1.0`` in DFT-D4, EEQ, and
-        g-xTB EEQBC). Defaults to ``1.0``.
+        EEQBC2025 model; ``1.0`` in DFT-D4, EEQ, and g-xTB EEQBC). Defaults to
+        ``1.0``.
 
     Returns
     -------
     Tensor
         Count of coordination number contribution.
     """
-    # `norm_exp = 1.0` is the default (D4/EEQ/g-xTB EEQBC; original EEQBC
-    # and EEQBC2025 override it to 0.75, see `tad_mctc.ncoord.eeqbc`) and
-    # `r0**1.0` is not a no-op PyTorch optimises away -- it is a full
-    # elementwise `pow` kernel over the whole pair array for a value that
-    # never changes, measured at ~0.38s/0.77s (float32/float64) wasted on a
-    # 188M-element array. The `isinstance` check (mirroring
-    # `storch.safe_divide`'s own) keeps this a static, non-data-dependent
-    # Python branch: a `Tensor`-valued `norm_exp` (e.g. a fitted parameter)
-    # always takes the general branch unchanged, so this never turns into a
-    # `.item()`-style sync under `vmap`/`torch.compile`.
+    # `norm_exp = 1.0` is the default (D4/EEQ/g-xTB EEQBC; EEQBC2025 overrides
+    # it to 0.75, see `tad_mctc.ncoord.eeqbc`) and `r0**1.0` is not a no-op
+    # PyTorch optimises away -- it is a full elementwise `pow` kernel over the
+    # whole pair array for a value that never changes, measured at
+    # ~0.38s/0.77s (float32/float64) wasted on a 188M-element array. The
+    # `isinstance` check (mirroring `storch.safe_divide`'s own) keeps this a
+    # static, non-data-dependent Python branch: a `Tensor`-valued `norm_exp`
+    # (e.g. a fitted parameter) always takes the general branch unchanged, so
+    # this never turns into a `.item()`-style sync under `vmap`/`torch.compile`.
     #
     # `torch.special.ndtr` would fold `0.5 * (1.0 + erf(...))` into one
     # call, but its CPU kernel is slower than `erf` (2.07s vs 1.32s on a

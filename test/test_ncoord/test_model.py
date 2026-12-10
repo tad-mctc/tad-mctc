@@ -42,12 +42,10 @@ from tad_mctc.ncoord.common import CNModel, cut_coordination_number
 from tad_mctc.ncoord.count import erf_count
 from tad_mctc.ncoord.d3 import cn_d3
 from tad_mctc.ncoord.d4 import cn_d4, d4_en_weight
-from tad_mctc.ncoord.eeq import cn_eeq, cn_eeq_en, en_difference
+from tad_mctc.ncoord.eeq import cn_eeq, cn_eeq_en
 from tad_mctc.ncoord.eeqbc import (
-    cn_eeqbc,
     cn_eeqbc2025,
     cn_eeqbc2025_en,
-    cn_eeqbc_en,
     cn_eeqbc_gxtb,
     cn_eeqbc_gxtb_en,
 )
@@ -72,18 +70,10 @@ def test_preset_fields_match_spec() -> None:
     assert cn_eeq.cn_max == defaults.CUTOFF_EEQ_MAX
     assert cn_eeq_en.cutoff == defaults.CUTOFF_EEQ
     assert cn_eeq_en.cn_max is None
-    for plain, weighted, cutoff in (
-        (cn_eeqbc, cn_eeqbc_en, defaults.CUTOFF_EEQBC),
-        (cn_eeqbc2025, cn_eeqbc2025_en, defaults.CUTOFF_EEQBC2025),
-        (cn_eeqbc_gxtb, cn_eeqbc_gxtb_en, defaults.CUTOFF_EEQBC_GXTB),
-    ):
-        assert plain.cutoff == cutoff
-        assert plain.cn_max is None
-        assert plain.pair_weight is None
-        assert weighted.cutoff == cutoff
-        assert weighted.cn_max is None
-        assert weighted.pair_weight is en_difference
-
+    assert cn_eeqbc2025.cutoff == defaults.CUTOFF_EEQBC2025
+    assert cn_eeqbc2025_en.cutoff == defaults.CUTOFF_EEQBC2025
+    assert cn_eeqbc_gxtb.cutoff == defaults.CUTOFF_EEQBC_GXTB
+    assert cn_eeqbc_gxtb_en.cutoff == defaults.CUTOFF_EEQBC_GXTB
     assert cn_gfn2.cutoff == defaults.CUTOFF_GFN2
 
 

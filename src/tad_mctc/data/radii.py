@@ -33,7 +33,6 @@ from ..units import length
 __all__ = [
     "ATOMIC_RADII",
     "COV_D3",
-    "EEQBC_COV_RADII",
     "EEQBC2025_COV_RADII",
     "EEQBC_GXTB_COV_RADII",
     "VDW_D3",
@@ -144,39 +143,6 @@ def COV_D3(
 
 
 # fmt: off
-_EEQBC_COV_RADII: tuple[float, ...] = tuple(
-    0.5 * r
-    for r in (
-        0.0000000000,  # dummy
-        1.0873678902, 0.0045628280, 2.8385414023, 2.2369359793,  # H-Be
-        2.2631432568, 2.5556464299, 2.6528219471, 2.5471166478,  # B-O
-        2.0970520036, 1.1527679853, 3.9222564151, 3.6628112720,  # F-Mg
-        3.1200757440, 3.2311571633, 3.3714412240, 3.4966508157,  # Al-S
-        3.1641167151, 1.4177781099, 4.2825156987, 4.0979720404,  # Cl-Ca
-        3.4027683492, 3.1330930644, 3.2083129359, 3.1971240284,  # Sc-Cr
-        3.0122827243, 3.0215412255, 2.9286697665, 2.9318983659,  # Mn-Ni
-        2.9333228012, 3.4211414769, 3.5543149265, 3.3547895521,  # Cu-Ge
-        3.8566746758, 4.0522579752, 3.7055903624, 2.1533955559,  # As-Kr
-        4.8750192244, 4.2251415193, 3.8193395754, 3.7700784196,  # Rb-Zr
-        3.8026660286, 3.4791250751, 3.3748738252, 3.3400607232,  # Nb-Ru
-        3.3194948126, 3.5185381046, 3.6974620558, 4.2120386946,  # Rh-Cd
-        4.2834967376, 4.0408029917, 4.1029792717, 4.5056357496,  # In-Te
-        4.1912939737, 3.1889722321, 5.3761906399, 4.9848540155,  # I-Ba
-        4.1643020686, 4.2242687055, 4.0906998457, 4.0483164017,  # La-Nd
-        4.0130748483, 3.6618368303, 3.8161213688, 3.6044393411,  # Pm-Gd
-        3.7159335631, 3.8610077243, 3.8543967507, 3.7804332520,  # Tb-Er
-        3.6171475823, 3.6614908934, 3.9127576452, 3.7447075110,  # Tm-Hf
-        3.7737132271, 3.3371881773, 3.3105897209, 3.3868061092,  # Ta-Os
-        3.4036207674, 3.5310959808, 3.5697281366, 4.3942379403,  # Ir-Hg
-        4.6313791191, 4.3952892419, 4.2961541488, 4.6294486870,  # Tl-Po
-        4.5547581691, 3.6325616087, 5.0182872162, 4.4284455579,  # At-Ra
-        3.7478960318, 2.9868700652, 3.6306659286, 3.8514208797,  # Ac-U
-        3.4838982283, 3.5107992105, 3.4255592145, 3.5581888894,  # Np-Cm
-        3.3079867688, 3.4972376288, 3.4590842861, 3.2327976004,  # Bk-Fm
-        3.4619632872, 3.7360296053, 3.5692246969,  # Md-Lr
-    )
-)
-
 _EEQBC2025_COV_RADII: tuple[float, ...] = tuple(
     0.5 * r
     for r in (
@@ -245,38 +211,6 @@ _EEQBC_GXTB_COV_RADII: tuple[float, ...] = tuple(
 # fmt: on
 
 
-def EEQBC_COV_RADII(
-    device: torch.device | None = None, dtype: torch.dtype = torch.double
-) -> Tensor:
-    """
-    Covalent radii (Bohr) for the original EEQBC coordination numbers
-    (:data:`~tad_mctc.ncoord.eeqbc.cn_eeqbc`,
-    :data:`~tad_mctc.ncoord.eeqbc.cn_eeqbc_en`), covering ``Z = 1`` to ``103``
-    (H--Lr) with a dummy ``0.0`` entry at ``Z = 0``.
-
-    Values are already in atomic units (Bohr) with the ``0.5`` factor applied
-    once; no Angstrom-to-Bohr conversion is performed. See
-    :mod:`tad_mctc.ncoord.eeqbc` for a comparison of all three EEQBC
-    parametrizations.
-
-    Parameters
-    ----------
-    device : torch.device | None, optional
-        Device of the returned tensor. Defaults to ``None``.
-    dtype : torch.dtype, optional
-        Floating-point precision of the returned tensor. Defaults to
-        ``torch.double``.
-
-    Returns
-    -------
-    Tensor
-        Covalent radii in Bohr, shape ``(104,)``.
-    """
-    return torch.tensor(
-        _EEQBC_COV_RADII, dtype=dtype, device=device, requires_grad=False
-    )
-
-
 def EEQBC2025_COV_RADII(
     device: torch.device | None = None, dtype: torch.dtype = torch.double
 ) -> Tensor:
@@ -291,7 +225,7 @@ def EEQBC2025_COV_RADII(
     ``multicharge`` EEQBC2025 parametrization (*J. Chem. Phys.* **2025**,
     *162*, 214109, DOI:
     `10.1063/5.0268978 <https://doi.org/10.1063/5.0268978>`__). See
-    :mod:`tad_mctc.ncoord.eeqbc` for a comparison of all three EEQBC
+    :mod:`tad_mctc.ncoord.eeqbc` for a comparison of both EEQBC
     parametrizations.
 
     Parameters
@@ -326,7 +260,7 @@ def EEQBC_GXTB_COV_RADII(
     g-xTB EEQBC parametrization (*ChemRxiv* **2025**, DOI:
     `10.26434/chemrxiv-2025-bjxvt
     <https://doi.org/10.26434/chemrxiv-2025-bjxvt>`__).
-    See :mod:`tad_mctc.ncoord.eeqbc` for a comparison of all three EEQBC
+    See :mod:`tad_mctc.ncoord.eeqbc` for a comparison of both EEQBC
     parametrizations.
 
     Parameters

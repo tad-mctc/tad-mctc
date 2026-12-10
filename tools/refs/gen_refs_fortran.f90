@@ -16,20 +16,17 @@
 ! limitations under the License.
 
 !> Small standalone tool that dumps the coordination number and its Cartesian
-!> gradient for the eleven counting functions tad-mctc's ``ncoord``
+!> gradient for the nine counting functions tad-mctc's ``ncoord``
 !> subpackage implements (``cn_d3``, ``cn_d4``, ``cn_eeq``, ``cn_eeq_en``,
-!> ``cn_gfn2``, ``cn_eeqbc``, ``cn_eeqbc_en``, ``cn_eeqbc2025``,
-!> ``cn_eeqbc2025_en``, ``cn_eeqbc_gxtb``, ``cn_eeqbc_gxtb_en``), computed
-!> by the mctc-lib Fortran library itself.
+!> ``cn_gfn2``, ``cn_eeqbc2025``, ``cn_eeqbc2025_en``, ``cn_eeqbc_gxtb``,
+!> ``cn_eeqbc_gxtb_en``), computed by the mctc-lib Fortran library itself.
 !>
 !> mctc-lib's own ``mctc_ncoord`` module exposes five counting functions
 !> (``cn_count%exp``, ``%dftd4``, ``%erf``, ``%erf_en``, ``%dexp``) through
-!> one generic constructor and one generic accessor. The six EEQBC variants
+!> one generic constructor and one generic accessor. The four EEQBC variants
 !> reuse ``%erf``/``%erf_en`` with self-contained covalent radii tables and
-!> model parameters for three EEQBC parametrizations:
+!> model parameters for two EEQBC parametrizations:
 !>
-!> - Original EEQBC (``cn_eeqbc``, ``cn_eeqbc_en``): original ``tad-mctc``
-!>   EEQBC parametrization with unnormalized Pauling electronegativities.
 !> - EEQBC2025 (``cn_eeqbc2025``, ``cn_eeqbc2025_en``): published EEQBC2025
 !>   parametrization from ``multicharge`` (J. Chem. Phys. 2025, 162, 214109;
 !>   DOI: 10.1063/5.0268978).
@@ -84,8 +81,6 @@
 !> ``dcn_*dr`` pair per counting function:
 !>
 !>     {"cn_d3": [...], "dcn_d3dr": [[[...]]], ...,
-!>      "cn_eeqbc": [...], "dcn_eeqbcdr": [[[...]]],
-!>      "cn_eeqbc_en": [...], "dcn_eeqbc_endr": [[[...]]],
 !>      "cn_eeqbc2025": [...], "dcn_eeqbc2025dr": [[[...]]],
 !>      "cn_eeqbc2025_en": [...], "dcn_eeqbc2025_endr": [[[...]]],
 !>      "cn_eeqbc_gxtb": [...], "dcn_eeqbc_gxtbdr": [[[...]]],
@@ -133,36 +128,6 @@ program gen_refs_fortran
 
    !> Maximum atomic number covered by the EEQBC parameter tables (H..Lr)
    integer, parameter :: max_z = 103
-
-   !> Element-specific covalent radii (Bohr) for original EEQBC (``cn_eeqbc``
-   !> and ``cn_eeqbc_en``).
-   real(wp), parameter :: eeqbc_cov_radii(max_z) = 0.5_wp*[&
-      &  1.0873678902_wp,  0.0045628280_wp,  2.8385414023_wp,  2.2369359793_wp, & !1-4
-      &  2.2631432568_wp,  2.5556464299_wp,  2.6528219471_wp,  2.5471166478_wp, & !5-8
-      &  2.0970520036_wp,  1.1527679853_wp,  3.9222564151_wp,  3.6628112720_wp, & !9-12
-      &  3.1200757440_wp,  3.2311571633_wp,  3.3714412240_wp,  3.4966508157_wp, & !13-16
-      &  3.1641167151_wp,  1.4177781099_wp,  4.2825156987_wp,  4.0979720404_wp, & !17-20
-      &  3.4027683492_wp,  3.1330930644_wp,  3.2083129359_wp,  3.1971240284_wp, & !21-24
-      &  3.0122827243_wp,  3.0215412255_wp,  2.9286697665_wp,  2.9318983659_wp, & !25-28
-      &  2.9333228012_wp,  3.4211414769_wp,  3.5543149265_wp,  3.3547895521_wp, & !29-32
-      &  3.8566746758_wp,  4.0522579752_wp,  3.7055903624_wp,  2.1533955559_wp, & !33-36
-      &  4.8750192244_wp,  4.2251415193_wp,  3.8193395754_wp,  3.7700784196_wp, & !37-40
-      &  3.8026660286_wp,  3.4791250751_wp,  3.3748738252_wp,  3.3400607232_wp, & !41-44
-      &  3.3194948126_wp,  3.5185381046_wp,  3.6974620558_wp,  4.2120386946_wp, & !45-48
-      &  4.2834967376_wp,  4.0408029917_wp,  4.1029792717_wp,  4.5056357496_wp, & !49-52
-      &  4.1912939737_wp,  3.1889722321_wp,  5.3761906399_wp,  4.9848540155_wp, & !53-56
-      &  4.1643020686_wp,  4.2242687055_wp,  4.0906998457_wp,  4.0483164017_wp, & !57-60
-      &  4.0130748483_wp,  3.6618368303_wp,  3.8161213688_wp,  3.6044393411_wp, & !61-64
-      &  3.7159335631_wp,  3.8610077243_wp,  3.8543967507_wp,  3.7804332520_wp, & !65-68
-      &  3.6171475823_wp,  3.6614908934_wp,  3.9127576452_wp,  3.7447075110_wp, & !69-72
-      &  3.7737132271_wp,  3.3371881773_wp,  3.3105897209_wp,  3.3868061092_wp, & !73-76
-      &  3.4036207674_wp,  3.5310959808_wp,  3.5697281366_wp,  4.3942379403_wp, & !77-80
-      &  4.6313791191_wp,  4.3952892419_wp,  4.2961541488_wp,  4.6294486870_wp, & !81-84
-      &  4.5547581691_wp,  3.6325616087_wp,  5.0182872162_wp,  4.4284455579_wp, & !85-88
-      &  3.7478960318_wp,  2.9868700652_wp,  3.6306659286_wp,  3.8514208797_wp, & !89-92
-      &  3.4838982283_wp,  3.5107992105_wp,  3.4255592145_wp,  3.5581888894_wp, & !93-96
-      &  3.3079867688_wp,  3.4972376288_wp,  3.4590842861_wp,  3.2327976004_wp, & !97-100
-      &  3.4619632872_wp,  3.7360296053_wp,  3.5692246969_wp] !101-103
 
    !> Element-specific covalent radii (Bohr) for EEQBC2025 (``cn_eeqbc2025``
    !> and ``cn_eeqbc2025_en``; J. Chem. Phys. 2025, 162, 214109).
@@ -255,18 +220,6 @@ program gen_refs_fortran
    ! overrides mctc-lib's erf_en default of 2.65)
    call eval_and_write(writer, work, "cn_eeq_en", mol, cn_count%erf_en, &
       & kcn=2.60_wp)
-
-   ! Original EEQBC: erf counting, kcn=2.0, norm_exp=0.75, cutoff=25,
-   ! eeqbc_cov_radii, no CN cap.
-   call eval_and_write(writer, work, "cn_eeqbc", mol, cn_count%erf, &
-      & kcn=2.0_wp, norm_exp=0.75_wp, cutoff=25.0_wp, &
-      & rcov=eeqbc_cov_radii(mol%num))
-
-   ! Original EEQBC EN-weighted: erf_en counting, same kcn/norm_exp/cutoff/
-   ! radii with mctc-lib's unnormalized Pauling EN (default).
-   call eval_and_write(writer, work, "cn_eeqbc_en", mol, cn_count%erf_en, &
-      & kcn=2.0_wp, norm_exp=0.75_wp, cutoff=25.0_wp, &
-      & rcov=eeqbc_cov_radii(mol%num))
 
    ! EEQBC2025 (J. Chem. Phys. 2025, 162, 214109): erf counting, kcn=2.0,
    ! norm_exp=0.75, cutoff=25, eeqbc2025_cov_radii, no CN cap.

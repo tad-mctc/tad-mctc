@@ -103,7 +103,7 @@ def EEQBC2025_EN(
     set Th--Lr (``Z = 90`` to ``103``) to ``1.30``, apply the ten overrides
     for Fr (``0.80``), Ac (``1.00``), Th/Pa/U/Am (``1.10``), and Np/Pu/Bk/Lr
     (``1.20``), and divide by fluorine's Pauling electronegativity (``3.98``).
-    See :mod:`tad_mctc.ncoord.eeqbc` for a comparison of all three EEQBC
+    See :mod:`tad_mctc.ncoord.eeqbc` for a comparison of both EEQBC
     parametrizations.
 
     Parameters

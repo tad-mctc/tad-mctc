@@ -531,9 +531,9 @@ def test_compile_cannot_be_combined_with_recompute_mode(
 
 
 def test_cli_eeqbc_choices_and_en_omission() -> None:
-    """CLI exposes every non-`_en` public CN preset (including `eeqbc`,
-    `eeqbc2025`, and `eeqbc_gxtb`), omits auxiliary `*_en` presets, and
-    accepts every registered model via `--cn`."""
+    """CLI exposes every non-`_en` public CN preset (including `eeqbc2025`
+    and `eeqbc_gxtb`), omits auxiliary `*_en` presets, and accepts every
+    registered model via `--cn`."""
     expected = {
         name.removeprefix("cn_"): model
         for name, model in PRESETS.items()
@@ -552,18 +552,19 @@ def test_cli_eeqbc_choices_and_en_omission() -> None:
 def test_cli_selects_distinct_eeqbc_parametrizations(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Running the CLI with `--cn` for `eeqbc`, `eeqbc2025`, and
-    `eeqbc_gxtb` evaluates each distinct parametrization cleanly."""
+    """Running the CLI with `--cn` for `eeqbc2025` and `eeqbc_gxtb`
+    evaluates each distinct parametrization cleanly."""
     structure = tmp_path / "water.xyz"
     structure.write_text(_WATER)
 
-    means: dict[str, float] = {}
-    for choice in ("eeqbc", "eeqbc2025", "eeqbc_gxtb"):
+    def _run(choice: str) -> float:
         assert (
             main(["--cn", choice, "--neighbor", "dense", str(structure)]) == 0
         )
         out = capsys.readouterr().out
         assert f"cn_{choice}" in out
-        means[choice] = float(out.split("mean")[-1].split()[0])
+        return float(out.split("mean")[-1].split()[0])
 
-    assert len(set(means.values())) == 3
+    mean_2025 = _run("eeqbc2025")
+    mean_gxtb = _run("eeqbc_gxtb")
+    assert mean_2025 != mean_gxtb

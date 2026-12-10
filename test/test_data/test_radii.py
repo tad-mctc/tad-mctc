@@ -26,17 +26,11 @@ import torch
 from tad_mctc.data import radii
 from tad_mctc.typing import Callable, Tensor
 
-_EEQBC_RADII_TABLES: list[tuple[str, Callable[[], Tensor]]] = [
-    ("eeqbc", radii.EEQBC_COV_RADII),
-    ("eeqbc2025", radii.EEQBC2025_COV_RADII),
-    ("eeqbc_gxtb", radii.EEQBC_GXTB_COV_RADII),
-]
-
 
 @pytest.mark.parametrize(
     "radii_fn",
-    [fn for _, fn in _EEQBC_RADII_TABLES],
-    ids=[name for name, _ in _EEQBC_RADII_TABLES],
+    [radii.EEQBC2025_COV_RADII, radii.EEQBC_GXTB_COV_RADII],
+    ids=["eeqbc2025", "eeqbc_gxtb"],
 )
 def test_eeqbc_radii_shape_dummy_and_positivity(
     radii_fn: Callable[[], Tensor],
@@ -53,13 +47,10 @@ def test_eeqbc_radii_shape_dummy_and_positivity(
     assert bool((table[1:] > 0.0).all())
 
 
-def test_eeqbc_radii_tables_are_pairwise_distinct() -> None:
-    """Original EEQBC, EEQBC2025, and g-xTB EEQBC radii tables are distinct
-    across all supported elements Z=1..103."""
-    orig = radii.EEQBC_COV_RADII()
+def test_eeqbc_radii_tables_are_distinct() -> None:
+    """EEQBC2025 and g-xTB EEQBC radii tables are distinct across all
+    supported elements Z=1..103."""
     r2025 = radii.EEQBC2025_COV_RADII()
     gxtb = radii.EEQBC_GXTB_COV_RADII()
 
-    assert bool((orig[1:] != r2025[1:]).all())
-    assert bool((orig[1:] != gxtb[1:]).all())
     assert bool((r2025[1:] != gxtb[1:]).all())

@@ -31,7 +31,6 @@ from ..ncoord import (
     cn_d3,
     cn_d4,
     cn_eeq,
-    cn_eeqbc,
     cn_eeqbc2025,
     cn_eeqbc_gxtb,
     cn_gfn2,
@@ -44,7 +43,6 @@ CN_MODELS: dict[str, CNModel] = {
     "d3": cn_d3,
     "d4": cn_d4,
     "eeq": cn_eeq,
-    "eeqbc": cn_eeqbc,
     "eeqbc2025": cn_eeqbc2025,
     "eeqbc_gxtb": cn_eeqbc_gxtb,
     "gfn2": cn_gfn2,
@@ -100,9 +98,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(CN_MODELS),
         default="d3",
         help=(
-            "Coordination number model to evaluate ('eeqbc': original EEQBC; "
-            "'eeqbc2025': multicharge EEQBC2025; 'eeqbc_gxtb': g-xTB EEQBC). "
-            "Defaults to 'd3'."
+            "Coordination number model to evaluate ('eeqbc2025': multicharge "
+            "EEQBC2025; 'eeqbc_gxtb': g-xTB EEQBC). Defaults to 'd3'."
         ),
     )
     parser.add_argument(

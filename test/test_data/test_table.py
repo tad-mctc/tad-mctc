@@ -27,9 +27,10 @@ import pytest
 import torch
 
 import tad_mctc.data.table as table_module
+from tad_mctc.convert import normalize_device
 from tad_mctc.data import en, radii
 from tad_mctc.data.table import _TABLE_CACHE, resolve_table
-from tad_mctc.typing import TableFunction, get_default_device
+from tad_mctc.typing import TableFunction
 
 from ..conftest import DEVICE
 
@@ -188,14 +189,12 @@ def test_compiling_bypasses_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         en.PAULING,
         en.EEQBC2025_EN,
-        radii.EEQBC_COV_RADII,
         radii.EEQBC2025_COV_RADII,
         radii.EEQBC_GXTB_COV_RADII,
     ],
     ids=[
         "pauling",
         "eeqbc2025_en",
-        "eeqbc_radii",
         "eeqbc2025_radii",
         "eeqbc_gxtb_radii",
     ],
@@ -209,9 +208,8 @@ def test_table_function_dtype_device_and_fresh_tensor(
     first = table_fn(device=DEVICE, dtype=dtype)
     second = table_fn(device=DEVICE, dtype=dtype)
 
-    expected_device = get_default_device() if DEVICE is None else DEVICE
     assert first.dtype == dtype
-    assert first.device == expected_device
+    assert first.device == normalize_device(DEVICE)
     assert not first.requires_grad
     assert first is not second
 

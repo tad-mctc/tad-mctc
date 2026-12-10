@@ -31,7 +31,6 @@ __all__ = [
     "CUTOFF_D4",
     "CUTOFF_EEQ",
     "CUTOFF_EEQ_MAX",
-    "CUTOFF_EEQBC",
     "CUTOFF_EEQBC2025",
     "CUTOFF_EEQBC_GXTB",
     "CUTOFF_GFN2",
@@ -40,8 +39,6 @@ __all__ = [
     "D4_K4",
     "D4_K5",
     "D4_K6",
-    "KCN_EEQBC",
-    "NORM_EXP_EEQBC",
     "KCN_EEQBC2025",
     "NORM_EXP_EEQBC2025",
     "KCN_EEQBC_GXTB",
@@ -79,9 +76,6 @@ CUTOFF_EEQ = 25.0
 CUTOFF_EEQ_MAX = 8.0
 """Maximum coordination number (8.0)."""
 
-CUTOFF_EEQBC = 25.0
-"""Coordination number cutoff in Bohr for the original EEQBC model (25.0)."""
-
 CUTOFF_EEQBC2025 = 25.0
 """Coordination number cutoff in Bohr for the EEQBC2025 model (25.0)."""
 
@@ -104,12 +98,6 @@ D4_K5 = 19.08857
 D4_K6 = 2 * 11.28174**2  # 254.56
 """Parameter for electronegativity scaling."""
 
-
-KCN_EEQBC = 2.0
-"""Steepness of the counting function for the original EEQBC model (2.0)."""
-
-NORM_EXP_EEQBC = 0.75
-"""Radii-sum normalization exponent for the original EEQBC model (0.75)."""
 
 KCN_EEQBC2025 = 2.0
 """Steepness of the counting function for the EEQBC2025 model (2.0)."""

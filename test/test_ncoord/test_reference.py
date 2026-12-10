@@ -44,7 +44,7 @@ from ._paths import (
     bind_precomputed,
     bind_sparse,
 )
-from ._variants import _VARIANT_ENTRIES, PRESETS, VARIANTS
+from ._variants import _FLOAT_ABS_TOLS, _REF_OVERRIDES, PRESETS, VARIANTS
 from .samples import (
     CELL_PAIRS,
     CELL_REFS,
@@ -90,9 +90,9 @@ def _assert_close(
     generated from an unwrapped periodic cell (``x23/acetic``).
 
     In single precision, the default `pytest.approx` (1e-6 relative)
-    suffices for d3/d4/eeq. `gfn2` multiplies two sigmoids and `eeqbc`
-    takes an extra `r0**norm_exp`, so they (and the EN-weighted variants)
-    compound more roundoff, up to ~1e-5, and pass `abs_tol` instead.
+    suffices for d3/d4/eeq. `gfn2` multiplies two sigmoids and the EEQBC
+    variants compound more roundoff (e.g. `r0**norm_exp` and EN weighting),
+    up to ~1e-5, so they pass `abs_tol` instead.
     """
     if dtype == torch.double:
         # `assert_close` over `allclose`: on failure it reports the max
@@ -152,11 +152,11 @@ def test_every_preset_is_listed() -> None:
     """Every public `CNModel` preset exported by `tad_mctc.ncoord` is
     covered by `VARIANTS`, using the preset directly except where an
     explicit uncapped reference model is required."""
-    assert len(VARIANTS) == len(_VARIANT_ENTRIES)
-    assert set(VARIANTS) == set(PRESETS)
+    assert _REF_OVERRIDES.keys() <= PRESETS.keys()
+    assert _FLOAT_ABS_TOLS.keys() <= PRESETS.keys()
+    assert VARIANTS.keys() == PRESETS.keys()
 
     for name, preset in PRESETS.items():
-        assert not name.startswith("_")
         variant = VARIANTS[name]
         if preset.cn_max is not None:
             assert variant.call is not preset

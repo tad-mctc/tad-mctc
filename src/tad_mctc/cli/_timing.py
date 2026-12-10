@@ -29,13 +29,11 @@ from collections.abc import Generator
 
 import torch
 
-from ._args import CN_MODELS
-
 __all__ = ["Timings"]
 
-# Column width of the live step labels, sized to the longest model label
-# (`cn_<name> (sparse, recompute)`); any longer one only shifts its own line.
-_LABEL_WIDTH = max(len(f"cn_{name} (sparse, recompute)") for name in CN_MODELS)
+# Default column width of live step labels; a longer label only shifts its
+# own line unless the caller passes a larger `label_width`.
+_LABEL_WIDTH = 28
 
 
 def _format_duration(seconds: float) -> str:
@@ -69,8 +67,9 @@ class Timings:
     nothing.
     """
 
-    def __init__(self, enabled: bool) -> None:
+    def __init__(self, enabled: bool, label_width: int = _LABEL_WIDTH) -> None:
         self.enabled = enabled
+        self._label_width = label_width
         self._entries: list[tuple[str, float]] = []
 
     @contextlib.contextmanager
@@ -80,7 +79,7 @@ class Timings:
             yield
             return
 
-        running = f"  {label:<{_LABEL_WIDTH}} ..."
+        running = f"  {label:<{self._label_width}} ..."
         print(running, end="", flush=True)
         _synchronize_cuda()
         start = time.perf_counter()
@@ -93,7 +92,7 @@ class Timings:
 
         duration = _format_duration(elapsed)
         done = (
-            f"  {label:<{_LABEL_WIDTH}} ... done "
+            f"  {label:<{self._label_width}} ... done "
             f"({duration:>{_DURATION_WIDTH}})"
         )
         print(f"\r{done}")

@@ -84,10 +84,10 @@ def _lists(
 
 def _mapped_cn(
     model: CNModel, systems: list[Structure]
-) -> tuple[_MappedMolFn, tuple[Tensor, ...]]:
-    """Returns `f(numbers, positions)` and the stacked list tensors, such
-    that `vmap(f)(numbers, positions, *stacked)` is the CN of every system
-    through its own list."""
+) -> tuple[_MappedMolFn, list[NeighborList], tuple[Tensor, ...]]:
+    """Returns `f(numbers, positions, *stacked)`, the per-system lists, and
+    the stacked list tensors, such that `vmap(f)(numbers, positions, *stacked)`
+    is the CN of every system through its own list."""
     nbls = _lists(model, systems)
     for nbl, s in zip(nbls, systems):
         nbl.check_compatible(s, model.cutoff)
@@ -119,7 +119,7 @@ def _mapped_cn(
         )
         return model(Structure(numbers=numbers, positions=positions), nbl)
 
-    return f, stacked
+    return f, nbls, stacked
 
 
 @pytest.mark.parametrize("variant_name", list(PRESETS))
@@ -131,14 +131,13 @@ def test_vmap_over_systems_values(
 ) -> None:
     model = PRESETS[variant_name]
     systems = _systems(dtype)
-    f, stacked = _mapped_cn(model, systems)
+    f, nbls, stacked = _mapped_cn(model, systems)
     numbers = torch.stack([s.numbers for s in systems])
     positions = torch.stack([s.positions for s in systems])
 
     out = torch.func.vmap(f)(numbers, positions, *stacked)
 
     # Each system through its own list, one at a time.
-    nbls = _lists(model, systems)
     loop = torch.stack([model(s, n) for s, n in zip(systems, nbls)])
     assert torch.allclose(out, loop, atol=atol, rtol=0)
 
@@ -154,12 +153,11 @@ def test_vmap_over_stacked_lists_matches_manual_stacking(
     instead of their tensors being stacked and the list rebuilt per lane."""
     model = PRESETS[variant_name]
     systems = _systems(torch.double)
-    f, stacked = _mapped_cn(model, systems)
+    f, nbls, stacked = _mapped_cn(model, systems)
     numbers = torch.stack([s.numbers for s in systems])
     positions = torch.stack([s.positions for s in systems])
     manual = torch.func.vmap(f)(numbers, positions, *stacked)
 
-    nbls = _lists(model, systems)
     out = torch.func.vmap(model, in_dims=0)(stack(systems), stack(nbls))
 
     assert torch.allclose(out, manual, atol=1e-12, rtol=0)
@@ -169,7 +167,7 @@ def test_vmap_over_stacked_lists_matches_manual_stacking(
 def test_vmap_over_systems_gradient_finite(variant_name: str) -> None:
     model = PRESETS[variant_name]
     systems = _systems(torch.double)
-    f, stacked = _mapped_cn(model, systems)
+    f, _, stacked = _mapped_cn(model, systems)
     numbers = torch.stack([s.numbers for s in systems])
     positions = torch.stack([s.positions for s in systems])
 

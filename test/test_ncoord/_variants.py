@@ -32,22 +32,7 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
-import torch
-
 from tad_mctc import ncoord
-from tad_mctc.ncoord import (
-    cn_d3,
-    cn_d4,
-    cn_eeq,
-    cn_eeq_en,
-    cn_eeqbc,
-    cn_eeqbc2025,
-    cn_eeqbc2025_en,
-    cn_eeqbc_en,
-    cn_eeqbc_gxtb,
-    cn_eeqbc_gxtb_en,
-    cn_gfn2,
-)
 from tad_mctc.ncoord.common import CNModel
 
 PRESETS: dict[str, CNModel] = {
@@ -57,17 +42,6 @@ PRESETS: dict[str, CNModel] = {
 }
 """Every public :class:`~tad_mctc.ncoord.common.CNModel` preset exported by
 :mod:`tad_mctc.ncoord`, keyed by its public name."""
-
-
-def vanishes_for_homonuclear_pairs(model: CNModel) -> bool:
-    """Return True when ``model`` assigns zero weight to pairs of atoms with
-    equal electronegativity, making any homonuclear system or single-atom
-    periodic cell identically zero."""
-    if model.pair_weight is None:
-        return False
-
-    probe = torch.tensor([1.0, 2.5, 3.98], dtype=torch.double)
-    return bool(torch.all(model.pair_weight(probe, probe) == 0.0))
 
 
 class Variant(NamedTuple):
@@ -93,26 +67,31 @@ class Variant(NamedTuple):
 # CN), so this uncapped model is what `VARIANTS["cn_eeq"]` calls; the cap
 # itself is exercised separately (`test_model.py`, `test_reference.py::
 # test_single_cnmax`, and every test iterating `PRESETS`).
-_cn_eeq_uncapped = cn_eeq.replace(cn_max=None)
+_REF_OVERRIDES: dict[str, CNModel] = {
+    "cn_eeq": PRESETS["cn_eeq"].replace(cn_max=None),
+}
+
+# Single-precision absolute tolerances for variants whose counting function
+# or EN weighting compounds more `float32` roundoff than `pytest.approx`'s
+# default `1e-6` relative tolerance (see `test_reference._assert_close`).
+_FLOAT_ABS_TOLS: dict[str, float] = {
+    "cn_gfn2": 1e-5,
+    "cn_eeq_en": 1e-5,
+    "cn_eeqbc2025": 1e-5,
+    "cn_eeqbc2025_en": 1e-5,
+    "cn_eeqbc_gxtb": 1e-5,
+    "cn_eeqbc_gxtb_en": 1e-5,
+}
 
 # Every variant is exercised against the full shared sample list(s): every
 # stored sample carries a `cn_<variant>`/`dcn_<variant>dr` pair for every
 # variant (see `samples.py`), so there is no reason for a variant to see
 # only a subset of either.
-_VARIANT_ENTRIES: tuple[Variant, ...] = (
-    Variant("cn_d3", cn_d3),
-    Variant("cn_d4", cn_d4),
-    Variant("cn_gfn2", cn_gfn2, abs_tol=1e-5),
-    Variant("cn_eeq", _cn_eeq_uncapped),
-    Variant("cn_eeqbc", cn_eeqbc, abs_tol=1e-5),
-    Variant("cn_eeq_en", cn_eeq_en, abs_tol=1e-5),
-    Variant("cn_eeqbc_en", cn_eeqbc_en, abs_tol=1e-5),
-    Variant("cn_eeqbc2025", cn_eeqbc2025, abs_tol=1e-5),
-    Variant("cn_eeqbc2025_en", cn_eeqbc2025_en, abs_tol=1e-5),
-    Variant("cn_eeqbc_gxtb", cn_eeqbc_gxtb, abs_tol=1e-5),
-    Variant("cn_eeqbc_gxtb_en", cn_eeqbc_gxtb_en, abs_tol=1e-5),
-)
-
 VARIANTS: dict[str, Variant] = {
-    variant.name: variant for variant in _VARIANT_ENTRIES
+    name: Variant(
+        name,
+        _REF_OVERRIDES.get(name, preset),
+        abs_tol=_FLOAT_ABS_TOLS.get(name),
+    )
+    for name, preset in PRESETS.items()
 }

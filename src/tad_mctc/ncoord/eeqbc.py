@@ -44,13 +44,6 @@ Parametrizations
      - ``cutoff`` (Bohr)
      - Radii
      - EN (``*_en``)
-   * - Original EEQBC
-     - :data:`cn_eeqbc`, :data:`cn_eeqbc_en`
-     - ``2.0``
-     - ``0.75``
-     - ``25.0``
-     - :func:`~tad_mctc.data.radii.EEQBC_COV_RADII`
-     - :func:`~tad_mctc.data.en.PAULING`
    * - EEQBC2025
      - :data:`cn_eeqbc2025`, :data:`cn_eeqbc2025_en`
      - ``2.0``
@@ -65,21 +58,6 @@ Parametrizations
      - ``35.0``
      - :func:`~tad_mctc.data.radii.EEQBC_GXTB_COV_RADII`
      - :func:`~tad_mctc.data.en.EEQBC2025_EN`
-
-- **Original EEQBC** (:data:`cn_eeqbc`, :data:`cn_eeqbc_en`): preserves
-  ``tad-mctc``'s original parametrization with unnormalized
-  :func:`~tad_mctc.data.en.PAULING` electronegativities.
-- **EEQBC2025** (:data:`cn_eeqbc2025`, :data:`cn_eeqbc2025_en`): ``multicharge``
-  EEQBC2025 parametrization (*J. Chem. Phys.* **2025**, *162*, 214109,
-  DOI: `10.1063/5.0268978 <https://doi.org/10.1063/5.0268978>`__) with updated
-  covalent radii and fluorine-normalized :func:`~tad_mctc.data.en.EEQBC2025_EN`.
-- **EEQBC g-xTB** (:data:`cn_eeqbc_gxtb`, :data:`cn_eeqbc_gxtb_en`): g-xTB
-  EEQBC parametrization (*ChemRxiv* **2025**, DOI:
-  `10.26434/chemrxiv-2025-bjxvt
-  <https://doi.org/10.26434/chemrxiv-2025-bjxvt>`__)
-  with a flatter counting function (``kcn = 1.80``, ``norm_exp = 1.0``),
-  longer cutoff (``35.0`` Bohr), g-xTB covalent radii, and
-  :func:`~tad_mctc.data.en.EEQBC2025_EN`.
 """
 
 from __future__ import annotations
@@ -93,43 +71,12 @@ from .count import erf_count
 from .eeq import en_difference
 
 __all__ = [
-    "cn_eeqbc",
-    "cn_eeqbc_en",
     "cn_eeqbc2025",
     "cn_eeqbc2025_en",
     "cn_eeqbc_gxtb",
     "cn_eeqbc_gxtb_en",
 ]
 
-
-cn_eeqbc = CNModel(
-    count=partial(
-        erf_count,
-        kcn=defaults.KCN_EEQBC,
-        norm_exp=defaults.NORM_EXP_EEQBC,
-    ),
-    cutoff=defaults.CUTOFF_EEQBC,
-    rcov=radii.EEQBC_COV_RADII,
-)
-"""
-Unweighted coordination number of the original EEQBC parametrization
-(:func:`~tad_mctc.data.radii.EEQBC_COV_RADII`,
-:data:`~tad_mctc.ncoord.defaults.KCN_EEQBC`,
-:data:`~tad_mctc.ncoord.defaults.NORM_EXP_EEQBC`,
-:data:`~tad_mctc.ncoord.defaults.CUTOFF_EEQBC`). See
-:mod:`tad_mctc.ncoord.eeqbc` and :class:`~tad_mctc.ncoord.common.CNModel`.
-"""
-
-cn_eeqbc_en = cn_eeqbc.replace(
-    en=en.PAULING,
-    pair_weight=en_difference,
-)
-"""
-Electronegativity-weighted coordination number of the original EEQBC
-parametrization: :data:`cn_eeqbc` weighted by
-:func:`~tad_mctc.ncoord.eeq.en_difference` with
-:func:`~tad_mctc.data.en.PAULING`. See :mod:`tad_mctc.ncoord.eeqbc`.
-"""
 
 cn_eeqbc2025 = CNModel(
     count=partial(

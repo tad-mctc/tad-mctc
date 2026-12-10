@@ -1,19 +1,18 @@
 # tools/refs
 
 Regenerates `test/references/`, one JSON file per molecule holding the
-coordination number and its Cartesian gradient for each of the eleven
+coordination number and its Cartesian gradient for each of the nine
 counting functions `tad_mctc.ncoord` implements (`cn_d3`, `cn_d4`,
-`cn_eeq`, `cn_eeq_en`, `cn_gfn2`, `cn_eeqbc`, `cn_eeqbc_en`,
-`cn_eeqbc2025`, `cn_eeqbc2025_en`, `cn_eeqbc_gxtb`, `cn_eeqbc_gxtb_en`).
-The first five are computed by mctc-lib -- the Fortran library
-`tad_mctc.ncoord` is a PyTorch port of -- via its `mctc_ncoord` module,
-which exposes five counting functions through one generic constructor
-(`new_ncoord`) and one generic accessor (`get_cn`, which also returns the
-analytic gradient). The six EEQBC variants reuse mctc-lib's `erf`/`erf_en`
-counting functions with self-contained covalent radii tables and model
-parameters for the three EEQBC parametrizations described below -- mctc-lib
-itself has no EEQBC-specific counting function, since EEQBC lives in
-`multicharge`, one level up the Grimme-group stack.
+`cn_eeq`, `cn_eeq_en`, `cn_gfn2`, `cn_eeqbc2025`, `cn_eeqbc2025_en`,
+`cn_eeqbc_gxtb`, `cn_eeqbc_gxtb_en`). The first five are computed by
+mctc-lib -- the Fortran library `tad_mctc.ncoord` is a PyTorch port of --
+via its `mctc_ncoord` module, which exposes five counting functions through
+one generic constructor (`new_ncoord`) and one generic accessor (`get_cn`,
+which also returns the analytic gradient). The four EEQBC variants reuse
+mctc-lib's `erf`/`erf_en` counting functions with self-contained covalent
+radii tables and model parameters for the two EEQBC parametrizations
+described below -- mctc-lib itself has no EEQBC-specific counting function,
+since EEQBC lives in `multicharge`, one level up the Grimme-group stack.
 
 Building `gen_refs_fortran` fetches mctc-lib v0.5.2 from GitHub and builds
 it from source, via [fpm](https://fpm.fortran-lang.org/) (`fpm.toml`) or
@@ -75,19 +74,16 @@ defaults, which for `cn_d4`, `cn_eeq` and `cn_eeq_en` differ slightly.
 
 ## EEQBC parametrizations and self-contained tables
 
-None of the six EEQBC variants apply a CN cap (`cut` omitted). Each uses
+None of the four EEQBC variants apply a CN cap (`cut` omitted). Each uses
 mctc-lib's `erf` / `erf_en` counting function with its own parameters:
 
 | Parametrization | Variants | `kcn` | `norm_exp` | `cutoff` (Bohr) | Radii table | EN (`*_en`) |
 | --- | --- | --- | --- | --- | --- | --- |
-| Original EEQBC | `cn_eeqbc`, `cn_eeqbc_en` | `2.0` | `0.75` | `25.0` | `eeqbc_cov_radii` | mctc-lib `get_pauling_en` |
 | EEQBC2025 | `cn_eeqbc2025`, `cn_eeqbc2025_en` | `2.0` | `0.75` | `25.0` | `eeqbc2025_cov_radii` | `get_eeqbc2025_en` |
 | EEQBC g-xTB | `cn_eeqbc_gxtb`, `cn_eeqbc_gxtb_en` | `1.80` | `1.0` | `35.0` | `eeqbc_gxtb_cov_radii` | `get_eeqbc2025_en` |
 
 References:
 
-- **Original EEQBC**: original `tad-mctc` EEQBC parametrization using
-  unnormalized Pauling electronegativities for `cn_eeqbc_en`.
 - **EEQBC2025**: published `multicharge` EEQBC2025 parametrization
   (Froitzheim, Müller, Hansen, Grimme, *J. Chem. Phys.* 2025, 162, 214109;
   DOI: `10.1063/5.0268978`).

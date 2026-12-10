@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -111,30 +112,21 @@ def format_reference_json(
     small and readable without rewriting large lines. Scalars with magnitude
     below ``tol`` are flushed to ``0``; non-finite floats raise ``ValueError``.
     """
-    lines = ["{"]
-    items = list(data.items())
+    dump = partial(json.dumps, separators=(",", ":"), allow_nan=False)
+    entries: list[str] = []
 
-    for idx, (key, raw_value) in enumerate(items):
-        comma = "," if idx < len(items) - 1 else ""
+    for key, raw_value in data.items():
         value = _flush_sub_ulp(raw_value, tol)
         key_json = json.dumps(key)
 
         if isinstance(value, list) and value and isinstance(value[0], list):
-            lines.append(f"  {key_json}: [")
-            for row_idx, row in enumerate(value):
-                row_comma = "," if row_idx < len(value) - 1 else ""
-                row_json = json.dumps(
-                    row, separators=(",", ":"), allow_nan=False
-                )
-                lines.append(f"    {row_json}{row_comma}")
-
-            lines.append(f"  ]{comma}")
+            rows = ",\n".join(f"    {dump(row)}" for row in value)
+            entries.append(f"  {key_json}: [\n{rows}\n  ]")
         else:
-            val_json = json.dumps(value, separators=(",", ":"), allow_nan=False)
-            lines.append(f"  {key_json}: {val_json}{comma}")
+            entries.append(f"  {key_json}: {dump(value)}")
 
-    lines.append("}")
-    return "\n".join(lines) + "\n"
+    body = ",\n".join(entries)
+    return f"{{\n{body}\n}}\n" if entries else "{}\n"
 
 
 def run_tool(
