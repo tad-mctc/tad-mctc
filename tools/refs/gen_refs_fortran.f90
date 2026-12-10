@@ -79,6 +79,7 @@
 !> ``torch.tensor(...)`` reconstruct directly with no reshaping needed on
 !> the Python side.
 program gen_refs_fortran
+   use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
    use, intrinsic :: iso_fortran_env, only : output_unit, error_unit, input_unit
    use mctc_cutoff, only : wrap_to_central_cell
    use mctc_data, only : get_pauling_en
@@ -87,25 +88,31 @@ program gen_refs_fortran
    use mctc_ncoord, only : new_ncoord, cn_count, ncoord_type
    implicit none
 
-   type(structure_type) :: mol
+   !> Minimal streaming JSON object writer
+   type :: json_writer_type
 
-   integer :: nat, iat, is_periodic, ivec
-   integer, allocatable :: num(:)
-   real(wp), allocatable :: xyz(:, :)
+      !> Output I/O unit
+      integer :: unit = output_unit
 
-   real(wp) :: lattice(3, 3)
-   logical :: periodic(3)
-   integer :: periodic_flag(3)
+      !> Whether at least one key-value pair has already been written
+      logical :: has_entries = .false.
 
-   real(wp), allocatable :: cn_d3(:), cn_d4(:), cn_eeq(:), cn_gfn2(:), cn_eeq_en(:)
-   real(wp), allocatable :: dcn_d3dr(:, :, :), dcn_d4dr(:, :, :), dcn_eeqdr(:, :, :)
-   real(wp), allocatable :: dcn_gfn2dr(:, :, :), dcn_eeq_endr(:, :, :)
+   end type json_writer_type
 
-   real(wp), allocatable :: cn_eeqbc(:), cn_eeqbc_en(:)
-   real(wp), allocatable :: dcn_eeqbcdr(:, :, :), dcn_eeqbc_endr(:, :, :)
+   !> Reusable scratch buffers for coordination-number evaluation
+   type :: cn_workspace_type
 
-   real(wp), allocatable :: cn_eeqbc2025(:), cn_eeqbc2025_en(:), en(:)
-   real(wp), allocatable :: dcn_eeqbc2025dr(:, :, :), dcn_eeqbc2025_endr(:, :, :)
+      !> Coordination numbers, shape (nat)
+      real(wp), allocatable :: cn(:)
+
+      !> Cartesian CN gradient in mctc-lib layout, shape (3, nat, nat)
+      real(wp), allocatable :: dcndr(:, :, :)
+
+      !> Strain derivative buffer required by mctc-lib's gradient branch,
+      !> shape (3, 3, nat)
+      real(wp), allocatable :: dcndL(:, :, :)
+
+   end type cn_workspace_type
 
    !> Element-specific covalent radii for the EEQBC coordination number,
    !> copied verbatim from ``multicharge``'s
@@ -174,23 +181,153 @@ program gen_refs_fortran
       & 2.7188494129_wp, 2.7941335957_wp, 3.2020860461_wp, 1.5623494196_wp, & ! Bk-Fm
       & 2.8208057454_wp, 2.8130190589_wp, 2.7482546063_wp] ! Md-Lr
 
-   read(input_unit, *) nat
+   type(structure_type) :: mol
+   type(json_writer_type) :: writer
+   type(cn_workspace_type) :: work
+
+   call read_input(input_unit, mol, max_z=size(eeqbc_cov_radii))
+   call alloc_workspace(work, mol%nat)
+
+   call json_begin(writer, output_unit)
+
+   ! tad_mctc.ncoord.d3.cn_d3: exp counting, kcn=16, cutoff=25 (mctc-lib defaults)
+   call eval_and_write(writer, work, "cn_d3", mol, cn_count%exp)
+
+   ! tad_mctc.ncoord.d4.cn_d4: dftd4 counting, cutoff=30 (tad-mctc overrides
+   ! mctc-lib's default of 25); kcn/rcov/en/k4/k5/k6 match mctc-lib defaults
+   call eval_and_write(writer, work, "cn_d4", mol, cn_count%dftd4, &
+      & cutoff=30.0_wp)
+
+   ! test_ncoord/test_molecular.py's own `_cn_eeq_uncapped` (not the public
+   ! tad_mctc.ncoord.eeq.cn_eeq) uses kcn=7.5, cutoff=25 and no CN cap
+   ! (cn_max=None) -- match that, not cn_eeq's cn_max=8 cap.
+   call eval_and_write(writer, work, "cn_eeq", mol, cn_count%erf, kcn=7.5_wp)
+
+   ! tad_mctc.ncoord.gfn2.cn_gfn2: dexp counting, ka=10/kb=20/r_shift=2/
+   ! cutoff=25 (mctc-lib defaults)
+   call eval_and_write(writer, work, "cn_gfn2", mol, cn_count%dexp)
+
+   ! tad_mctc.ncoord.eeq.cn_eeq_en: erf_en counting, kcn=2.60 (tad-mctc
+   ! overrides mctc-lib's erf_en default of 2.65)
+   call eval_and_write(writer, work, "cn_eeq_en", mol, cn_count%erf_en, &
+      & kcn=2.60_wp)
+
+   ! tad_mctc.ncoord.eeqbc.cn_eeqbc: erf counting with EEQBC's own kcn=2.0,
+   ! norm_exp=0.75 and covalent radii (none of which match mctc-lib's or
+   ! EEQ's defaults); cutoff=25 matches mctc-lib's generic-erf default.
+   call eval_and_write(writer, work, "cn_eeqbc", mol, cn_count%erf, &
+      & kcn=2.0_wp, norm_exp=0.75_wp, rcov=eeqbc_cov_radii(mol%num))
+
+   ! tad_mctc.ncoord.eeqbc.cn_eeqbc_en: erf_en counting, same EEQBC
+   ! kcn/norm_exp/radii as cn_eeqbc above.
+   call eval_and_write(writer, work, "cn_eeqbc_en", mol, cn_count%erf_en, &
+      & kcn=2.0_wp, norm_exp=0.75_wp, rcov=eeqbc_cov_radii(mol%num))
+
+   ! tad_mctc.ncoord.eeqbc.cn_eeqbc2025: erf counting as set up by
+   ! multicharge's new_eeqbc2025_model: kcn=1.80, cutoff=35, default
+   ! norm_exp=1, EEQBC2025 covalent radii, no cap.
+   call eval_and_write(writer, work, "cn_eeqbc2025", mol, cn_count%erf, &
+      & kcn=1.80_wp, cutoff=35.0_wp, rcov=eeqbc2025_cov_radii(mol%num))
+
+   ! tad_mctc.ncoord.eeqbc.cn_eeqbc2025_en: erf_en counting, same parameters,
+   ! with Pauling electronegativities normalized to fluorine and the
+   ! actinides adjusted exactly as in new_eeqbc2025_model.
+   call eval_and_write(writer, work, "cn_eeqbc2025_en", mol, cn_count%erf_en, &
+      & kcn=1.80_wp, cutoff=35.0_wp, rcov=eeqbc2025_cov_radii(mol%num), &
+      & en=get_eeqbc2025_en(mol%num))
+
+   call json_end(writer)
+
+
+contains
+
+
+!> Print an error message to standard error and abort with exit code 1.
+subroutine fail(message)
+
+   !> Diagnostic error message
+   character(len=*), intent(in) :: message
+
+   write(error_unit, "(a)") trim(message)
+   error stop 1
+end subroutine fail
+
+
+!> Read a molecular or periodic structure from an input unit and wrap
+!> periodic coordinates into the central cell.
+subroutine read_input(unit, mol, max_z)
+
+   !> Input I/O unit
+   integer, intent(in) :: unit
+
+   !> Populated mctc-lib structure
+   type(structure_type), intent(out) :: mol
+
+   !> Maximum supported atomic number
+   integer, intent(in) :: max_z
+
+   integer :: nat, iat, is_periodic, ivec, stat
+   integer :: periodic_flag(3)
+   integer, allocatable :: num(:)
+   real(wp), allocatable :: xyz(:, :)
+   real(wp) :: lattice(3, 3)
+   logical :: periodic(3)
+   character(len=256) :: msg, err
+
+   read(unit, *, iostat=stat, iomsg=msg) nat
+   if (stat /= 0) call fail("Failed to read number of atoms: " // trim(msg))
+
+   if (nat < 1) call fail("Number of atoms must be positive")
 
    allocate(num(nat), xyz(3, nat))
    do iat = 1, nat
-      read(input_unit, *) num(iat), xyz(1, iat), xyz(2, iat), xyz(3, iat)
+      read(unit, *, iostat=stat, iomsg=msg) &
+         & num(iat), xyz(1, iat), xyz(2, iat), xyz(3, iat)
+      if (stat /= 0) then
+         write(err, "(a, i0, a, a)") &
+            & "Failed to read atom ", iat, ": ", trim(msg)
+         call fail(err)
+      end if
+
+      if (num(iat) < 1 .or. num(iat) > max_z) then
+         write(err, "(a, i0, a, i0, a, i0, a)") &
+            & "Atomic number ", num(iat), " at atom ", iat, &
+            & " is out of supported range (1..", max_z, ")"
+         call fail(err)
+      end if
    end do
 
-   read(input_unit, *) is_periodic
+   read(unit, *, iostat=stat, iomsg=msg) is_periodic
+   if (stat /= 0) call fail("Failed to read periodicity flag: " // trim(msg))
+
+   if (is_periodic /= 0 .and. is_periodic /= 1) then
+      call fail("Periodicity flag must be 0 or 1")
+   end if
+
    if (is_periodic == 1) then
       ! mctc-lib stores lattice vectors as columns (lattice(:, i) is the
       ! i-th vector, see mctc/cutoff.f90's own get_lattice_points), so
       ! reading input row `ivec` (tad-mctc's row convention) straight into
       ! column `ivec` here is the transpose, with no separate step.
       do ivec = 1, 3
-         read(input_unit, *) lattice(1, ivec), lattice(2, ivec), lattice(3, ivec)
+         read(unit, *, iostat=stat, iomsg=msg) &
+            & lattice(1, ivec), lattice(2, ivec), lattice(3, ivec)
+         if (stat /= 0) then
+            write(err, "(a, i0, a, a)") &
+               & "Failed to read lattice vector ", ivec, ": ", trim(msg)
+            call fail(err)
+         end if
       end do
-      read(input_unit, *) periodic_flag(1), periodic_flag(2), periodic_flag(3)
+
+      read(unit, *, iostat=stat, iomsg=msg) &
+         & periodic_flag(1), periodic_flag(2), periodic_flag(3)
+      if (stat /= 0) then
+         call fail("Failed to read periodicity mask: " // trim(msg))
+      end if
+
+      if (any(periodic_flag /= 0 .and. periodic_flag /= 1)) then
+         call fail("Periodicity mask entries must be 0 or 1")
+      end if
       periodic = periodic_flag /= 0
 
       ! `get_translations` (mctc/cutoff.f90), which `get_cn` uses to size
@@ -210,217 +347,213 @@ program gen_refs_fortran
    else
       call new(mol, num, xyz)
    end if
+end subroutine read_input
 
-   allocate(cn_d3(nat), cn_d4(nat), cn_eeq(nat), cn_gfn2(nat), cn_eeq_en(nat))
-   allocate(dcn_d3dr(3, nat, nat), dcn_d4dr(3, nat, nat), dcn_eeqdr(3, nat, nat))
-   allocate(dcn_gfn2dr(3, nat, nat), dcn_eeq_endr(3, nat, nat))
 
-   allocate(cn_eeqbc(nat), cn_eeqbc_en(nat))
-   allocate(dcn_eeqbcdr(3, nat, nat), dcn_eeqbc_endr(3, nat, nat))
+!> Allocate reusable coordination-number and gradient scratch buffers.
+subroutine alloc_workspace(work, nat)
 
-   allocate(cn_eeqbc2025(nat), cn_eeqbc2025_en(nat))
-   allocate(dcn_eeqbc2025dr(3, nat, nat), dcn_eeqbc2025_endr(3, nat, nat))
+   !> Reusable scratch workspace
+   type(cn_workspace_type), intent(out) :: work
 
-   ! tad_mctc.ncoord.d3.cn_d3: exp counting, kcn=16, cutoff=25 (mctc-lib defaults)
-   call eval(mol, cn_count%exp, cn_d3, dcn_d3dr)
+   !> Number of atoms
+   integer, intent(in) :: nat
 
-   ! tad_mctc.ncoord.d4.cn_d4: dftd4 counting, cutoff=30 (tad-mctc overrides
-   ! mctc-lib's default of 25); kcn/rcov/en/k4/k5/k6 match mctc-lib defaults
-   call eval(mol, cn_count%dftd4, cn_d4, dcn_d4dr, cutoff=30.0_wp)
+   allocate(work%cn(nat), work%dcndr(3, nat, nat), work%dcndL(3, 3, nat))
+end subroutine alloc_workspace
 
-   ! test_ncoord/test_molecular.py's own `_cn_eeq_uncapped` (not the public
-   ! tad_mctc.ncoord.eeq.cn_eeq) uses kcn=7.5, cutoff=25 and no CN cap
-   ! (cn_max=None) -- match that, not cn_eeq's cn_max=8 cap.
-   call eval(mol, cn_count%erf, cn_eeq, dcn_eeqdr, kcn=7.5_wp)
 
-   ! tad_mctc.ncoord.gfn2.cn_gfn2: dexp counting, ka=10/kb=20/r_shift=2/
-   ! cutoff=25 (mctc-lib defaults)
-   call eval(mol, cn_count%dexp, cn_gfn2, dcn_gfn2dr)
+!> Compute fluorine-normalized Pauling electronegativities with the
+!> actinide adjustments of ``new_eeqbc2025_model``.
+elemental function get_eeqbc2025_en(num) result(en)
 
-   ! tad_mctc.ncoord.eeq.cn_eeq_en: erf_en counting, kcn=2.60 (tad-mctc
-   ! overrides mctc-lib's erf_en default of 2.65)
-   call eval(mol, cn_count%erf_en, cn_eeq_en, dcn_eeq_endr, kcn=2.60_wp)
+   !> Atomic number
+   integer, intent(in) :: num
 
-   ! tad_mctc.ncoord.eeqbc.cn_eeqbc: erf counting with EEQBC's own kcn=2.0,
-   ! norm_exp=0.75 and covalent radii (none of which match mctc-lib's or
-   ! EEQ's defaults); cutoff=25 matches mctc-lib's generic-erf default.
-   call eval(mol, cn_count%erf, cn_eeqbc, dcn_eeqbcdr, &
-      & kcn=2.0_wp, norm_exp=0.75_wp, rcov=eeqbc_cov_radii(mol%num))
+   !> Normalized electronegativity
+   real(wp) :: en
 
-   ! tad_mctc.ncoord.eeqbc.cn_eeqbc_en: erf_en counting, same EEQBC
-   ! kcn/norm_exp/radii as cn_eeqbc above.
-   call eval(mol, cn_count%erf_en, cn_eeqbc_en, dcn_eeqbc_endr, &
-      & kcn=2.0_wp, norm_exp=0.75_wp, rcov=eeqbc_cov_radii(mol%num))
-
-   ! tad_mctc.ncoord.eeqbc.cn_eeqbc2025: erf counting as set up by
-   ! multicharge's new_eeqbc2025_model: kcn=1.80, cutoff=35, default
-   ! norm_exp=1, EEQBC2025 covalent radii, no cap.
-   call eval(mol, cn_count%erf, cn_eeqbc2025, dcn_eeqbc2025dr, &
-      & kcn=1.80_wp, cutoff=35.0_wp, rcov=eeqbc2025_cov_radii(mol%num))
-
-   ! tad_mctc.ncoord.eeqbc.cn_eeqbc2025_en: erf_en counting, same parameters,
-   ! with Pauling electronegativities normalized to fluorine and the
-   ! actinides adjusted exactly as in new_eeqbc2025_model.
-   en = get_pauling_en(mol%num)
-   en = merge(en, 1.30_wp, mol%num < 90)
-   en = merge(0.80_wp, en, mol%num == 87)
-   en = merge(1.00_wp, en, mol%num == 89)
-   en = merge(1.10_wp, en, mol%num == 90 .or. mol%num == 91 &
-      & .or. mol%num == 92 .or. mol%num == 95)
-   en = merge(1.20_wp, en, mol%num == 93 .or. mol%num == 94 &
-      & .or. mol%num == 97 .or. mol%num == 103)
+   en = get_pauling_en(num)
+   if (num >= 90) en = 1.30_wp
+   select case (num)
+   case (87)
+      en = 0.80_wp
+   case (89)
+      en = 1.00_wp
+   case (90, 91, 92, 95)
+      en = 1.10_wp
+   case (93, 94, 97, 103)
+      en = 1.20_wp
+   end select
    en = en / 3.98_wp
-   call eval(mol, cn_count%erf_en, cn_eeqbc2025_en, dcn_eeqbc2025_endr, &
-      & kcn=1.80_wp, cutoff=35.0_wp, rcov=eeqbc2025_cov_radii(mol%num), en=en)
+end function get_eeqbc2025_en
 
-   call write_json(output_unit, cn_d3, dcn_d3dr, cn_d4, dcn_d4dr, cn_eeq, &
-      & dcn_eeqdr, cn_gfn2, dcn_gfn2dr, cn_eeq_en, dcn_eeq_endr, &
-      & cn_eeqbc, dcn_eeqbcdr, cn_eeqbc_en, dcn_eeqbc_endr, &
-      & cn_eeqbc2025, dcn_eeqbc2025dr, cn_eeqbc2025_en, dcn_eeqbc2025_endr)
 
-contains
+!> Build one coordination-number evaluator, compute CN and its Cartesian
+!> gradient into reusable scratch buffers, and write them into the streaming
+!> JSON object under ``<name>`` and ``d<name>dr``.
+subroutine eval_and_write(writer, work, name, mol, cn_count_type, &
+      & kcn, cutoff, cut, norm_exp, rcov, en)
 
-   !> Build one coordination-number evaluator and evaluate CN + gradient.
-   subroutine eval(mol, cn_count_type, cn, dcndr, kcn, cutoff, cut, norm_exp, rcov, en)
-      type(structure_type), intent(in) :: mol
-      integer, intent(in) :: cn_count_type
-      real(wp), intent(out) :: cn(:)
-      real(wp), intent(out) :: dcndr(:, :, :)
-      real(wp), intent(in), optional :: kcn
-      real(wp), intent(in), optional :: cutoff
-      real(wp), intent(in), optional :: cut
-      real(wp), intent(in), optional :: norm_exp
-      real(wp), intent(in), optional :: rcov(:)
-      real(wp), intent(in), optional :: en(:)
+   !> Streaming JSON writer state
+   type(json_writer_type), intent(inout) :: writer
 
-      class(ncoord_type), allocatable :: ncoord
-      type(error_type), allocatable :: error
-      real(wp), allocatable :: dcndL(:, :, :)
+   !> Reusable CN and derivative scratch buffers
+   type(cn_workspace_type), intent(inout) :: work
 
-      call new_ncoord(ncoord, mol, cn_count_type, error, kcn=kcn, cutoff=cutoff, &
-         & cut=cut, norm_exp=norm_exp, rcov=rcov, en=en)
-      if (allocated(error)) then
-         write(error_unit, "(a)") error%message
-         error stop 1
-      end if
+   !> Variant name used as the CN JSON key (gradient key is ``d<name>dr``)
+   character(len=*), intent(in) :: name
 
-      ! get_coordination_number only takes the gradient branch (vs. the
-      ! energy-only one) when BOTH dcndr and dcndL are present -- dcndL
-      ! (strain derivative) is irrelevant for this molecular-only tool and
-      ! discarded, but has to be passed to make get_cn compute dcndr at all.
-      allocate(dcndL(3, 3, size(cn)))
-      call ncoord%get_cn(mol, cn, dcndr, dcndL)
-   end subroutine eval
+   !> Molecular or periodic structure
+   type(structure_type), intent(in) :: mol
 
-   !> Write all eighteen arrays as one line of JSON, at full double precision.
-   subroutine write_json(unit, cn_d3, dcn_d3dr, cn_d4, dcn_d4dr, cn_eeq, &
-         & dcn_eeqdr, cn_gfn2, dcn_gfn2dr, cn_eeq_en, dcn_eeq_endr, &
-         & cn_eeqbc, dcn_eeqbcdr, cn_eeqbc_en, dcn_eeqbc_endr, &
-         & cn_eeqbc2025, dcn_eeqbc2025dr, cn_eeqbc2025_en, dcn_eeqbc2025_endr)
-      integer, intent(in) :: unit
-      real(wp), intent(in) :: cn_d3(:), dcn_d3dr(:, :, :)
-      real(wp), intent(in) :: cn_d4(:), dcn_d4dr(:, :, :)
-      real(wp), intent(in) :: cn_eeq(:), dcn_eeqdr(:, :, :)
-      real(wp), intent(in) :: cn_gfn2(:), dcn_gfn2dr(:, :, :)
-      real(wp), intent(in) :: cn_eeq_en(:), dcn_eeq_endr(:, :, :)
-      real(wp), intent(in) :: cn_eeqbc(:), dcn_eeqbcdr(:, :, :)
-      real(wp), intent(in) :: cn_eeqbc_en(:), dcn_eeqbc_endr(:, :, :)
-      real(wp), intent(in) :: cn_eeqbc2025(:), dcn_eeqbc2025dr(:, :, :)
-      real(wp), intent(in) :: cn_eeqbc2025_en(:), dcn_eeqbc2025_endr(:, :, :)
+   !> Counting-function enumerator from ``mctc_ncoord``
+   integer, intent(in) :: cn_count_type
 
-      write(unit, "(a)", advance="no") '{"cn_d3": '
-      call write_vector(unit, cn_d3)
-      write(unit, "(a)", advance="no") ', "dcn_d3dr": '
-      call write_grad(unit, dcn_d3dr)
+   !> Optional steepness parameter
+   real(wp), intent(in), optional :: kcn
 
-      write(unit, "(a)", advance="no") ', "cn_d4": '
-      call write_vector(unit, cn_d4)
-      write(unit, "(a)", advance="no") ', "dcn_d4dr": '
-      call write_grad(unit, dcn_d4dr)
+   !> Optional real-space cutoff (Bohr)
+   real(wp), intent(in), optional :: cutoff
 
-      write(unit, "(a)", advance="no") ', "cn_eeq": '
-      call write_vector(unit, cn_eeq)
-      write(unit, "(a)", advance="no") ', "dcn_eeqdr": '
-      call write_grad(unit, dcn_eeqdr)
+   !> Optional maximum coordination-number cap
+   real(wp), intent(in), optional :: cut
 
-      write(unit, "(a)", advance="no") ', "cn_gfn2": '
-      call write_vector(unit, cn_gfn2)
-      write(unit, "(a)", advance="no") ', "dcn_gfn2dr": '
-      call write_grad(unit, dcn_gfn2dr)
+   !> Optional radii-sum normalization exponent
+   real(wp), intent(in), optional :: norm_exp
 
-      write(unit, "(a)", advance="no") ', "cn_eeq_en": '
-      call write_vector(unit, cn_eeq_en)
-      write(unit, "(a)", advance="no") ', "dcn_eeq_endr": '
-      call write_grad(unit, dcn_eeq_endr)
+   !> Optional per-species covalent radii (Bohr)
+   real(wp), intent(in), optional :: rcov(:)
 
-      write(unit, "(a)", advance="no") ', "cn_eeqbc": '
-      call write_vector(unit, cn_eeqbc)
-      write(unit, "(a)", advance="no") ', "dcn_eeqbcdr": '
-      call write_grad(unit, dcn_eeqbcdr)
+   !> Optional per-species electronegativities
+   real(wp), intent(in), optional :: en(:)
 
-      write(unit, "(a)", advance="no") ', "cn_eeqbc_en": '
-      call write_vector(unit, cn_eeqbc_en)
-      write(unit, "(a)", advance="no") ', "dcn_eeqbc_endr": '
-      call write_grad(unit, dcn_eeqbc_endr)
+   class(ncoord_type), allocatable :: ncoord
+   type(error_type), allocatable :: error
 
-      write(unit, "(a)", advance="no") ', "cn_eeqbc2025": '
-      call write_vector(unit, cn_eeqbc2025)
-      write(unit, "(a)", advance="no") ', "dcn_eeqbc2025dr": '
-      call write_grad(unit, dcn_eeqbc2025dr)
+   if (len_trim(name) == 0) call fail("Variant name must not be empty")
 
-      write(unit, "(a)", advance="no") ', "cn_eeqbc2025_en": '
-      call write_vector(unit, cn_eeqbc2025_en)
-      write(unit, "(a)", advance="no") ', "dcn_eeqbc2025_endr": '
-      call write_grad(unit, dcn_eeqbc2025_endr)
+   call new_ncoord(ncoord, mol, cn_count_type, error, kcn=kcn, cutoff=cutoff, &
+      & cut=cut, norm_exp=norm_exp, rcov=rcov, en=en)
+   if (allocated(error)) call fail(trim(name) // ": " // error%message)
 
-      write(unit, "(a)") "}"
-   end subroutine write_json
+   ! get_coordination_number only takes the gradient branch (vs. the
+   ! value-only one) when BOTH dcndr and dcndL are present -- dcndL
+   ! (strain derivative) is not needed by this reference generator and is
+   ! discarded, but must be passed to make get_cn compute dcndr at all.
+   call ncoord%get_cn(mol, work%cn, work%dcndr, work%dcndL)
 
-   !> Write one real(wp) vector as a JSON array, at full double precision.
-   subroutine write_vector(unit, vec)
-      integer, intent(in) :: unit
-      real(wp), intent(in) :: vec(:)
+   if (.not. (all(ieee_is_finite(work%cn)) &
+         & .and. all(ieee_is_finite(work%dcndr)))) then
+      call fail(trim(name) // ": non-finite CN or gradient value")
+   end if
 
-      integer :: k
-      character(len=32) :: buffer
+   call json_write_key(writer, name)
+   call write_vector(writer%unit, work%cn)
 
+   call json_write_key(writer, "d" // trim(name) // "dr")
+   call write_grad(writer%unit, work%dcndr)
+end subroutine eval_and_write
+
+
+!> Begin a single-line JSON object on the given I/O unit.
+subroutine json_begin(writer, unit)
+
+   !> Streaming JSON writer state
+   type(json_writer_type), intent(out) :: writer
+
+   !> Output I/O unit
+   integer, intent(in) :: unit
+
+   writer%unit = unit
+   writer%has_entries = .false.
+   write(writer%unit, "(a)", advance="no") "{"
+end subroutine json_begin
+
+
+!> Write a JSON object key and colon, prepending a comma separator after
+!> the first entry.
+subroutine json_write_key(writer, key)
+
+   !> Streaming JSON writer state
+   type(json_writer_type), intent(inout) :: writer
+
+   !> JSON key name
+   character(len=*), intent(in) :: key
+
+   if (writer%has_entries) then
+      write(writer%unit, "(a)", advance="no") ", "
+   end if
+   writer%has_entries = .true.
+   write(writer%unit, "(a)", advance="no") '"' // trim(key) // '": '
+end subroutine json_write_key
+
+
+!> Close the JSON object and terminate the output line.
+subroutine json_end(writer)
+
+   !> Streaming JSON writer state
+   type(json_writer_type), intent(in) :: writer
+
+   write(writer%unit, "(a)") "}"
+end subroutine json_end
+
+
+!> Write one real(wp) vector as a JSON array, at full double precision.
+subroutine write_vector(unit, vec)
+
+   !> Output I/O unit
+   integer, intent(in) :: unit
+
+   !> Vector values to serialize
+   real(wp), intent(in) :: vec(:)
+
+   integer :: k
+   character(len=32) :: buffer
+
+   write(unit, "(a)", advance="no") "["
+   do k = 1, size(vec)
+      if (k > 1) write(unit, "(a)", advance="no") ", "
+      write(buffer, "(es24.16e3)") vec(k)
+      write(unit, "(a)", advance="no") trim(adjustl(buffer))
+   end do
+   write(unit, "(a)", advance="no") "]"
+end subroutine write_vector
+
+
+!> Write a (3, nat, nat) gradient block as nested JSON of shape
+!> (nat, nat, 3): entry [k][m] holds d(cn of atom k)/d(position of atom
+!> m), matching the layout of ``jacrev`` of a tad-mctc coordination
+!> number with respect to the positions.
+!>
+!> mctc-lib's own ``dcndr(:, A, B)`` (as filled in by
+!> ``mctc_ncoord_type%ncoord_d``) uses the opposite convention --
+!> d(cn of atom B)/d(position of atom A) -- so the two atom indices are
+!> swapped here to match tad-mctc's convention instead of mctc-lib's.
+subroutine write_grad(unit, dcndr)
+
+   !> Output I/O unit
+   integer, intent(in) :: unit
+
+   !> Cartesian CN gradient in mctc-lib layout (3, jat, iat)
+   real(wp), intent(in) :: dcndr(:, :, :)
+
+   integer :: iat, jat, n
+
+   n = size(dcndr, 2)
+
+   write(unit, "(a)", advance="no") "["
+   do iat = 1, n
+      if (iat > 1) write(unit, "(a)", advance="no") ", "
       write(unit, "(a)", advance="no") "["
-      do k = 1, size(vec)
-         if (k > 1) write(unit, "(a)", advance="no") ", "
-         write(buffer, "(es24.16e3)") vec(k)
-         write(unit, "(a)", advance="no") trim(adjustl(buffer))
+      do jat = 1, n
+         if (jat > 1) write(unit, "(a)", advance="no") ", "
+         call write_vector(unit, dcndr(:, jat, iat))
       end do
       write(unit, "(a)", advance="no") "]"
-   end subroutine write_vector
+   end do
+   write(unit, "(a)", advance="no") "]"
+end subroutine write_grad
 
-   !> Write a (3, nat, nat) gradient block as nested JSON of shape
-   !> (nat, nat, 3): entry [k][m] holds d(cn of atom k)/d(position of atom
-   !> m), matching the layout of ``jacrev`` of a tad-mctc coordination
-   !> number with respect to the positions.
-   !>
-   !> mctc-lib's own ``dcndr(:, A, B)`` (as filled in by
-   !> ``mctc_ncoord_type%ncoord_d``) uses the opposite convention --
-   !> d(cn of atom B)/d(position of atom A) -- so the two atom indices are
-   !> swapped here to match tad-mctc's convention instead of mctc-lib's.
-   subroutine write_grad(unit, dcndr)
-      integer, intent(in) :: unit
-      real(wp), intent(in) :: dcndr(:, :, :)
-
-      integer :: iat, jat, n
-
-      n = size(dcndr, 2)
-
-      write(unit, "(a)", advance="no") "["
-      do iat = 1, n
-         if (iat > 1) write(unit, "(a)", advance="no") ", "
-         write(unit, "(a)", advance="no") "["
-         do jat = 1, n
-            if (jat > 1) write(unit, "(a)", advance="no") ", "
-            call write_vector(unit, dcndr(:, jat, iat))
-         end do
-         write(unit, "(a)", advance="no") "]"
-      end do
-      write(unit, "(a)", advance="no") "]"
-   end subroutine write_grad
 
 end program gen_refs_fortran

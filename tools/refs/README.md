@@ -61,7 +61,7 @@ written to the same `<collection>/<record>.json` shape.
 The steepness/cutoff parameters `gen_refs_fortran.f90` passes to each
 `new_ncoord` call were checked against `tad_mctc.ncoord.defaults` so that
 each reproduces tad-mctc's own formula exactly (see the comments next to
-each `eval(...)` call in that file), not just mctc-lib's own library
+each `eval_and_write(...)` call in that file), not just mctc-lib's own library
 defaults, which for `cn_d4`, `cn_eeq` and `cn_eeq_en` differ slightly.
 
 The EEQBC coordination number (Froitzheim, Müller, Hansen, Grimme,
