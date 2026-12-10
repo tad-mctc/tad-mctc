@@ -16,29 +16,46 @@
 ! limitations under the License.
 
 !> Small standalone tool that dumps the coordination number and its Cartesian
-!> gradient, for the nine counting functions tad-mctc's ``ncoord``
+!> gradient for the eleven counting functions tad-mctc's ``ncoord``
 !> subpackage implements (``cn_d3``, ``cn_d4``, ``cn_eeq``, ``cn_eeq_en``,
 !> ``cn_gfn2``, ``cn_eeqbc``, ``cn_eeqbc_en``, ``cn_eeqbc2025``,
-!> ``cn_eeqbc2025_en``), computed by the mctc-lib
-!> Fortran library itself -- mctc-lib's own ``mctc_ncoord`` module exposes
-!> exactly five counting functions (``cn_count%exp``, ``%dftd4``, ``%erf``,
-!> ``%erf_en``, ``%dexp``) through one generic constructor and one generic
-!> accessor; the four EEQBC variants reuse ``%erf``/``%erf_en`` with EEQBC's
-!> own steepness/normalization/radii (see the ``eeqbc_cov_radii`` and
-!> ``eeqbc2025_cov_radii`` parameters below), since mctc-lib itself has no
-!> EEQBC-specific counting function -- EEQBC lives in ``multicharge``, one
-!> level up the Grimme-group stack.
+!> ``cn_eeqbc2025_en``, ``cn_eeqbc_gxtb``, ``cn_eeqbc_gxtb_en``), computed
+!> by the mctc-lib Fortran library itself.
+!>
+!> mctc-lib's own ``mctc_ncoord`` module exposes five counting functions
+!> (``cn_count%exp``, ``%dftd4``, ``%erf``, ``%erf_en``, ``%dexp``) through
+!> one generic constructor and one generic accessor. The six EEQBC variants
+!> reuse ``%erf``/``%erf_en`` with commit-pinned covalent radii tables and
+!> model parameters for three upstream EEQBC parametrizations:
+!>
+!> - Original EEQBC (``cn_eeqbc``, ``cn_eeqbc_en``): matches ``tad-mctc``
+!>   v0.11.3 and ``thfroitzheim/multicharge`` branch ``eeqbc2026`` at
+!>   ``8abf1566a13c9c343d42f27ba9ab7d63b2da2454``.
+!> - EEQBC2025 (``cn_eeqbc2025``, ``cn_eeqbc2025_en``): ``grimme-lab/multicharge``
+!>   at ``21be57d94b46525eda7b978c8116020580a8d444`` (J. Chem. Phys. 2025,
+!>   162, 214109).
+!> - EEQBC g-xTB (``cn_eeqbc_gxtb``, ``cn_eeqbc_gxtb_en``):
+!>   ``thfroitzheim/multicharge`` branch ``eeqbc-gxtb`` at
+!>   ``cefa92a17c708315b222d387df15d751ac75adea`` (ChemRxiv 2025).
+!>
+!> Commit-pinned parameter tables are retained here instead of linking
+!> ``multicharge`` directly because all three upstream commits define the
+!> same Fortran module names (``multicharge_param_eeqbc2025``,
+!> ``multicharge_param``, ``multicharge_model_eeqbc``) and exported symbols
+!> (``get_eeqbc_cov_radii``, ``new_eeqbc2025_model``), preventing a single
+!> executable from linking conflicting commits simultaneously. Furthermore,
+!> ``multicharge`` exposes no standalone EN getter (the EN adjustments live
+!> inline in ``new_eeqbc2025_model``) and would pull in BLAS/LAPACK and an
+!> unpinned ``mctc-lib`` HEAD dependency, whereas ``mctc-lib`` v0.5.2 already
+!> provides every counting function, ``get_pauling_en``, and
+!> ``wrap_to_central_cell``.
 !>
 !> The steepness/cutoff parameters passed to ``new_ncoord`` below for each
-!> variant were checked against tad-mctc's ``ncoord/defaults.py`` so that
-!> each call reproduces tad-mctc's own formula exactly, not just mctc-lib's
+!> variant reproduce tad-mctc's own formulas exactly, not just mctc-lib's
 !> library defaults -- ``cn_d3`` and ``cn_gfn2`` need no overrides, ``cn_d4``
 !> needs an explicit ``cutoff``, and ``cn_eeq``/``cn_eeq_en`` need an
-!> explicit ``kcn``. ``cn_eeq`` here matches
-!> ``test/test_ncoord/test_molecular.py``'s own ``_cn_eeq_uncapped``
-!> (``replace(cn_eeq, cn_max=None)``, no CN cap), not the public
-!> ``tad_mctc.ncoord.eeq.cn_eeq`` model (which additionally caps the CN
-!> via ``cn_max=8``).
+!> explicit ``kcn``. ``cn_eeq`` here matches the uncapped EEQ construction
+!> (no CN cap), not the public ``cn_eeq`` preset (which caps via ``cn_max=8``).
 !>
 !> Molecular by default: with no lattice on stdin, ``mctc_io``'s
 !> ``new(mol, num, xyz)`` leaves ``mol%periodic`` false, so
@@ -69,10 +86,13 @@
 !> Output is a single line of JSON on standard output, one ``cn_*``/
 !> ``dcn_*dr`` pair per counting function:
 !>
-!>     {"cn_d3": [...], "dcn_d3dr": [[[...]]], "cn_d4": [...], ...,
-!>      "cn_eeqbc": [...], "dcn_eeqbcdr": [[[...]]], "cn_eeqbc_en": [...],
-!>      "dcn_eeqbc_endr": [[[...]]], "cn_eeqbc2025": [...], ...,
-!>      "dcn_eeqbc2025_endr": [[[...]]]}
+!>     {"cn_d3": [...], "dcn_d3dr": [[[...]]], ...,
+!>      "cn_eeqbc": [...], "dcn_eeqbcdr": [[[...]]],
+!>      "cn_eeqbc_en": [...], "dcn_eeqbc_endr": [[[...]]],
+!>      "cn_eeqbc2025": [...], "dcn_eeqbc2025dr": [[[...]]],
+!>      "cn_eeqbc2025_en": [...], "dcn_eeqbc2025_endr": [[[...]]],
+!>      "cn_eeqbc_gxtb": [...], "dcn_eeqbc_gxtbdr": [[[...]]],
+!>      "cn_eeqbc_gxtb_en": [...], "dcn_eeqbc_gxtb_endr": [[[...]]]}
 !>
 !> ``dcn_*dr`` has shape (nat, nat, 3), written out nested (one JSON array
 !> per atom pair), which is the shape and order ``numpy.array(...)``/
@@ -114,13 +134,15 @@ program gen_refs_fortran
 
    end type cn_workspace_type
 
-   !> Element-specific covalent radii for the EEQBC coordination number,
-   !> copied verbatim from ``multicharge``'s
-   !> ``multicharge_param_eeqbc2025``'s ``eeqbc_cov_radii`` -- already in
-   !> atomic units (Bohr), no further conversion applied there either.
-   !> tad_mctc.data.radii.EEQBC_COV_RADII is the same table, prefixed with
-   !> a dummy Z=0 entry to match tad-mctc's own radii-table convention.
-   real(wp), parameter :: eeqbc_cov_radii(103) = 0.5_wp*[&
+   !> Maximum atomic number covered by the EEQBC parameter tables (H..Lr)
+   integer, parameter :: max_z = 103
+
+   !> Element-specific covalent radii (Bohr) for original EEQBC (``cn_eeqbc``
+   !> and ``cn_eeqbc_en``), matching tad-mctc v0.11.3 and
+   !> ``thfroitzheim/multicharge`` branch ``eeqbc2026`` at
+   !> ``8abf1566a13c9c343d42f27ba9ab7d63b2da2454``:
+   !> https://github.com/thfroitzheim/multicharge/blob/8abf1566a13c9c343d42f27ba9ab7d63b2da2454/src/multicharge/param/eeqbc2025.f90#L273-L299
+   real(wp), parameter :: eeqbc_cov_radii(max_z) = 0.5_wp*[&
       &  1.0873678902_wp,  0.0045628280_wp,  2.8385414023_wp,  2.2369359793_wp, & !1-4
       &  2.2631432568_wp,  2.5556464299_wp,  2.6528219471_wp,  2.5471166478_wp, & !5-8
       &  2.0970520036_wp,  1.1527679853_wp,  3.9222564151_wp,  3.6628112720_wp, & !9-12
@@ -148,44 +170,76 @@ program gen_refs_fortran
       &  3.3079867688_wp,  3.4972376288_wp,  3.4590842861_wp,  3.2327976004_wp, & !97-100
       &  3.4619632872_wp,  3.7360296053_wp,  3.5692246969_wp] !101-103
 
-   !> Element-specific covalent radii for the coordination numbers of the
-   !> updated EEQBC model of g-xTB, copied verbatim from ``multicharge``'s
-   !> ``multicharge_param_eeqbc2025`` (``eeqbc_cov_radii``).
-   !> tad_mctc.data.radii.EEQBC2025_COV_RADII is the same table, prefixed
-   !> with a dummy Z=0 entry.
-   real(wp), parameter :: eeqbc2025_cov_radii(103) = 0.5_wp*[&
-      & 0.5930850061_wp, 0.6828783524_wp, 2.5060627321_wp, 2.1530174721_wp, & ! H-Be
-      & 2.0808370973_wp, 2.1547612587_wp, 2.3825166136_wp, 2.3845548778_wp, & ! B-O
-      & 2.2785689025_wp, 1.5895245890_wp, 3.2262348700_wp, 3.0085723165_wp, & ! F-Mg
-      & 2.4255063979_wp, 2.8239473425_wp, 3.1186237627_wp, 3.3331763174_wp, & ! Al-S
-      & 3.1216907679_wp, 1.5732371114_wp, 3.2900208529_wp, 3.4202206471_wp, & ! Cl-Ca
-      & 2.9200724722_wp, 3.0066744258_wp, 2.8630113712_wp, 2.8148129713_wp, & ! Sc-Cr
-      & 2.4967937635_wp, 3.0257979292_wp, 3.1144574229_wp, 2.8415686668_wp, & ! Mn-Ni
-      & 2.3076713228_wp, 2.7929299468_wp, 2.9384555000_wp, 3.1211972610_wp, & ! Cu-Ge
-      & 3.3019239452_wp, 3.5482037468_wp, 3.5268705061_wp, 2.3017605635_wp, & ! As-Kr
-      & 3.6453427844_wp, 3.6627725418_wp, 3.1732780680_wp, 3.3336121647_wp, & ! Rb-Zr
-      & 3.1865126417_wp, 3.1583027293_wp, 2.9482110819_wp, 3.1853598435_wp, & ! Nb-Ru
-      & 3.2430942807_wp, 3.1951785079_wp, 2.9793621882_wp, 3.1543875559_wp, & ! Rh-Cd
-      & 3.1850367978_wp, 3.5529181164_wp, 3.4500895536_wp, 3.8418786490_wp, & ! In-Te
-      & 3.8953057563_wp, 2.8735372659_wp, 3.7155011702_wp, 3.9719089931_wp, & ! I-Ba
-      & 3.1569703924_wp, 3.4936913809_wp, 3.3335208117_wp, 3.9243845028_wp, & ! La-Nd
-      & 3.8732096780_wp, 3.1689369113_wp, 3.4987436252_wp, 3.5190884141_wp, & ! Pm-Gd
-      & 3.6663276643_wp, 3.7941855096_wp, 3.6947440641_wp, 3.7383619093_wp, & ! Tb-Er
-      & 3.7065668579_wp, 3.5989802683_wp, 3.5113445936_wp, 3.3622392888_wp, & ! Tm-Hf
-      & 3.0067203462_wp, 3.0264024510_wp, 2.8716706964_wp, 3.2964048554_wp, & ! Ta-Os
-      & 3.3131562414_wp, 3.4380505276_wp, 2.9801688586_wp, 3.6006573663_wp, & ! Ir-Hg
-      & 3.4878494275_wp, 4.0080167544_wp, 3.4867375894_wp, 3.8412537998_wp, & ! Tl-Po
-      & 4.0986699510_wp, 3.0264945260_wp, 4.1292282410_wp, 3.7772409489_wp, & ! At-Ra
-      & 1.8907313528_wp, 1.0395376590_wp, 1.9323562902_wp, 3.0573080720_wp, & ! Ac-U
-      & 2.7107637944_wp, 3.3756041761_wp, 3.2094752255_wp, 3.2207515613_wp, & ! Np-Cm
-      & 2.7188494129_wp, 2.7941335957_wp, 3.2020860461_wp, 1.5623494196_wp, & ! Bk-Fm
-      & 2.8208057454_wp, 2.8130190589_wp, 2.7482546063_wp] ! Md-Lr
+   !> Element-specific covalent radii (Bohr) for EEQBC2025 (``cn_eeqbc2025``
+   !> and ``cn_eeqbc2025_en``), copied verbatim from ``grimme-lab/multicharge``
+   !> at ``21be57d94b46525eda7b978c8116020580a8d444``:
+   !> https://github.com/grimme-lab/multicharge/blob/21be57d94b46525eda7b978c8116020580a8d444/src/multicharge/param/eeqbc2025.f90#L292-L318
+   real(wp), parameter :: eeqbc2025_cov_radii(max_z) = 0.5_wp*[&
+      &  1.1980006149_wp,  2.2610217725_wp,  2.3787175190_wp,  2.4632164676_wp, & !1-4
+      &  2.4613895807_wp,  2.6763007964_wp,  2.7655085211_wp,  2.6466398902_wp, & !5-8
+      &  2.0647114131_wp,  2.2964278893_wp,  3.0473595746_wp,  3.3597126173_wp, & !9-12
+      &  2.9413551863_wp,  3.3593150082_wp,  3.7124038217_wp,  3.7950496861_wp, & !13-16
+      &  3.6218412465_wp,  2.3368507550_wp,  3.2678005729_wp,  2.6934639460_wp, & !17-20
+      &  3.0942813806_wp,  3.1994190934_wp,  3.1865351525_wp,  3.0245247746_wp, & !21-24
+      &  2.9516405455_wp,  2.7967091405_wp,  2.8624752847_wp,  2.9325871383_wp, & !25-28
+      &  2.8750457420_wp,  3.2880254556_wp,  3.4129389757_wp,  3.5547538315_wp, & !29-32
+      &  3.8824044195_wp,  4.1349986852_wp,  3.9489265588_wp,  3.6264077864_wp, & !33-36
+      &  3.8936921777_wp,  3.5213571939_wp,  3.2417303558_wp,  3.5464510864_wp, & !37-40
+      &  3.6460575764_wp,  3.4102131328_wp,  3.4469009914_wp,  3.3043609242_wp, & !41-44
+      &  3.3574938698_wp,  3.4236287446_wp,  3.6341385880_wp,  3.8313216784_wp, & !45-48
+      &  3.8271624151_wp,  4.1254263093_wp,  3.9895425056_wp,  4.5341418141_wp, & !49-52
+      &  4.6758001321_wp,  4.3188262237_wp,  2.8314213049_wp,  4.8914010315_wp, & !53-56
+      &  3.6004533315_wp,  2.8758092017_wp,  2.9967129499_wp,  3.1042023757_wp, & !57-60
+      &  3.1982774792_wp,  3.2789382603_wp,  3.3461847191_wp,  3.4000168555_wp, & !61-64
+      &  3.4404346695_wp,  3.4674381612_wp,  3.4810273305_wp,  3.4812021775_wp, & !65-68
+      &  3.4679627021_wp,  3.4413089043_wp,  3.4012407842_wp,  3.5004027339_wp, & !69-72
+      &  3.6576246465_wp,  3.2722427492_wp,  3.4847840299_wp,  3.3869572767_wp, & !73-76
+      &  3.4600493844_wp,  3.5857257632_wp,  3.5138481825_wp,  4.0752898970_wp, & !77-80
+      &  4.2705802544_wp,  4.3281934906_wp,  4.0616856521_wp,  4.3269140322_wp, & !81-84
+      &  4.7950102995_wp,  4.0621301306_wp,  4.7045604278_wp,  4.3693314868_wp, & !85-88
+      &  3.2349557337_wp,  2.0334056417_wp,  2.5551666814_wp,  3.0015806363_wp, & !89-92
+      &  3.3726475065_wp,  3.6683672921_wp,  3.8887399930_wp,  4.0337656091_wp, & !93-96
+      &  4.1034441406_wp,  4.0977755873_wp,  4.0167599494_wp,  3.8603972267_wp, & !97-100
+      &  3.6286874194_wp,  3.3216305273_wp,  2.9392265506_wp] !101-103
+
+   !> Element-specific covalent radii (Bohr) for EEQBC g-xTB
+   !> (``cn_eeqbc_gxtb`` and ``cn_eeqbc_gxtb_en``), copied verbatim from
+   !> ``thfroitzheim/multicharge`` branch ``eeqbc-gxtb`` at
+   !> ``cefa92a17c708315b222d387df15d751ac75adea``:
+   !> https://github.com/thfroitzheim/multicharge/blob/cefa92a17c708315b222d387df15d751ac75adea/src/multicharge/param/eeqbc2025.f90#L343-L369
+   real(wp), parameter :: eeqbc_gxtb_cov_radii(max_z) = 0.5_wp*[&
+      &  0.5930850061_wp,  0.6828783524_wp,  2.5060627321_wp,  2.1530174721_wp, & !1-4
+      &  2.0808370973_wp,  2.1547612587_wp,  2.3825166136_wp,  2.3845548778_wp, & !5-8
+      &  2.2785689025_wp,  1.5895245890_wp,  3.2262348700_wp,  3.0085723165_wp, & !9-12
+      &  2.4255063979_wp,  2.8239473425_wp,  3.1186237627_wp,  3.3331763174_wp, & !13-16
+      &  3.1216907679_wp,  1.5732371114_wp,  3.2900208529_wp,  3.4202206471_wp, & !17-20
+      &  2.9200724722_wp,  3.0066744258_wp,  2.8630113712_wp,  2.8148129713_wp, & !21-24
+      &  2.4967937635_wp,  3.0257979292_wp,  3.1144574229_wp,  2.8415686668_wp, & !25-28
+      &  2.3076713228_wp,  2.7929299468_wp,  2.9384555000_wp,  3.1211972610_wp, & !29-32
+      &  3.3019239452_wp,  3.5482037468_wp,  3.5268705061_wp,  2.3017605635_wp, & !33-36
+      &  3.6453427844_wp,  3.6627725418_wp,  3.1732780680_wp,  3.3336121647_wp, & !37-40
+      &  3.1865126417_wp,  3.1583027293_wp,  2.9482110819_wp,  3.1853598435_wp, & !41-44
+      &  3.2430942807_wp,  3.1951785079_wp,  2.9793621882_wp,  3.1543875559_wp, & !45-48
+      &  3.1850367978_wp,  3.5529181164_wp,  3.4500895536_wp,  3.8418786490_wp, & !49-52
+      &  3.8953057563_wp,  2.8735372659_wp,  3.7155011702_wp,  3.9719089931_wp, & !53-56
+      &  3.1569703924_wp,  3.4936913809_wp,  3.3335208117_wp,  3.9243845028_wp, & !57-60
+      &  3.8732096780_wp,  3.1689369113_wp,  3.4987436252_wp,  3.5190884141_wp, & !61-64
+      &  3.6663276643_wp,  3.7941855096_wp,  3.6947440641_wp,  3.7383619093_wp, & !65-68
+      &  3.7065668579_wp,  3.5989802683_wp,  3.5113445936_wp,  3.3622392888_wp, & !69-72
+      &  3.0067203462_wp,  3.0264024510_wp,  2.8716706964_wp,  3.2964048554_wp, & !73-76
+      &  3.3131562414_wp,  3.4380505276_wp,  2.9801688586_wp,  3.6006573663_wp, & !77-80
+      &  3.4878494275_wp,  4.0080167544_wp,  3.4867375894_wp,  3.8412537998_wp, & !81-84
+      &  4.0986699510_wp,  3.0264945260_wp,  4.1292282410_wp,  3.7772409489_wp, & !85-88
+      &  1.8907313528_wp,  1.0395376590_wp,  1.9323562902_wp,  3.0573080720_wp, & !89-92
+      &  2.7107637944_wp,  3.3756041761_wp,  3.2094752255_wp,  3.2207515613_wp, & !93-96
+      &  2.7188494129_wp,  2.7941335957_wp,  3.2020860461_wp,  1.5623494196_wp, & !97-100
+      &  2.8208057454_wp,  2.8130190589_wp,  2.7482546063_wp] !101-103
 
    type(structure_type) :: mol
    type(json_writer_type) :: writer
    type(cn_workspace_type) :: work
 
-   call read_input(input_unit, mol, max_z=size(eeqbc_cov_radii))
+   call read_input(input_unit, mol, max_z=max_z)
    call alloc_workspace(work, mol%nat)
 
    call json_begin(writer, output_unit)
@@ -198,9 +252,8 @@ program gen_refs_fortran
    call eval_and_write(writer, work, "cn_d4", mol, cn_count%dftd4, &
       & cutoff=30.0_wp)
 
-   ! test_ncoord/test_molecular.py's own `_cn_eeq_uncapped` (not the public
-   ! tad_mctc.ncoord.eeq.cn_eeq) uses kcn=7.5, cutoff=25 and no CN cap
-   ! (cn_max=None) -- match that, not cn_eeq's cn_max=8 cap.
+   ! Uncapped EEQ construction (matching mctc-lib's uncapped erf CN):
+   ! kcn=7.5, cutoff=25, no CN cap (distinct from public cn_eeq's cn_max=8).
    call eval_and_write(writer, work, "cn_eeq", mol, cn_count%erf, kcn=7.5_wp)
 
    ! tad_mctc.ncoord.gfn2.cn_gfn2: dexp counting, ka=10/kb=20/r_shift=2/
@@ -212,29 +265,43 @@ program gen_refs_fortran
    call eval_and_write(writer, work, "cn_eeq_en", mol, cn_count%erf_en, &
       & kcn=2.60_wp)
 
-   ! tad_mctc.ncoord.eeqbc.cn_eeqbc: erf counting with EEQBC's own kcn=2.0,
-   ! norm_exp=0.75 and covalent radii (none of which match mctc-lib's or
-   ! EEQ's defaults); cutoff=25 matches mctc-lib's generic-erf default.
+   ! Original EEQBC (tad-mctc v0.11.3): erf counting, kcn=2.0, norm_exp=0.75,
+   ! cutoff=25, eeqbc_cov_radii, no CN cap.
    call eval_and_write(writer, work, "cn_eeqbc", mol, cn_count%erf, &
-      & kcn=2.0_wp, norm_exp=0.75_wp, rcov=eeqbc_cov_radii(mol%num))
+      & kcn=2.0_wp, norm_exp=0.75_wp, cutoff=25.0_wp, &
+      & rcov=eeqbc_cov_radii(mol%num))
 
-   ! tad_mctc.ncoord.eeqbc.cn_eeqbc_en: erf_en counting, same EEQBC
-   ! kcn/norm_exp/radii as cn_eeqbc above.
+   ! Original EEQBC EN-weighted: erf_en counting, same kcn/norm_exp/cutoff/
+   ! radii with mctc-lib's unnormalized Pauling EN (default).
    call eval_and_write(writer, work, "cn_eeqbc_en", mol, cn_count%erf_en, &
-      & kcn=2.0_wp, norm_exp=0.75_wp, rcov=eeqbc_cov_radii(mol%num))
+      & kcn=2.0_wp, norm_exp=0.75_wp, cutoff=25.0_wp, &
+      & rcov=eeqbc_cov_radii(mol%num))
 
-   ! tad_mctc.ncoord.eeqbc.cn_eeqbc2025: erf counting as set up by
-   ! multicharge's new_eeqbc2025_model: kcn=1.80, cutoff=35, default
-   ! norm_exp=1, EEQBC2025 covalent radii, no cap.
+   ! EEQBC2025 (grimme-lab/multicharge @ 21be57d94b46525eda7b978c8116020580a8d444,
+   ! param.f90#L87-L89, model/eeqbc.f90#L175-L183): erf counting, kcn=2.0,
+   ! norm_exp=0.75, cutoff=25, eeqbc2025_cov_radii, no CN cap.
    call eval_and_write(writer, work, "cn_eeqbc2025", mol, cn_count%erf, &
-      & kcn=1.80_wp, cutoff=35.0_wp, rcov=eeqbc2025_cov_radii(mol%num))
+      & kcn=2.0_wp, norm_exp=0.75_wp, cutoff=25.0_wp, &
+      & rcov=eeqbc2025_cov_radii(mol%num))
 
-   ! tad_mctc.ncoord.eeqbc.cn_eeqbc2025_en: erf_en counting, same parameters,
-   ! with Pauling electronegativities normalized to fluorine and the
-   ! actinides adjusted exactly as in new_eeqbc2025_model.
+   ! EEQBC2025 EN-weighted: erf_en counting, same kcn/norm_exp/cutoff/radii
+   ! with fluorine-normalized Pauling EN and actinide adjustments.
    call eval_and_write(writer, work, "cn_eeqbc2025_en", mol, cn_count%erf_en, &
-      & kcn=1.80_wp, cutoff=35.0_wp, rcov=eeqbc2025_cov_radii(mol%num), &
-      & en=get_eeqbc2025_en(mol%num))
+      & kcn=2.0_wp, norm_exp=0.75_wp, cutoff=25.0_wp, &
+      & rcov=eeqbc2025_cov_radii(mol%num), en=get_eeqbc2025_en(mol%num))
+
+   ! EEQBC g-xTB (thfroitzheim/multicharge @ cefa92a17c708315b222d387df15d751ac75adea,
+   ! param.f90#L87-L88, model/eeqbc.f90#L184-L190): erf counting, kcn=1.80,
+   ! norm_exp=1.0, cutoff=35, eeqbc_gxtb_cov_radii, no CN cap.
+   call eval_and_write(writer, work, "cn_eeqbc_gxtb", mol, cn_count%erf, &
+      & kcn=1.80_wp, norm_exp=1.0_wp, cutoff=35.0_wp, &
+      & rcov=eeqbc_gxtb_cov_radii(mol%num))
+
+   ! EEQBC g-xTB EN-weighted: erf_en counting, same kcn/norm_exp/cutoff/radii
+   ! with the identical fluorine-normalized EN table of EEQBC2025.
+   call eval_and_write(writer, work, "cn_eeqbc_gxtb_en", mol, cn_count%erf_en, &
+      & kcn=1.80_wp, norm_exp=1.0_wp, cutoff=35.0_wp, &
+      & rcov=eeqbc_gxtb_cov_radii(mol%num), en=get_eeqbc2025_en(mol%num))
 
    call json_end(writer)
 
@@ -363,29 +430,63 @@ subroutine alloc_workspace(work, nat)
 end subroutine alloc_workspace
 
 
-!> Compute fluorine-normalized Pauling electronegativities with the
-!> actinide adjustments of ``new_eeqbc2025_model``.
-elemental function get_eeqbc2025_en(num) result(en)
+!> Compute the fluorine-normalized Pauling electronegativities shared by
+!> EEQBC2025 and EEQBC g-xTB. Identical in both upstream constructors:
+!> https://github.com/grimme-lab/multicharge/blob/21be57d94b46525eda7b978c8116020580a8d444/src/multicharge/param.f90#L107-L115
+!> https://github.com/thfroitzheim/multicharge/blob/cefa92a17c708315b222d387df15d751ac75adea/src/multicharge/param.f90#L111-L119
+!>
+!> Performs four explicit steps independent of any future actinide updates in
+!> mctc-lib's ``pauling_en`` table:
+!>   1. Restrict atomic numbers to ``1..max_z`` (H..Lr) using ``get_pauling_en``.
+!>   2. Overwrite all actinides (Z = 90..103, Th..Lr) with ``1.30``.
+!>   3. Apply the 10 upstream Fr/Ac/actinide overrides.
+!>   4. Normalize by the fluorine Pauling electronegativity (``3.98``).
+function get_eeqbc2025_en(num) result(en)
 
-   !> Atomic number
-   integer, intent(in) :: num
+   !> Per-species atomic numbers
+   integer, intent(in) :: num(:)
 
-   !> Normalized electronegativity
-   real(wp) :: en
+   !> Fluorine-normalized electronegativities matching ``num``
+   real(wp) :: en(size(num))
 
-   en = get_pauling_en(num)
-   if (num >= 90) en = 1.30_wp
-   select case (num)
-   case (87)
-      en = 0.80_wp
-   case (89)
-      en = 1.00_wp
-   case (90, 91, 92, 95)
-      en = 1.10_wp
-   case (93, 94, 97, 103)
-      en = 1.20_wp
-   end select
-   en = en / 3.98_wp
+   integer, parameter :: actinide_start = 90
+   real(wp), parameter :: actinide_default_en = 1.30_wp
+   real(wp), parameter :: en_norm = 3.98_wp
+   real(wp), parameter :: en_fr = 0.80_wp
+   real(wp), parameter :: en_ac = 1.00_wp
+   real(wp), parameter :: en_act_low = 1.10_wp
+   real(wp), parameter :: en_act_mid = 1.20_wp
+
+   integer :: i, z
+
+   if (any(num < 1 .or. num > max_z)) then
+      call fail("EEQBC2025 electronegativity is only defined for Z = 1..103")
+   end if
+
+   do i = 1, size(num)
+      z = num(i)
+
+      ! Step 1: start from mctc-lib Pauling EN restricted to Z = 1..103
+      en(i) = get_pauling_en(z)
+
+      ! Step 2: set Z = 90..103 (Th..Lr) explicitly to the default 1.30
+      if (z >= actinide_start) en(i) = actinide_default_en
+
+      ! Step 3: apply the 10 upstream Fr/Ac/actinide overrides
+      select case (z)
+      case (87)
+         en(i) = en_fr
+      case (89)
+         en(i) = en_ac
+      case (90, 91, 92, 95)
+         en(i) = en_act_low
+      case (93, 94, 97, 103)
+         en(i) = en_act_mid
+      end select
+
+      ! Step 4: normalize by fluorine Pauling EN (3.98)
+      en(i) = en(i) / en_norm
+   end do
 end function get_eeqbc2025_en
 
 
