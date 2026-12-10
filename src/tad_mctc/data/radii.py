@@ -324,7 +324,8 @@ def EEQBC_GXTB_COV_RADII(
     Values are already in atomic units (Bohr) with the ``0.5`` factor applied
     once; no Angstrom-to-Bohr conversion is performed. Corresponds to the
     g-xTB EEQBC parametrization (*ChemRxiv* **2025**, DOI:
-    `10.26434/chemrxiv-2025-bjxvt <https://doi.org/10.26434/chemrxiv-2025-bjxvt>`__).
+    `10.26434/chemrxiv-2025-bjxvt
+    <https://doi.org/10.26434/chemrxiv-2025-bjxvt>`__).
     See :mod:`tad_mctc.ncoord.eeqbc` for a comparison of all three EEQBC
     parametrizations.
 

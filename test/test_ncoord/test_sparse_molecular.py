@@ -208,9 +208,10 @@ WEIGHT = torch.rand(NAT, dtype=torch.float64)
 STRUCTURE = Structure(numbers=NUMBERS, positions=POSITIONS)
 MODEL = CNModel(count=exp_count, cutoff=25.0)
 
-# An explicit, small capacity keeps the nested-derivative checks fast: the default auto-bucketed capacity rounds up to 4096, and
-# every consumption op below pays for that many pairs regardless of how
-# few of NAT=16 atoms' ~120 possible pairs are real.
+# An explicit, small capacity keeps the nested-derivative checks fast: the
+# default auto-bucketed capacity rounds up to 4096, and every consumption op
+# below pays for that many pairs regardless of how few of NAT=16 atoms' ~120
+# possible pairs are real.
 NBL = build_neighborlist(
     hydrogens(POSITIONS), cutoff=MODEL.cutoff, tile=8, capacity=128
 )

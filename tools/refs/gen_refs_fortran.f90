@@ -234,7 +234,8 @@ program gen_refs_fortran
 
    call json_begin(writer, output_unit)
 
-   ! tad_mctc.ncoord.d3.cn_d3: exp counting, kcn=16, cutoff=25 (mctc-lib defaults)
+   ! tad_mctc.ncoord.d3.cn_d3: exp counting, kcn=16, cutoff=25
+   ! (mctc-lib defaults)
    call eval_and_write(writer, work, "cn_d3", mol, cn_count%exp)
 
    ! tad_mctc.ncoord.d4.cn_d4: dftd4 counting, cutoff=30 (tad-mctc overrides
@@ -410,7 +411,7 @@ end subroutine read_input
 !>
 !> Performs four explicit steps independent of any future actinide updates in
 !> mctc-lib's ``pauling_en`` table:
-!>   1. Restrict atomic numbers to ``1..max_z`` (H..Lr) using ``get_pauling_en``.
+!>   1. Restrict atomic numbers to ``1..max_z`` (H..Lr) with ``get_pauling_en``.
 !>   2. Overwrite all actinides (Z = 90..103, Th..Lr) with ``1.30``.
 !>   3. Apply the 10 Fr/Ac/actinide overrides.
 !>   4. Normalize by the fluorine Pauling electronegativity (``3.98``).

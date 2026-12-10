@@ -51,7 +51,8 @@ _MappedCellFn = Callable[
 
 
 def _systems(dtype: torch.dtype) -> list[Structure]:
-    """The padded batch `MOLECULE_PAIR` split into single systems of equal `nat`."""
+    """The padded batch `MOLECULE_PAIR` split into single systems of equal
+    `nat`."""
     dd: DD = {"device": DEVICE, "dtype": dtype}
     batch = load_batch(MOLECULE_PAIR, dd)
     systems = [

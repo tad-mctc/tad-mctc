@@ -57,9 +57,9 @@ from .samples import (
     SMALL_CELL_REFS,
     Source,
     SourcePair,
+    get_refs,
     load_refs,
     pair_id,
-    refs,
     source_id,
 )
 
@@ -107,8 +107,8 @@ def _assert_close(
 
 
 def _ref(source: Source, key: str, dd: DD) -> Tensor:
-    """`refs[source][key]`, moved to `dd`."""
-    return refs[source][key].to(**dd)
+    """`get_refs(source)[key]`, moved to `dd`."""
+    return get_refs(source)[key].to(**dd)
 
 
 def _float_abs_tol(*tols: float | None) -> float | None:
@@ -136,12 +136,16 @@ def test_every_reference_file_is_listed() -> None:
     for source in MOLECULE_REFS:
         structure = get_structure(*source)
         assert structure.lattice is None, source
-        assert refs[source][first_key].shape[0] == structure.numbers.shape[0]
+        assert (
+            get_refs(source)[first_key].shape[0] == structure.numbers.shape[0]
+        )
 
     for source in CELL_REFS:
         structure = get_structure(*source)
         assert structure.lattice is not None, source
-        assert refs[source][first_key].shape[0] == structure.numbers.shape[0]
+        assert (
+            get_refs(source)[first_key].shape[0] == structure.numbers.shape[0]
+        )
 
 
 def test_every_preset_is_listed() -> None:

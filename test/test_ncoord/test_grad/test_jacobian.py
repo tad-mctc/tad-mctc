@@ -45,8 +45,8 @@ from ..samples import (
     SMALL_CELL_REFS,
     Source,
     SourcePair,
+    get_refs,
     pair_id,
-    refs,
     source_id,
 )
 
@@ -118,7 +118,7 @@ def _check_matches_fortran_reference(
     variant = VARIANTS[variant_name]
 
     structure = load_structure(*source, dd)
-    ref = refs[source][variant.dref_key].to(**dd)
+    ref = get_refs(source)[variant.dref_key].to(**dd)
     cn = bind(variant.call, structure)
 
     def wrapper(pos: Tensor) -> Tensor:

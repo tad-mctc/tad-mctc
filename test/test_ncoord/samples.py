@@ -18,9 +18,10 @@
 Coordination number references computed by mctc-lib itself (see
 ``tools/refs``), one JSON file per structure under
 ``test/references/<collection>/<record>.json``. The molecules are listed
-in `MOLECULE_REFS`, the periodic cells in `CELL_REFS`, and `refs` holds
-the references of both, keyed by the ``(collection, record)`` pair --
-the same pair `test/utils.py`'s loaders take.
+in `MOLECULE_REFS`, the periodic cells in `CELL_REFS`, and `get_refs`
+loads and caches the references of both, keyed by the
+``(collection, record)`` pair -- the same pair `test/utils.py`'s loaders
+take.
 
 Also the hand-built periodic structures that several tests share:
 `carbon_pair`, a small cell, and `bulk_and_slab`, a batch of two cells.
@@ -29,7 +30,7 @@ Also the hand-built periodic structures that several tests share:
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping
+from functools import cache
 from pathlib import Path
 
 import torch
@@ -39,30 +40,6 @@ from tad_mctc.typing import DD, Tensor
 
 from ..utils import load_structure
 from ._variants import VARIANTS
-
-__all__ = [
-    "CELL_PAIR",
-    "CELL_PAIRS",
-    "CELL_REFS",
-    "LARGE_CRYSTALS",
-    "MOLECULE_PAIR",
-    "MOLECULE_PAIRS",
-    "MOLECULE_REFS",
-    "PLACEHOLDER",
-    "REFERENCES_DIR",
-    "REPRESENTATIVE_CELLS",
-    "REPRESENTATIVE_MOLECULES",
-    "Refs",
-    "SMALL_CELL_REFS",
-    "Source",
-    "SourcePair",
-    "bulk_and_slab",
-    "carbon_pair",
-    "load_refs",
-    "pair_id",
-    "refs",
-    "source_id",
-]
 
 REFERENCES_DIR = Path(__file__).resolve().parents[1] / "references"
 
@@ -93,23 +70,24 @@ def load_refs(path: Path) -> Refs:
             f"{path}: expected a JSON object, got {type(data).__name__}"
         )
 
-    actual_keys = set(data)
-    missing = sorted(_EXPECTED_KEYS - actual_keys)
-    unexpected = sorted(actual_keys - _EXPECTED_KEYS)
-    if missing or unexpected:
-        details: list[str] = []
-        if missing:
-            details.append(f"missing keys: {missing}")
-        if unexpected:
-            details.append(f"unexpected keys: {unexpected}")
-        raise ValueError(
-            f"{path}: reference key mismatch ({'; '.join(details)})"
-        )
+    # Verify exact variant key set so missing or stale keys never go silent.
+    actual = set(data)
+    if actual != _EXPECTED_KEYS:
+        parts = [
+            f"{label}: {keys}"
+            for label, keys in (
+                ("missing keys", sorted(_EXPECTED_KEYS - actual)),
+                ("unexpected keys", sorted(actual - _EXPECTED_KEYS)),
+            )
+            if keys
+        ]
+        raise ValueError(f"{path}: reference key mismatch ({'; '.join(parts)})")
 
     loaded: Refs = {
         key: torch.tensor(data[key], dtype=torch.double) for key in _REF_KEYS
     }
 
+    # Verify 1D CNs, shared atom count, (nat, nat, 3) gradients, finiteness.
     nat: int | None = None
     for variant in VARIANTS.values():
         cn = loaded[variant.ref_key]
@@ -177,49 +155,32 @@ CELL_REFS: list[Source] = SMALL_CELL_REFS + LARGE_CRYSTALS
 """The reference cells."""
 
 
-class _LazyRefs(Mapping[Source, Refs]):
-    """Lazy cache mapping ``(collection, record)`` to validated reference
-    tensors, avoiding JSON I/O on import for modules that do not touch
-    stored references."""
-
-    def __init__(self, sources: list[Source]) -> None:
-        self._sources = tuple(sources)
-        self._known = frozenset(sources)
-        self._cache: dict[Source, Refs] = {}
-
-    def __getitem__(self, source: Source) -> Refs:
-        if source not in self._known:
-            raise KeyError(source)
-
-        if source not in self._cache:
-            collection, record = source
-            self._cache[source] = load_refs(
-                REFERENCES_DIR / collection / f"{record}.json"
-            )
-
-        return self._cache[source]
-
-    def __iter__(self) -> Iterator[Source]:
-        return iter(self._sources)
-
-    def __len__(self) -> int:
-        return len(self._sources)
+_KNOWN_REFS: frozenset[Source] = frozenset(MOLECULE_REFS + CELL_REFS)
 
 
-refs: Mapping[Source, Refs] = _LazyRefs(MOLECULE_REFS + CELL_REFS)
+@cache
+def get_refs(source: Source) -> Refs:
+    """Load and cache Fortran references for one listed
+    ``(collection, record)`` source on first access."""
+    if source not in _KNOWN_REFS:
+        raise KeyError(source)
+
+    collection, record = source
+    return load_refs(REFERENCES_DIR / collection / f"{record}.json")
+
 
 REPRESENTATIVE_MOLECULES: list[Source] = [
     ("mb16_43", "SiH4"),  # small molecule
     ("mb16_43", "01"),  # mid-size molecule, many elements
 ]
-"""Molecules for the tests that do not need every `refs` entry
+"""Molecules for the tests that do not need every reference sample
 (gradients, autograd checks)."""
 
 REPRESENTATIVE_CELLS: list[Source] = [
     ("other", "periodic_one_atom"),  # interacts only with its own images
     ("other", "periodic_triclinic"),  # non-orthogonal cell
 ]
-"""Cells for the tests that do not need every `refs` entry."""
+"""Cells for the tests that do not need every reference sample."""
 
 MOLECULE_PAIR: SourcePair = (("mb16_43", "01"), ("mb16_43", "SiH4"))
 """Two molecules of different sizes (the smaller one padded in a batch)."""

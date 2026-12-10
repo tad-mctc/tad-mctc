@@ -410,7 +410,8 @@ def test_model_follows_input_dtype(dtype: torch.dtype) -> None:
 
 
 # ---------------------------------------------------------------------------
-# `cn_max` as a tensor: matches the float preset, and survives jacrev/vmap/compile
+# `cn_max` as a tensor: matches the float preset and survives
+# jacrev/vmap/compile
 
 
 def test_cn_eeq_tensor_cn_max_matches_float() -> None:

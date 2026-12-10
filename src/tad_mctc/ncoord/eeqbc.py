@@ -22,7 +22,8 @@ Coordination numbers for the EEQBC (EEQ bond-capacitor) charge model family
 (Froitzheim, Müller, Hansen, Grimme, *J. Chem. Phys.* **2025**, *162*, 214109,
 DOI: `10.1063/5.0268978 <https://doi.org/10.1063/5.0268978>`__; g-xTB
 parametrization: *ChemRxiv* **2025**, DOI:
-`10.26434/chemrxiv-2025-bjxvt <https://doi.org/10.26434/chemrxiv-2025-bjxvt>`__).
+`10.26434/chemrxiv-2025-bjxvt
+<https://doi.org/10.26434/chemrxiv-2025-bjxvt>`__).
 
 All presets use :func:`tad_mctc.ncoord.count.erf_count`, element-specific
 covalent radii in Bohr covering ``Z = 1`` to ``103`` (H--Lr), and **no** CN
@@ -74,7 +75,8 @@ Parametrizations
   covalent radii and fluorine-normalized :func:`~tad_mctc.data.en.EEQBC2025_EN`.
 - **EEQBC g-xTB** (:data:`cn_eeqbc_gxtb`, :data:`cn_eeqbc_gxtb_en`): g-xTB
   EEQBC parametrization (*ChemRxiv* **2025**, DOI:
-  `10.26434/chemrxiv-2025-bjxvt <https://doi.org/10.26434/chemrxiv-2025-bjxvt>`__)
+  `10.26434/chemrxiv-2025-bjxvt
+  <https://doi.org/10.26434/chemrxiv-2025-bjxvt>`__)
   with a flatter counting function (``kcn = 1.80``, ``norm_exp = 1.0``),
   longer cutoff (``35.0`` Bohr), g-xTB covalent radii, and
   :func:`~tad_mctc.data.en.EEQBC2025_EN`.
