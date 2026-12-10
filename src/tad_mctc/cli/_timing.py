@@ -32,8 +32,8 @@ import torch
 __all__ = ["Timings"]
 
 # Column width of the step labels. The longest label the tool prints is
-# `cn_eeqbc (sparse, recompute)`; a longer one only shifts its own line.
-_LABEL_WIDTH = 28
+# `cn_eeqbc_gxtb (sparse, recompute)`; a longer one only shifts its own line.
+_LABEL_WIDTH = 33
 
 
 def _format_duration(seconds: float) -> str:

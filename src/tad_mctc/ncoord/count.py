@@ -20,8 +20,9 @@ Coordination number: Counting functions
 
 This module contains all the counting functions used throughout the projects of
 the Grimme group. This includes the following counting functions:
-- exponential (DFT-D3, EEQ)
-- error function (DFT-D4)
+
+- exponential (DFT-D3)
+- error function (DFT-D4, EEQ, EEQBC)
 - double exponential (GFN2-xTB)
 """
 
@@ -87,27 +88,27 @@ def erf_count(
         Covalent atomic radii (R_AB = R_A + R_B).
     kcn : Tensor | float | int, optional
         Steepness of the counting function. Defaults to
-        :data:`tad_mctc.ncoord.defaults.KCN_D3`.
+        :data:`tad_mctc.ncoord.defaults.KCN_D4`.
     norm_exp : Tensor | float | int, optional
-        Exponent applied to ``r0`` in the normalization (used by the EEQBC
-        coordination number). Defaults to ``1.0``, which recovers the
-        standard error-function counting function used by DFT-D4 and EEQ.
+        Exponent applied to ``r0`` in the normalization (``0.75`` in the
+        original EEQBC and EEQBC2025 models; ``1.0`` in DFT-D4, EEQ, and
+        g-xTB EEQBC). Defaults to ``1.0``.
 
     Returns
     -------
     Tensor
         Count of coordination number contribution.
     """
-    # `norm_exp = 1.0` is the default (D4/EEQ; EEQBC overrides it to 0.75,
-    # see `tad_mctc.ncoord.eeqbc`) and `r0**1.0` is not a no-op PyTorch
-    # optimises away -- it is a full elementwise `pow` kernel over the
-    # whole pair array for a value that never changes, measured at
-    # ~0.38s/0.77s (float32/float64) wasted on a 188M-element array. The
-    # `isinstance` check (mirroring `storch.safe_divide`'s own) keeps this
-    # a static, non-data-dependent Python branch: a `Tensor`-valued
-    # `norm_exp` (e.g. a fitted parameter) always takes the general branch
-    # unchanged, so this never turns into a `.item()`-style sync under
-    # `vmap`/`torch.compile`.
+    # `norm_exp = 1.0` is the default (D4/EEQ/g-xTB EEQBC; original EEQBC
+    # and EEQBC2025 override it to 0.75, see `tad_mctc.ncoord.eeqbc`) and
+    # `r0**1.0` is not a no-op PyTorch optimises away -- it is a full
+    # elementwise `pow` kernel over the whole pair array for a value that
+    # never changes, measured at ~0.38s/0.77s (float32/float64) wasted on a
+    # 188M-element array. The `isinstance` check (mirroring
+    # `storch.safe_divide`'s own) keeps this a static, non-data-dependent
+    # Python branch: a `Tensor`-valued `norm_exp` (e.g. a fitted parameter)
+    # always takes the general branch unchanged, so this never turns into a
+    # `.item()`-style sync under `vmap`/`torch.compile`.
     #
     # `torch.special.ndtr` would fold `0.5 * (1.0 + erf(...))` into one
     # call, but its CPU kernel is slower than `erf` (2.07s vs 1.32s on a

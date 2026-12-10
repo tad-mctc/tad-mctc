@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import torch
 
+from ..typing import Tensor
+
 __all__ = ["PAULING", "EEQBC2025_EN"]
 
 # fmt: off
@@ -53,11 +55,15 @@ _PAULING: tuple[float, ...] = (
     1.30,  # Lr
     # only dummies below
     1.50, 1.50, 1.50, 1.50,  # Rf-
-    1.50, 1.50, 1.50, 1.50, 1.50,  # Rf-Cn
+    1.50, 1.50, 1.50, 1.50, 1.50,  # -Cn
     1.50, 1.50, 1.50, 1.50, 1.50, 1.50,  # Nh-Og
 )
 # fmt: on
 
+_EEQBC2025_MAX_Z = 103
+_EEQBC2025_ACTINIDE_Z_START = 90  # Th
+_EEQBC2025_ACTINIDE_DEFAULT_EN = 1.30
+_EEQBC2025_EN_NORM = 3.98  # Pauling electronegativity of fluorine (Z = 9)
 _EEQBC2025_EN_OVERRIDES: dict[int, float] = {
     87: 0.80,  # Fr
     89: 1.00,  # Ac
@@ -70,15 +76,32 @@ _EEQBC2025_EN_OVERRIDES: dict[int, float] = {
     97: 1.20,  # Bk
     103: 1.20,  # Lr
 }
-_EEQBC2025_EN: tuple[float, ...] = tuple(
-    _EEQBC2025_EN_OVERRIDES.get(z, en) / 3.98
-    for z, en in enumerate(_PAULING[:104])
-)
+
+
+def _build_eeqbc2025_en() -> tuple[float, ...]:
+    """Build the fluorine-normalized EN table shared by EEQBC2025 and g-xTB."""
+    # 1. Restrict to supported elements (Z = 0 dummy + Z = 1..103, H-Lr).
+    values = list(_PAULING[: _EEQBC2025_MAX_Z + 1])
+
+    # 2. Explicitly set Th-Lr (Z = 90..103) to the actinide default rather
+    #    than relying implicitly on _PAULING's actinide entries.
+    for z in range(_EEQBC2025_ACTINIDE_Z_START, _EEQBC2025_MAX_Z + 1):
+        values[z] = _EEQBC2025_ACTINIDE_DEFAULT_EN
+
+    # 3. Apply the 10 upstream element-specific overrides.
+    for z, en_val in _EEQBC2025_EN_OVERRIDES.items():
+        values[z] = en_val
+
+    # 4. Normalize by fluorine's Pauling electronegativity (3.98).
+    return tuple(en_val / _EEQBC2025_EN_NORM for en_val in values)
+
+
+_EEQBC2025_EN: tuple[float, ...] = _build_eeqbc2025_en()
 
 
 def PAULING(
     device: torch.device | None = None, dtype: torch.dtype = torch.double
-) -> torch.Tensor:
+) -> Tensor:
     """
     Pauling electronegativities, used for the covalent coordination number.
     """
@@ -89,14 +112,40 @@ def PAULING(
 
 def EEQBC2025_EN(
     device: torch.device | None = None, dtype: torch.dtype = torch.double
-) -> torch.Tensor:
+) -> Tensor:
     """
-    Electronegativities of the electronegativity-weighted coordination
-    number of the updated EEQBC charge model used by g-xTB
-    (``multicharge``'s ``new_eeqbc2025_model``): :func:`PAULING`
-    normalized to fluorine (3.98), with the actinides (Th-Lr) set to an
-    average of 1.30 and Fr (0.80), Ac (1.00), Th, Pa, U, Am (1.10) and
-    Np, Pu, Bk, Lr (1.20) adjusted. Up to Lr (Z = 103).
+    Fluorine-normalized electronegativities shared by the EEQBC2025
+    (:data:`~tad_mctc.ncoord.eeqbc.cn_eeqbc2025_en`) and g-xTB EEQBC
+    (:data:`~tad_mctc.ncoord.eeqbc.cn_eeqbc_gxtb_en`) coordination numbers,
+    covering ``Z = 1`` to ``103`` (H--Lr) with a dummy ``0.0`` entry at
+    ``Z = 0``.
+
+    Constructed from :func:`PAULING` in four steps: restrict to ``Z <= 103``,
+    set Th--Lr (``Z = 90`` to ``103``) to ``1.30``, apply the ten overrides
+    for Fr (``0.80``), Ac (``1.00``), Th/Pa/U/Am (``1.10``), and Np/Pu/Bk/Lr
+    (``1.20``), and divide by fluorine's Pauling electronegativity (``3.98``).
+
+    Identical in both upstream constructors:
+    ``grimme-lab/multicharge`` at ``21be57d94b46525eda7b978c8116020580a8d444``
+    (`param.f90 <https://github.com/grimme-lab/multicharge/blob/21be57d94b46525eda7b978c8116020580a8d444/src/multicharge/param.f90#L107-L115>`__)
+    and ``thfroitzheim/multicharge`` (branch ``eeqbc-gxtb``) at
+    ``cefa92a17c708315b222d387df15d751ac75adea``
+    (`param.f90 <https://github.com/thfroitzheim/multicharge/blob/cefa92a17c708315b222d387df15d751ac75adea/src/multicharge/param.f90#L111-L119>`__).
+    See :mod:`tad_mctc.ncoord.eeqbc` for a comparison of all three EEQBC
+    parametrizations.
+
+    Parameters
+    ----------
+    device : torch.device | None, optional
+        Device of the returned tensor. Defaults to ``None``.
+    dtype : torch.dtype, optional
+        Floating-point precision of the returned tensor. Defaults to
+        ``torch.double``.
+
+    Returns
+    -------
+    Tensor
+        Normalized electronegativities, shape ``(104,)``.
     """
     return torch.tensor(
         _EEQBC2025_EN, dtype=dtype, device=device, requires_grad=False
