@@ -34,17 +34,6 @@ from ..typing import Tensor
 
 __all__ = ["unwrap_gradtracking", "unwrap_primal"]
 
-# `pop_dynamic_layer_stack` / `push_dynamic_layer_stack` are private
-# functorch bindings; probe once so callers outside transforms pay nothing.
-try:
-    _ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
-    _peek_interpreter_stack = _ft.peek_interpreter_stack
-    _pop_dynamic_layer_stack = _ft.pop_dynamic_layer_stack
-    _push_dynamic_layer_stack = _ft.push_dynamic_layer_stack
-    _CAN_POP_LAYERS = True
-except AttributeError:  # pragma: no cover
-    _CAN_POP_LAYERS = False
-
 
 @contextlib.contextmanager
 def _pop_transform_layers() -> Generator[None]:
@@ -56,22 +45,16 @@ def _pop_transform_layers() -> Generator[None]:
     ``jacrev(jacrev(f))``) tensors made in the body would still be wrapped
     by the outer layer.
     """
-    if not _CAN_POP_LAYERS:  # pragma: no cover
-        raise RuntimeError(
-            "Temporarily suspending `torch.func` transforms needs "
-            "`torch._C._functorch.pop_dynamic_layer_stack`, which this "
-            f"PyTorch ({torch.__version__}) does not provide."
-        )
-
+    ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
     popped: list[Any] = []
     try:
-        while _peek_interpreter_stack() is not None:
-            popped.append(_pop_dynamic_layer_stack())
+        while ft.peek_interpreter_stack() is not None:
+            popped.append(ft.pop_dynamic_layer_stack())
 
         yield
     finally:
         for layer in reversed(popped):
-            _push_dynamic_layer_stack(layer)
+            ft.push_dynamic_layer_stack(layer)
 
 
 def unwrap_gradtracking(x: Tensor) -> Tensor:

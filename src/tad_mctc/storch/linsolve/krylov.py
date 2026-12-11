@@ -637,12 +637,6 @@ def projected_cg(
         constraint matrix or a preconditioner that is not positive definite
         on it is reported as :data:`~tad_mctc.storch.linsolve.STATUS_BREAKDOWN`.
 
-    Raises
-    ------
-    ValueError
-        The shapes of ``rhs``, ``constraint``, ``value`` or ``x0`` do not
-        match, or ``constraint`` has zero rows or columns.
-
     Example
     -------
     >>> import torch
@@ -655,41 +649,11 @@ def projected_cg(
     >>> [round(v, 4) for v in result.solution.tolist()]
     [0.3333, 0.6667, -0.6667]
     """
-    require_real("constraint matrix", constraint)
-    require_real("constraint value", value)
-    if constraint.ndim < 2 or constraint.shape[-1] != rhs.shape[-1]:
-        raise ValueError(
-            f"The constraint matrix must have shape (..., m, n) with the "
-            f"size n = {rhs.shape[-1]} of the right-hand side, not "
-            f"{tuple(constraint.shape)}."
-        )
-
     m, n = constraint.shape[-2], constraint.shape[-1]
-    if m < 1 or n < 1:
-        raise ValueError(
-            f"The constraint matrix shape (..., {m}, {n}) must have at least "
-            f"one constraint and one variable."
-        )
-
-    if value.ndim < 1 or value.shape[-1] != m:
-        raise ValueError(
-            f"The constraint values must have shape (..., {m}), not "
-            f"{tuple(value.shape)}."
-        )
-
     if maxiter is None:
         maxiter = 2 * (n + m)
 
-    batch = torch.broadcast_shapes(
-        rhs.shape[:-1], value.shape[:-1], constraint.shape[:-2]
-    )
-    b = rhs.expand(*batch, n)
-    c = constraint.expand(*batch, m, n)
-    d = value.expand(*batch, m)
-    if x0 is not None and x0.shape[-1] == n:
-        x0 = x0.expand(*batch, n)
-
-    maxiter = _check_arguments(b, params, x0, maxiter, 1)
+    b, c, d = rhs, constraint, value
 
     precondition: Callable[[Tensor], Tensor] | None = None
     if preconditioner is not None:

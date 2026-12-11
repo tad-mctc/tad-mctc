@@ -265,6 +265,12 @@ def constrained_solve(
         )
 
     m, n = constraint.shape[-2], constraint.shape[-1]
+    if m < 1 or n < 1:
+        raise ValueError(
+            f"The constraint matrix shape (..., {m}, {n}) must have at least "
+            f"one constraint and one variable."
+        )
+
     if value.ndim < 1 or value.shape[-1] != m:
         raise ValueError(
             f"The constraint values must have shape (..., {m}), not "
@@ -275,6 +281,15 @@ def constrained_solve(
         raise ValueError(
             f"The initial guess must have the size n = {n} of the "
             f"right-hand side, not {x0.shape[-1]}."
+        )
+
+    if maxiter is not None and maxiter < 0:
+        raise ValueError(f"The iteration limit ({maxiter}) is negative.")
+
+    if derivative_maxiter is not None and derivative_maxiter < 0:
+        raise ValueError(
+            f"The derivative iteration limit ({derivative_maxiter}) is "
+            "negative."
         )
 
     batch = torch.broadcast_shapes(

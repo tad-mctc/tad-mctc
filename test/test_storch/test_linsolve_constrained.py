@@ -428,38 +428,31 @@ def test_preconditioned_derivatives() -> None:
 
 
 def test_invalid_shapes() -> None:
+    """Reject invalid shapes, dtypes, and negative iteration limits."""
     a, b, c, d = _inputs()
     with pytest.raises(ValueError, match="constraint matrix"):
         constrained_solve(matvec, b, c[..., :-1], d, a)
+
     with pytest.raises(ValueError, match="constraint matrix"):
         constrained_solve(matvec, b, c[0], d, a)
-    with pytest.raises(ValueError, match="constraint values"):
-        constrained_solve(matvec, b, c, d[:1], a)
-    with pytest.raises(ValueError, match="initial guess"):
-        constrained_solve(matvec, b, c, d, a, x0=b[:-1])
-    with pytest.raises(DtypeError):
-        constrained_solve(matvec, b, c.to(torch.int64), d, a)
-
-
-def test_projected_cg_arguments() -> None:
-    """Reject invalid constraint, value, and initial-guess shapes."""
-    a, b, c, d = _inputs()
-
-    def identity(v: Tensor, mat: Tensor) -> Tensor:
-        del mat
-        return v
-
-    with pytest.raises(ValueError, match="constraint matrix"):
-        projected_cg(identity, b, c[..., :-1], d, a)
 
     with pytest.raises(ValueError, match="at least one constraint"):
-        projected_cg(identity, b, c[:0], d[:0], a)
+        constrained_solve(matvec, b, c[:0], d[:0], a)
 
     with pytest.raises(ValueError, match="constraint values"):
-        projected_cg(identity, b, c, d[:1], a)
+        constrained_solve(matvec, b, c, d[:1], a)
 
     with pytest.raises(ValueError, match="initial guess"):
-        projected_cg(identity, b, c, d, a, x0=b[:-1])
+        constrained_solve(matvec, b, c, d, a, x0=b[:-1])
+
+    with pytest.raises(ValueError, match="iteration limit"):
+        constrained_solve(matvec, b, c, d, a, maxiter=-1)
+
+    with pytest.raises(ValueError, match="derivative iteration limit"):
+        constrained_solve(matvec, b, c, d, a, derivative_maxiter=-1)
+
+    with pytest.raises(DtypeError):
+        constrained_solve(matvec, b, c.to(torch.int64), d, a)
 
 
 ########################################################################

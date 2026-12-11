@@ -72,7 +72,6 @@ tensor([2, 2, 2])
 from __future__ import annotations
 
 import itertools
-import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -112,11 +111,6 @@ _WRAP_EPS = 1e-14
 # `det(G) > _LINDEP_TOL_SQ * prod(diag(G))` to reject collinear or
 # degenerate active lattice vectors.
 _LINDEP_TOL_SQ = 1e-24
-
-
-def _metric_dtype(lattice: Tensor) -> torch.dtype:
-    """Use ``float64`` for subspace metric algebra except on MPS."""
-    return lattice.dtype if lattice.device.type == "mps" else torch.float64
 
 
 def _active_metric(lattice: Tensor, periodic: Tensor) -> tuple[Tensor, Tensor]:
@@ -357,12 +351,11 @@ def wrap_to_central_cell(
     # graph. Project purely onto the active periodic subspace via the
     # pseudoinverse `(G^{-1} A_act)^T`, independent of inactive rows.
     with torch.no_grad():
-        calc_dtype = _metric_dtype(lattice)
         a_det, metric = _active_metric(
-            lattice.detach().to(dtype=calc_dtype), periodic.detach()
+            lattice.detach().to(dtype=torch.float64), periodic.detach()
         )
         pinv = torch.linalg.solve(metric, a_det).mT
-        fractional = positions.detach().to(dtype=calc_dtype) @ pinv
+        fractional = positions.detach().to(dtype=torch.float64) @ pinv
 
         # `-floor(frac + eps)` reproduces the Fortran `shift_back_abc`
         # branch-for-branch, including its epsilon guard: a coordinate a
@@ -388,13 +381,14 @@ def _validate_lattice_periodic(lattice: Tensor, periodic: Tensor) -> Tensor:
     Left-handed cells and 0D/1D/2D cells with zero or placeholder inactive
     rows are accepted as long as the active periodic rows are linearly
     independent with non-degenerate covolume. Returns the validated active
-    Gram metric ``G`` in ``_metric_dtype(lattice)``.
+    Gram metric ``G`` in ``torch.float64``.
     """
     if lattice.shape[-2:] != (3, 3):
         raise RuntimeError(
             "Lattice vectors must be a '(..., 3, 3)' tensor, but shape is "
             f"'{tuple(lattice.shape)}'."
         )
+
     if periodic.shape != (3,) and periodic.shape != lattice.shape[:-1]:
         raise RuntimeError(
             "Periodicity mask must be a '(3,)' or '(..., 3)' tensor "
@@ -402,46 +396,29 @@ def _validate_lattice_periodic(lattice: Tensor, periodic: Tensor) -> Tensor:
             f"'{tuple(periodic.shape)}'."
         )
 
-    if periodic.dtype != torch.bool:
-        raise RuntimeError(
-            "Periodicity mask must be a `torch.bool` tensor, but dtype is "
-            f"'{periodic.dtype}'."
-        )
-
-    calc_dtype = _metric_dtype(lattice)
     if lattice.numel() == 0:
         return torch.empty(
-            lattice.shape, dtype=calc_dtype, device=lattice.device
+            lattice.shape, dtype=torch.float64, device=lattice.device
         )
 
     with torch.no_grad(), _pop_transform_layers():
-        lat_val = unwrap_primal(lattice).to(dtype=calc_dtype)
+        lat_val = unwrap_primal(lattice).to(dtype=torch.float64)
         per_val = unwrap_primal(periodic)
         _, metric = _active_metric(lat_val, per_val)
         det_g = torch.linalg.det(metric)
         g_diag = metric.diagonal(dim1=-2, dim2=-1)
         g_prod = g_diag[..., 0] * g_diag[..., 1] * g_diag[..., 2]
-        covolume = torch.sqrt(det_g.clamp_min(0.0))
-        min_covolume = math.sqrt(torch.finfo(lattice.dtype).eps)
-
-        finite = torch.isfinite(det_g)
-        indep = det_g > _LINDEP_TOL_SQ * g_prod
-        ok = finite & indep & (covolume > min_covolume)
+        min_det = torch.finfo(lattice.dtype).eps
+        ok = (
+            torch.isfinite(det_g)
+            & (det_g > _LINDEP_TOL_SQ * g_prod)
+            & (det_g > min_det)
+        )
         if not bool(ok.all()):
-            if not bool(finite.all()):
-                raise RuntimeError(
-                    "Active lattice vectors contain non-finite values."
-                )
-
-            if not bool(indep.all()):
-                raise RuntimeError(
-                    "Active lattice vectors must be linearly independent, "
-                    f"but active metric determinant(s) are '{det_g}'."
-                )
-
             raise RuntimeError(
-                "Active lattice covolume is below numerical precision "
-                f"threshold ({min_covolume:.3e})."
+                "Active lattice vectors must be finite and linearly "
+                "independent with non-degenerate covolume, but active metric "
+                f"determinant(s) are '{det_g}'."
             )
 
     return metric

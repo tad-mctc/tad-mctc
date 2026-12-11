@@ -651,13 +651,6 @@ def test_subspace_validation_rejects_degenerate_active_rows() -> None:
         with pytest.raises(RuntimeError):
             count_image_rings_mctclib(lat, per, cutoff=5.0)
 
-    with pytest.raises(RuntimeError, match="torch.bool"):
-        count_image_rings_mctclib(
-            5.0 * torch.eye(3, **DD),
-            torch.tensor([1, 1, 1], device=DEVICE),
-            cutoff=5.0,
-        )
-
 
 def test_subspace_shifts_and_check_compatible_zero_rows() -> None:
     """
