@@ -42,7 +42,7 @@ from tad_mctc.ncoord.common import CNModel, cut_coordination_number
 from tad_mctc.ncoord.count import erf_count
 from tad_mctc.ncoord.d3 import cn_d3
 from tad_mctc.ncoord.d4 import cn_d4, d4_en_weight
-from tad_mctc.ncoord.eeq import cn_eeq, cn_eeq_en
+from tad_mctc.ncoord.eeq import cn_eeq, cn_eeq_en, en_difference
 from tad_mctc.ncoord.eeqbc import (
     cn_eeqbc2025,
     cn_eeqbc2025_en,
@@ -50,13 +50,20 @@ from tad_mctc.ncoord.eeqbc import (
     cn_eeqbc_gxtb_en,
 )
 from tad_mctc.ncoord.gfn2 import cn_gfn2
+from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.tools.testing import requires_compile
+from tad_mctc.typing import DD
 
+from ..conftest import DEVICE
 from ..utils import (
     compile_fullgraph,
     jacrev,
+    load_batch,
+    load_structure,
     run_compiled_or_skip,
 )
+from ._paths import bind_dense, bind_precomputed, bind_sparse
+from .samples import MOLECULE_PAIR
 
 # ---------------------------------------------------------------------------
 # Presets: fields match the spec exactly
@@ -494,3 +501,101 @@ def test_cut_coordination_number_compiles_fullgraph_with_tensor_cn_max() -> (
     torch._dynamo.reset()  # pylint: disable=protected-access
     compiled_value = compile_fullgraph(cut_coordination_number)(cn, cn_max)
     assert torch.allclose(compiled_value, cut_coordination_number(cn, cn_max))
+
+
+# ---------------------------------------------------------------------------
+# EN-weighted presets: antisymmetry, zero-sum conservation, homonuclear zero
+
+_EN_WEIGHTED_PRESETS: dict[str, CNModel] = {
+    "cn_eeq_en": cn_eeq_en,
+    "cn_eeqbc2025_en": cn_eeqbc2025_en,
+    "cn_eeqbc_gxtb_en": cn_eeqbc_gxtb_en,
+}
+
+
+def test_en_difference_antisymmetry() -> None:
+    """`en_difference` is antisymmetric and vanishes on equal inputs."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    en_i = torch.tensor([0.80, 1.30, 2.55, 3.98], **dd)
+    en_j = torch.tensor([3.98, 2.20, 1.30, 0.80], **dd)
+
+    torch.testing.assert_close(
+        en_difference(en_i, en_j),
+        -en_difference(en_j, en_i),
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(
+        en_difference(en_i, en_i), torch.zeros_like(en_i), atol=0.0, rtol=0.0
+    )
+
+
+@pytest.mark.parametrize("preset_name", list(_EN_WEIGHTED_PRESETS))
+def test_en_weighted_total_cn_vanishes(preset_name: str) -> None:
+    """Antisymmetric EN-weighted CN sums to zero over symmetric pair
+    enumeration (molecular, padded batch, and periodic; dense and sparse)."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    model = _EN_WEIGHTED_PRESETS[preset_name]
+    zero = torch.tensor(0.0, **dd)
+
+    for source in (("mb16_43", "01"), ("other", "AmF3")):
+        mol = load_structure(*source, dd)
+        for bind in (bind_dense, bind_sparse):
+            cn = bind(model, mol)(mol)
+            assert cn.abs().max() > 1e-2
+            torch.testing.assert_close(cn.sum(), zero, atol=1e-13, rtol=0)
+
+    batch = load_batch(MOLECULE_PAIR, dd)
+    batch_zero = torch.zeros(batch.numbers.shape[0], **dd)
+    for bind in (bind_dense, bind_sparse):
+        cn_batch = bind(model, batch)(batch)
+        torch.testing.assert_close(
+            cn_batch.sum(dim=-1), batch_zero, atol=1e-13, rtol=0
+        )
+        assert bool((cn_batch[batch.numbers == 0] == 0.0).all())
+
+    for source in (("other", "nacl"), ("other", "periodic_triclinic")):
+        cell = load_structure(*source, dd)
+        for bind in (bind_dense, bind_precomputed, bind_sparse):
+            cn_cell = bind(model, cell)(cell)
+            assert cn_cell.abs().max() > 1e-2
+            torch.testing.assert_close(cn_cell.sum(), zero, atol=1e-13, rtol=0)
+
+
+@pytest.mark.parametrize("preset_name", list(_EN_WEIGHTED_PRESETS))
+def test_en_weighted_homonuclear_is_zero(preset_name: str) -> None:
+    """Antisymmetric EN-weighted CN is identically zero on a homonuclear
+    molecule."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    model = _EN_WEIGHTED_PRESETS[preset_name]
+    cn = model(load_structure("other", "Li2", dd))
+    torch.testing.assert_close(cn, torch.zeros_like(cn), atol=0.0, rtol=0.0)
+
+
+# ---------------------------------------------------------------------------
+# EEQBC presets: Fr--Lr heavy-element boundary (Z=87..103)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param(cn_eeqbc2025, id="cn_eeqbc2025"),
+        pytest.param(cn_eeqbc2025_en, id="cn_eeqbc2025_en"),
+        pytest.param(cn_eeqbc_gxtb, id="cn_eeqbc_gxtb"),
+        pytest.param(cn_eeqbc_gxtb_en, id="cn_eeqbc_gxtb_en"),
+    ],
+)
+def test_eeqbc_heavy_elements_fr_to_lr(model: CNModel) -> None:
+    """EEQBC presets evaluate Fr (Z=87) through Lr (Z=103) finitely and
+    consistently across dense and sparse paths."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    structure = load_structure("f_block", "Fr_to_Lr", dd)
+    assert structure.numbers.tolist() == list(range(87, 104))
+
+    dense = model(structure)
+    nbl = build_neighborlist(structure, model.cutoff)
+    sparse = model(structure, pairs=nbl)
+
+    assert dense.shape == (17,)
+    assert bool(torch.isfinite(dense).all())
+    torch.testing.assert_close(sparse, dense, atol=1e-12, rtol=0)
