@@ -30,7 +30,6 @@ import torch
 from torch.func import vmap
 
 from tad_mctc.autograd import numgrad
-from tad_mctc.convert import tensor_to_numpy
 from tad_mctc.io.structure import Structure
 from tad_mctc.typing import DD, Tensor
 
@@ -78,7 +77,7 @@ def test_batch_vmap(
 
     pos = structure.positions.detach().clone().requires_grad_(True)
     jac: Tensor = vmap(jacrev(wrapper, argnums=1))(structure.numbers, pos)
-    assert pytest.approx(numdr.cpu(), abs=tol) == tensor_to_numpy(jac)
+    torch.testing.assert_close(jac, numdr, atol=tol, rtol=0)
 
 
 def _reference_atol(dtype: torch.dtype) -> float:

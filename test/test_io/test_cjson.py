@@ -379,10 +379,9 @@ def test_read_periodic_fractional() -> None:
     dists.fill_diagonal_(float("inf"))
     ti_o_bohr = dists[:2].min(dim=1).values
     ti_o_angstrom = ti_o_bohr / length.AA2AU
-    assert pytest.approx(ti_o_angstrom.sort().values.cpu(), abs=1e-3) == [
-        1.946,
-        1.983,
-    ]
+    values = ti_o_angstrom.sort().values
+    ref = torch.tensor([1.946, 1.983], dtype=values.dtype, device=values.device)
+    torch.testing.assert_close(values, ref, atol=1e-3, rtol=0)
 
 
 def test_read_periodic_fractional_no_double_aatoau_scaling() -> None:

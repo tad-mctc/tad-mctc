@@ -7,4 +7,5 @@
    images
    list
    radii
+   triangles
    wignerseitz

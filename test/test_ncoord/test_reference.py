@@ -103,7 +103,7 @@ def _assert_close(
     elif abs_tol is None:
         assert pytest.approx(ref.cpu()) == cn.cpu()
     else:
-        assert pytest.approx(ref.cpu(), abs=abs_tol) == cn.cpu()
+        torch.testing.assert_close(cn, ref, atol=abs_tol, rtol=0)
 
 
 def _ref(source: Source, key: str, dd: DD) -> Tensor:
