@@ -1822,40 +1822,82 @@ def test_batched_cells_with_zero_search_radius_raise() -> None:
 
 
 def test_cell_of_zero_volume_raises() -> None:
-    """A slab whose open axis has a zero lattice row instead of a
-    placeholder vector is rejected with a message naming the fix, not an
-    error from inverting the singular cell."""
+    """A cell whose active periodic rows are linearly dependent is rejected."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    slab = Structure(
+    degenerate = Structure(
         numbers=torch.tensor([1, 1], device=DEVICE),
         positions=torch.tensor([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]], **dd),
         lattice=torch.tensor(
             [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]], **dd
         ),
-        periodic=torch.tensor([True, True, False], device=DEVICE),
+        periodic=torch.tensor([True, True, True], device=DEVICE),
     )
 
-    with pytest.raises(RuntimeError, match="placeholder vector"):
-        build_neighborlist(slab, cutoff=4.0)
+    with pytest.raises(RuntimeError, match="linearly independent"):
+        build_neighborlist(degenerate, cutoff=4.0)
 
 
 def test_batched_cell_of_zero_volume_raises() -> None:
-    """As above, in a batch: the cell is rejected before its volume is
-    used to estimate the batch's pair count."""
+    """A batched cell with degenerate active rows is rejected before search."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     bulk = load_structure("other", "periodic_cubic", dd)
-    slab = Structure(
+    degenerate = Structure(
         numbers=torch.tensor([1, 1], device=DEVICE),
         positions=torch.tensor([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]], **dd),
+        lattice=torch.tensor(
+            [[5.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **dd
+        ),
+        periodic=torch.tensor([True, True, False], device=DEVICE),
+    )
+    batch = pack_structures([bulk, degenerate])
+
+    with pytest.raises(RuntimeError, match="linearly independent"):
+        build_neighborlist(batch, cutoff=4.0)
+
+
+def test_subspace_zero_row_neighborlist_single_and_batched() -> None:
+    """1D and 2D lattices with zero inactive rows match vacuum placeholders."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    pos = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.5, 0.2]], **dd)
+    nums = torch.tensor([1, 1], device=DEVICE)
+
+    slab_zero = Structure(
+        numbers=nums,
+        positions=pos,
         lattice=torch.tensor(
             [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]], **dd
         ),
         periodic=torch.tensor([True, True, False], device=DEVICE),
     )
-    batch = pack_structures([bulk, slab])
+    slab_vac = slab_zero.replace(
+        lattice=torch.tensor(
+            [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 40.0]], **dd
+        )
+    )
+    nbl_zero = build_neighborlist(slab_zero, cutoff=6.0)
+    nbl_vac = build_neighborlist(slab_vac, cutoff=6.0)
+    assert nbl_zero.mask.sum().item() == nbl_vac.mask.sum().item()
 
-    with pytest.raises(RuntimeError, match="placeholder vector"):
-        build_neighborlist(batch, cutoff=4.0)
+    wire_zero = Structure(
+        numbers=nums,
+        positions=pos,
+        lattice=torch.tensor(
+            [[5.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **dd
+        ),
+        periodic=torch.tensor([True, False, False], device=DEVICE),
+    )
+    wire_vac = wire_zero.replace(
+        lattice=torch.tensor(
+            [[5.0, 0.0, 0.0], [0.0, 40.0, 0.0], [0.0, 0.0, 40.0]], **dd
+        )
+    )
+    bulk = load_structure("other", "periodic_cubic", dd)
+    batch_zero = pack_structures([bulk, slab_zero, wire_zero])
+    batch_vac = pack_structures([bulk, slab_vac, wire_vac])
+
+    bnbl_zero = build_neighborlist(batch_zero, cutoff=6.0)
+    bnbl_vac = build_neighborlist(batch_vac, cutoff=6.0)
+    assert bnbl_zero.mask.sum().item() == bnbl_vac.mask.sum().item()
 
 
 def test_batched_list_is_stale_only_for_the_batch_as_a_whole() -> None:

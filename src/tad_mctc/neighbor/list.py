@@ -106,7 +106,9 @@ from ._tiles import (
     tile_pairs,
 )
 from .images import (
+    _active_metric,
     _image_rings,
+    _metric_dtype,
     _validate_lattice_periodic,
     wrap_to_central_cell,
 )
@@ -1523,7 +1525,10 @@ def _ghost_shift_in_original_coordinates(
 
 
 def _split_cells_by_pair_budget(
-    numbers: Tensor, lattices: Tensor, cutoff: float
+    numbers: Tensor,
+    lattices: Tensor,
+    cutoff: float,
+    periodics: Tensor | None = None,
 ) -> list[tuple[int, int]]:
     """
     Split a batch of cells into consecutive chunks of systems that are
@@ -1531,11 +1536,11 @@ def _split_cells_by_pair_budget(
     most :data:`_PAIRS_PER_CELL_SEARCH` (a chunk is never smaller than one
     system).
 
-    A cell with ``n`` atoms and volume ``V`` has about
-    ``n * (n / V) * (4 / 3) * pi * cutoff**3 / 2`` pairs: every atom sees
-    the atoms in a cutoff sphere at the cell's density, and each pair is
-    listed once. A slab or wire, whose lattice has a short placeholder
-    vector, gets an over-estimate, which only makes its chunks smaller.
+    For periodic dimensionality ``d`` (``0..3``) with active covolume
+    ``V_d`` and ``d``-ball volume ``B_d(cutoff)``, a cell with ``n`` atoms
+    has about ``n * (n / V_d) * B_d(cutoff) / 2`` pairs. Using the active
+    subspace covolume works uniformly for 3D bulks, 2D slabs, 1D wires and
+    0D cells with zero or placeholder inactive rows.
 
     Parameters
     ----------
@@ -1545,16 +1550,36 @@ def _split_cells_by_pair_budget(
         ``(n_systems, 3, 3)``, lattice vectors as rows.
     cutoff : float
         Search radius, including skin.
+    periodics : Tensor | None, optional
+        ``(n_systems, 3)``, periodic axes of each system. ``None`` treats
+        every cell as 3D periodic.
 
     Returns
     -------
     list[tuple[int, int]]
         ``(first, stop)`` system index ranges covering the batch.
     """
-    n_real = real_atoms(numbers).sum(-1).to(lattices.dtype)
-    volume = torch.linalg.det(lattices).abs()
-    sphere = 4.0 / 3.0 * math.pi * cutoff**3
-    estimated_pairs = (n_real**2 * sphere / volume / 2).tolist()
+    calc_dtype = _metric_dtype(lattices)
+    if periodics is None:
+        periodics = torch.ones(
+            lattices.shape[:-1], dtype=torch.bool, device=lattices.device
+        )
+    n_real = real_atoms(numbers).sum(-1).to(dtype=calc_dtype)
+    _, metric = _active_metric(lattices.to(dtype=calc_dtype), periodics)
+    covolume = torch.sqrt(torch.linalg.det(metric).clamp_min(0.0))
+    # Volume of a d-ball of radius `cutoff` for d = 0, 1, 2, 3.
+    ball_volumes = torch.tensor(
+        (
+            1.0,
+            2.0 * cutoff,
+            math.pi * cutoff**2,
+            4.0 / 3.0 * math.pi * cutoff**3,
+        ),
+        dtype=calc_dtype,
+        device=lattices.device,
+    )
+    ball = ball_volumes[periodics.sum(dim=-1)]
+    estimated_pairs = (n_real**2 * ball / covolume / 2.0).tolist()
 
     chunks = []
     first, chunk_pairs = 0, 0.0
@@ -2070,7 +2095,7 @@ def _build_batched_neighborlists(
             [] for _ in thresholds
         ]
         for first, stop in _split_cells_by_pair_budget(
-            numbers, lattices, max(thresholds)
+            numbers, lattices, max(thresholds), periodics
         ):
             searched = _search_cells(
                 is_real[first:stop],

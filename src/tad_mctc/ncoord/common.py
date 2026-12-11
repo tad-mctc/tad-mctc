@@ -486,8 +486,10 @@ def _periodic_images(
         positions, lattice, periodic.unsqueeze(-2)
     )  # (..., nat, 3)
 
-    # (..., n_shift, 3): `shifts` broadcasts over the batch of `lattice`.
-    translations = shifts.to(positions.dtype) @ lattice
+    # (..., n_shift, 3): mask inactive lattice rows so open axes never enter
+    # translations or receive gradients in mixed-periodicity batches.
+    a_act = torch.where(periodic.unsqueeze(-1), lattice, 0.0)
+    translations = shifts.to(positions.dtype) @ a_act
 
     valid = _periodic_valid_pairs(numbers, shifts, periodic)
     return _Images(folded_positions, translations, valid)
