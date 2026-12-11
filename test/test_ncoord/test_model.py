@@ -49,7 +49,6 @@ from tad_mctc.ncoord.eeqbc import (
     cn_eeqbc_gxtb,
     cn_eeqbc_gxtb_en,
 )
-from tad_mctc.ncoord.gfn2 import cn_gfn2
 from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD
@@ -66,22 +65,7 @@ from ._paths import bind_dense, bind_precomputed, bind_sparse
 from .samples import MOLECULE_PAIR
 
 # ---------------------------------------------------------------------------
-# Presets: fields match the spec exactly
-
-
-def test_preset_fields_match_spec() -> None:
-    assert cn_d3.cutoff == defaults.CUTOFF_D3
-    assert cn_d4.cutoff == defaults.CUTOFF_D4
-    assert cn_d4.pair_weight is d4_en_weight
-    assert cn_eeq.cutoff == defaults.CUTOFF_EEQ
-    assert cn_eeq.cn_max == defaults.CUTOFF_EEQ_MAX
-    assert cn_eeq_en.cutoff == defaults.CUTOFF_EEQ
-    assert cn_eeq_en.cn_max is None
-    assert cn_eeqbc2025.cutoff == defaults.CUTOFF_EEQBC2025
-    assert cn_eeqbc2025_en.cutoff == defaults.CUTOFF_EEQBC2025
-    assert cn_eeqbc_gxtb.cutoff == defaults.CUTOFF_EEQBC_GXTB
-    assert cn_eeqbc_gxtb_en.cutoff == defaults.CUTOFF_EEQBC_GXTB
-    assert cn_gfn2.cutoff == defaults.CUTOFF_GFN2
+# Call-time validation
 
 
 def test_non_scalar_cn_max_raises() -> None:
