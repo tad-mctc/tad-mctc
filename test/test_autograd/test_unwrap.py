@@ -113,6 +113,7 @@ def test_unwrap_primal_inside_jacrev_and_jacfwd() -> None:
             assert not u.requires_grad
             _ = u.to(device="cpu").reshape(-1)[0].item()
             collected.append(u)
+
         return (a * b).sum()
 
     jacrev(fn_rev, argnums=0)(x, c, mask, idx)

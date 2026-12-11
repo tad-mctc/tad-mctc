@@ -258,6 +258,7 @@ class PeriodicShifts(Node):
         assert periodic is not None
         if is_active_transform(periodic):
             return
+
         periodic_val = unwrap_primal(periodic)
 
         table_axes = self.periodic_axes.to(periodic_val.device)
@@ -274,6 +275,7 @@ class PeriodicShifts(Node):
         lattice = structure.lattice
         if is_active_transform(lattice) or lattice.numel() == 0:
             return
+
         lattice_val = unwrap_primal(lattice)
 
         # The table spans `-rings..rings` along each axis (see
@@ -418,6 +420,7 @@ def _validate_lattice_periodic(lattice: Tensor, periodic: Tensor) -> Tensor:
             f"broadcasting against the lattice batch, but shape is "
             f"'{tuple(periodic.shape)}'."
         )
+
     if periodic.dtype != torch.bool:
         raise RuntimeError(
             "Periodicity mask must be a `torch.bool` tensor, but dtype is "
@@ -448,11 +451,13 @@ def _validate_lattice_periodic(lattice: Tensor, periodic: Tensor) -> Tensor:
                 raise RuntimeError(
                     "Active lattice vectors contain non-finite values."
                 )
+
             if not bool(indep.all()):
                 raise RuntimeError(
                     "Active lattice vectors must be linearly independent, "
                     f"but active metric determinant(s) are '{det_g}'."
                 )
+
             raise RuntimeError(
                 "Active lattice covolume is below numerical precision "
                 f"threshold ({min_covolume:.3e})."
@@ -697,6 +702,7 @@ def build_periodic_shifts(
     else:
         max_rings = rings.reshape(-1, 3).amax(0)
         periodic_axes = periodic.reshape(-1, 3).any(0)
+
     return PeriodicShifts(
         shifts=_integer_box(max_rings),
         periodic_axes=periodic_axes,

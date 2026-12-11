@@ -1564,9 +1564,11 @@ def _split_cells_by_pair_budget(
         periodics = torch.ones(
             lattices.shape[:-1], dtype=torch.bool, device=lattices.device
         )
+
     n_real = real_atoms(numbers).sum(-1).to(dtype=calc_dtype)
     _, metric = _active_metric(lattices.to(dtype=calc_dtype), periodics)
     covolume = torch.sqrt(torch.linalg.det(metric).clamp_min(0.0))
+
     # Volume of a d-ball of radius `cutoff` for d = 0, 1, 2, 3.
     ball_volumes = torch.tensor(
         (

@@ -152,6 +152,7 @@ def _unsqueeze_vdims(tensor: Tensor, vdims: int) -> Tensor:
     """Append ``vdims`` trailing size-1 dimensions to a batch-shaped tensor."""
     for _ in range(vdims):
         tensor = tensor.unsqueeze(-1)
+
     return tensor
 
 
@@ -385,6 +386,7 @@ class _LinearSystem:
                 else _ImplicitLinearSolveReverse
             )
             return fn_cls.apply(solution, rhs, self, *params)
+
         return _ImplicitLinearSolve.apply(solution, rhs, self, *params)
 
     def derivative(self, rhs: Tensor, params: tuple[Any, ...]) -> Tensor:

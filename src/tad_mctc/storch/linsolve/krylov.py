@@ -784,7 +784,9 @@ def _build_constraint_ops(
             image = constraint_op(e, *params)
             if k == 0:
                 _check_image(image, rhs)
+
             rows.append(image[..., :n])
+
         c = torch.stack(rows, dim=-2)  # (..., m, n)
         c_abs = c.abs()
 
@@ -1007,6 +1009,7 @@ def projected_cg(
         ax_norm = vnorm(ax_vec, vdims)
         if scale_norm is not None:
             ax_norm = torch.maximum(ax_norm, scale_norm)
+
         return stat_base + roundoff_factor * (ax_norm + ctmu_n)
 
     def block_ok(res_norm: Tensor, target_val: Tensor) -> Tensor:
@@ -1030,6 +1033,7 @@ def projected_cg(
             r_new = torch.where(mask, r_new, r_vec)
             mu_new = torch.where(mask, mu_new, mu_vec)
             z_new = torch.where(mask, z_new, z)
+
         g_vec = z_new - ops.times_mct(ops.solve_schur(ops.times_c(z_new)))
         return r_new, mu_new, g_vec
 
@@ -1058,6 +1062,7 @@ def projected_cg(
     breakdown = ops.singular & ~initial_ok
     active = ~initial_ok & ~breakdown
     checking = torch.zeros_like(active)
+
     # Start at inf so the first failed check restarts rather than flagging
     # stagnation.
     checked_stat = torch.full_like(stat_norm, math.inf)
@@ -1126,6 +1131,7 @@ def projected_cg(
         iterations = iterations + update.to(torch.int64)
         ctmu = ops.times_ct(mu)
         ctmu_norm = vnorm(ctmu, vdims)
+
         # Recover A x from r = A x + C^T mu - b without an extra matvec.
         step_stat_target = stat_target_for(r + b - ctmu, ctmu_norm, iter_scale)
         met = block_ok(vnorm(r, vdims), step_stat_target) & block_ok(

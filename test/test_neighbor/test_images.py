@@ -573,8 +573,10 @@ def test_build_periodic_shifts_stays_on_input_device() -> None:
 
 
 def test_subspace_ring_counts_ignore_inactive_rows() -> None:
-    """1D and 2D ring counts are identical for zero, orthogonal, or tilted
-    placeholder rows on non-periodic axes."""
+    """
+    1D and 2D ring counts are identical for zero, orthogonal, or tilted
+    placeholder rows on non-periodic axes.
+    """
     periodic_2d = torch.tensor([True, True, False], device=DEVICE)
     lat_2d_zero = torch.tensor(
         [[6.0, 0.0, 0.0], [1.5, 5.5, 0.0], [0.0, 0.0, 0.0]], **DD
@@ -659,8 +661,10 @@ def test_subspace_validation_rejects_degenerate_active_rows() -> None:
 
 
 def test_subspace_shifts_and_check_compatible_zero_rows() -> None:
-    """`build_periodic_shifts` and `check_compatible` work on 1D/2D zero rows
-    and empty batches."""
+    """
+    `build_periodic_shifts` and `check_compatible` work on 1D/2D zero rows
+    and empty batches.
+    """
     lat_2d = torch.tensor(
         [[6.0, 0.0, 0.0], [1.5, 5.5, 0.0], [0.0, 0.0, 0.0]], **DD
     )
@@ -690,8 +694,10 @@ def test_subspace_shifts_and_check_compatible_zero_rows() -> None:
 
 
 def test_check_compatible_under_jacrev_and_forward_ad() -> None:
-    """`check_compatible` still validates inactive wrappers under `jacrev`
-    and skips active transforms under `jacrev`/`forward_ad.dual_level()`."""
+    """
+    `check_compatible` still validates inactive wrappers under `jacrev`
+    and skips active transforms under `jacrev`/`forward_ad.dual_level()`.
+    """
     numbers = torch.tensor([1, 1], device=DEVICE)
     positions = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], **DD)
     lat_small = 4.0 * torch.eye(3, **DD)

@@ -511,8 +511,10 @@ def test_compile_constrained_solve(m: int) -> None:
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
 def test_compile_and_vmap_extra_preconditioner_param() -> None:
-    """Passing a detached inverse diagonal as an extra param works under vmap
-    and `compile_fullgraph`."""
+    """
+    Passing a detached inverse diagonal as an extra param works under vmap
+    and `compile_fullgraph`.
+    """
     n = 4
     a = spd(n, (2,))
     b = _randn(2, n, seed=1)
@@ -632,6 +634,7 @@ def test_projected_cg_single_preconditioner_call_per_step() -> None:
         matvec, b, c, d, a, preconditioner=counting_jacobi, rtol=1e-12
     )
     assert res.status.item() == STATUS_CONVERGED
+
     # Setup: 1 call for M c + 1 call for initial r; then 1 call per loop trip
     # (iterations + 1 final true-residual check).
     assert calls <= int(res.iterations.item()) + 3
