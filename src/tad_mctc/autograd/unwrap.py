@@ -23,12 +23,14 @@ Removal of the wrappers that ``torch.func`` transforms put around tensors.
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 
 from ..tools.compile import is_compiling
 from ..typing import Tensor
 
-__all__ = ["unwrap_gradtracking"]
+__all__ = ["unwrap_gradtracking", "unwrap_primal"]
 
 
 def unwrap_gradtracking(x: Tensor) -> Tensor:
@@ -65,3 +67,56 @@ def unwrap_gradtracking(x: Tensor) -> Tensor:
     while ft.is_gradtrackingtensor(x):
         x = ft.get_unwrapped(x)
     return x
+
+
+def unwrap_primal(x: Tensor) -> Tensor:
+    """
+    Detach ``x`` and strip outer grad-tracking and forward-mode dual wrappers.
+
+    Like :func:`unwrap_gradtracking`, unwrapping stops at a ``vmap``
+    ``BatchedTensor`` layer (returning a detached batched tensor). Outside
+    ``vmap``, any outer ``torch.func`` grad-tracking wrappers and any active
+    ``torch.autograd.forward_ad`` dual wrapper are removed, returning a plain
+    detached primal tensor safe for host reads and caching on PyTorch 2.7+.
+
+    While ``torch.compile`` traces, ``x.detach()`` is returned without
+    touching ``torch._C._functorch`` bindings.
+
+    Parameters
+    ----------
+    x : Tensor
+        The tensor to unwrap.
+
+    Returns
+    -------
+    Tensor
+        Detached primal tensor without outer grad-tracking or dual wrappers.
+
+    Example
+    -------
+    >>> import torch
+    >>> from tad_mctc.autograd import unwrap_primal
+    >>> x = torch.tensor([1.0, 2.0], requires_grad=True)
+    >>> u = unwrap_primal(x)
+    >>> u.requires_grad
+    False
+    """
+    if is_compiling():
+        return x.detach()
+
+    cur = unwrap_gradtracking(x)
+    ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
+    if ft.is_batchedtensor(cur):
+        return cur.detach()
+
+    # Pop active functorch layers so eager forward-AD duals are unpacked
+    # cleanly without dispatching `aten::_unpack_dual` through `vmap`.
+    popped: list[Any] = []
+    try:
+        while ft.peek_interpreter_stack() is not None:
+            popped.append(ft.pop_dynamic_layer_stack())
+
+        return torch.autograd.forward_ad.unpack_dual(cur).primal.detach()
+    finally:
+        for layer in reversed(popped):
+            ft.push_dynamic_layer_stack(layer)
