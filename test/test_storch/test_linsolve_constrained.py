@@ -198,8 +198,7 @@ def _dd() -> dict:
     return {"dtype": torch.double, "device": DEVICE}
 
 
-@pytest.mark.parametrize("fast", [False, True], ids=["exact", "refined"])
-def test_constraint_residual(fast: bool) -> None:
+def test_constraint_residual() -> None:
     """
     The constraints hold to rounding, independent of the tolerance of the
     bordered system: here a loose one, with a large right-hand side, in a
@@ -215,17 +214,12 @@ def test_constraint_residual(fast: bool) -> None:
     c[1, :, real:] = 0.0
     d = _randn(2, 2, seed=3)
 
-    def fast_matvec(x: Tensor, a: Tensor) -> Tensor:
-        return matvec(x.float(), a.float()).double()
-
-    result = constrained_solve(
-        matvec, b, c, d, a, rtol=1e-6, fast_matvec=fast_matvec if fast else None
-    )
+    result = constrained_solve(matvec, b, c, d, a, rtol=1e-6)
     assert result.converged.all()
     violation = (c @ result.solution.unsqueeze(-1)).squeeze(-1) - d
     assert_close(result.constraint_residual, violation.norm(dim=-1), 1e-15)
 
-    # rounding: far below the tolerance of the bordered system
+    # Rounding: far below the tolerance of the bordered system.
     eps = torch.finfo(torch.double).eps
     scale = (c.abs() * result.solution.abs().unsqueeze(-2)).sum(-1).amax(-1)
     assert (result.constraint_residual <= 100 * eps * scale).all()
@@ -249,32 +243,27 @@ def test_total_charge_derivatives() -> None:
 
 
 def test_constraint_operator() -> None:
-    """With the constraint part, the rows of C need no products with A."""
+    """Direct `projected_cg` reads `C` without probing `matvec`."""
     a, b = spd(10), _randn(10, seed=1)
     c, d = _randn(3, 10, seed=2), _randn(3, seed=3)
+    calls: list[int] = []
 
-    calls = []
-
-    def bordered(v: Tensor, a: Tensor, c: Tensor) -> Tensor:
+    def counted(x: Tensor, mat: Tensor, con: Tensor) -> Tensor:
+        del con
         calls.append(1)
-        return constraint(v, a, c) + torch.cat(
-            (matvec(v[..., :10], a), torch.zeros_like(d))
-        )
+        return matvec(x, mat)
 
-    def constraint(v: Tensor, a: Tensor, c: Tensor) -> Tensor:
-        x, mu = v[..., :10], v[..., 10:]
-        return torch.cat((c.mT @ mu, c @ x))
+    def read_c(x: Tensor, mat: Tensor, con: Tensor) -> Tensor:
+        del mat
+        return con.expand(*x.shape[:-1], 3, 10)
 
     rhs = torch.cat((b, d))
-    out = projected_cg(bordered, rhs, a, c, constraints=3)
-    without = len(calls)
-    calls.clear()
-    ref = projected_cg(
-        bordered, rhs, a, c, constraints=3, constraint=constraint
-    )
-    assert len(calls) == without - 3
-    assert_close(out.solution, ref.solution, 1e-10)
-    assert_close(ref.solution[:10], reference(a, b, c, d)[0])
+    res = projected_cg(counted, rhs, a, c, constraints=3, constraint=read_c)
+    assert res.converged.item()
+
+    # Initial `A x0`, iterations, and final true-residual check (no `C` probes).
+    assert len(calls) == int(res.iterations.item()) + 2
+    assert_close(res.solution[:10], reference(a, b, c, d)[0])
 
 
 def test_padding() -> None:
@@ -460,21 +449,35 @@ def test_invalid_shapes() -> None:
 
 
 def test_projected_cg_arguments() -> None:
-    """Reject invalid `vdims`, constraint count, and unbordered setup."""
+    """Reject invalid `vdims` and constraint counts."""
     a, b, c, d = _inputs()
     rhs = torch.cat((b, d))
-    bordered = lambda v, a: v  # noqa: E731
+
+    def identity(v: Tensor, mat: Tensor) -> Tensor:
+        del mat
+        return v
+
+    def read_c(x: Tensor, mat: Tensor) -> Tensor:
+        del x, mat
+        return c
+
     with pytest.raises(ValueError, match="vdims=1"):
-        projected_cg(bordered, rhs.unsqueeze(0), a, constraints=1, vdims=2)
+        projected_cg(
+            identity,
+            rhs.unsqueeze(0),
+            a,
+            constraints=1,
+            constraint=read_c,
+            vdims=2,
+        )
 
     with pytest.raises(ValueError, match="number of constraints"):
-        projected_cg(bordered, rhs, a, constraints=0)
+        projected_cg(identity, rhs, a, constraints=0, constraint=read_c)
 
     with pytest.raises(ValueError, match="number of constraints"):
-        projected_cg(bordered, rhs, a, constraints=rhs.shape[-1])
-
-    with pytest.raises(ValueError, match="requires `constraint`"):
-        projected_cg(bordered, rhs, a, constraints=1, unbordered=True)
+        projected_cg(
+            identity, rhs, a, constraints=rhs.shape[-1], constraint=read_c
+        )
 
 
 ########################################################################
@@ -844,35 +847,3 @@ def test_compile_residual_scale() -> None:
     sol, status = compile_fullgraph(solve_fn)(a, b, c, d, x0)
     assert status.item() == STATUS_CONVERGED
     assert_close(sol, ref_x, 1e-7)
-
-
-def test_refinement_fallback() -> None:
-    """
-    When `fast_matvec` breaks down or stagnates, `fallback=True` recovers
-    the exact constrained solution using the unbordered exact operator.
-    """
-    n = 8
-    a, b = spd(n), _randn(n, seed=4)
-    c, d = _randn(2, n, seed=5), _randn(2, seed=6)
-    ref_x, ref_mu = reference(a, b, c, d)
-
-    def bad_fast(x: Tensor, mat: Tensor) -> Tensor:
-        return -matvec(x, mat)
-
-    res = constrained_solve(
-        matvec,
-        b,
-        c,
-        d,
-        a,
-        fast_matvec=bad_fast,
-        refinements=1,
-        fallback=True,
-    )
-    assert res.status.item() == STATUS_CONVERGED
-    assert res.refinement_status is not None
-    assert res.refinement_status.item() == STATUS_BREAKDOWN
-    assert res.fallback_iterations is not None
-    assert res.fallback_iterations.item() > 0
-    assert_close(res.solution, ref_x)
-    assert_close(res.multiplier, ref_mu)

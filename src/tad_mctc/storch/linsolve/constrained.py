@@ -77,10 +77,6 @@ def constrained_solve(
     derivative_atol: float | None = None,
     derivative_maxiter: int | None = None,
     early_exit: bool | None = None,
-    fast_matvec: Operator | None = None,
-    inner_rtol: float = 1e-5,
-    refinements: int = 5,
-    fallback: bool = False,
 ) -> ConstrainedSolveResult:
     r"""
     Solve :math:`\min_x \frac12 x^\mathsf{T} A x - b^\mathsf{T} x` subject
@@ -108,9 +104,8 @@ def constrained_solve(
         exact.
     preconditioner : Callable[..., Tensor] | None, optional
         Symmetric positive definite approximation of :math:`A^{-1}`,
-        ``preconditioner(r, *params)`` for ``r`` of shape ``(..., n)``, e.g.
-        :func:`~tad_mctc.storch.linsolve.jacobi` or
-        :func:`~tad_mctc.storch.linsolve.balancing`. Defaults to none.
+        ``preconditioner(r, *params)`` for ``r`` of shape ``(..., n)``.
+        Defaults to none.
     residual_scale : Callable[..., Tensor] | None, optional
         Optional operator ``residual_scale(abs_x, *params)`` for ``abs_x`` of
         shape ``(..., n)`` bounding the pre-cancellation magnitude of
@@ -148,22 +143,6 @@ def constrained_solve(
         Whether to stop once all systems are inactive. ``None`` (default)
         stops early unless a tensor is ``vmap``-batched or
         ``torch.compile`` is tracing.
-    fast_matvec : Callable[..., Tensor] | None, optional
-        A cheaper approximation of ``matvec`` (same signature), e.g. with
-        float32 products. The solves are then iterative refinements to the
-        accuracy of ``matvec`` (see
-        :func:`~tad_mctc.storch.linsolve.implicit_solve`). Defaults to none.
-    inner_rtol : float, optional
-        Relative tolerance of the solves with ``fast_matvec``. Defaults to
-        ``1e-5``.
-    refinements : int, optional
-        Maximum number of corrections with ``fast_matvec``. Defaults to
-        ``5``.
-    fallback : bool, optional
-        Solve the systems that the refinement with ``fast_matvec`` does not
-        converge with ``matvec`` (see
-        :func:`~tad_mctc.storch.linsolve.implicit_solve`). Defaults to
-        ``False``.
 
     Returns
     -------
@@ -248,7 +227,6 @@ def constrained_solve(
         return c.expand(*x.shape[:-1], m, n)
 
     solver_matvec = _drop_constraint(matvec)
-    solver_fast = None if fast_matvec is None else _drop_constraint(fast_matvec)
     solver_preconditioner = (
         None if preconditioner is None else _drop_constraint(preconditioner)
     )
@@ -261,14 +239,14 @@ def constrained_solve(
             ("residual_scale", _drop_constraint(residual_scale)),
         )
 
-    # `kkt` stays bordered for implicit differentiation and outer refinement
-    # residuals, while `projected_cg` runs directly on the unbordered
-    # operators and obtains the vmap-aligned constraint matrix via `operators`.
+    # `kkt` stays bordered for implicit differentiation, while `projected_cg`
+    # runs directly on the unbordered operators and obtains the vmap-aligned
+    # constraint matrix via `operators`.
     result = _implicit_solve(
         kkt,
         bordered,
         (constraint, *params),
-        method=partial(projected_cg, constraints=m, unbordered=True),
+        method=partial(projected_cg, constraints=m),
         rmatvec=None,
         symmetric=True,
         preconditioner=solver_preconditioner,
@@ -284,11 +262,6 @@ def constrained_solve(
         derivative_maxiter=derivative_maxiter,
         vdims=1,
         early_exit=early_exit,
-        fast_matvec=solver_fast,
-        fast_rmatvec=None,
-        inner_rtol=inner_rtol,
-        refinements=refinements,
-        fallback=fallback,
         solver_matvec=solver_matvec,
         operators=operators,
     )
@@ -304,6 +277,4 @@ def constrained_solve(
         constraint_residual=torch.linalg.vector_norm(
             violation.detach(), dim=-1
         ),
-        refinement_status=result.refinement_status,
-        fallback_iterations=result.fallback_iterations,
     )

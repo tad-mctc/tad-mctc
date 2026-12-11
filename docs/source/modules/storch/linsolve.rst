@@ -18,12 +18,6 @@ Equality constraints
 .. automodule:: tad_mctc.storch.linsolve.constrained
    :members:
 
-Preconditioners
----------------
-
-.. automodule:: tad_mctc.storch.linsolve.preconditioners
-   :members:
-
 Dense solve
 -----------
 

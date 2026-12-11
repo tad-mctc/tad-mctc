@@ -37,14 +37,14 @@ set it to the iteration count the (preconditioned) problem actually needs,
 plus one per check of the true residual (see below).
 
 A system converges when its true residual ``b - A x`` satisfies the
-tolerance. When the recursive residual of CG or BiCGSTAB does, the next
-operator application checks the true one, which drifts from it by roundoff
-(mostly in single precision); a failed check restarts the recurrence from
-the true residual. If that does not decrease from one check (or, for
-GMRES, one restart cycle) to the next, the tolerance is below the
-attainable accuracy, about :math:`\epsilon \|A\| \|x\|`, and the system
-stops as :data:`~tad_mctc.storch.linsolve.STATUS_STAGNATED`. A true residual
-that keeps decreasing slowly is not stagnation and runs until ``maxiter``.
+tolerance. When the recursive residual of CG does, the next operator
+application checks the true one, which drifts from it by roundoff (mostly
+in single precision); a failed check restarts the recurrence from the true
+residual. If that does not decrease from one check (or, for GMRES, one
+restart cycle) to the next, the tolerance is below the attainable accuracy,
+about :math:`\epsilon \|A\| \|x\|`, and the system stops as
+:data:`~tad_mctc.storch.linsolve.STATUS_STAGNATED`. A true residual that
+keeps decreasing slowly is not stagnation and runs until ``maxiter``.
 
 Only real floating point tensors are supported.
 
@@ -55,7 +55,7 @@ mathematical solution, which do not depend on the iterations, use
 
 The conjugate gradient iteration follows
 `TorchOpt <https://github.com/metaopt/torchopt>`__ (``torchopt.linalg.cg``,
-Apache-2.0) and the tolerance handling and BiCGSTAB recurrence follow
+Apache-2.0) and the tolerance handling follows
 `dxtb <https://github.com/grimme-lab/dxtb>`__ (Apache-2.0), with breakdown
 detection and batching added. GMRES is the restarted method of Saad and
 Schultz (SIAM J. Sci. Stat. Comput. 7, 856 (1986)) with Givens rotations,
@@ -85,7 +85,7 @@ from .result import (
     vnorm,
 )
 
-__all__ = ["bicgstab", "cg", "gmres"]
+__all__ = ["cg", "gmres"]
 
 
 Operator = Callable[..., Tensor]
@@ -179,12 +179,12 @@ def _check(
     Check the true residual of the systems whose recursive residual met the
     target.
 
-    The recursive residual of CG and BiCGSTAB drifts from the true one by
-    roundoff, most in single precision. A system that fails the check
-    restarts from its true residual, unless that did not decrease since its
-    last check: the target is then below the attainable accuracy, and the
-    system stops (:data:`~tad_mctc.storch.linsolve.STATUS_STAGNATED`)
-    instead of iterating until ``maxiter``.
+    The recursive residual of CG drifts from the true one by roundoff, most
+    in single precision. A system that fails the check restarts from its
+    true residual, unless that did not decrease since its last check: the
+    target is then below the attainable accuracy, and the system stops
+    (:data:`~tad_mctc.storch.linsolve.STATUS_STAGNATED`) instead of
+    iterating until ``maxiter``.
 
     Returns
     -------
@@ -353,175 +353,6 @@ def cg(
     )
     return finalize(
         x, residual, target, iterations, breakdown, vdims, stagnation
-    )
-
-
-def bicgstab(
-    matvec: Operator,
-    rhs: Tensor,
-    *params: Any,
-    x0: Tensor | None = None,
-    preconditioner: Operator | None = None,
-    rtol: float = 1e-10,
-    atol: float = 1e-12,
-    maxiter: int | None = None,
-    vdims: int = 1,
-    early_exit: bool | None = None,
-) -> LinearSolveResult:
-    r"""
-    Right-preconditioned stabilized bi-conjugate gradient method (BiCGSTAB).
-
-    The operator may be nonsymmetric. Each iteration applies the operator
-    twice. A vanishing denominator stops the system and is reported as
-    :data:`~tad_mctc.storch.linsolve.STATUS_BREAKDOWN`, unless the true
-    residual already satisfies the tolerance. Convergence is decided by the
-    true residual (see the module documentation).
-
-    Parameters
-    ----------
-    matvec : Callable[..., Tensor]
-        Linear operator, ``matvec(x, *params) -> A x``.
-    rhs : Tensor
-        Right-hand side ``b``. The trailing ``vdims`` dimensions form the
-        vector, leading dimensions are batch dimensions.
-    *params : Any
-        Additional arguments of ``matvec`` and ``preconditioner``.
-    x0 : Tensor | None, optional
-        Initial guess. Defaults to zero.
-    preconditioner : Callable[..., Tensor] | None, optional
-        Approximation of :math:`A^{-1}`, ``preconditioner(r, *params)``.
-        Defaults to none.
-    rtol : float, optional
-        Relative tolerance. Defaults to ``1e-10``.
-    atol : float, optional
-        Absolute tolerance. Defaults to ``1e-12``. A system converged if
-        :math:`\|b - Ax\| \leq \mathrm{atol} + \max(\mathrm{rtol},
-        10\epsilon) \|b\|`.
-    maxiter : int | None, optional
-        Iteration limit, counting the checks of the true residual. Defaults
-        to twice the vector size.
-    vdims : int, optional
-        Number of trailing dimensions forming the vector. Defaults to ``1``.
-    early_exit : bool | None, optional
-        Whether to stop once all systems are inactive. ``None`` (default)
-        stops early unless a tensor is ``vmap``-batched or
-        ``torch.compile`` is tracing.
-
-    Returns
-    -------
-    LinearSolveResult
-        Solution and diagnostics.
-
-    Example
-    -------
-    >>> import torch
-    >>> from tad_mctc.storch.linsolve import bicgstab
-    >>> a = torch.tensor([[4.0, 2.0], [-1.0, 3.0]], dtype=torch.double)
-    >>> b = torch.tensor([1.0, 2.0], dtype=torch.double)
-    >>> result = bicgstab(lambda x, a: a @ x, b, a)
-    >>> [round(v, 4) for v in result.solution.tolist()]
-    [-0.0714, 0.6429]
-    >>> result.converged.item()
-    True
-    """
-    x, residual, maxiter = _setup(matvec, rhs, params, x0, maxiter, vdims)
-
-    def precondition(v: Tensor) -> Tensor:
-        return v if preconditioner is None else preconditioner(v, *params)
-
-    target = convergence_target(rhs, rtol, atol, vdims)
-    shadow = residual
-    direction = torch.zeros_like(rhs)
-    image = torch.zeros_like(rhs)
-
-    scalar = torch.ones_like(target)
-    rho_previous = scalar
-    alpha_previous = scalar
-    omega_previous = scalar
-    tiny = torch.finfo(rhs.dtype).tiny
-
-    norm = vnorm(residual, vdims)
-    active = norm > target
-    checking = torch.zeros_like(active)
-    checked = torch.full_like(norm, math.inf)
-    breakdown = torch.zeros_like(active)
-    stagnation = torch.zeros_like(active)
-    iterations = torch.zeros_like(active, dtype=torch.int64)
-
-    exit_early = _exit_early(active, early_exit)
-    stopped = False
-    for _ in range(maxiter):
-        if exit_early and not bool((active | checking).any()):
-            stopped = True
-            break
-
-        rho = vdot(shadow, residual, vdims)
-        beta = safe_divide(rho * alpha_previous, rho_previous * omega_previous)
-        trial_direction = residual + beta * (direction - omega_previous * image)
-        direction = torch.where(active, trial_direction, direction)
-
-        # The first product is of the solution for a system whose recursive
-        # residual met the target.
-        phat = precondition(direction)
-        image_new = matvec(torch.where(checking, x, phat), *params)
-        sv = vdot(shadow, image_new, vdims)
-        alpha = safe_divide(rho, sv)
-
-        intermediate = residual - alpha * image_new
-        shat = precondition(intermediate)
-        correction = matvec(shat, *params)
-        omega = safe_divide(
-            vdot(correction, intermediate, vdims),
-            vdot(correction, correction, vdims),
-        )
-
-        trial_x = x + alpha * phat + omega * shat
-        trial_residual = intermediate - omega * correction
-        trial_active = vnorm(trial_residual, vdims) > target
-
-        # A vanishing `rho` or `<shadow, A p>` makes the recurrence
-        # undefined; a vanishing `omega` stagnates it (unless the
-        # intermediate residual already converged).
-        bad = (rho.abs() <= tiny) | (sv.abs() <= tiny)
-        bad = bad | ((omega.abs() <= tiny) & trial_active)
-        bad = bad | ~torch.isfinite(alpha * omega)
-        breakdown = breakdown | (active & bad)
-        update = active & ~bad
-
-        x = torch.where(update, trial_x, x)
-        residual = torch.where(update, trial_residual, residual)
-        image = torch.where(update, image_new, image)
-        rho_previous = torch.where(update, rho, rho_previous)
-        alpha_previous = torch.where(update, alpha, alpha_previous)
-        omega_previous = torch.where(update, omega, omega_previous)
-
-        # A restart begins a new recurrence from the true residual.
-        restart, norm, checked, stagnation = _check(
-            rhs - image_new,
-            checking,
-            target,
-            norm,
-            checked,
-            stagnation,
-            vdims,
-        )
-        residual = torch.where(restart, rhs - image_new, residual)
-        shadow = torch.where(restart, residual, shadow)
-        direction = torch.where(restart, 0.0, direction)
-        image = torch.where(restart, 0.0, image)
-        rho_previous = torch.where(restart, 1.0, rho_previous)
-        alpha_previous = torch.where(restart, 1.0, alpha_previous)
-        omega_previous = torch.where(restart, 1.0, omega_previous)
-
-        iterations = iterations + update.to(torch.int64)
-        checking = update & ~trial_active
-        active = (update & trial_active) | restart
-
-    true_residual = _true_residual(
-        matvec, rhs, x, params, norm, stopped, breakdown, vdims
-    )
-    return finalize(
-        x, true_residual, target, iterations, breakdown, vdims, stagnation
     )
 
 
@@ -725,32 +556,6 @@ class _ConstraintOps(NamedTuple):
     solve_schur: Callable[[Tensor], Tensor]
 
 
-def _recover_constraint_matrix(
-    constraint_op: Operator,
-    rhs: Tensor,
-    b: Tensor,
-    d: Tensor,
-    params: tuple[Any, ...],
-    m: int,
-) -> Tensor:
-    """
-    Recover the ``(..., m, n)`` constraint matrix ``C`` from a bordered
-    operator by probing unit multiplier vectors ``(0, e_k)``.
-    """
-    n = b.shape[-1]
-    eye = torch.eye(m, dtype=rhs.dtype, device=rhs.device)
-    rows = []
-    for k in range(m):
-        e = torch.cat((torch.zeros_like(b), eye[k].expand_as(d)), dim=-1)
-        image = constraint_op(e, *params)
-        if k == 0:
-            _check_image(image, rhs)
-
-        rows.append(image[..., :n])
-
-    return torch.stack(rows, dim=-2)
-
-
 def _build_constraint_ops(
     c: Tensor,
     precondition: Callable[[Tensor], Tensor],
@@ -850,8 +655,7 @@ def projected_cg(
     rhs: Tensor,
     *params: Any,
     constraints: int,
-    constraint: Operator | None = None,
-    unbordered: bool = False,
+    constraint: Operator,
     x0: Tensor | None = None,
     preconditioner: Operator | None = None,
     residual_scale: Operator | None = None,
@@ -879,54 +683,38 @@ def projected_cg(
     must have full rank; :math:`A` itself may be indefinite. The iterates
     stay feasible, and each iteration applies the operator once.
 
-    By default (``unbordered=False``), the operator is given in bordered
-    form: ``matvec(v, *params)`` maps ``v = (x, mu)`` of size ``n + m`` to
-    ``(A x + C^T mu, C x)``, and the rows of :math:`C` are recovered from
-    ``m`` probes of ``constraint`` (or ``matvec``). With ``unbordered=True``
-    (used by :func:`~tad_mctc.storch.linsolve.constrained_solve`), ``matvec``,
-    ``preconditioner`` and ``residual_scale`` act directly on length-``n``
-    vectors and ``constraint(b, *params)`` returns the ``(..., m, n)`` matrix
-    :math:`C` directly, avoiding bordered padding and redundant constraint
-    products inside the loop. Convergence is decided by the true residuals
-    of the stationarity and constraint blocks separately, each on its own
-    units.
+    ``matvec``, ``preconditioner`` and ``residual_scale`` act directly on
+    length-``n`` vectors, and ``constraint(b, *params)`` returns the
+    ``(..., m, n)`` constraint matrix :math:`C`. Convergence is decided by
+    the true residuals of the stationarity and constraint blocks separately,
+    each on its own units.
 
     Parameters
     ----------
     matvec : Callable[..., Tensor]
-        Bordered operator (``unbordered=False``) or unbordered operator
-        ``(x, *params) -> A x`` (``unbordered=True``).
+        Unbordered linear operator ``matvec(x, *params) -> A x``.
     rhs : Tensor
         Bordered right-hand side ``(b, d)``, shape ``(..., n + m)``.
     *params : Any
-        Additional arguments of ``matvec`` and ``preconditioner``.
+        Additional arguments of ``matvec``, ``constraint``,
+        ``preconditioner`` and ``residual_scale``.
     constraints : int
         Number of constraints ``m``.
-    constraint : Callable[..., Tensor] | None, optional
-        For ``unbordered=False``, the constraint part of the bordered
-        operator, ``constraint(v, *params) -> (C^T mu, C x)``, from which
-        the rows of :math:`C` are recovered without products with :math:`A`
-        (defaults to ``matvec``). For ``unbordered=True``, a callable
-        ``constraint(b, *params) -> C`` returning the ``(..., m, n)``
-        constraint matrix directly.
-    unbordered : bool, optional
-        If ``True``, treat ``matvec``, ``preconditioner`` and
-        ``residual_scale`` as acting directly on length-``n`` vectors and
-        obtain :math:`C` from ``constraint(b, *params)``. Defaults to
-        ``False``.
+    constraint : Callable[..., Tensor]
+        Callable ``constraint(b, *params) -> C`` returning the
+        ``(..., m, n)`` constraint matrix.
     x0 : Tensor | None, optional
         Bordered initial guess. Its ``x`` block is moved onto the
         constraints (minimum-norm correction). Defaults to zero.
     preconditioner : Callable[..., Tensor] | None, optional
-        Symmetric positive definite approximation of :math:`A^{-1}` (bordered
-        when ``unbordered=False``, length-``n`` when ``unbordered=True``).
-        Defaults to none.
+        Symmetric positive definite approximation of :math:`A^{-1}` acting on
+        length-``n`` vectors. Defaults to none.
     residual_scale : Callable[..., Tensor] | None, optional
-        Scale operator for the stationarity roundoff floor (bordered when
-        ``unbordered=False``, length-``n`` when ``unbordered=True``), e.g.
-        ``|diag(A)| |x|`` or ``|A| |x|``. When given, the stationarity
-        roundoff scale uses ``max(||A x||, ||residual_scale(|x|)||)``
-        instead of ``||A x||`` alone. Defaults to none.
+        Scale operator acting on length-``n`` vectors for the stationarity
+        roundoff floor, e.g. ``|diag(A)| |x|`` or ``|A| |x|``. When given,
+        the stationarity roundoff scale uses
+        ``max(||A x||, ||residual_scale(|x|)||)`` instead of ``||A x||``
+        alone. Defaults to none.
     rtol : float, optional
         Relative tolerance. Defaults to ``1e-10``.
     atol : float, optional
@@ -951,20 +739,20 @@ def projected_cg(
     Raises
     ------
     ValueError
-        ``vdims`` is not ``1``, ``constraints`` is not between ``1`` and the
-        vector size minus one, or ``unbordered=True`` is used without
-        ``constraint``.
+        ``vdims`` is not ``1``, or ``constraints`` is not between ``1`` and
+        the vector size minus one.
 
     Example
     -------
     >>> import torch
     >>> from tad_mctc.storch.linsolve.krylov import projected_cg
     >>> a = torch.tensor([[2.0, 0.0], [0.0, 1.0]], dtype=torch.double)
-    >>> def bordered(v, a):  # constraint x_1 + x_2 = 1
-    ...     x, mu = v[:2], v[2:]
-    ...     return torch.cat((a @ x + mu, x.sum(-1, keepdim=True)))
+    >>> def mv(x, a):
+    ...     return a @ x
+    >>> def con(b, a):  # constraint x_1 + x_2 = 1
+    ...     return torch.ones(*b.shape[:-1], 1, b.shape[-1], dtype=b.dtype)
     >>> rhs = torch.tensor([0.0, 0.0, 1.0], dtype=torch.double)
-    >>> result = projected_cg(bordered, rhs, a, constraints=1)
+    >>> result = projected_cg(mv, rhs, a, constraints=1, constraint=con)
     >>> [round(v, 4) for v in result.solution.tolist()]
     [0.3333, 0.6667, -0.6667]
     """
@@ -987,40 +775,10 @@ def projected_cg(
 
     b, d = rhs[..., :n], rhs[..., n:]
     zeros_m = torch.zeros_like(d)
-
-    def _unborder(op: Operator) -> Callable[[Tensor], Tensor]:
-        if unbordered:
-
-            def call(v: Tensor) -> Tensor:
-                return op(v, *params)
-
-            return call
-
-        def call_bordered(v: Tensor) -> Tensor:
-            return op(join(v, zeros_m), *params)[..., :n]
-
-        return call_bordered
-
-    if unbordered:
-        if constraint is None:
-            raise ValueError(
-                "`projected_cg` with `unbordered=True` requires `constraint`."
-            )
-
-        c_matrix = constraint(b, *params)
-    else:
-        c_matrix = _recover_constraint_matrix(
-            matvec if constraint is None else constraint, rhs, b, d, params, m
-        )
-
-    apply_a = _unborder(matvec)
-    precondition_op = (
-        None if preconditioner is None else _unborder(preconditioner)
-    )
-    scale_op = None if residual_scale is None else _unborder(residual_scale)
+    c_matrix = constraint(b, *params)
 
     def precondition(r: Tensor) -> Tensor:
-        return r if precondition_op is None else precondition_op(r)
+        return r if preconditioner is None else preconditioner(r, *params)
 
     ops = _build_constraint_ops(c_matrix, precondition, m)
 
@@ -1030,7 +788,11 @@ def projected_cg(
 
     def x_scale_and_cons_target(x_vec: Tensor) -> tuple[Tensor | None, Tensor]:
         x_abs = x_vec.abs()
-        scale_norm = None if scale_op is None else vnorm(scale_op(x_abs), vdims)
+        scale_norm = (
+            None
+            if residual_scale is None
+            else vnorm(residual_scale(x_abs, *params), vdims)
+        )
         cons_t = cons_base + roundoff_factor * vnorm(
             ops.times_c_abs(x_abs), vdims
         )
@@ -1077,7 +839,7 @@ def projected_cg(
     mu = zeros_m if x0 is None else x0[..., n:]
     x = x + ops.times_ct(ops.solve_gram(d - ops.times_c(x)))
 
-    ax0 = apply_a(x)
+    ax0 = matvec(x, *params)
     _check_image(ax0, b)
     r = ax0 + ops.times_ct(mu) - b  # A x + C^T mu - b
     r, mu, g = project_step(r, mu)
@@ -1115,7 +877,7 @@ def projected_cg(
         # One product per trip: of the search direction, or of the solution
         # of a system whose recursive residual met both block targets.
         vec = torch.where(checking, x, p)
-        avec = apply_a(vec)
+        avec = matvec(vec, *params)
         pap = vdot(p, avec, vdims)
 
         # Non-positive curvature on the constraints: A is not positive
@@ -1174,7 +936,7 @@ def projected_cg(
 
     solution = join(x, mu)
     if not stopped or bool(breakdown.any()):
-        ax_final = apply_a(x)
+        ax_final = matvec(x, *params)
         stat_norm = vnorm(ax_final + ctmu - b, vdims)
         cons_norm = vnorm(ops.times_c(x) - d, vdims)
         final_scale, cons_target = x_scale_and_cons_target(x)

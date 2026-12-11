@@ -43,8 +43,8 @@ from tad_mctc.storch.linsolve import (
     STATUS_BREAKDOWN,
     STATUS_CONVERGED,
     LinearSolveResult,
-    bicgstab,
     cg,
+    gmres,
     implicit_solve,
     mask_converged,
 )
@@ -54,7 +54,7 @@ from tad_mctc.typing import Tensor
 from ..conftest import DEVICE
 from ..utils import compile_fullgraph
 
-METHODS = ["cg", "bicgstab", "gmres"]
+METHODS = ["cg", "gmres"]
 
 
 def matvec(x: Tensor, a: Tensor) -> Tensor:
@@ -301,9 +301,9 @@ def test_rmatvec() -> None:
         return matvec(v, a.mT)
 
     def f(s: Tensor, rmatvec: Callable | None) -> Tensor:
-        a = build("bicgstab", s)
+        a = build("gmres", s)
         return implicit_solve(
-            matvec, b, a, method="bicgstab", rmatvec=rmatvec
+            matvec, b, a, method="gmres", rmatvec=rmatvec
         ).solution
 
     assert_close(
@@ -316,9 +316,7 @@ def test_custom_method() -> None:
     s, b = data()
 
     def f(s: Tensor) -> Tensor:
-        return implicit_solve(
-            matvec, b, build("cg", s), method=bicgstab
-        ).solution
+        return implicit_solve(matvec, b, build("cg", s), method=gmres).solution
 
     assert_close(
         jacrev(f)(s), jacrev(lambda s: oracle("cg", build("cg", s), b))(s)
@@ -365,13 +363,13 @@ def test_independent_of_solver_settings(method: str) -> None:
 
 
 def test_independent_of_method() -> None:
-    """CG and BiCGSTAB give the same derivatives for an SPD operator."""
+    """CG and GMRES give the same derivatives for an SPD operator."""
     s, b = data(5)
 
     def f(method: str) -> Callable:
         return lambda s: (implicit(method, build("cg", s), b) ** 2).sum()
 
-    assert_close(jacrev(jacrev(f("cg")))(s), jacrev(jacrev(f("bicgstab")))(s))
+    assert_close(jacrev(jacrev(f("cg")))(s), jacrev(jacrev(f("gmres")))(s))
 
 
 def test_unrolled_differs() -> None:
@@ -610,9 +608,9 @@ def test_linearize() -> None:
         return operator
 
     def f(s: Tensor, **kwargs: Any) -> Tensor:
-        a = build("bicgstab", s)
+        a = build("gmres", s)
         x = implicit_solve(
-            counting_matvec, b, a, method="bicgstab", rmatvec=rop, **kwargs
+            counting_matvec, b, a, method="gmres", rmatvec=rop, **kwargs
         ).solution
         return (x**2).sum()
 
@@ -837,8 +835,6 @@ def test_nonfinite_failed_iterate_sanitized_for_shared_params() -> None:
             target=res.target,
             iterations=res.iterations,
             status=res.status,
-            refinement_status=res.refinement_status,
-            fallback_iterations=res.fallback_iterations,
         )
 
     def batch_system(s_val: Tensor) -> tuple[Tensor, Tensor]:

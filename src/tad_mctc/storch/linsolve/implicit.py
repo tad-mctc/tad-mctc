@@ -55,11 +55,11 @@ is the identity on the detached solution (as dxtb's implicit SCF root).
 - ``vmap``: public ``torch.autograd.Function.vmap`` rules move mapped
   dimensions to ordinary leading batch dimensions before the detached
   numerical solve and before attaching implicit derivatives. Operators
-  retain their per-system shapes through ``vmap``. Krylov, refinement and
-  fallback decisions can stop once all systems in that batch are inactive;
-  individual systems keep their original acceptance checks and diagnostics.
-  Nested maps are promoted one level at a time, without private unwrapping.
-  Compiled execution keeps the fixed-budget path.
+  retain their per-system shapes through ``vmap``. Krylov loops can stop
+  once all systems in that batch are inactive; individual systems keep their
+  original acceptance checks and diagnostics. Nested maps are promoted one
+  level at a time, without private unwrapping. Compiled execution keeps the
+  fixed-budget path.
 - ``jvp``: PyTorch hides a custom ``jvp`` from enclosing forward-mode
   transforms, see :func:`~tad_mctc.autograd.nested_jvp`, which fixes it.
   With the batching rule above, every nesting of ``jacfwd`` is correct.
@@ -99,23 +99,18 @@ from ...autograd.nested import nested_jvp
 from ...tools.compile import is_compiling, reject_forward_mode
 from ...typing import Tensor
 from ._mask import mask_converged
-from .krylov import Operator, _exit_early, bicgstab, cg, gmres
+from .krylov import Operator, cg, gmres
 from .result import (
-    STATUS_BREAKDOWN,
     STATUS_CONVERGED,
-    STATUS_STAGNATED,
     LinearSolveResult,
-    convergence_target,
-    finalize,
     require_real,
     require_real_params,
-    vnorm,
 )
 
 __all__ = ["implicit_solve"]
 
 
-Method = Literal["cg", "bicgstab", "gmres"]
+Method = Literal["cg", "gmres"]
 """Iterative method used by :func:`implicit_solve`."""
 
 Linearization = Callable[..., Callable[[Tensor], Tensor]]
@@ -126,7 +121,6 @@ which may reuse work between products (e.g. a cached pullback).
 
 _METHODS: dict[str, Callable[..., LinearSolveResult]] = {
     "cg": cg,
-    "bicgstab": bicgstab,
     "gmres": gmres,
 }
 
@@ -148,19 +142,15 @@ def _pack_options(
     )
 
 
-def _unsqueeze_vdims(tensor: Tensor, vdims: int) -> Tensor:
-    """Append ``vdims`` trailing size-1 dimensions to a batch-shaped tensor."""
-    for _ in range(vdims):
-        tensor = tensor.unsqueeze(-1)
-
-    return tensor
-
-
 def _converged_mask(status: Tensor, vdims: int) -> Tensor:
     """Convergence mask broadcastable to vector tensors (Dynamo-safe)."""
     # Avoid `LinearSolveResult.converged`, which Dynamo (PyTorch 2.7) does
     # not trace.
-    return _unsqueeze_vdims(status == STATUS_CONVERGED, vdims)
+    mask = status == STATUS_CONVERGED
+    for _ in range(vdims):
+        mask = mask.unsqueeze(-1)
+
+    return mask
 
 
 def _transpose(matvec: Operator) -> Operator:
@@ -212,15 +202,12 @@ class _LinearSystem:
     rlinearize: Linearization | None
     options: tuple[tuple[str, Any], ...]
     derivative_options: tuple[tuple[str, Any], ...] | None = None
-    fast_matvec: Operator | None = None
-    fast_rmatvec: Operator | None = None
-    refinement: tuple[float, int, bool] = (1e-5, 5, False)
     solver_matvec: Operator | None = None
     """
     Optional operator passed to ``method`` in place of ``matvec`` (kept for
     transposed solves, like ``operators``), so ``matvec`` can stay bordered
-    for implicit differentiation and refinement residuals while the solver
-    runs directly on the unbordered operator.
+    for implicit differentiation while the solver runs directly on the
+    unbordered operator.
     """
     operators: tuple[tuple[str, Operator], ...] = ()
     """
@@ -243,8 +230,6 @@ class _LinearSystem:
             transpose_preconditioner=self.preconditioner,
             linearize=self.rlinearize,
             rlinearize=self.linearize,
-            fast_matvec=self.fast_rmatvec,
-            fast_rmatvec=self.fast_matvec,
         )
 
     def batched(self, dims: tuple[Any, ...]) -> _LinearSystem:
@@ -271,16 +256,6 @@ class _LinearSystem:
             # which cannot cross the public vmap output boundary.
             linearize=_batched_linearization(self.linearize, dims),
             rlinearize=_batched_linearization(self.rlinearize, dims),
-            fast_matvec=(
-                None
-                if self.fast_matvec is None
-                else _vmapped(self.fast_matvec, dims)
-            ),
-            fast_rmatvec=(
-                None
-                if self.fast_rmatvec is None
-                else _vmapped(self.fast_rmatvec, dims)
-            ),
             solver_matvec=(
                 None
                 if self.solver_matvec is None
@@ -314,7 +289,6 @@ class _LinearSystem:
             preserve_cache = (
                 mapped
                 and self.linearize is not None
-                and self.fast_matvec is None
                 and any(
                     is_vmapped(value)
                     for value in detached
@@ -351,25 +325,21 @@ class _LinearSystem:
             target=result.target,
             iterations=result.iterations,
             status=result.status,
-            refinement_status=result.refinement_status,
-            fallback_iterations=result.fallback_iterations,
         )
 
     def numerical(
         self, rhs: Tensor, params: tuple[Any, ...], x0: Tensor | None
     ) -> LinearSolveResult:
         """Evaluate the detached iteration without attaching derivatives."""
-        matvec = self.matvec
+        solve_op = (
+            self.matvec if self.solver_matvec is None else self.solver_matvec
+        )
         if self.linearize is not None:
             operator = self.linearize(*params)
 
-            def matvec(x: Tensor, *_: Any) -> Tensor:
+            def solve_op(x: Tensor, *_: Any) -> Tensor:
                 return operator(x)
 
-        if self.fast_matvec is not None:
-            return _refine(self, matvec, rhs, params, x0)
-
-        solve_op = matvec if self.solver_matvec is None else self.solver_matvec
         return self.method(
             solve_op,
             rhs,
@@ -426,9 +396,9 @@ class _BatchedNumericalSolve(torch.autograd.Function):
     Only detached values cross this boundary. The public Function.vmap rule
     removes one mapping level at a time, including nested/non-leading maps;
     operators retain their original per-system shapes through vmap. Once
-    the convergence masks are ordinary tensors, the unchanged Krylov and
-    refinement loops can inspect them and stop when every lane is inactive.
-    Implicit derivatives are attached separately by _LinearSystem.solve.
+    the convergence masks are ordinary tensors, the unchanged Krylov loops
+    can inspect them and stop when every lane is inactive. Implicit
+    derivatives are attached separately by _LinearSystem.solve.
     """
 
     @staticmethod
@@ -466,111 +436,6 @@ class _BatchedNumericalSolve(torch.autograd.Function):
         return result, tuple(
             0 if isinstance(value, Tensor) else None for value in result
         )
-
-
-def _refine(
-    system: _LinearSystem,
-    matvec: Operator,
-    rhs: Tensor,
-    params: tuple[Any, ...],
-    x0: Tensor | None,
-) -> LinearSolveResult:
-    """
-    Iterative refinement: the corrections are solved with the fast
-    operator to the inner tolerance, the residuals are those of
-    ``matvec``, which decides convergence. A correction that does not
-    reduce the residual is rejected and the system stops (stagnation; a
-    breakdown if the inner solve broke down). With the fallback, the
-    systems that did not converge are then solved with ``matvec``, from
-    where the refinement stopped.
-    """
-    assert system.fast_matvec is not None
-    options = dict(system.options)
-    operators = dict(system.operators)
-    vdims = options["vdims"]
-    inner_rtol, steps, fallback = system.refinement
-
-    x = torch.zeros_like(rhs) if x0 is None else x0
-    residual = rhs if x0 is None else rhs - matvec(x, *params)
-    norm = vnorm(residual, vdims)
-    target = convergence_target(rhs, options["rtol"], options["atol"], vdims)
-
-    active = norm > target
-    breakdown = torch.zeros_like(active)
-    stagnation = torch.zeros_like(active)
-    iterations = torch.zeros_like(active, dtype=torch.int64)
-
-    exit_early = _exit_early(active, options["early_exit"])
-    for _ in range(steps + 1):
-        if exit_early and not bool(active.any()):
-            break
-
-        inner = system.method(
-            system.fast_matvec,
-            residual,
-            *params,
-            x0=None,
-            preconditioner=system.preconditioner,
-            **{**options, **operators, "rtol": inner_rtol, "atol": 0.0},
-        )
-        trial = x + inner.solution
-        trial_residual = rhs - matvec(trial, *params)
-        trial_norm = vnorm(trial_residual, vdims)
-
-        worse = active & ~(trial_norm < norm)
-        failed = worse & _unsqueeze_vdims(
-            inner.status == STATUS_BREAKDOWN, vdims
-        )
-        breakdown = breakdown | failed
-        stagnation = stagnation | (worse & ~failed)
-        accept = active & ~worse
-
-        x = torch.where(accept, trial, x)
-        residual = torch.where(accept, trial_residual, residual)
-        norm = torch.where(accept, trial_norm, norm)
-        iterations = iterations + torch.where(
-            active, _unsqueeze_vdims(inner.iterations, vdims), 0
-        )
-        active = accept & (norm > target)
-
-    refined = finalize(
-        x, norm, target, iterations, breakdown, vdims, stagnation
-    )
-    extra = torch.zeros_like(iterations)
-    retry = norm > target
-    if fallback and (not exit_early or bool(retry.any())):
-        solve_op = (
-            matvec if system.solver_matvec is None else system.solver_matvec
-        )
-        exact = system.method(
-            solve_op,
-            rhs,
-            *params,
-            x0=x,
-            preconditioner=system.preconditioner,
-            **options,
-            **operators,
-        )
-        x = torch.where(retry, exact.solution, x)
-        norm = torch.where(retry, _unsqueeze_vdims(exact.residual, vdims), norm)
-        extra = torch.where(retry, _unsqueeze_vdims(exact.iterations, vdims), 0)
-        iterations = iterations + extra
-        status = _unsqueeze_vdims(exact.status, vdims)
-        breakdown = torch.where(retry, status == STATUS_BREAKDOWN, breakdown)
-        stagnation = torch.where(retry, status == STATUS_STAGNATED, stagnation)
-
-    result = finalize(x, norm, target, iterations, breakdown, vdims, stagnation)
-    for _ in range(vdims):
-        extra = extra.squeeze(-1)
-    return LinearSolveResult(
-        solution=result.solution,
-        residual=result.residual,
-        target=result.target,
-        iterations=result.iterations,
-        status=result.status,
-        refinement_status=refined.status,
-        fallback_iterations=extra,
-    )
 
 
 def _detach(value: Any) -> Any:
@@ -805,11 +670,6 @@ def implicit_solve(
     derivative_maxiter: int | None = None,
     vdims: int = 1,
     early_exit: bool | None = None,
-    fast_matvec: Operator | None = None,
-    fast_rmatvec: Operator | None = None,
-    inner_rtol: float = 1e-5,
-    refinements: int = 5,
-    fallback: bool = False,
 ) -> LinearSolveResult:
     r"""
     Solve :math:`A(p)\,x = b` with implicitly defined derivatives.
@@ -831,7 +691,7 @@ def implicit_solve(
         vector, leading dimensions are batch dimensions.
     *params : Any
         Arguments of the operator. Floating point tensors receive gradients.
-    method : {"cg", "bicgstab", "gmres"} | Callable[..., LinearSolveResult], optional
+    method : {"cg", "gmres"} | Callable[..., LinearSolveResult], optional
         Iterative method, or a solver with the signature of
         :func:`~tad_mctc.storch.linsolve.cg`. Defaults to ``"cg"``, which
         requires a symmetric positive definite operator. Method-specific
@@ -861,14 +721,10 @@ def implicit_solve(
         once per solve, e.g. the forward pass of a pullback
         (``torch.func.vjp``). It is called on detached arguments; the
         derivatives always use ``matvec``. Must agree with ``matvec``.
-        Mapped solves retain shared-parameter caches. If operator
-        parameters are mapped and no fast operator is given, the numerical
-        solve keeps the original mapped execution and its fixed iteration
-        budget to preserve the cache. With a fast operator, mapped factories
-        are bypassed: public ``vmap`` cannot return per-system Python
-        closures. Exact residual checks then use ``matvec``; benchmark
-        expensive setup in that configuration. Implicit derivatives still
-        use the original operator in every case.
+        Mapped solves retain shared-parameter caches. If operator parameters
+        are mapped, the numerical solve keeps the original mapped execution
+        and its fixed iteration budget to preserve the cache. Implicit
+        derivatives still use the original operator in every case.
     rlinearize : Callable[..., Callable[[Tensor], Tensor]] | None, optional
         As ``linearize``, for the transposed operator. Defaults to
         ``linearize`` for symmetric operators.
@@ -901,43 +757,6 @@ def implicit_solve(
         Eager mapped numerical solves use ordinary batch dimensions, so
         the default can stop when every system is inactive. Compilation
         retains fixed-budget execution.
-    fast_matvec : Callable[..., Tensor] | None, optional
-        A cheaper approximation of the operator, e.g. one evaluated in
-        float32 (:func:`~tad_mctc.storch.pairwise.pair_product` with
-        ``dtype``). If given, every solve, including the derivative solves,
-        is an iterative refinement: the method solves for corrections with
-        ``fast_matvec`` to ``inner_rtol``, and the residuals and the
-        convergence (``rtol``, ``atol``) are those of ``matvec``. The
-        results therefore have the accuracy of ``matvec``, at one product
-        of ``matvec`` per refinement step. A correction that does not
-        reduce the residual stops the system as
-        :data:`~tad_mctc.storch.linsolve.STATUS_STAGNATED` (the fast
-        operator is too far from ``matvec``). The derivatives always use
-        ``matvec``. Defaults to none.
-    fast_rmatvec : Callable[..., Tensor] | None, optional
-        Transposed fast operator. Defaults to ``fast_matvec`` for symmetric
-        operators and to its pullback otherwise.
-    inner_rtol : float, optional
-        Relative tolerance of the solves with ``fast_matvec``. It must be
-        attainable with the fast operator: about ``1e-5`` for float32
-        products. Defaults to ``1e-5``.
-    refinements : int, optional
-        Maximum number of corrections after the first fast solve. Defaults
-        to ``5``.
-    fallback : bool, optional
-        With ``fast_matvec``, solve the systems that the refinement does
-        not converge with ``matvec``, from where it stopped, instead of
-        reporting them (e.g. if the fast operator is not positive definite
-        where ``matvec`` is). This applies to the derivative solves as well.
-        It is a retry with the same method and preconditioner, not a
-        guarantee: it fails as well where they do not suit ``matvec``. The
-        status is that of the final solve; the result reports the status of
-        the refinement and the iterations of the fallback separately
-        (:attr:`~LinearSolveResult.refinement_status`,
-        :attr:`~LinearSolveResult.fallback_iterations`). Where the solves
-        cannot stop early (``early_exit=False`` or ``torch.compile``), the
-        solve with ``matvec`` always runs, for ``maxiter`` products.
-        Defaults to ``False``.
 
     Returns
     -------
@@ -952,7 +771,7 @@ def implicit_solve(
     Raises
     ------
     ValueError
-        Unknown method, or a negative number of refinements.
+        Unknown method.
     DtypeError
         ``rhs`` or ``x0`` is not real floating point.
     NotImplementedError
@@ -990,11 +809,6 @@ def implicit_solve(
         derivative_maxiter=derivative_maxiter,
         vdims=vdims,
         early_exit=early_exit,
-        fast_matvec=fast_matvec,
-        fast_rmatvec=fast_rmatvec,
-        inner_rtol=inner_rtol,
-        refinements=refinements,
-        fallback=fallback,
     )
 
 
@@ -1019,11 +833,6 @@ def _implicit_solve(
     derivative_maxiter: int | None,
     vdims: int,
     early_exit: bool | None,
-    fast_matvec: Operator | None,
-    fast_rmatvec: Operator | None,
-    inner_rtol: float,
-    refinements: int,
-    fallback: bool,
     solver_matvec: Operator | None = None,
     operators: tuple[tuple[str, Operator], ...] = (),
 ) -> LinearSolveResult:
@@ -1039,24 +848,22 @@ def _implicit_solve(
             raise ValueError(
                 f"Unknown method '{method}'. Choose from {list(_METHODS)}."
             )
+
         if symmetric is None:
             symmetric = method == "cg"
+
         method = _METHODS[method]
     elif symmetric is None:
         symmetric = False
 
     if rmatvec is None:
         rmatvec = matvec if symmetric else _transpose(matvec)
+
     if transpose_preconditioner is None:
         transpose_preconditioner = preconditioner
+
     if rlinearize is None and symmetric:
         rlinearize = linearize
-    if fast_matvec is not None and fast_rmatvec is None:
-        fast_rmatvec = fast_matvec if symmetric else _transpose(fast_matvec)
-    if refinements < 0:
-        raise ValueError(
-            f"The number of refinements ({refinements}) is negative."
-        )
 
     derivative_options: tuple[tuple[str, Any], ...] | None = None
     if (
@@ -1083,9 +890,6 @@ def _implicit_solve(
         rlinearize=rlinearize,
         options=_pack_options(rtol, atol, maxiter, vdims, early_exit),
         derivative_options=derivative_options,
-        fast_matvec=fast_matvec,
-        fast_rmatvec=fast_rmatvec,
-        refinement=(inner_rtol, refinements, fallback),
         solver_matvec=solver_matvec,
         operators=operators,
     )

@@ -97,7 +97,7 @@ def root_solution(p: Tensor, **kwargs: Any) -> Tensor:
 P = _randn(N, seed=1)
 
 
-@pytest.mark.parametrize("method", ["gmres", "bicgstab", "cg"])
+@pytest.mark.parametrize("method", ["gmres", "cg"])
 def test_root_first_order(method: str) -> None:
     f = partial(root_solution, method=method)
     assert_close(f(P), newton(P))

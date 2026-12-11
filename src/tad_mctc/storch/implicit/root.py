@@ -389,7 +389,7 @@ def implicit_root(
     *params : Any
         Arguments of ``residual``. Floating point tensors receive
         derivatives; other arguments are passed through.
-    method : {"gmres", "bicgstab", "cg"} | Callable, optional
+    method : {"gmres", "cg"} | Callable, optional
         Krylov method for the response equations with :math:`F_z` and
         :math:`F_z^T` (see :func:`~tad_mctc.storch.linsolve.implicit_solve`).
         Defaults to ``"gmres"``; ``"cg"`` requires a symmetric positive
