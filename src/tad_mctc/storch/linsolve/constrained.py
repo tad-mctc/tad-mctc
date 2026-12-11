@@ -209,12 +209,14 @@ def constrained_solve(
             f"size n = {rhs.shape[-1]} of the right-hand side, not "
             f"{tuple(constraint.shape)}."
         )
+
     m, n = constraint.shape[-2], constraint.shape[-1]
     if value.ndim < 1 or value.shape[-1] != m:
         raise ValueError(
             f"The constraint values must have shape (..., {m}), not "
             f"{tuple(value.shape)}."
         )
+
     if x0 is not None and x0.shape[-1] != n:
         raise ValueError(
             f"The initial guess must have the size n = {n} of the "
@@ -230,50 +232,46 @@ def constrained_solve(
     if x0 is not None:
         x0 = torch.cat((x0.expand(*batch, n), x0.new_zeros(*batch, m)), dim=-1)
 
-    def _border_operator(op: Operator) -> Operator:
-        def bordered_op(v: Tensor, c: Tensor, *args: Any) -> Tensor:
-            x, mu = v[..., :n], v[..., n:]
-            ax = op(x, *args) + torch.einsum("...kn,...k->...n", c, mu)
-            return torch.cat((ax, torch.einsum("...kn,...n->...k", c, x)), -1)
-
-        return bordered_op
-
-    def _lift_x_operator(op: Operator) -> Operator:
-        def lifted(v: Tensor, c: Tensor, *args: Any) -> Tensor:
-            del c
-            return torch.cat((op(v[..., :n], *args), v[..., n:]), dim=-1)
-
-        return lifted
-
-    def constraint_part(v: Tensor, c: Tensor, *_: Any) -> Tensor:
+    def kkt(v: Tensor, c: Tensor, *args: Any) -> Tensor:
         x, mu = v[..., :n], v[..., n:]
-        ct_mu = torch.einsum("...kn,...k->...n", c, mu)
-        return torch.cat((ct_mu, torch.einsum("...kn,...n->...k", c, x)), -1)
+        ax = matvec(x, *args) + torch.einsum("...kn,...k->...n", c, mu)
+        return torch.cat((ax, torch.einsum("...kn,...n->...k", c, x)), -1)
 
-    kkt = _border_operator(matvec)
-    fast_kkt = None if fast_matvec is None else _border_operator(fast_matvec)
-    kkt_preconditioner = (
-        None if preconditioner is None else _lift_x_operator(preconditioner)
+    def _drop_constraint(op: Operator) -> Operator:
+        def wrapped(x: Tensor, c: Tensor, *args: Any) -> Tensor:
+            del c
+            return op(x, *args)
+
+        return wrapped
+
+    def read_constraint(x: Tensor, c: Tensor, *_: Any) -> Tensor:
+        return c.expand(*x.shape[:-1], m, n)
+
+    solver_matvec = _drop_constraint(matvec)
+    solver_fast = None if fast_matvec is None else _drop_constraint(fast_matvec)
+    solver_preconditioner = (
+        None if preconditioner is None else _drop_constraint(preconditioner)
     )
     operators: tuple[tuple[str, Operator], ...] = (
-        ("constraint", constraint_part),
+        ("constraint", read_constraint),
     )
     if residual_scale is not None:
         operators = (
             *operators,
-            ("residual_scale", _lift_x_operator(residual_scale)),
+            ("residual_scale", _drop_constraint(residual_scale)),
         )
 
-    # The constraint and residual-scale operators are the same for the
-    # transposed (symmetric) system.
+    # `kkt` stays bordered for implicit differentiation and outer refinement
+    # residuals, while `projected_cg` runs directly on the unbordered
+    # operators and obtains the vmap-aligned constraint matrix via `operators`.
     result = _implicit_solve(
         kkt,
         bordered,
         (constraint, *params),
-        method=partial(projected_cg, constraints=m),
+        method=partial(projected_cg, constraints=m, unbordered=True),
         rmatvec=None,
         symmetric=True,
-        preconditioner=kkt_preconditioner,
+        preconditioner=solver_preconditioner,
         transpose_preconditioner=None,
         linearize=None,
         rlinearize=None,
@@ -286,11 +284,12 @@ def constrained_solve(
         derivative_maxiter=derivative_maxiter,
         vdims=1,
         early_exit=early_exit,
-        fast_matvec=fast_kkt,
+        fast_matvec=solver_fast,
         fast_rmatvec=None,
         inner_rtol=inner_rtol,
         refinements=refinements,
         fallback=fallback,
+        solver_matvec=solver_matvec,
         operators=operators,
     )
     solution = result.solution[..., :n]

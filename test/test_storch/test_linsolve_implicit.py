@@ -886,3 +886,39 @@ def test_compiled_reverse_by_arity_table() -> None:
         out = cls.forward(x, x, None, *(x,) * arity)
         assert out is not x
         assert torch.equal(out, x)
+
+
+def test_transpose_preconditioner() -> None:
+    """Explicit `transpose_preconditioner` is used by the adjoint solve."""
+    s, b = data(6)
+    a = build("gmres", s)
+    calls = {"primal": 0, "transpose": 0}
+
+    def prec(r: Tensor, mat: Tensor) -> Tensor:
+        calls["primal"] += 1
+        return jacobi(r, mat)
+
+    def tprec(r: Tensor, mat: Tensor) -> Tensor:
+        calls["transpose"] += 1
+        return jacobi(r, mat)
+
+    def solve_loss(mat: Tensor, rhs: Tensor) -> Tensor:
+        res = implicit_solve(
+            matvec,
+            rhs,
+            mat,
+            method="gmres",
+            preconditioner=prec,
+            transpose_preconditioner=tprec,
+            rtol=1e-12,
+        )
+        return (res.solution**2).sum()
+
+    def ref_loss(mat: Tensor, rhs: Tensor) -> Tensor:
+        return (oracle("gmres", mat, rhs) ** 2).sum()
+
+    got = jacrev(solve_loss, argnums=(0, 1))(a, b)
+    ref = jacrev(ref_loss, argnums=(0, 1))(a, b)
+    assert calls["primal"] > 0 and calls["transpose"] > 0
+    for g, r in zip(got, ref):
+        assert_close(g, r)

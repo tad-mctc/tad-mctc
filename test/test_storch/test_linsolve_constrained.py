@@ -460,15 +460,21 @@ def test_invalid_shapes() -> None:
 
 
 def test_projected_cg_arguments() -> None:
+    """Reject invalid `vdims`, constraint count, and unbordered setup."""
     a, b, c, d = _inputs()
     rhs = torch.cat((b, d))
     bordered = lambda v, a: v  # noqa: E731
     with pytest.raises(ValueError, match="vdims=1"):
         projected_cg(bordered, rhs.unsqueeze(0), a, constraints=1, vdims=2)
+
     with pytest.raises(ValueError, match="number of constraints"):
         projected_cg(bordered, rhs, a, constraints=0)
+
     with pytest.raises(ValueError, match="number of constraints"):
         projected_cg(bordered, rhs, a, constraints=rhs.shape[-1])
+
+    with pytest.raises(ValueError, match="requires `constraint`"):
+        projected_cg(bordered, rhs, a, constraints=1, unbordered=True)
 
 
 ########################################################################
@@ -838,3 +844,35 @@ def test_compile_residual_scale() -> None:
     sol, status = compile_fullgraph(solve_fn)(a, b, c, d, x0)
     assert status.item() == STATUS_CONVERGED
     assert_close(sol, ref_x, 1e-7)
+
+
+def test_refinement_fallback() -> None:
+    """
+    When `fast_matvec` breaks down or stagnates, `fallback=True` recovers
+    the exact constrained solution using the unbordered exact operator.
+    """
+    n = 8
+    a, b = spd(n), _randn(n, seed=4)
+    c, d = _randn(2, n, seed=5), _randn(2, seed=6)
+    ref_x, ref_mu = reference(a, b, c, d)
+
+    def bad_fast(x: Tensor, mat: Tensor) -> Tensor:
+        return -matvec(x, mat)
+
+    res = constrained_solve(
+        matvec,
+        b,
+        c,
+        d,
+        a,
+        fast_matvec=bad_fast,
+        refinements=1,
+        fallback=True,
+    )
+    assert res.status.item() == STATUS_CONVERGED
+    assert res.refinement_status is not None
+    assert res.refinement_status.item() == STATUS_BREAKDOWN
+    assert res.fallback_iterations is not None
+    assert res.fallback_iterations.item() > 0
+    assert_close(res.solution, ref_x)
+    assert_close(res.multiplier, ref_mu)

@@ -215,13 +215,20 @@ class _LinearSystem:
     fast_matvec: Operator | None = None
     fast_rmatvec: Operator | None = None
     refinement: tuple[float, int, bool] = (1e-5, 5, False)
+    solver_matvec: Operator | None = None
+    """
+    Optional operator passed to ``method`` in place of ``matvec`` (kept for
+    transposed solves, like ``operators``), so ``matvec`` can stay bordered
+    for implicit differentiation and refinement residuals while the solver
+    runs directly on the unbordered operator.
+    """
     operators: tuple[tuple[str, Operator], ...] = ()
     """
     Further operators of the method, passed to it by keyword with the
     arguments of ``matvec`` and ``vmap``-ped like it. They are kept for the
     transposed systems, so they must be the same for the transposed
-    operator: e.g. the constraint part of a symmetric bordered system (the
-    ``constraint`` of :func:`~tad_mctc.storch.linsolve.krylov.projected_cg`).
+    operator: e.g. the ``residual_scale`` of
+    :func:`~tad_mctc.storch.linsolve.krylov.projected_cg`.
     """
 
     def transposed(self) -> _LinearSystem:
@@ -273,6 +280,11 @@ class _LinearSystem:
                 None
                 if self.fast_rmatvec is None
                 else _vmapped(self.fast_rmatvec, dims)
+            ),
+            solver_matvec=(
+                None
+                if self.solver_matvec is None
+                else _vmapped(self.solver_matvec, dims)
             ),
             operators=tuple(
                 (name, _vmapped(op, dims)) for name, op in self.operators
@@ -357,8 +369,9 @@ class _LinearSystem:
         if self.fast_matvec is not None:
             return _refine(self, matvec, rhs, params, x0)
 
+        solve_op = matvec if self.solver_matvec is None else self.solver_matvec
         return self.method(
-            matvec,
+            solve_op,
             rhs,
             *params,
             x0=x0,
@@ -526,8 +539,11 @@ def _refine(
     extra = torch.zeros_like(iterations)
     retry = norm > target
     if fallback and (not exit_early or bool(retry.any())):
+        solve_op = (
+            matvec if system.solver_matvec is None else system.solver_matvec
+        )
         exact = system.method(
-            matvec,
+            solve_op,
             rhs,
             *params,
             x0=x,
@@ -1008,6 +1024,7 @@ def _implicit_solve(
     inner_rtol: float,
     refinements: int,
     fallback: bool,
+    solver_matvec: Operator | None = None,
     operators: tuple[tuple[str, Operator], ...] = (),
 ) -> LinearSolveResult:
     """
@@ -1069,6 +1086,7 @@ def _implicit_solve(
         fast_matvec=fast_matvec,
         fast_rmatvec=fast_rmatvec,
         refinement=(inner_rtol, refinements, fallback),
+        solver_matvec=solver_matvec,
         operators=operators,
     )
     return system.solve(rhs, params, x0=x0)
