@@ -223,33 +223,22 @@ def test_is_active_transform_active_vs_inactive_transforms() -> None:
 
     seen: dict[str, bool] = {}
 
-    def fn_rev(
+    def fn_single(
         a: torch.Tensor, b: torch.Tensor, i: torch.Tensor
     ) -> torch.Tensor:
-        seen["rev_active"] = checks.is_active_transform(a)
-        seen["rev_inactive"] = checks.is_active_transform(b)
-        seen["rev_table"] = checks.is_active_transform(table[i])
-        seen["rev_const"] = checks.is_active_transform(torch.ones_like(a))
+        seen["active"] = checks.is_active_transform(a)
+        seen["inactive"] = checks.is_active_transform(b)
+        seen["table"] = checks.is_active_transform(table[i])
+        seen["const"] = checks.is_active_transform(torch.ones_like(a))
         return (a * b).sum()
 
-    torch.func.jacrev(fn_rev, argnums=0)(x, y, idx)
-    assert seen["rev_active"] is True
-    assert seen["rev_inactive"] is False
-    assert seen["rev_table"] is False
-    assert seen["rev_const"] is False
-
-    def fn_fwd(
-        a: torch.Tensor, b: torch.Tensor, i: torch.Tensor
-    ) -> torch.Tensor:
-        seen["fwd_active"] = checks.is_active_transform(a)
-        seen["fwd_inactive"] = checks.is_active_transform(b)
-        seen["fwd_table"] = checks.is_active_transform(table[i])
-        return (a * b).sum()
-
-    torch.func.jacfwd(fn_fwd, argnums=0)(x, y, idx)
-    assert seen["fwd_active"] is True
-    assert seen["fwd_inactive"] is False
-    assert seen["fwd_table"] is False
+    for transform in (torch.func.jacrev, torch.func.jacfwd):
+        seen.clear()
+        transform(fn_single, argnums=0)(x, y, idx)
+        assert seen["active"] is True
+        assert seen["inactive"] is False
+        assert seen["table"] is False
+        assert seen["const"] is False
 
     def fn_vmap(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         seen["vmap_mapped"] = checks.is_active_transform(a)
@@ -286,25 +275,18 @@ def test_is_active_transform_active_vs_inactive_transforms() -> None:
         seen["nested_inactive"] = checks.is_active_transform(c)
         return (a * b * c).sum()
 
-    def fn_fwd_rev(
-        a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
-    ) -> torch.Tensor:
-        return torch.func.jacrev(fn_nested_inner, argnums=1)(a, b, c)
+    for inner in (torch.func.jacrev, torch.func.jacfwd):
+        seen.clear()
 
-    torch.func.jacfwd(fn_fwd_rev, argnums=0)(x, y, z)
-    assert seen["nested_outer"] is True
-    assert seen["nested_inner"] is True
-    assert seen["nested_inactive"] is False
+        def fn_nested(
+            a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
+        ) -> torch.Tensor:
+            return inner(fn_nested_inner, argnums=1)(a, b, c)
 
-    def fn_fwd_fwd(
-        a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
-    ) -> torch.Tensor:
-        return torch.func.jacfwd(fn_nested_inner, argnums=1)(a, b, c)
-
-    torch.func.jacfwd(fn_fwd_fwd, argnums=0)(x, y, z)
-    assert seen["nested_outer"] is True
-    assert seen["nested_inner"] is True
-    assert seen["nested_inactive"] is False
+        torch.func.jacfwd(fn_nested, argnums=0)(x, y, z)
+        assert seen["nested_outer"] is True
+        assert seen["nested_inner"] is True
+        assert seen["nested_inactive"] is False
 
     with torch.autograd.forward_ad.dual_level():
         dual_y = torch.autograd.forward_ad.make_dual(y, torch.ones_like(y))

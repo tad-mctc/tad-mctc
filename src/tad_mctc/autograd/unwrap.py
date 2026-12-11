@@ -23,6 +23,8 @@ Removal of the wrappers that ``torch.func`` transforms put around tensors.
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Generator
 from typing import Any
 
 import torch
@@ -31,6 +33,45 @@ from ..tools.compile import is_compiling
 from ..typing import Tensor
 
 __all__ = ["unwrap_gradtracking", "unwrap_primal"]
+
+# `pop_dynamic_layer_stack` / `push_dynamic_layer_stack` are private
+# functorch bindings; probe once so callers outside transforms pay nothing.
+try:
+    _ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
+    _peek_interpreter_stack = _ft.peek_interpreter_stack
+    _pop_dynamic_layer_stack = _ft.pop_dynamic_layer_stack
+    _push_dynamic_layer_stack = _ft.push_dynamic_layer_stack
+    _CAN_POP_LAYERS = True
+except AttributeError:  # pragma: no cover
+    _CAN_POP_LAYERS = False
+
+
+@contextlib.contextmanager
+def _pop_transform_layers() -> Generator[None]:
+    """
+    Run the body with every active ``torch.func`` layer set aside.
+
+    ``torch._functorch.pyfunctorch.temporarily_pop_interpreter_stack``
+    pops one layer only, so under nested transforms (e.g.
+    ``jacrev(jacrev(f))``) tensors made in the body would still be wrapped
+    by the outer layer.
+    """
+    if not _CAN_POP_LAYERS:  # pragma: no cover
+        raise RuntimeError(
+            "Temporarily suspending `torch.func` transforms needs "
+            "`torch._C._functorch.pop_dynamic_layer_stack`, which this "
+            f"PyTorch ({torch.__version__}) does not provide."
+        )
+
+    popped: list[Any] = []
+    try:
+        while _peek_interpreter_stack() is not None:
+            popped.append(_pop_dynamic_layer_stack())
+
+        yield
+    finally:
+        for layer in reversed(popped):
+            _push_dynamic_layer_stack(layer)
 
 
 def unwrap_gradtracking(x: Tensor) -> Tensor:
@@ -104,19 +145,20 @@ def unwrap_primal(x: Tensor) -> Tensor:
     if is_compiling():
         return x.detach()
 
-    cur = unwrap_gradtracking(x)
     ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
+    cur = x
+    while ft.is_gradtrackingtensor(cur):
+        cur = ft.get_unwrapped(cur)
+
     if ft.is_batchedtensor(cur):
         return cur.detach()
 
+    # Non-differentiable dtypes cannot carry forward-AD duals or require grad;
+    # return without `.detach()`, which would re-wrap inside active `jacrev`.
+    if not (cur.is_floating_point() or cur.is_complex()):
+        return cur
+
     # Pop active functorch layers so eager forward-AD duals are unpacked
     # cleanly without dispatching `aten::_unpack_dual` through `vmap`.
-    popped: list[Any] = []
-    try:
-        while ft.peek_interpreter_stack() is not None:
-            popped.append(ft.pop_dynamic_layer_stack())
-
+    with _pop_transform_layers():
         return torch.autograd.forward_ad.unpack_dual(cur).primal.detach()
-    finally:
-        for layer in reversed(popped):
-            ft.push_dynamic_layer_stack(layer)

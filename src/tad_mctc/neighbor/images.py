@@ -78,7 +78,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from ..autograd.checks import is_active_transform
-from ..autograd.unwrap import unwrap_primal
+from ..autograd.unwrap import _pop_transform_layers, unwrap_primal
 from ..tree import Node, child, context
 from ..typing import Tensor
 from ._tiles import _integer_box
@@ -119,16 +119,6 @@ def _metric_dtype(lattice: Tensor) -> torch.dtype:
     return lattice.dtype if lattice.device.type == "mps" else torch.float64
 
 
-def _active_lattice(lattice: Tensor, periodic: Tensor) -> tuple[Tensor, Tensor]:
-    """Broadcast ``lattice`` and ``periodic`` and zero inactive rows."""
-    batch = torch.broadcast_shapes(lattice.shape[:-2], periodic.shape[:-1])
-    periodic_b = periodic.expand(*batch, 3)
-    a_act = torch.where(
-        periodic_b.unsqueeze(-1), lattice.expand(*batch, 3, 3), 0.0
-    )
-    return a_act, periodic_b
-
-
 def _active_metric(lattice: Tensor, periodic: Tensor) -> tuple[Tensor, Tensor]:
     """
     Active lattice rows ``A_act`` and Gram metric ``G`` on periodic axes.
@@ -138,10 +128,9 @@ def _active_metric(lattice: Tensor, periodic: Tensor) -> tuple[Tensor, Tensor]:
     so ``G`` is symmetric positive definite iff the active rows are
     linearly independent, regardless of zero or placeholder inactive rows.
     """
-    a_act, periodic_b = _active_lattice(lattice, periodic)
-    inactive = (~periodic_b).to(dtype=lattice.dtype)
-    metric = a_act @ a_act.mT + torch.diag_embed(inactive)
-    return a_act, metric
+    a_act = torch.where(periodic.unsqueeze(-1), lattice, 0.0)
+    inactive = (~periodic).to(dtype=lattice.dtype)
+    return a_act, a_act @ a_act.mT + torch.diag_embed(inactive)
 
 
 class PeriodicShifts(Node):
@@ -260,38 +249,40 @@ class PeriodicShifts(Node):
             return
 
         periodic_val = unwrap_primal(periodic)
-
-        table_axes = self.periodic_axes.to(periodic_val.device)
-        if bool(unwrap_primal((periodic_val & ~table_axes).any())):
-            axes_list = [bool(v) for v in table_axes]
-            per_list = [bool(v) for v in periodic_val.reshape(-1, 3).any(0)]
-            raise ValueError(
-                f"`shifts.periodic_axes` ({axes_list}) does not cover every "
-                f"periodic axis of the structure ({per_list}); the images "
-                "along the missing axes would be silently dropped. Build the "
-                "table with the structure's own `periodic` mask."
-            )
+        with _pop_transform_layers():
+            table_axes = self.periodic_axes.to(periodic_val.device)
+            if bool((periodic_val & ~table_axes).any()):
+                axes_list = table_axes.tolist()
+                per_list = periodic_val.reshape(-1, 3).any(0).tolist()
+                raise ValueError(
+                    f"`shifts.periodic_axes` ({axes_list}) does not cover "
+                    f"every periodic axis of the structure ({per_list}); the "
+                    "images along the missing axes would be silently dropped. "
+                    "Build the table with the structure's own `periodic` mask."
+                )
 
         lattice = structure.lattice
         if is_active_transform(lattice) or lattice.numel() == 0:
             return
 
         lattice_val = unwrap_primal(lattice)
-
-        # The table spans `-rings..rings` along each axis (see
-        # `build_periodic_shifts`). Every cell of a batch must fit in it.
-        needed = count_image_rings_mctclib(lattice_val, periodic_val, cutoff)
-        needed = needed.reshape(-1, 3).amax(0)
-        table_rings = self.shifts.abs().amax(0).to(needed.device)
-        if bool(unwrap_primal((table_rings < needed).any())):
-            rings_list = [int(v) for v in table_rings]
-            needed_list = [int(v) for v in needed]
-            raise ValueError(
-                f"`shifts` reaches {rings_list} image rings along each axis, "
-                f"but the structure's lattice needs {needed_list} at a cutoff "
-                f"of {cutoff}; the outer images would be silently dropped. "
-                "Rebuild the table from this lattice."
+        with _pop_transform_layers():
+            # The table spans `-rings..rings` along each axis (see
+            # `build_periodic_shifts`). Every cell of a batch must fit in it.
+            needed = count_image_rings_mctclib(
+                lattice_val, periodic_val, cutoff
             )
+            needed = needed.reshape(-1, 3).amax(0)
+            table_rings = self.shifts.abs().amax(0).to(needed.device)
+            if bool((table_rings < needed).any()):
+                rings_list = table_rings.tolist()
+                needed_list = needed.tolist()
+                raise ValueError(
+                    f"`shifts` reaches {rings_list} image rings along each "
+                    f"axis, but the structure's lattice needs {needed_list} "
+                    f"at a cutoff of {cutoff}; the outer images would be "
+                    "silently dropped. Rebuild the table from this lattice."
+                )
 
 
 def wrap_to_central_cell(
@@ -329,8 +320,8 @@ def wrap_to_central_cell(
         (non-periodic) rows may be zero or arbitrary placeholders and
         receive zero gradient.
     periodic : Tensor
-        Boolean mask, shape ``(3,)``, ``(..., 3)`` or ``(..., 1, 3)``,
-        which axes are periodic.
+        Boolean mask, shape ``(3,)`` or ``(..., 3)``, which axes are
+        periodic.
 
     Returns
     -------
@@ -358,27 +349,19 @@ def wrap_to_central_cell(
     >>> cell_shift
     tensor([[-2,  1,  0]])
     """
-    # Callers such as `ncoord` pass atom-broadcast `(..., 1, 3)` masks.
-    if periodic.ndim == positions.ndim and periodic.shape[-2] == 1:
-        periodic_cell = periodic.squeeze(-2)
-        periodic_atom = periodic
-    else:
-        periodic_cell = periodic
-        periodic_atom = periodic.unsqueeze(-2)
-
     # Active lattice rows for the differentiable translation below so
     # inactive rows receive identically zero gradient.
-    a_act, periodic_b = _active_lattice(lattice, periodic_cell)
+    a_act = torch.where(periodic.unsqueeze(-1), lattice, 0.0)
 
     # The integer shift is piecewise constant, so none of this needs a
     # graph. Project purely onto the active periodic subspace via the
     # pseudoinverse `(G^{-1} A_act)^T`, independent of inactive rows.
     with torch.no_grad():
         calc_dtype = _metric_dtype(lattice)
-        a_det = a_act.detach().to(dtype=calc_dtype)
-        inactive = (~periodic_b.detach()).to(dtype=calc_dtype)
-        metric = a_det @ a_det.mT + torch.diag_embed(inactive)
-        pinv = (torch.linalg.inv(metric) @ a_det).mT
+        a_det, metric = _active_metric(
+            lattice.detach().to(dtype=calc_dtype), periodic.detach()
+        )
+        pinv = torch.linalg.solve(metric, a_det).mT
         fractional = positions.detach().to(dtype=calc_dtype) @ pinv
 
         # `-floor(frac + eps)` reproduces the Fortran `shift_back_abc`
@@ -386,9 +369,7 @@ def wrap_to_central_cell(
         # hair under an integer folds with that integer rather than a cell
         # below it.
         cell_shift = -torch.floor(fractional + _WRAP_EPS).long()
-        cell_shift = torch.where(
-            periodic_atom, cell_shift, torch.zeros_like(cell_shift)
-        )
+        cell_shift = torch.where(periodic.unsqueeze(-2), cell_shift, 0)
 
     # Outside `no_grad`, so `wrapped` is differentiable like the plain
     # `positions + shift @ a_act` it is: the identity with respect to
@@ -433,7 +414,7 @@ def _validate_lattice_periodic(lattice: Tensor, periodic: Tensor) -> Tensor:
             lattice.shape, dtype=calc_dtype, device=lattice.device
         )
 
-    with torch.no_grad():
+    with torch.no_grad(), _pop_transform_layers():
         lat_val = unwrap_primal(lattice).to(dtype=calc_dtype)
         per_val = unwrap_primal(periodic)
         _, metric = _active_metric(lat_val, per_val)
@@ -542,7 +523,16 @@ def count_image_rings_cp2k(
 
     half_spacing = 0.5 * _axis_spacing(metric, lattice.dtype)
     rings = torch.floor(cutoff / half_spacing + _FLOOR_EPS).long()
-    return torch.where(periodic, rings, torch.zeros_like(rings))
+    return torch.where(periodic, rings, 0)
+
+
+def _rings_mctclib(
+    metric: Tensor, periodic: Tensor, cutoff: float, dtype: torch.dtype
+) -> Tensor:
+    """Image rings along each axis from a validated active metric."""
+    spacing = _axis_spacing(metric, dtype)
+    rings = torch.ceil(cutoff / spacing).long()
+    return torch.where(periodic, rings, 0)
 
 
 @torch.no_grad()
@@ -599,13 +589,16 @@ def count_image_rings_mctclib(
     tensor([1, 1, 1])
     """
     metric = _validate_lattice_periodic(lattice, periodic)
-
-    spacing = _axis_spacing(metric, lattice.dtype)
-    rings = torch.ceil(cutoff / spacing).long()
-    return torch.where(periodic, rings, torch.zeros_like(rings))
+    return _rings_mctclib(metric, periodic, cutoff, lattice.dtype)
 
 
-def _image_rings(lattice: Tensor, periodic: Tensor, cutoff: float) -> Tensor:
+def _image_rings(
+    lattice: Tensor,
+    periodic: Tensor,
+    cutoff: float,
+    *,
+    metric: Tensor | None = None,
+) -> Tensor:
     """
     The image rings of each lattice along each axis: those of
     :func:`count_image_rings_mctclib`, raised to at least one ring along a
@@ -622,13 +615,20 @@ def _image_rings(lattice: Tensor, periodic: Tensor, cutoff: float) -> Tensor:
         periodic.
     cutoff : float
         Sphere radius to cover, in Bohr.
+    metric : Tensor | None, optional
+        Pre-validated active Gram metric from
+        :func:`_validate_lattice_periodic`. When given, skips re-validating
+        ``lattice`` and ``periodic``.
 
     Returns
     -------
     Tensor
         Ring counts, shape ``(..., 3)``.
     """
-    rings = count_image_rings_mctclib(lattice, periodic, cutoff)
+    if metric is None:
+        metric = _validate_lattice_periodic(lattice, periodic)
+
+    rings = _rings_mctclib(metric, periodic, cutoff, lattice.dtype)
     return torch.maximum(rings, periodic.long())
 
 

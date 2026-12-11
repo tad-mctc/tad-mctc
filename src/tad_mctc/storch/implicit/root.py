@@ -70,8 +70,8 @@ from ...tools.compile import is_compiling, reject_forward_mode
 from ...typing import Tensor
 from ..linsolve.implicit import Method, implicit_solve
 from ..linsolve.result import (
-    STATUS_CONVERGED,
     LinearSolveResult,
+    converged_mask,
     require_like,
     require_real,
     require_real_params,
@@ -210,9 +210,7 @@ class _Root:
             rlinearize=lins[1],
             **options,
         )
-        converged = result.status == STATUS_CONVERGED
-        for _ in range(options["vdims"]):
-            converged = converged.unsqueeze(-1)
+        converged = converged_mask(result.status, options["vdims"])
         return torch.where(
             converged,
             result.solution,

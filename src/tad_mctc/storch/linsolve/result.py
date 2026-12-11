@@ -234,10 +234,19 @@ def safe_divide(numerator: Tensor, denominator: Tensor) -> Tensor:
     caller; the replacement only keeps their values finite.
     """
     tiny = torch.finfo(denominator.dtype).tiny
-    safe = torch.where(
-        denominator.abs() > tiny, denominator, torch.ones_like(denominator)
-    )
+    safe = torch.where(denominator.abs() > tiny, denominator, 1.0)
     return numerator / safe
+
+
+def converged_mask(status: Tensor, vdims: int) -> Tensor:
+    """Convergence mask broadcastable to vector tensors (Dynamo-safe)."""
+    # Avoid `LinearSolveResult.converged`, which Dynamo (PyTorch 2.7) does
+    # not trace.
+    mask = status == STATUS_CONVERGED
+    for _ in range(vdims):
+        mask = mask.unsqueeze(-1)
+
+    return mask
 
 
 def convergence_target(
@@ -392,6 +401,4 @@ def require_convergence(
             )
         return result.solution
 
-    for _ in range(vdims):
-        converged = converged.unsqueeze(-1)
-    return mask_converged(result.solution, converged)
+    return mask_converged(result.solution, converged_mask(result.status, vdims))

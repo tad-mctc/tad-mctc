@@ -52,7 +52,7 @@ from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
 from ..conftest import DEVICE
-from ..utils import compile_fullgraph
+from ..utils import assert_compiled_matches_eager, compile_fullgraph
 
 METHODS = ["cg", "gmres"]
 
@@ -701,64 +701,29 @@ def test_rejects_complex_operator() -> None:
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
-@pytest.mark.parametrize("n_params", [0, 2, 3])
+@pytest.mark.parametrize("n_params", [0, 2, 10])
 def test_compile_variadic_params(n_params: int) -> None:
-    """Compiled forward, backward, and jacrev work for 0, 2, and 3 params."""
+    """Compiled forward, backward, and jacrev work for arbitrary arities."""
     s, b = data(4)
     a = build("cg", s)
-    k = torch.tensor(0.5, dtype=torch.double, device=DEVICE)
-    m = torch.tensor(0.25, dtype=torch.double, device=DEVICE)
+    shifts = tuple(
+        torch.tensor(0.1 * (i + 1), dtype=torch.double, device=DEVICE)
+        for i in range(max(n_params - 1, 0))
+    )
 
-    def op0(x: Tensor) -> Tensor:
-        return 2.0 * x
+    def op(x: Tensor, *ps: Tensor) -> Tensor:
+        if not ps:
+            return 2.0 * x
 
-    def op2(x: Tensor, mat: Tensor, shift: Tensor) -> Tensor:
-        return matvec(x, mat) + shift * x
+        mat, *extra = ps
+        return matvec(x, mat) + sum(extra) * x
 
-    def op3(x: Tensor, mat: Tensor, s1: Tensor, s2: Tensor) -> Tensor:
-        return matvec(x, mat) + (s1 + s2) * x
+    def fn(rhs: Tensor, *ps: Tensor) -> Tensor:
+        res = implicit_solve(op, rhs, *ps, symmetric=True, maxiter=6)
+        return (res.solution**2).sum()
 
-    if n_params == 0:
-        args: tuple[Tensor, ...] = (b,)
-
-        def fn0(rhs: Tensor) -> Tensor:
-            res = implicit_solve(op0, rhs, symmetric=True, maxiter=4)
-            return (res.solution**2).sum()
-
-        fn: Callable[..., Tensor] = fn0
-
-    elif n_params == 2:
-        args = (a, k, b)
-
-        def fn2(mat: Tensor, shift: Tensor, rhs: Tensor) -> Tensor:
-            res = implicit_solve(op2, rhs, mat, shift, maxiter=6)
-            return (res.solution**2).sum()
-
-        fn = fn2
-
-    else:
-        args = (a, k, m, b)
-
-        def fn3(mat: Tensor, s1: Tensor, s2: Tensor, rhs: Tensor) -> Tensor:
-            res = implicit_solve(op3, rhs, mat, s1, s2, maxiter=6)
-            return (res.solution**2).sum()
-
-        fn = fn3
-
-    assert_close(compile_fullgraph(fn)(*args), fn(*args))
-
-    rg_cmp = tuple(t.clone().requires_grad_(True) for t in args)
-    compile_fullgraph(fn)(*rg_cmp).backward()
-    rg_ref = tuple(t.clone().requires_grad_(True) for t in args)
-    fn(*rg_ref).backward()
-    for t_cmp, t_ref in zip(rg_cmp, rg_ref):
-        assert t_cmp.grad is not None and t_ref.grad is not None
-        assert_close(t_cmp.grad, t_ref.grad)
-
-    if __tversion__ >= (2, 11, 0):
-        argnums = tuple(range(len(args)))
-        grad_fn = jacrev(fn, argnums=argnums)
-        assert_close(compile_fullgraph(grad_fn)(*args), grad_fn(*args))
+    args = (b,) if n_params == 0 else (b, a, *shifts)
+    assert_compiled_matches_eager(fn, args, backend="aot_eager")
 
 
 def test_derivative_tolerances_override_primal() -> None:
@@ -870,16 +835,13 @@ def test_nonfinite_failed_iterate_sanitized_for_shared_params() -> None:
         assert torch.isnan(full[1][1]).all()
 
 
-def test_compiled_reverse_by_arity_table() -> None:
-    """Every pre-built compiled reverse wrapper matches its arity and clones."""
-    import inspect
-
-    from tad_mctc.storch.linsolve.implicit import _COMPILED_REVERSE_BY_ARITY
+def test_compiled_reverse_forward_clones() -> None:
+    """`_ImplicitLinearSolveReverse.forward` handles with- and without-`ctx`."""
+    from tad_mctc.storch.linsolve.implicit import _ImplicitLinearSolveReverse
 
     x = _randn(4, seed=21)
-    for arity, cls in enumerate(_COMPILED_REVERSE_BY_ARITY):
-        assert len(inspect.signature(cls.forward).parameters) == 3 + arity
-        out = cls.forward(x, x, None, *(x,) * arity)
+    for call_args in ((x, x, None), (object(), x, x, None)):
+        out = _ImplicitLinearSolveReverse.forward(*call_args)
         assert out is not x
         assert torch.equal(out, x)
 

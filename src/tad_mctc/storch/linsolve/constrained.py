@@ -48,17 +48,89 @@ constraint, ``C = 1^T`` and ``d = Q``.
 
 from __future__ import annotations
 
-from functools import partial
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
 
 from ...typing import Tensor
-from .implicit import _implicit_solve
+from .implicit import (
+    _build_derivative_options,
+    _LinearSystem,
+    _pack_options,
+    _vmapped,
+)
 from .krylov import Operator, projected_cg
-from .result import ConstrainedSolveResult, require_real
+from .result import (
+    ConstrainedSolveResult,
+    LinearSolveResult,
+    require_real,
+    require_real_params,
+)
 
 __all__ = ["constrained_solve"]
+
+
+def _align_constraint(b: Tensor, c: Tensor) -> Tensor:
+    """Broadcast constraint matrix ``c`` to the batch shape of ``b``."""
+    return c.expand(*b.shape[:-1], *c.shape[-2:])
+
+
+@dataclass(frozen=True)
+class _ProjectedCGSolver:
+    """Projected CG numerical solver strategy for :func:`constrained_solve`."""
+
+    matvec: Operator
+    preconditioner: Operator | None
+    residual_scale: Operator | None
+    m: int
+    align_c: Callable[[Tensor, Tensor], Tensor] = _align_constraint
+    has_cache: bool = False
+
+    def solve(
+        self,
+        rhs: Tensor,
+        params: tuple[Any, ...],
+        x0: Tensor | None,
+        options: dict[str, Any],
+    ) -> LinearSolveResult:
+        c, *user_params = params
+        n = rhs.shape[-1] - self.m
+        b, d = rhs[..., :n], rhs[..., n:]
+        return projected_cg(
+            self.matvec,
+            b,
+            self.align_c(b, c),
+            d,
+            *user_params,
+            x0=x0,
+            preconditioner=self.preconditioner,
+            residual_scale=self.residual_scale,
+            rtol=options["rtol"],
+            atol=options["atol"],
+            maxiter=options["maxiter"],
+            early_exit=options["early_exit"],
+        )
+
+    def batched(self, dims: tuple[Any, ...]) -> _ProjectedCGSolver:
+        c_dim, *user_dims = dims
+        u_dims = tuple(user_dims)
+        return replace(
+            self,
+            matvec=_vmapped(self.matvec, u_dims),
+            preconditioner=(
+                None
+                if self.preconditioner is None
+                else _vmapped(self.preconditioner, u_dims)
+            ),
+            residual_scale=(
+                None
+                if self.residual_scale is None
+                else _vmapped(self.residual_scale, u_dims)
+            ),
+            align_c=torch.vmap(self.align_c, in_dims=(0, c_dim)),
+        )
 
 
 def constrained_solve(
@@ -180,8 +252,11 @@ def constrained_solve(
     >>> round(total.grad.item(), 4)
     0.6667
     """
+    require_real("right-hand side", rhs)
     require_real("constraint matrix", constraint)
     require_real("constraint value", value)
+    require_real("initial guess", x0)
+    require_real_params(params)
     if constraint.ndim < 2 or constraint.shape[-1] != rhs.shape[-1]:
         raise ValueError(
             f"The constraint matrix must have shape (..., m, n) with the "
@@ -209,64 +284,42 @@ def constrained_solve(
         (rhs.expand(*batch, n), value.expand(*batch, m)), dim=-1
     )
     if x0 is not None:
-        x0 = torch.cat((x0.expand(*batch, n), x0.new_zeros(*batch, m)), dim=-1)
+        x0 = x0.expand(*batch, n)
 
     def kkt(v: Tensor, c: Tensor, *args: Any) -> Tensor:
         x, mu = v[..., :n], v[..., n:]
         ax = matvec(x, *args) + torch.einsum("...kn,...k->...n", c, mu)
         return torch.cat((ax, torch.einsum("...kn,...n->...k", c, x)), -1)
 
-    def _drop_constraint(op: Operator) -> Operator:
-        def wrapped(x: Tensor, c: Tensor, *args: Any) -> Tensor:
-            del c
-            return op(x, *args)
-
-        return wrapped
-
-    def read_constraint(x: Tensor, c: Tensor, *_: Any) -> Tensor:
-        return c.expand(*x.shape[:-1], m, n)
-
-    solver_matvec = _drop_constraint(matvec)
-    solver_preconditioner = (
-        None if preconditioner is None else _drop_constraint(preconditioner)
+    solver = _ProjectedCGSolver(matvec, preconditioner, residual_scale, m)
+    system = _LinearSystem(
+        matvec=kkt,
+        rmatvec=kkt,
+        solver=solver,
+        transpose_solver=solver,
+        options=_pack_options(rtol, atol, maxiter, 1, early_exit),
+        derivative_options=_build_derivative_options(
+            rtol,
+            atol,
+            maxiter,
+            derivative_rtol,
+            derivative_atol,
+            derivative_maxiter,
+            1,
+            early_exit,
+        ),
     )
-    operators: tuple[tuple[str, Operator], ...] = (
-        ("constraint", read_constraint),
-    )
-    if residual_scale is not None:
-        operators = (
-            *operators,
-            ("residual_scale", _drop_constraint(residual_scale)),
-        )
-
-    # `kkt` stays bordered for implicit differentiation, while `projected_cg`
-    # runs directly on the unbordered operators and obtains the vmap-aligned
-    # constraint matrix via `operators`.
-    result = _implicit_solve(
-        kkt,
-        bordered,
-        (constraint, *params),
-        method=partial(projected_cg, constraints=m),
-        rmatvec=None,
-        symmetric=True,
-        preconditioner=solver_preconditioner,
-        transpose_preconditioner=None,
-        linearize=None,
-        rlinearize=None,
-        x0=x0,
-        rtol=rtol,
-        atol=atol,
-        maxiter=maxiter,
-        derivative_rtol=derivative_rtol,
-        derivative_atol=derivative_atol,
-        derivative_maxiter=derivative_maxiter,
-        vdims=1,
-        early_exit=early_exit,
-        solver_matvec=solver_matvec,
-        operators=operators,
-    )
+    result = system.solve(bordered, (constraint, *params), x0=x0)
     solution = result.solution[..., :n]
-    violation = torch.einsum("...kn,...n->...k", constraint, solution) - value
+    with torch.no_grad():
+        violation = (
+            torch.einsum(
+                "...kn,...n->...k", constraint.detach(), solution.detach()
+            )
+            - value.detach()
+        )
+        constraint_residual = torch.linalg.vector_norm(violation, dim=-1)
+
     return ConstrainedSolveResult(
         solution=solution,
         multiplier=result.solution[..., n:],
@@ -274,7 +327,5 @@ def constrained_solve(
         target=result.target,
         iterations=result.iterations,
         status=result.status,
-        constraint_residual=torch.linalg.vector_norm(
-            violation.detach(), dim=-1
-        ),
+        constraint_residual=constraint_residual,
     )

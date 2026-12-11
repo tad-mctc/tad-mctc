@@ -155,12 +155,19 @@ def iterative_charges(variant: str) -> Charges:
 VARIANTS = ["cg", "jacobi"]
 
 
+def _energy_from_charges(
+    q: Tensor, pos: Tensor, alpha: Tensor, eta: Tensor, chi: Tensor
+) -> Tensor:
+    """Electrostatic energy for given charges ``q``."""
+    return (chi * q).sum() + 0.5 * (q * matvec(q, pos, alpha, eta)).sum()
+
+
 def energy(charges: Charges) -> Callable[..., Tensor]:
     """Total EEQ electrostatic energy."""
 
     def f(pos: Tensor, alpha: Tensor, eta: Tensor, chi: Tensor) -> Tensor:
         q = charges(pos, alpha, eta, chi)
-        return (chi * q).sum() + 0.5 * (q * matvec(q, pos, alpha, eta)).sum()
+        return _energy_from_charges(q, pos, alpha, eta, chi)
 
     return f
 
@@ -180,8 +187,8 @@ def test_charges_and_energy(variant: str) -> None:
     assert_close(q, ref, 1e-11)
     assert abs(q.sum().item() - TOTAL) < 1e-13
     assert_close(
-        energy(iterative_charges(variant))(*inputs),
-        energy(dense_charges)(*inputs),
+        _energy_from_charges(q, *inputs),
+        _energy_from_charges(ref, *inputs),
         1e-11,
     )
 

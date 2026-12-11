@@ -479,11 +479,9 @@ def _periodic_images(
     # lies inside that cell, the invariant mctc-lib's own
     # `wrap_to_central_cell` establishes. The wrapped positions are the
     # caller's `positions` plus whole-cell offsets, so they stay
-    # differentiable in `positions` and `lattice`. `periodic.unsqueeze(-2)`
-    # gives the mask an explicit atom axis, so a batched `(..., 3)` mask
-    # cannot align with the atom axis when a batch size equals `nat`.
+    # differentiable in `positions` and `lattice`.
     folded_positions, _ = wrap_to_central_cell(
-        positions, lattice, periodic.unsqueeze(-2)
+        positions, lattice, periodic
     )  # (..., nat, 3)
 
     # (..., n_shift, 3): mask inactive lattice rows so open axes never enter

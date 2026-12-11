@@ -43,6 +43,7 @@ import torch
 
 from ..tools.compile import is_compiling
 from ..typing import Tensor
+from .unwrap import _pop_transform_layers
 
 __all__ = [
     "is_active_transform",
@@ -181,11 +182,8 @@ def is_active_transform(x: Tensor) -> bool:
     popped: list[Any] = []
     try:
         while ft.is_functorch_wrapped_tensor(cur):
-            if ft.is_batchedtensor(cur):
-                return True
-
-            # Non-grad-tracking wrappers (e.g. `functionalize`) are treated
-            # conservatively as active transforms.
+            # Non-grad-tracking wrappers (e.g. `vmap` `BatchedTensor` or
+            # `functionalize`) are treated as active transforms.
             if not ft.is_gradtrackingtensor(cur):
                 return True
 
@@ -210,12 +208,15 @@ def is_active_transform(x: Tensor) -> bool:
 
             cur = ft.get_unwrapped(cur)
 
+        if not (cur.is_floating_point() or cur.is_complex()):
+            return False
+
         # Pop remaining functorch layers so eager forward-mode duals are read
         # cleanly without dispatching `aten::_unpack_dual` through `vmap`.
-        while ft.peek_interpreter_stack() is not None:
-            popped.append(ft.pop_dynamic_layer_stack())
-
-        return torch.autograd.forward_ad.unpack_dual(cur).tangent is not None
+        with _pop_transform_layers():
+            return (
+                torch.autograd.forward_ad.unpack_dual(cur).tangent is not None
+            )
     finally:
         for layer in reversed(popped):
             ft.push_dynamic_layer_stack(layer)

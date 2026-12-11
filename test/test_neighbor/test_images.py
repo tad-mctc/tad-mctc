@@ -34,7 +34,6 @@ import pytest
 import torch
 from torch.func import jacfwd, jacrev, vmap
 
-from tad_mctc.io.structure import Structure
 from tad_mctc.neighbor.images import (
     PeriodicShifts,
     build_periodic_shifts,
@@ -47,7 +46,7 @@ from tad_mctc.typing import DD as DDType
 from tad_mctc.typing import Tensor
 
 from ..conftest import DEVICE
-from ..utils import compile_fullgraph
+from ..utils import compile_fullgraph, hydrogens
 
 DD: DDType = {"device": DEVICE, "dtype": torch.double}
 
@@ -671,9 +670,8 @@ def test_subspace_shifts_and_check_compatible_zero_rows() -> None:
     per_2d = torch.tensor([True, True, False], device=DEVICE)
     shifts = build_periodic_shifts(lat_2d, per_2d, cutoff=8.0)
 
-    slab = Structure(
-        numbers=torch.tensor([1, 1], device=DEVICE),
-        positions=torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 2.0]], **DD),
+    slab = hydrogens(
+        torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 2.0]], **DD),
         lattice=lat_2d,
         periodic=per_2d,
     )
@@ -684,11 +682,8 @@ def test_subspace_shifts_and_check_compatible_zero_rows() -> None:
     empty_per = torch.empty((0, 3), dtype=torch.bool, device=DEVICE)
     empty_shifts = build_periodic_shifts(empty_lat, empty_per, cutoff=8.0)
     assert empty_shifts.shifts.shape == (1, 3)
-    empty_struct = Structure(
-        numbers=torch.empty((0, 1), dtype=torch.long, device=DEVICE),
-        positions=torch.empty((0, 1, 3), **DD),
-        lattice=empty_lat,
-        periodic=empty_per,
+    empty_struct = hydrogens(
+        torch.empty((0, 1, 3), **DD), lattice=empty_lat, periodic=empty_per
     )
     empty_shifts.check_compatible(empty_struct, cutoff=8.0)
 
@@ -698,7 +693,6 @@ def test_check_compatible_under_jacrev_and_forward_ad() -> None:
     `check_compatible` still validates inactive wrappers under `jacrev`
     and skips active transforms under `jacrev`/`forward_ad.dual_level()`.
     """
-    numbers = torch.tensor([1, 1], device=DEVICE)
     positions = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], **DD)
     lat_small = 4.0 * torch.eye(3, **DD)
     lat_large = 20.0 * torch.eye(3, **DD)
@@ -712,10 +706,9 @@ def test_check_compatible_under_jacrev_and_forward_ad() -> None:
     def check_fn(
         pos: Tensor, lat: Tensor, per: Tensor, *, shifts: PeriodicShifts
     ) -> Tensor:
-        struct = Structure(
-            numbers=numbers, positions=pos, lattice=lat, periodic=per
+        shifts.check_compatible(
+            hydrogens(pos, lattice=lat, periodic=per), cutoff=8.0
         )
-        shifts.check_compatible(struct, cutoff=8.0)
         return pos.square().sum()
 
     # Positions-only `jacrev`: `lattice` and `periodic` carry inactive
@@ -749,11 +742,8 @@ def test_check_compatible_under_jacrev_and_forward_ad() -> None:
         dual_pos = torch.autograd.forward_ad.make_dual(
             positions, torch.ones_like(positions)
         )
-        struct_plain_lat = Structure(
-            numbers=numbers,
-            positions=dual_pos,
-            lattice=lat_small,
-            periodic=per_3d,
+        struct_plain_lat = hydrogens(
+            dual_pos, lattice=lat_small, periodic=per_3d
         )
         ok_shifts.check_compatible(struct_plain_lat, cutoff=8.0)
         with pytest.raises(ValueError, match="image rings"):
@@ -762,11 +752,8 @@ def test_check_compatible_under_jacrev_and_forward_ad() -> None:
         dual_lat = torch.autograd.forward_ad.make_dual(
             lat_small, torch.ones_like(lat_small)
         )
-        struct_dual_lat = Structure(
-            numbers=numbers,
-            positions=positions,
-            lattice=dual_lat,
-            periodic=per_3d,
+        struct_dual_lat = hydrogens(
+            positions, lattice=dual_lat, periodic=per_3d
         )
         small_ring_shifts.check_compatible(struct_dual_lat, cutoff=8.0)
 
@@ -795,7 +782,7 @@ def test_wrap_subspace_inactive_rows_zero_grad() -> None:
     assert (s_zero[:, 2] == 0).all()
     assert torch.allclose(w_zero[:, 2], positions[:, 2], atol=1e-13, rtol=0)
 
-    # Check both `(B, 3)` and `(B, 1, 3)` batched mixed-periodicity wrapping.
+    # Batched mixed-periodicity wrapping matches `vmap`.
     lat_1d = torch.tensor(
         [[5.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **DD
     )
@@ -803,10 +790,7 @@ def test_wrap_subspace_inactive_rows_zero_grad() -> None:
     lat_b = torch.stack((lat_zero, lat_1d))
     per_b = torch.stack((per_2d, per_1d))
     pos_b = positions.unsqueeze(0).expand(2, -1, -1)
-    wb1, sb1 = wrap_to_central_cell(pos_b, lat_b, per_b)
-    wb2, sb2 = wrap_to_central_cell(pos_b, lat_b, per_b.unsqueeze(-2))
-    assert torch.equal(sb1, sb2)
-    assert torch.allclose(wb1, wb2, atol=1e-13, rtol=0)
+    wb, _ = wrap_to_central_cell(pos_b, lat_b, per_b)
 
     # Inactive lattice rows get identically zero gradient in jacrev & jacfwd.
     def wrap_sum(lat: Tensor) -> Tensor:
@@ -824,7 +808,7 @@ def test_wrap_subspace_inactive_rows_zero_grad() -> None:
         return wrap_to_central_cell(p, lat, per)[0]
 
     out_vmap = vmap(wrap_one)(pos_b, lat_b, per_b)
-    assert torch.allclose(out_vmap, wb1, atol=1e-13, rtol=0)
+    assert torch.allclose(out_vmap, wb, atol=1e-13, rtol=0)
 
 
 @requires_compile

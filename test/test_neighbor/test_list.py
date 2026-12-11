@@ -24,11 +24,13 @@ from __future__ import annotations
 import pytest
 import torch
 
+from tad_mctc.batch import real_atoms
 from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.ncoord import cn_d3
 from tad_mctc.neighbor._tiles import Tiles, _is_forward
 from tad_mctc.neighbor.images import (
+    _validate_lattice_periodic,
     build_periodic_shifts,
     count_image_rings_mctclib,
     wrap_to_central_cell,
@@ -1702,9 +1704,7 @@ def test_ghost_pool_of_a_batch_gives_each_cell_only_its_own_images() -> None:
     is_real = batch.numbers != 0
     periodics = batch.periodic.expand(2, 3)
 
-    wrapped, _ = wrap_to_central_cell(
-        batch.positions, batch.lattice, periodics.unsqueeze(-2)
-    )
+    wrapped, _ = wrap_to_central_cell(batch.positions, batch.lattice, periodics)
     _, owner, _, system = _ghost_pool(
         is_real, wrapped, batch.lattice, periodics, cutoff
     )
@@ -1797,13 +1797,16 @@ def test_cells_are_split_into_chunks_by_estimated_pairs(
     cell = load_structure("other", "periodic_cubic", dd)
     batch = pack_structures([cell, cell, cell])
     lattice = batch.lattice
-    assert lattice is not None
+    periodic = batch.periodic
+    assert lattice is not None and periodic is not None
+    is_real = real_atoms(batch.numbers)
+    metric = _validate_lattice_periodic(lattice, periodic)
 
     def chunks(budget: int) -> list[tuple[int, int]]:
         monkeypatch.setattr(
             "tad_mctc.neighbor.list._PAIRS_PER_CELL_SEARCH", budget
         )
-        return _split_cells_by_pair_budget(batch.numbers, lattice, 6.5)
+        return _split_cells_by_pair_budget(is_real, metric, periodic, 6.5)
 
     assert chunks(100) == [(0, 2), (2, 3)]
     assert chunks(1) == [(0, 1), (1, 2), (2, 3)]
@@ -1824,9 +1827,8 @@ def test_batched_cells_with_zero_search_radius_raise() -> None:
 def test_cell_of_zero_volume_raises() -> None:
     """A cell whose active periodic rows are linearly dependent is rejected."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    degenerate = Structure(
-        numbers=torch.tensor([1, 1], device=DEVICE),
-        positions=torch.tensor([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]], **dd),
+    degenerate = hydrogens(
+        torch.tensor([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]], **dd),
         lattice=torch.tensor(
             [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]], **dd
         ),
@@ -1841,9 +1843,8 @@ def test_batched_cell_of_zero_volume_raises() -> None:
     """A batched cell with degenerate active rows is rejected before search."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     bulk = load_structure("other", "periodic_cubic", dd)
-    degenerate = Structure(
-        numbers=torch.tensor([1, 1], device=DEVICE),
-        positions=torch.tensor([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]], **dd),
+    degenerate = hydrogens(
+        torch.tensor([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]], **dd),
         lattice=torch.tensor(
             [[5.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **dd
         ),
@@ -1859,11 +1860,9 @@ def test_subspace_zero_row_neighborlist_single_and_batched() -> None:
     """1D and 2D lattices with zero inactive rows match vacuum placeholders."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     pos = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.5, 0.2]], **dd)
-    nums = torch.tensor([1, 1], device=DEVICE)
 
-    slab_zero = Structure(
-        numbers=nums,
-        positions=pos,
+    slab_zero = hydrogens(
+        pos,
         lattice=torch.tensor(
             [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]], **dd
         ),
@@ -1878,9 +1877,8 @@ def test_subspace_zero_row_neighborlist_single_and_batched() -> None:
     nbl_vac = build_neighborlist(slab_vac, cutoff=6.0)
     assert nbl_zero.mask.sum().item() == nbl_vac.mask.sum().item()
 
-    wire_zero = Structure(
-        numbers=nums,
-        positions=pos,
+    wire_zero = hydrogens(
+        pos,
         lattice=torch.tensor(
             [[5.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **dd
         ),

@@ -175,22 +175,19 @@ def test_left_handed_cell_matches_right_handed(
 
 @path_params
 @pytest.mark.parametrize(
-    "periodic",
-    [
-        [True, True, False],
-        [True, False, False],
-    ],
-    ids=["slab", "wire"],
+    "periodic,lengths", LOWER_DIMENSIONAL, ids=["slab", "wire"]
 )
 def test_zero_row_open_axes_and_inactive_grad(
-    bind: Bind, periodic: list[bool]
+    bind: Bind, periodic: list[bool], lengths: list[float]
 ) -> None:
     """Zero open-axis rows match vacuum placeholders and get zero grad."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    vac_lengths = [6.0 if p else 40.0 for p in periodic]
-    zero_lengths = [6.0 if p else 0.0 for p in periodic]
+    zero_lengths = [
+        length if is_periodic else 0.0
+        for length, is_periodic in zip(lengths, periodic)
+    ]
 
-    vacuum = _silicon_pair(dd, vac_lengths, periodic)
+    vacuum = _silicon_pair(dd, lengths, periodic)
     zero_row = _silicon_pair(dd, zero_lengths, periodic)
     assert zero_row.lattice is not None
 
