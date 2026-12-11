@@ -40,19 +40,21 @@ from torch.func import jacfwd, jacrev, jvp, vmap
 from tad_mctc._version import __tversion__
 from tad_mctc.exceptions import DtypeError
 from tad_mctc.storch.linsolve import (
+    STATUS_BREAKDOWN,
     STATUS_CONVERGED,
     LinearSolveResult,
-    bicgstab,
     cg,
+    gmres,
     implicit_solve,
+    mask_converged,
 )
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
 from ..conftest import DEVICE
-from ..utils import compile_fullgraph
+from ..utils import assert_compiled_matches_eager, compile_fullgraph
 
-METHODS = ["cg", "bicgstab", "gmres"]
+METHODS = ["cg", "gmres"]
 
 
 def matvec(x: Tensor, a: Tensor) -> Tensor:
@@ -299,9 +301,9 @@ def test_rmatvec() -> None:
         return matvec(v, a.mT)
 
     def f(s: Tensor, rmatvec: Callable | None) -> Tensor:
-        a = build("bicgstab", s)
+        a = build("gmres", s)
         return implicit_solve(
-            matvec, b, a, method="bicgstab", rmatvec=rmatvec
+            matvec, b, a, method="gmres", rmatvec=rmatvec
         ).solution
 
     assert_close(
@@ -314,9 +316,7 @@ def test_custom_method() -> None:
     s, b = data()
 
     def f(s: Tensor) -> Tensor:
-        return implicit_solve(
-            matvec, b, build("cg", s), method=bicgstab
-        ).solution
+        return implicit_solve(matvec, b, build("cg", s), method=gmres).solution
 
     assert_close(
         jacrev(f)(s), jacrev(lambda s: oracle("cg", build("cg", s), b))(s)
@@ -363,13 +363,13 @@ def test_independent_of_solver_settings(method: str) -> None:
 
 
 def test_independent_of_method() -> None:
-    """CG and BiCGSTAB give the same derivatives for an SPD operator."""
+    """CG and GMRES give the same derivatives for an SPD operator."""
     s, b = data(5)
 
     def f(method: str) -> Callable:
         return lambda s: (implicit(method, build("cg", s), b) ** 2).sum()
 
-    assert_close(jacrev(jacrev(f("cg")))(s), jacrev(jacrev(f("bicgstab")))(s))
+    assert_close(jacrev(jacrev(f("cg")))(s), jacrev(jacrev(f("gmres")))(s))
 
 
 def test_unrolled_differs() -> None:
@@ -608,9 +608,9 @@ def test_linearize() -> None:
         return operator
 
     def f(s: Tensor, **kwargs: Any) -> Tensor:
-        a = build("bicgstab", s)
+        a = build("gmres", s)
         x = implicit_solve(
-            counting_matvec, b, a, method="bicgstab", rmatvec=rop, **kwargs
+            counting_matvec, b, a, method="gmres", rmatvec=rop, **kwargs
         ).solution
         return (x**2).sum()
 
@@ -697,3 +697,186 @@ def test_rejects_complex_operator() -> None:
         implicit_solve(lambda x, a: a @ x, b, a)
     with pytest.raises(DtypeError, match="operator output"):
         implicit_solve(lambda x: a @ x.to(a.dtype), b)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("n_params", [0, 2, 10])
+def test_compile_variadic_params(n_params: int) -> None:
+    """Compiled forward, backward, and jacrev work for arbitrary arities."""
+    s, b = data(4)
+    a = build("cg", s)
+    shifts = tuple(
+        torch.tensor(0.1 * (i + 1), dtype=torch.double, device=DEVICE)
+        for i in range(max(n_params - 1, 0))
+    )
+
+    def op(x: Tensor, *ps: Tensor) -> Tensor:
+        if not ps:
+            return 2.0 * x
+
+        mat, *extra = ps
+        return matvec(x, mat) + sum(extra) * x
+
+    def fn(rhs: Tensor, *ps: Tensor) -> Tensor:
+        res = implicit_solve(op, rhs, *ps, symmetric=True, maxiter=6)
+        return (res.solution**2).sum()
+
+    args = (b,) if n_params == 0 else (b, a, *shifts)
+    assert_compiled_matches_eager(fn, args, backend="aot_eager")
+
+
+def test_derivative_tolerances_override_primal() -> None:
+    """`derivative_rtol`/`derivative_maxiter` apply to derivatives only."""
+    s, b = data(6)
+    a = build("cg", s)
+    seen_rtols: list[float] = []
+
+    def spy_cg(
+        op: Callable[..., Tensor],
+        rhs: Tensor,
+        *params: Any,
+        **options: Any,
+    ) -> LinearSolveResult:
+        seen_rtols.append(float(options["rtol"]))
+        return cg(op, rhs, *params, **options)
+
+    def f_loss(mat: Tensor) -> Tensor:
+        res = implicit_solve(
+            matvec,
+            b,
+            mat,
+            method=spy_cg,
+            symmetric=True,
+            rtol=1e-13,
+            derivative_rtol=1e-9,
+        )
+        return (res.solution**2).sum()
+
+    jacrev(f_loss)(a)
+    assert seen_rtols[0] == 1e-13
+    assert seen_rtols[1:] == [1e-9]
+
+    seen_rtols.clear()
+    jacfwd(f_loss)(a)
+    assert seen_rtols[0] == 1e-13
+    assert all(r == 1e-9 for r in seen_rtols[1:])
+
+    seen_rtols.clear()
+    jacrev(jacrev(f_loss))(a)
+    assert seen_rtols[0] == 1e-13
+    assert len(seen_rtols) > 2
+    assert all(r == 1e-9 for r in seen_rtols[1:])
+
+    # `derivative_maxiter=0` fails derivative solve while primal converges.
+    def f_bad_deriv(rhs: Tensor) -> Tensor:
+        res = implicit_solve(
+            matvec, b + rhs, a, rtol=1e-12, derivative_maxiter=0
+        )
+        assert res.converged.item()
+        return res.solution.sum()
+
+    assert torch.isnan(jacrev(f_bad_deriv)(torch.zeros_like(b))).all()
+
+
+def test_nonfinite_failed_iterate_sanitized_for_shared_params() -> None:
+    """A failed lane's NaN iterate cannot poison a valid lane's shared grad."""
+    base = build("cg", _randn(4, 4, seed=11))
+    b = _randn(2, 4, seed=12)
+    scale = torch.tensor(1.5, dtype=torch.double, device=DEVICE)
+
+    def cg_nan_on_fail(
+        op: Callable[..., Tensor],
+        rhs: Tensor,
+        *params: Any,
+        **options: Any,
+    ) -> LinearSolveResult:
+        res = cg(op, rhs, *params, **options)
+        ok = res.status == STATUS_CONVERGED
+        bad = torch.where(ok.unsqueeze(-1), res.solution, torch.nan)
+        return LinearSolveResult(
+            solution=bad,
+            residual=res.residual,
+            target=res.target,
+            iterations=res.iterations,
+            status=res.status,
+        )
+
+    def batch_system(s_val: Tensor) -> tuple[Tensor, Tensor]:
+        a_good = s_val * base
+        a_bad = -s_val * base
+        a_batch = torch.stack((a_good, a_bad))
+        res = implicit_solve(
+            matvec, b, a_batch, method=cg_nan_on_fail, symmetric=True
+        )
+        assert res.status[0].item() == STATUS_CONVERGED
+        assert res.status[1].item() == STATUS_BREAKDOWN
+        assert torch.isfinite(res.solution).all()
+        energy = (res.solution**2).sum(dim=-1)
+        ok = res.status == STATUS_CONVERGED
+        return mask_converged(res.solution, ok.unsqueeze(-1)), mask_converged(
+            energy, ok
+        )
+
+    def ref_good(s_val: Tensor) -> tuple[Tensor, Tensor]:
+        x = oracle("cg", s_val * base, b[0])
+        return x, (x**2).sum()
+
+    def good_only(s_val: Tensor) -> tuple[Tensor, Tensor]:
+        sol, en = batch_system(s_val)
+        return sol[0], en[0]
+
+    for transform in (jacrev, jacfwd):
+        got = transform(good_only)(scale)
+        ref = transform(ref_good)(scale)
+        assert_close(got, ref)
+        full = transform(batch_system)(scale)
+        assert torch.isnan(full[0][1]).all()
+        assert torch.isnan(full[1][1]).all()
+
+
+def test_compiled_reverse_forward_clones() -> None:
+    """`_ImplicitLinearSolveReverse.forward` handles with- and without-`ctx`."""
+    from tad_mctc.storch.linsolve.implicit import _ImplicitLinearSolveReverse
+
+    x = _randn(4, seed=21)
+    for call_args in ((x, x, None), (object(), x, x, None)):
+        out = _ImplicitLinearSolveReverse.forward(*call_args)
+        assert out is not x
+        assert torch.equal(out, x)
+
+
+def test_transpose_preconditioner() -> None:
+    """Explicit `transpose_preconditioner` is used by the adjoint solve."""
+    s, b = data(6)
+    a = build("gmres", s)
+    calls = {"primal": 0, "transpose": 0}
+
+    def prec(r: Tensor, mat: Tensor) -> Tensor:
+        calls["primal"] += 1
+        return jacobi(r, mat)
+
+    def tprec(r: Tensor, mat: Tensor) -> Tensor:
+        calls["transpose"] += 1
+        return jacobi(r, mat)
+
+    def solve_loss(mat: Tensor, rhs: Tensor) -> Tensor:
+        res = implicit_solve(
+            matvec,
+            rhs,
+            mat,
+            method="gmres",
+            preconditioner=prec,
+            transpose_preconditioner=tprec,
+            rtol=1e-12,
+        )
+        return (res.solution**2).sum()
+
+    def ref_loss(mat: Tensor, rhs: Tensor) -> Tensor:
+        return (oracle("gmres", mat, rhs) ** 2).sum()
+
+    got = jacrev(solve_loss, argnums=(0, 1))(a, b)
+    ref = jacrev(ref_loss, argnums=(0, 1))(a, b)
+    assert calls["primal"] > 0 and calls["transpose"] > 0
+    for g, r in zip(got, ref):
+        assert_close(g, r)

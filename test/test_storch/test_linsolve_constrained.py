@@ -24,6 +24,7 @@ with LU, whose derivatives of every order are exact (unlike those of
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 
 import pytest
@@ -33,15 +34,20 @@ from torch.func import jacfwd, jacrev, vmap
 from tad_mctc.exceptions import DtypeError
 from tad_mctc.storch.linsolve import (
     STATUS_BREAKDOWN,
+    STATUS_CONVERGED,
+    STATUS_NOT_CONVERGED,
+    STATUS_STAGNATED,
     ConstrainedSolveResult,
     constrained_solve,
     dense_solve,
     require_convergence,
 )
 from tad_mctc.storch.linsolve.krylov import projected_cg
+from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
 from ..conftest import DEVICE
+from ..utils import assert_compiled_matches_eager, compile_fullgraph
 
 
 def matvec(x: Tensor, a: Tensor) -> Tensor:
@@ -50,6 +56,32 @@ def matvec(x: Tensor, a: Tensor) -> Tensor:
 
 def jacobi(r: Tensor, a: Tensor) -> Tensor:
     return r / a.diagonal(dim1=-2, dim2=-1)
+
+
+def diag_scale(x: Tensor, a: Tensor) -> Tensor:
+    return a.diagonal(dim1=-2, dim2=-1).abs() * x
+
+
+def _dct_spd(n: int, scale: float, condition: float) -> Tensor:
+    """Scaled SPD matrix in the orthonormal DCT-II basis."""
+    idx = torch.arange(n, **_dd())
+    basis = torch.cos(math.pi * (idx[:, None] + 0.5) * idx / n)
+    basis[:, 0] /= 2**0.5
+    basis *= (2 / n) ** 0.5
+    eigs = torch.logspace(0, math.log10(condition), 4, **_dd()).repeat(n // 4)
+    return scale * (basis * eigs) @ basis.mT
+
+
+def _scaled_dct_problem(
+    n: int, scale: float, condition: float = 1e2
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Scaled DCT-II SPD problem ``(A, b, C, d)`` with sum constraint."""
+    idx = torch.arange(n, **_dd())
+    a = _dct_spd(n, scale, condition)
+    b = torch.sin(idx + 0.5)
+    c = torch.ones(1, n, **_dd())
+    d = b.new_tensor([2.0])
+    return a, b, c, d
 
 
 def _randn(*shape: int, seed: int) -> Tensor:
@@ -165,8 +197,7 @@ def _dd() -> dict:
     return {"dtype": torch.double, "device": DEVICE}
 
 
-@pytest.mark.parametrize("fast", [False, True], ids=["exact", "refined"])
-def test_constraint_residual(fast: bool) -> None:
+def test_constraint_residual() -> None:
     """
     The constraints hold to rounding, independent of the tolerance of the
     bordered system: here a loose one, with a large right-hand side, in a
@@ -182,17 +213,12 @@ def test_constraint_residual(fast: bool) -> None:
     c[1, :, real:] = 0.0
     d = _randn(2, 2, seed=3)
 
-    def fast_matvec(x: Tensor, a: Tensor) -> Tensor:
-        return matvec(x.float(), a.float()).double()
-
-    result = constrained_solve(
-        matvec, b, c, d, a, rtol=1e-6, fast_matvec=fast_matvec if fast else None
-    )
+    result = constrained_solve(matvec, b, c, d, a, rtol=1e-6)
     assert result.converged.all()
     violation = (c @ result.solution.unsqueeze(-1)).squeeze(-1) - d
     assert_close(result.constraint_residual, violation.norm(dim=-1), 1e-15)
 
-    # rounding: far below the tolerance of the bordered system
+    # Rounding: far below the tolerance of the bordered system.
     eps = torch.finfo(torch.double).eps
     scale = (c.abs() * result.solution.abs().unsqueeze(-2)).sum(-1).amax(-1)
     assert (result.constraint_residual <= 100 * eps * scale).all()
@@ -216,32 +242,21 @@ def test_total_charge_derivatives() -> None:
 
 
 def test_constraint_operator() -> None:
-    """With the constraint part, the rows of C need no products with A."""
+    """Direct `projected_cg` takes `C` directly without probing `matvec`."""
     a, b = spd(10), _randn(10, seed=1)
     c, d = _randn(3, 10, seed=2), _randn(3, seed=3)
+    calls: list[int] = []
 
-    calls = []
-
-    def bordered(v: Tensor, a: Tensor, c: Tensor) -> Tensor:
+    def counted(x: Tensor, mat: Tensor) -> Tensor:
         calls.append(1)
-        return constraint(v, a, c) + torch.cat(
-            (matvec(v[..., :10], a), torch.zeros_like(d))
-        )
+        return matvec(x, mat)
 
-    def constraint(v: Tensor, a: Tensor, c: Tensor) -> Tensor:
-        x, mu = v[..., :10], v[..., 10:]
-        return torch.cat((c.mT @ mu, c @ x))
+    res = projected_cg(counted, b, c, d, a)
+    assert res.converged.item()
 
-    rhs = torch.cat((b, d))
-    out = projected_cg(bordered, rhs, a, c, constraints=3)
-    without = len(calls)
-    calls.clear()
-    ref = projected_cg(
-        bordered, rhs, a, c, constraints=3, constraint=constraint
-    )
-    assert len(calls) == without - 3
-    assert_close(out.solution, ref.solution, 1e-10)
-    assert_close(ref.solution[:10], reference(a, b, c, d)[0])
+    # Initial `A x0`, iterations, and final true-residual check (no `C` probes).
+    assert len(calls) == int(res.iterations.item()) + 2
+    assert_close(res.solution[:10], reference(a, b, c, d)[0])
 
 
 def test_padding() -> None:
@@ -413,26 +428,360 @@ def test_preconditioned_derivatives() -> None:
 
 
 def test_invalid_shapes() -> None:
+    """Reject invalid shapes, dtypes, and negative iteration limits."""
     a, b, c, d = _inputs()
     with pytest.raises(ValueError, match="constraint matrix"):
         constrained_solve(matvec, b, c[..., :-1], d, a)
+
     with pytest.raises(ValueError, match="constraint matrix"):
         constrained_solve(matvec, b, c[0], d, a)
+
+    with pytest.raises(ValueError, match="at least one constraint"):
+        constrained_solve(matvec, b, c[:0], d[:0], a)
+
     with pytest.raises(ValueError, match="constraint values"):
         constrained_solve(matvec, b, c, d[:1], a)
+
     with pytest.raises(ValueError, match="initial guess"):
         constrained_solve(matvec, b, c, d, a, x0=b[:-1])
+
+    with pytest.raises(ValueError, match="iteration limit"):
+        constrained_solve(matvec, b, c, d, a, maxiter=-1)
+
+    with pytest.raises(ValueError, match="derivative iteration limit"):
+        constrained_solve(matvec, b, c, d, a, derivative_maxiter=-1)
+
     with pytest.raises(DtypeError):
         constrained_solve(matvec, b, c.to(torch.int64), d, a)
 
 
-def test_projected_cg_arguments() -> None:
+########################################################################
+# Compilation, scaling, and preconditioner reuse
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("m", [1, 2])
+def test_compile_constrained_solve(m: int) -> None:
+    """`constrained_solve` compiles cleanly for fwd, backward, and jacrev."""
+    n = 4
+    a = spd(n)
+    b = _randn(n, seed=1)
+    c = _randn(m, n, seed=2)
+    d = _randn(m, seed=3)
+
+    def fn(mat: Tensor, rhs: Tensor, con: Tensor, val: Tensor) -> Tensor:
+        res = constrained_solve(matvec, rhs, con, val, mat, maxiter=6)
+        return (res.solution**2).sum()
+
+    assert_compiled_matches_eager(fn, (a, b, c, d))
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_compile_and_vmap_extra_preconditioner_param() -> None:
+    """
+    Passing a detached inverse diagonal as an extra param works under vmap
+    and `compile_fullgraph`.
+    """
+    n = 4
+    a = spd(n, (2,))
+    b = _randn(2, n, seed=1)
+    c = torch.ones(2, 1, n, **_dd())
+    d = _randn(2, 1, seed=3)
+
+    def mv_extra(x: Tensor, mat: Tensor, inv_diag: Tensor) -> Tensor:
+        del inv_diag
+        return matvec(x, mat)
+
+    def prec_extra(r: Tensor, mat: Tensor, inv_diag: Tensor) -> Tensor:
+        del mat
+        return r * inv_diag
+
+    def solve_one(mat: Tensor, rhs: Tensor, con: Tensor, val: Tensor) -> Tensor:
+        inv_diag = 1.0 / mat.diagonal(dim1=-2, dim2=-1).detach()
+        res = constrained_solve(
+            mv_extra,
+            rhs,
+            con,
+            val,
+            mat,
+            inv_diag,
+            preconditioner=prec_extra,
+            maxiter=6,
+        )
+        return (res.solution**2).sum()
+
+    def ref_one(mat: Tensor, rhs: Tensor, con: Tensor, val: Tensor) -> Tensor:
+        return (reference(mat, rhs, con, val)[0] ** 2).sum()
+
+    got_vmap = vmap(jacrev(solve_one, argnums=(0, 1)))(a, b, c, d)
+    ref_vmap = vmap(jacrev(ref_one, argnums=(0, 1)))(a, b, c, d)
+    for x, y in zip(got_vmap, ref_vmap):
+        assert_close(x, y, 1e-7)
+
+    assert_close(
+        compile_fullgraph(solve_one)(a[0], b[0], c[0], d[0]),
+        ref_one(a[0], b[0], c[0], d[0]),
+    )
+
+
+def test_scaled_spd_and_extreme_rhs() -> None:
+    """Ill-conditioned `diag(1..1e-7)`, zero/tiny RHS, and singular `C`."""
+    n = 16
+    _, b, c, d = _scaled_dct_problem(n, 1.0)
+
+    # Ill-conditioned diagonal diag(1..1e-7) with Jacobi preconditioner.
+    a_diag = torch.diag(torch.logspace(0, -7, n, **_dd()))
+    res_diag = constrained_solve(
+        matvec, b, c, d, a_diag, preconditioner=jacobi, rtol=1e-12, atol=0.0
+    )
+    assert res_diag.status.item() == STATUS_CONVERGED
+    assert_close(res_diag.solution, reference(a_diag, b, c, d)[0], 1e-7)
+
+    # Zero RHS and tiny 1e-20 RHS (scale invariance with atol=0.0).
+    a_unit = spd(6)
+    c_small = torch.ones(1, 6, **_dd())
+    b_zero = torch.zeros(6, **_dd())
+    d_zero = torch.zeros(1, **_dd())
+    res_zero = constrained_solve(
+        matvec, b_zero, c_small, d_zero, a_unit, rtol=1e-12, atol=0.0
+    )
+    assert res_zero.status.item() == STATUS_CONVERGED
+    assert torch.equal(res_zero.solution, b_zero)
+
+    b_tiny = 1e-20 * _randn(6, seed=7)
+    d_tiny = 1e-20 * _randn(1, seed=8)
+    res_tiny = constrained_solve(
+        matvec, b_tiny, c_small, d_tiny, a_unit, rtol=1e-12, atol=0.0
+    )
+    assert res_tiny.status.item() == STATUS_CONVERGED
+    ref_tiny = reference(a_unit, b_tiny, c_small, d_tiny)[0]
+    torch.testing.assert_close(
+        res_tiny.solution, ref_tiny, rtol=1e-10, atol=0.0
+    )
+
+    # Singular all-zero constraint accepts zero RHS and rejects d != 0.
+    c_zero = torch.zeros(1, 6, **_dd())
+    res_c0 = constrained_solve(
+        matvec, b_zero, c_zero, d_zero, a_unit, rtol=1e-12, atol=0.0
+    )
+    assert res_c0.status.item() == STATUS_CONVERGED
+    res_c0_bad = constrained_solve(
+        matvec, b_zero, c_zero, torch.ones(1, **_dd()), a_unit, rtol=1e-12
+    )
+    assert res_c0_bad.status.item() == STATUS_BREAKDOWN
+
+
+def test_projected_cg_single_preconditioner_call_per_step() -> None:
+    """Reuse `z = M r` across multiplier update and projection (1 call/step)."""
+    n = 10
+    a, b = spd(n), _randn(n, seed=1)
+    c, d = torch.ones(1, n, **_dd()), _randn(1, seed=3)
+    calls = 0
+
+    def counting_jacobi(r: Tensor, mat: Tensor) -> Tensor:
+        nonlocal calls
+        calls += 1
+        return jacobi(r, mat)
+
+    res = constrained_solve(
+        matvec, b, c, d, a, preconditioner=counting_jacobi, rtol=1e-12
+    )
+    assert res.status.item() == STATUS_CONVERGED
+
+    # Setup: 1 call for M c + 1 call for initial r; then 1 call per loop trip
+    # (iterations + 1 final true-residual check).
+    assert calls <= int(res.iterations.item()) + 3
+
+
+def test_constrained_derivative_tolerances() -> None:
+    """`derivative_rtol` and `derivative_maxiter` reach derivative solves."""
     a, b, c, d = _inputs()
-    rhs = torch.cat((b, d))
-    bordered = lambda v, a: v  # noqa: E731
-    with pytest.raises(ValueError, match="vdims=1"):
-        projected_cg(bordered, rhs.unsqueeze(0), a, constraints=1, vdims=2)
-    with pytest.raises(ValueError, match="number of constraints"):
-        projected_cg(bordered, rhs, a, constraints=0)
-    with pytest.raises(ValueError, match="number of constraints"):
-        projected_cg(bordered, rhs, a, constraints=rhs.shape[-1])
+
+    def fn(rhs: Tensor) -> Tensor:
+        res = constrained_solve(
+            matvec, rhs, c, d, a, rtol=1e-12, derivative_maxiter=0
+        )
+        assert res.status.item() == STATUS_CONVERGED
+        return res.solution.sum()
+
+    assert torch.isnan(jacrev(fn)(b)).all()
+
+
+def test_block_targets_no_dimensional_mixing() -> None:
+    """When `||A|| << ||C||`, constraint units do not inflate stationarity."""
+    a, b, c, d = _scaled_dct_problem(32, 1e-4)
+    ref_x, _ = reference(a, b, c, d)
+    eps = torch.finfo(b.dtype).eps
+
+    for scale_op in (None, diag_scale):
+        res = constrained_solve(
+            matvec,
+            b,
+            c,
+            d,
+            a,
+            preconditioner=jacobi,
+            residual_scale=scale_op,
+            rtol=1e-12,
+            atol=0.0,
+        )
+        assert res.status.item() == STATUS_CONVERGED
+        assert res.residual <= res.target
+        ax = matvec(res.solution, a)
+        ctmu = c.squeeze(0) * res.multiplier
+        r1 = (ax + ctmu - b).norm()
+        ax_scale = (
+            ax.norm()
+            if scale_op is None
+            else torch.maximum(
+                ax.norm(), scale_op(res.solution.abs(), a).norm()
+            )
+        )
+        stat_target = 1e-12 * b.norm() + 10.0 * eps * (ax_scale + ctmu.norm())
+        assert r1 <= stat_target
+        assert_close(res.solution, ref_x, 1e-7)
+
+    # An unconverged stationarity block is not masked by a larger constraint
+    # target even when `hypot(r1, r2) <= hypot(stat_target, cons_target)`.
+    early = constrained_solve(
+        matvec,
+        b,
+        c,
+        d,
+        a,
+        preconditioner=jacobi,
+        rtol=1e-12,
+        atol=0.0,
+        maxiter=25,
+    )
+    assert early.status.item() == STATUS_NOT_CONVERGED
+    assert early.residual <= early.target
+
+
+def test_residual_scale_cancellation() -> None:
+    """`residual_scale` handles `||A x|| << |||A| |x|||` cancellation."""
+    a, b, c, d = _scaled_dct_problem(32, 1e4)
+    ref_x, _ = reference(a, b, c, d)
+
+    res = constrained_solve(
+        matvec,
+        b,
+        c,
+        d,
+        a,
+        preconditioner=jacobi,
+        residual_scale=diag_scale,
+        rtol=1e-12,
+        atol=0.0,
+    )
+    assert res.status.item() == STATUS_CONVERGED
+    assert res.residual <= res.target
+    assert_close(res.solution, ref_x, 1e-7)
+
+    # Without `residual_scale`, float64 cancellation exceeds `10*eps*||Ax||`
+    # and projected CG stops cleanly as stagnated.
+    no_scale = constrained_solve(
+        matvec, b, c, d, a, preconditioner=jacobi, rtol=1e-12, atol=0.0
+    )
+    assert no_scale.status.item() == STATUS_STAGNATED
+
+    # `residual_scale` also propagates through derivative solves and vmap.
+    def loss_rs(rhs: Tensor, val: Tensor) -> Tensor:
+        out = constrained_solve(
+            matvec,
+            rhs,
+            c,
+            val,
+            a,
+            preconditioner=jacobi,
+            residual_scale=diag_scale,
+            rtol=1e-12,
+            atol=0.0,
+        )
+        return out.solution.square().sum()
+
+    def loss_ref(rhs: Tensor, val: Tensor) -> Tensor:
+        return reference(a, rhs, c, val)[0].square().sum()
+
+    got_b, got_d = jacrev(loss_rs, argnums=(0, 1))(b, d)
+    ref_b, ref_d = jacrev(loss_ref, argnums=(0, 1))(b, d)
+    assert_close(got_b, ref_b, 1e-7)
+    assert_close(got_d, ref_d, 1e-7)
+
+    a_batch = torch.stack((a, 0.5 * a))
+    b_batch = torch.stack((b, -b))
+    d_batch = torch.stack((d, -d))
+
+    def mv_extra(
+        x: Tensor, mat: Tensor, safe_diag: Tensor, inv_diag: Tensor
+    ) -> Tensor:
+        del safe_diag, inv_diag
+        return matvec(x, mat)
+
+    def prec_extra(
+        r: Tensor, mat: Tensor, safe_diag: Tensor, inv_diag: Tensor
+    ) -> Tensor:
+        del mat, safe_diag
+        return r * inv_diag
+
+    def scale_extra(
+        x: Tensor, mat: Tensor, safe_diag: Tensor, inv_diag: Tensor
+    ) -> Tensor:
+        del mat, inv_diag
+        return safe_diag * x
+
+    def solve_vmapped(mat: Tensor, rhs: Tensor, val: Tensor) -> Tensor:
+        safe_diag = mat.diagonal(dim1=-2, dim2=-1).detach().abs()
+        inv_diag = safe_diag.reciprocal()
+        out = constrained_solve(
+            mv_extra,
+            rhs,
+            c,
+            val,
+            mat,
+            safe_diag,
+            inv_diag,
+            preconditioner=prec_extra,
+            residual_scale=scale_extra,
+            rtol=1e-12,
+            atol=0.0,
+        )
+        return require_convergence(out)
+
+    got_vmap = vmap(solve_vmapped)(a_batch, b_batch, d_batch)
+    ref_vmap = torch.stack((ref_x, reference(0.5 * a, -b, c, -d)[0]))
+    assert_close(got_vmap, ref_vmap, 1e-7)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_compile_residual_scale() -> None:
+    """`constrained_solve` with `residual_scale` compiles with fullgraph."""
+    n = 32
+    a, b, c, d = _scaled_dct_problem(n, 1e4)
+    ref_x, _ = reference(a, b, c, d)
+    x0 = ref_x + 1e-14 * torch.cos(torch.arange(n, **_dd()))
+
+    def solve_fn(
+        mat: Tensor, rhs: Tensor, con: Tensor, val: Tensor, guess: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        res = constrained_solve(
+            matvec,
+            rhs,
+            con,
+            val,
+            mat,
+            preconditioner=jacobi,
+            residual_scale=diag_scale,
+            x0=guess,
+            rtol=1e-12,
+            atol=0.0,
+            maxiter=6,
+        )
+        return res.solution, res.status
+
+    sol, status = compile_fullgraph(solve_fn)(a, b, c, d, x0)
+    assert status.item() == STATUS_CONVERGED
+    assert_close(sol, ref_x, 1e-7)

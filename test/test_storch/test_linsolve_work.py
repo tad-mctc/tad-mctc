@@ -42,13 +42,10 @@ from tad_mctc.typing import Tensor
 from ..conftest import DEVICE
 
 
-@pytest.mark.parametrize("method", ["cg", "bicgstab", "gmres", "projected_cg"])
+@pytest.mark.parametrize("method", ["cg", "gmres", "projected_cg"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("fast_factor", [None, 1.0, -1.0])
-def test_mapped_operator_work(
-    method: str, dtype: torch.dtype, fast_factor: float | None
-) -> None:
-    """Mapped solves do the work of an explicit batch, including fallback."""
+def test_mapped_operator_work(method: str, dtype: torch.dtype) -> None:
+    """Mapped solves do the same operator work as an explicit batch."""
     diagonal = torch.tensor(
         [[1.0, 1.0, 1.0, 1.0], [2.0, 2.0, 3.0, 4.0]], device=DEVICE, dtype=dtype
     )
@@ -59,14 +56,6 @@ def test_mapped_operator_work(
         calls["exact"] += 1
         return vector * values
 
-    def fast_matvec(vector: Tensor, values: Tensor) -> Tensor:
-        calls["fast"] += 1
-
-        # One lane needs an exact fallback; the accepted lane must keep
-        # its solution and report no fallback iterations.
-        factor = torch.where(values[..., :1] == 1.0, 1.0, fast_factor)
-        return factor * vector * values
-
     def precondition(vector: Tensor, values: Tensor) -> Tensor:
         calls["preconditioner"] += 1
         return vector
@@ -74,20 +63,26 @@ def test_mapped_operator_work(
     def solve(
         values: Tensor, right_hand_side: Tensor
     ) -> LinearSolveResult | ConstrainedSolveResult:
-        options = dict(
-            preconditioner=precondition,
-            maxiter=40,
-            fast_matvec=None if fast_factor is None else fast_matvec,
-            fallback=True,
-        )
         if method == "projected_cg":
             constraint = values.new_ones(1, 4)
             total = values.new_tensor([0.3])
             return constrained_solve(
-                matvec, right_hand_side, constraint, total, values, **options
+                matvec,
+                right_hand_side,
+                constraint,
+                total,
+                values,
+                preconditioner=precondition,
+                maxiter=40,
             )
+
         return implicit_solve(
-            matvec, right_hand_side, values, method=method, **options
+            matvec,
+            right_hand_side,
+            values,
+            method=method,
+            preconditioner=precondition,
+            maxiter=40,
         )
 
     reference = solve(diagonal, rhs)
@@ -98,14 +93,10 @@ def test_mapped_operator_work(
 
     for result, expected in zip(actual, reference):
         torch.testing.assert_close(result, expected, rtol=1e-12, atol=1e-12)
+
     assert calls == reference_calls
     assert (actual.status == STATUS_CONVERGED).all()
-    if fast_factor == -1.0:
-        assert actual.fallback_iterations[0] == 0
-        assert actual.fallback_iterations[1] > 0
-        assert actual.refinement_status[0] == STATUS_CONVERGED
-        assert actual.refinement_status[1] != STATUS_CONVERGED
-    assert reference_calls["exact"] + reference_calls["fast"] < 40
+    assert reference_calls["exact"] < 40
 
 
 @pytest.mark.parametrize("vdims", [1, 2])
@@ -168,25 +159,14 @@ def test_derivative_operator_work(
 
     def solve(scale: Tensor) -> Tensor:
         if constrained:
-            result = constrained_solve(
-                matvec,
-                rhs,
-                constraint,
-                value,
-                scale,
-                maxiter=60,
-                fast_matvec=matvec,
-                fallback=True,
+            result: LinearSolveResult | ConstrainedSolveResult = (
+                constrained_solve(
+                    matvec, rhs, constraint, value, scale, maxiter=60
+                )
             )
         else:
-            result = implicit_solve(
-                matvec,
-                rhs,
-                scale,
-                maxiter=60,
-                fast_matvec=matvec,
-                fallback=True,
-            )
+            result = implicit_solve(matvec, rhs, scale, maxiter=60)
+
         return result.solution
 
     def reference(scale: Tensor) -> Tensor:
@@ -205,21 +185,22 @@ def test_derivative_operator_work(
 
 
 @pytest.mark.parametrize(
-    "failure", ["indefinite", "singular", "limit", "nonfinite", "stagnation"]
+    "failure", ["indefinite", "singular", "limit", "nonfinite"]
 )
 @pytest.mark.parametrize("constrained", [False, True])
 def test_failure_diagnostics(failure: str, constrained: bool) -> None:
     """Promotion preserves failure statuses, residual checks and valid lanes."""
     dd = {"device": DEVICE, "dtype": torch.double}
     diagonals = torch.tensor([[1.0, 1.0, 1.0, 1.0], [1.0, 2.0, 3.0, 4.0]], **dd)
-    if failure == "stagnation":
-        diagonals[1, 0] = 2.0
     if failure == "indefinite":
         diagonals[1] = -diagonals[1]
+
     if failure == "singular":
         diagonals[1] = 0.0
+
     if failure == "nonfinite":
         diagonals[1] = torch.nan
+
     rhs = torch.tensor([[1.0, 2.0, 3.0, 4.0], [2.0, 3.0, 4.0, 5.0]], **dd)
     constraint = torch.ones(1, 4, **dd)
     value = torch.zeros(1, **dd)
@@ -227,25 +208,30 @@ def test_failure_diagnostics(failure: str, constrained: bool) -> None:
     def matvec(vector: Tensor, diagonal: Tensor) -> Tensor:
         return diagonal * vector
 
-    def fast(vector: Tensor, diagonal: Tensor) -> Tensor:
-        factor = torch.where(diagonal[..., :1] == 1.0, 1.0, 0.2)
-        return factor * vector * diagonal
-
     def solve(
         diagonal: Tensor,
         right_hand_side: Tensor,
         early_exit: bool | None = None,
     ) -> LinearSolveResult | ConstrainedSolveResult:
-        options = dict(
-            maxiter=1 if failure == "limit" else 40,
-            early_exit=early_exit,
-            fast_matvec=fast if failure == "stagnation" else None,
-        )
+        maxiter = 1 if failure == "limit" else 40
         if constrained:
             return constrained_solve(
-                matvec, right_hand_side, constraint, value, diagonal, **options
+                matvec,
+                right_hand_side,
+                constraint,
+                value,
+                diagonal,
+                maxiter=maxiter,
+                early_exit=early_exit,
             )
-        return implicit_solve(matvec, right_hand_side, diagonal, **options)
+
+        return implicit_solve(
+            matvec,
+            right_hand_side,
+            diagonal,
+            maxiter=maxiter,
+            early_exit=early_exit,
+        )
 
     actual = vmap(solve)(diagonals, rhs)
     reference = solve(diagonals, rhs, early_exit=False)
@@ -334,9 +320,7 @@ def test_mapped_operator_with_shared_rhs(transform: Callable[..., Any]) -> None:
         return vector * scale
 
     def solve(scale: Tensor) -> Tensor:
-        return implicit_solve(
-            matvec, rhs, scale, fast_matvec=matvec, fallback=True, maxiter=40
-        ).solution
+        return implicit_solve(matvec, rhs, scale, maxiter=40).solution
 
     mapped = vmap(solve)
     derivative = transform(mapped)
@@ -477,9 +461,8 @@ def test_mapped_linearization(
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
-@pytest.mark.parametrize("refined", [False, True])
-def test_compiled_fixed_budget(refined: bool) -> None:
-    """Compiled solves keep their existing Krylov and fallback budgets."""
+def test_compiled_fixed_budget() -> None:
+    """Compiled solves keep their fixed-budget Krylov loop."""
     import operator
 
     rhs = torch.ones(3, device=DEVICE, dtype=torch.double)
@@ -490,21 +473,15 @@ def test_compiled_fixed_budget(refined: bool) -> None:
     def matvec(vector: Tensor, values: Tensor) -> Tensor:
         return values @ vector
 
-    def solve(right_hand_side: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        result = implicit_solve(
-            matvec,
-            right_hand_side,
-            matrix,
-            maxiter=budget,
-            fast_matvec=matvec if refined else None,
-            refinements=0,
-            fallback=True,
-        )
-        return result.solution, result.iterations, result.fallback_iterations
+    def solve(right_hand_side: Tensor) -> tuple[Tensor, Tensor]:
+        result = implicit_solve(matvec, right_hand_side, matrix, maxiter=budget)
+        return result.solution, result.iterations
 
     def backend(
         graph: torch.fx.GraphModule, inputs: list[Tensor]
     ) -> Callable[..., Any]:
+        del inputs
+
         # A default-device context (used by CUDA tests) represents the
         # same product as Tensor.matmul rather than operator.matmul.
         product_counts.append(
@@ -517,53 +494,10 @@ def test_compiled_fixed_budget(refined: bool) -> None:
         return graph.forward
 
     compiled_solve = torch.compile(solve, backend=backend, fullgraph=True)
-    solution, iterations, fallback_iterations = compiled_solve(rhs)
+    solution, iterations = compiled_solve(rhs)
 
     torch.testing.assert_close(solution, rhs)
     assert iterations == 1
-    assert fallback_iterations == 0
 
-    # Setup and final true-residual checks surround every fixed-budget
-    # Krylov loop. Refinement adds one exact check and an exact fallback,
-    # even though that fallback reports zero accepted iterations.
-    expected = 2 * (budget + 2) + 1 if refined else budget + 2
-    assert product_counts == [expected]
-
-
-def test_mapped_refinement_with_linearization() -> None:
-    """Mapped refinement retains dynamic termination and a correct oracle."""
-    rhs = torch.ones(3, device=DEVICE, dtype=torch.double)
-    scales = torch.tensor([1.0, 2.0], device=DEVICE, dtype=torch.double)
-    calls: Counter[str] = Counter()
-
-    def matvec(vector: Tensor, scale: Tensor) -> Tensor:
-        calls["ordinary"] += 1
-        return scale * vector
-
-    def linearize(scale: Tensor) -> Callable[[Tensor], Tensor]:
-        calls["setup"] += 1
-
-        def product(vector: Tensor) -> Tensor:
-            calls["cached"] += 1
-            return scale * vector
-
-        return product
-
-    def solve(scale: Tensor) -> Tensor:
-        result = implicit_solve(
-            matvec,
-            rhs,
-            scale,
-            linearize=linearize,
-            fast_matvec=matvec,
-            fallback=True,
-            maxiter=40,
-        )
-        return result.solution
-
-    actual = vmap(solve)(scales)
-
-    torch.testing.assert_close(actual, rhs / scales[:, None])
-    assert calls["setup"] == 0
-    assert calls["cached"] == 0
-    assert calls["ordinary"] < 10
+    # Setup and final true-residual checks surround the fixed-budget loop.
+    assert product_counts == [budget + 2]

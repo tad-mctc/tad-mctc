@@ -479,15 +479,15 @@ def _periodic_images(
     # lies inside that cell, the invariant mctc-lib's own
     # `wrap_to_central_cell` establishes. The wrapped positions are the
     # caller's `positions` plus whole-cell offsets, so they stay
-    # differentiable in `positions` and `lattice`. `periodic.unsqueeze(-2)`
-    # gives the mask an explicit atom axis, so a batched `(..., 3)` mask
-    # cannot align with the atom axis when a batch size equals `nat`.
+    # differentiable in `positions` and `lattice`.
     folded_positions, _ = wrap_to_central_cell(
-        positions, lattice, periodic.unsqueeze(-2)
+        positions, lattice, periodic
     )  # (..., nat, 3)
 
-    # (..., n_shift, 3): `shifts` broadcasts over the batch of `lattice`.
-    translations = shifts.to(positions.dtype) @ lattice
+    # (..., n_shift, 3): mask inactive lattice rows so open axes never enter
+    # translations or receive gradients in mixed-periodicity batches.
+    a_act = torch.where(periodic.unsqueeze(-1), lattice, 0.0)
+    translations = shifts.to(positions.dtype) @ a_act
 
     valid = _periodic_valid_pairs(numbers, shifts, periodic)
     return _Images(folded_positions, translations, valid)

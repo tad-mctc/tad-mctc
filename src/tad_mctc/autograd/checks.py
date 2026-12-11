@@ -22,6 +22,12 @@ Utility functions for checking properties of tensors in the context of
 automatic differentiation, such as whether a tensor is a grad tracking tensor,
 is ``vmap``-batched, or either of both (i.e., a "functorch" tensor).
 
+:func:`is_functorch_tensor` reports any functorch wrapper, including inactive
+grad-tracking wrappers on non-differentiated inputs.
+:func:`is_active_transform` returns ``True`` only for active transforms
+(``torch.compile``, ``vmap``, differentiated ``jacrev``/``jacfwd``, or eager
+forward-AD duals).
+
 All checks return ``True`` while ``torch.compile`` is tracing: the underlying
 ``torch._C._functorch`` bindings cannot be traced, and the values of a traced
 tensor are not concrete either, so callers that skip data-dependent checks
@@ -31,12 +37,20 @@ tensor are not concrete either, so callers that skip data-dependent checks
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 
 from ..tools.compile import is_compiling
 from ..typing import Tensor
+from .unwrap import _pop_transform_layers
 
-__all__ = ["is_gradtracking", "is_vmapped", "is_functorch_tensor"]
+__all__ = [
+    "is_active_transform",
+    "is_functorch_tensor",
+    "is_gradtracking",
+    "is_vmapped",
+]
 
 
 def is_gradtracking(x: Tensor) -> bool:
@@ -125,3 +139,84 @@ def is_functorch_tensor(x: Tensor) -> bool:
     if is_compiling():
         return True
     return is_gradtracking(x) or is_vmapped(x)
+
+
+def is_active_transform(x: Tensor) -> bool:
+    """
+    Check if the input tensor carries an active transform.
+
+    Active transforms are ``torch.compile`` tracing, ``torch.func.vmap``,
+    reverse-mode ``torch.func.jacrev``/``grad`` on a differentiated tensor,
+    and forward-mode ``torch.func.jacfwd``/``jvp`` or
+    ``torch.autograd.forward_ad`` with a dual tangent.
+
+    Unlike :func:`is_functorch_tensor`, inactive grad-tracking wrappers
+    created by ``jacrev``/``jacfwd`` for non-differentiated arguments or
+    indexed frozen tables return ``False``, as do plain tensors (even with
+    ``requires_grad=True`` outside a ``torch.func`` transform).
+
+    Parameters
+    ----------
+    x : Tensor
+        The tensor to check.
+
+    Returns
+    -------
+    bool
+        ``True`` if an active transform is attached to ``x``, ``False``
+        otherwise.
+
+    Example
+    -------
+    >>> import torch
+    >>> from tad_mctc.autograd import is_active_transform
+    >>> x = torch.tensor([1.0, 2.0])
+    >>> is_active_transform(x)
+    False
+    """
+    if is_compiling():
+        return True
+
+    ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
+    cur = x
+    popped: list[Any] = []
+    try:
+        while ft.is_functorch_wrapped_tensor(cur):
+            # Non-grad-tracking wrappers (e.g. `vmap` `BatchedTensor` or
+            # `functionalize`) are treated as active transforms.
+            if not ft.is_gradtrackingtensor(cur):
+                return True
+
+            # Pop higher dynamic layers down to `level` so outer transforms
+            # do not intercept `requires_grad` or `unpack_dual` on `cur`.
+            level = ft.maybe_get_level(cur)
+            top = ft.peek_interpreter_stack()
+            while top is not None and top.level() > level:
+                popped.append(ft.pop_dynamic_layer_stack())
+                top = ft.peek_interpreter_stack()
+
+            if cur.requires_grad:
+                return True
+
+            if (
+                top is not None
+                and top.key() == ft.TransformType.Jvp
+                and torch.autograd.forward_ad.unpack_dual(cur).tangent
+                is not None
+            ):
+                return True
+
+            cur = ft.get_unwrapped(cur)
+
+        if not (cur.is_floating_point() or cur.is_complex()):
+            return False
+
+        # Pop remaining functorch layers so eager forward-mode duals are read
+        # cleanly without dispatching `aten::_unpack_dual` through `vmap`.
+        with _pop_transform_layers():
+            return (
+                torch.autograd.forward_ad.unpack_dual(cur).tangent is not None
+            )
+    finally:
+        for layer in reversed(popped):
+            ft.push_dynamic_layer_stack(layer)

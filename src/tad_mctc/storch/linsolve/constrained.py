@@ -48,17 +48,89 @@ constraint, ``C = 1^T`` and ``d = Q``.
 
 from __future__ import annotations
 
-from functools import partial
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
 
 from ...typing import Tensor
-from .implicit import _implicit_solve
+from .implicit import (
+    _build_derivative_options,
+    _LinearSystem,
+    _pack_options,
+    _vmapped,
+)
 from .krylov import Operator, projected_cg
-from .result import ConstrainedSolveResult, require_real
+from .result import (
+    ConstrainedSolveResult,
+    LinearSolveResult,
+    require_real,
+    require_real_params,
+)
 
 __all__ = ["constrained_solve"]
+
+
+def _align_constraint(b: Tensor, c: Tensor) -> Tensor:
+    """Broadcast constraint matrix ``c`` to the batch shape of ``b``."""
+    return c.expand(*b.shape[:-1], *c.shape[-2:])
+
+
+@dataclass(frozen=True)
+class _ProjectedCGSolver:
+    """Projected CG numerical solver strategy for :func:`constrained_solve`."""
+
+    matvec: Operator
+    preconditioner: Operator | None
+    residual_scale: Operator | None
+    m: int
+    align_c: Callable[[Tensor, Tensor], Tensor] = _align_constraint
+    has_cache: bool = False
+
+    def solve(
+        self,
+        rhs: Tensor,
+        params: tuple[Any, ...],
+        x0: Tensor | None,
+        options: dict[str, Any],
+    ) -> LinearSolveResult:
+        c, *user_params = params
+        n = rhs.shape[-1] - self.m
+        b, d = rhs[..., :n], rhs[..., n:]
+        return projected_cg(
+            self.matvec,
+            b,
+            self.align_c(b, c),
+            d,
+            *user_params,
+            x0=x0,
+            preconditioner=self.preconditioner,
+            residual_scale=self.residual_scale,
+            rtol=options["rtol"],
+            atol=options["atol"],
+            maxiter=options["maxiter"],
+            early_exit=options["early_exit"],
+        )
+
+    def batched(self, dims: tuple[Any, ...]) -> _ProjectedCGSolver:
+        c_dim, *user_dims = dims
+        u_dims = tuple(user_dims)
+        return replace(
+            self,
+            matvec=_vmapped(self.matvec, u_dims),
+            preconditioner=(
+                None
+                if self.preconditioner is None
+                else _vmapped(self.preconditioner, u_dims)
+            ),
+            residual_scale=(
+                None
+                if self.residual_scale is None
+                else _vmapped(self.residual_scale, u_dims)
+            ),
+            align_c=torch.vmap(self.align_c, in_dims=(0, c_dim)),
+        )
 
 
 def constrained_solve(
@@ -68,15 +140,15 @@ def constrained_solve(
     value: Tensor,
     *params: Any,
     preconditioner: Operator | None = None,
+    residual_scale: Operator | None = None,
     x0: Tensor | None = None,
     rtol: float = 1e-10,
     atol: float = 1e-12,
     maxiter: int | None = None,
+    derivative_rtol: float | None = None,
+    derivative_atol: float | None = None,
+    derivative_maxiter: int | None = None,
     early_exit: bool | None = None,
-    fast_matvec: Operator | None = None,
-    inner_rtol: float = 1e-5,
-    refinements: int = 5,
-    fallback: bool = False,
 ) -> ConstrainedSolveResult:
     r"""
     Solve :math:`\min_x \frac12 x^\mathsf{T} A x - b^\mathsf{T} x` subject
@@ -104,39 +176,45 @@ def constrained_solve(
         exact.
     preconditioner : Callable[..., Tensor] | None, optional
         Symmetric positive definite approximation of :math:`A^{-1}`,
-        ``preconditioner(r, *params)`` for ``r`` of shape ``(..., n)``, e.g.
-        :func:`~tad_mctc.storch.linsolve.jacobi` or
-        :func:`~tad_mctc.storch.linsolve.balancing`. Defaults to none.
+        ``preconditioner(r, *params)`` for ``r`` of shape ``(..., n)``.
+        Defaults to none.
+    residual_scale : Callable[..., Tensor] | None, optional
+        Optional operator ``residual_scale(abs_x, *params)`` for ``abs_x`` of
+        shape ``(..., n)`` bounding the pre-cancellation magnitude of
+        :math:`A x`, e.g. ``|diag(A)| * abs_x`` or ``|A| @ abs_x``. When
+        given, the stationarity roundoff floor of projected CG uses
+        ``max(||A x||, ||residual_scale(|x|, *params)||)`` instead of
+        ``||A x||`` alone, for both primal and derivative solves. Defaults to
+        none.
     x0 : Tensor | None, optional
         Initial guess for :math:`x`, moved onto the constraints. Defaults
         to zero.
     rtol : float, optional
-        Relative tolerance of the bordered system. Defaults to ``1e-10``.
+        Relative tolerance of the bordered primal system (and of derivative
+        solves unless overridden by ``derivative_rtol``). Defaults to
+        ``1e-10``.
     atol : float, optional
-        Absolute tolerance of the bordered system. Defaults to ``1e-12``.
+        Absolute tolerance of the bordered primal system (and of derivative
+        solves unless overridden by ``derivative_atol``). Defaults to
+        ``1e-12``.
     maxiter : int | None, optional
-        Iteration limit of each solve, counting the checks of the true
+        Iteration limit of the primal solve (and of derivative solves unless
+        overridden by ``derivative_maxiter``), counting the checks of the true
         residual. Defaults to twice the size of the bordered system.
+    derivative_rtol : float | None, optional
+        Relative tolerance for reverse-mode adjoint and forward-mode tangent
+        solves (at every derivative order). ``None`` (default) inherits
+        ``rtol``.
+    derivative_atol : float | None, optional
+        Absolute tolerance for derivative solves. ``None`` (default) inherits
+        ``atol``.
+    derivative_maxiter : int | None, optional
+        Iteration limit for derivative solves. ``None`` (default) inherits
+        ``maxiter``.
     early_exit : bool | None, optional
         Whether to stop once all systems are inactive. ``None`` (default)
         stops early unless a tensor is ``vmap``-batched or
         ``torch.compile`` is tracing.
-    fast_matvec : Callable[..., Tensor] | None, optional
-        A cheaper approximation of ``matvec`` (same signature), e.g. with
-        float32 products. The solves are then iterative refinements to the
-        accuracy of ``matvec`` (see
-        :func:`~tad_mctc.storch.linsolve.implicit_solve`). Defaults to none.
-    inner_rtol : float, optional
-        Relative tolerance of the solves with ``fast_matvec``. Defaults to
-        ``1e-5``.
-    refinements : int, optional
-        Maximum number of corrections with ``fast_matvec``. Defaults to
-        ``5``.
-    fallback : bool, optional
-        Solve the systems that the refinement with ``fast_matvec`` does not
-        converge with ``matvec`` (see
-        :func:`~tad_mctc.storch.linsolve.implicit_solve`). Defaults to
-        ``False``.
 
     Returns
     -------
@@ -174,24 +252,44 @@ def constrained_solve(
     >>> round(total.grad.item(), 4)
     0.6667
     """
+    require_real("right-hand side", rhs)
     require_real("constraint matrix", constraint)
     require_real("constraint value", value)
+    require_real("initial guess", x0)
+    require_real_params(params)
     if constraint.ndim < 2 or constraint.shape[-1] != rhs.shape[-1]:
         raise ValueError(
             f"The constraint matrix must have shape (..., m, n) with the "
             f"size n = {rhs.shape[-1]} of the right-hand side, not "
             f"{tuple(constraint.shape)}."
         )
+
     m, n = constraint.shape[-2], constraint.shape[-1]
+    if m < 1 or n < 1:
+        raise ValueError(
+            f"The constraint matrix shape (..., {m}, {n}) must have at least "
+            f"one constraint and one variable."
+        )
+
     if value.ndim < 1 or value.shape[-1] != m:
         raise ValueError(
             f"The constraint values must have shape (..., {m}), not "
             f"{tuple(value.shape)}."
         )
+
     if x0 is not None and x0.shape[-1] != n:
         raise ValueError(
             f"The initial guess must have the size n = {n} of the "
             f"right-hand side, not {x0.shape[-1]}."
+        )
+
+    if maxiter is not None and maxiter < 0:
+        raise ValueError(f"The iteration limit ({maxiter}) is negative.")
+
+    if derivative_maxiter is not None and derivative_maxiter < 0:
+        raise ValueError(
+            f"The derivative iteration limit ({derivative_maxiter}) is "
+            "negative."
         )
 
     batch = torch.broadcast_shapes(
@@ -201,65 +299,42 @@ def constrained_solve(
         (rhs.expand(*batch, n), value.expand(*batch, m)), dim=-1
     )
     if x0 is not None:
-        x0 = torch.cat((x0.expand(*batch, n), x0.new_zeros(*batch, m)), dim=-1)
+        x0 = x0.expand(*batch, n)
 
     def kkt(v: Tensor, c: Tensor, *args: Any) -> Tensor:
         x, mu = v[..., :n], v[..., n:]
         ax = matvec(x, *args) + torch.einsum("...kn,...k->...n", c, mu)
         return torch.cat((ax, torch.einsum("...kn,...n->...k", c, x)), -1)
 
-    fast_kkt: Operator | None = None
-    if fast_matvec is not None:
-        fast = fast_matvec
-
-        def bordered_fast(v: Tensor, c: Tensor, *args: Any) -> Tensor:
-            x, mu = v[..., :n], v[..., n:]
-            ax = fast(x, *args) + torch.einsum("...kn,...k->...n", c, mu)
-            return torch.cat((ax, torch.einsum("...kn,...n->...k", c, x)), -1)
-
-        fast_kkt = bordered_fast
-
-    def constraint_part(v: Tensor, c: Tensor, *_: Any) -> Tensor:
-        x, mu = v[..., :n], v[..., n:]
-        ct_mu = torch.einsum("...kn,...k->...n", c, mu)
-        return torch.cat((ct_mu, torch.einsum("...kn,...n->...k", c, x)), -1)
-
-    kkt_preconditioner: Operator | None = None
-    if preconditioner is not None:
-        prec = preconditioner
-
-        def bordered_preconditioner(v: Tensor, c: Tensor, *args: Any) -> Tensor:
-            return torch.cat((prec(v[..., :n], *args), v[..., n:]), dim=-1)
-
-        kkt_preconditioner = bordered_preconditioner
-
-    # The constraint part is the same for the transposed (symmetric) system.
-    result = _implicit_solve(
-        kkt,
-        bordered,
-        (constraint, *params),
-        method=partial(projected_cg, constraints=m),
-        rmatvec=None,
-        symmetric=True,
-        preconditioner=kkt_preconditioner,
-        transpose_preconditioner=None,
-        linearize=None,
-        rlinearize=None,
-        x0=x0,
-        rtol=rtol,
-        atol=atol,
-        maxiter=maxiter,
-        vdims=1,
-        early_exit=early_exit,
-        fast_matvec=fast_kkt,
-        fast_rmatvec=None,
-        inner_rtol=inner_rtol,
-        refinements=refinements,
-        fallback=fallback,
-        operators=(("constraint", constraint_part),),
+    solver = _ProjectedCGSolver(matvec, preconditioner, residual_scale, m)
+    system = _LinearSystem(
+        matvec=kkt,
+        rmatvec=kkt,
+        solver=solver,
+        transpose_solver=solver,
+        options=_pack_options(rtol, atol, maxiter, 1, early_exit),
+        derivative_options=_build_derivative_options(
+            rtol,
+            atol,
+            maxiter,
+            derivative_rtol,
+            derivative_atol,
+            derivative_maxiter,
+            1,
+            early_exit,
+        ),
     )
+    result = system.solve(bordered, (constraint, *params), x0=x0)
     solution = result.solution[..., :n]
-    violation = torch.einsum("...kn,...n->...k", constraint, solution) - value
+    with torch.no_grad():
+        violation = (
+            torch.einsum(
+                "...kn,...n->...k", constraint.detach(), solution.detach()
+            )
+            - value.detach()
+        )
+        constraint_residual = torch.linalg.vector_norm(violation, dim=-1)
+
     return ConstrainedSolveResult(
         solution=solution,
         multiplier=result.solution[..., n:],
@@ -267,9 +342,5 @@ def constrained_solve(
         target=result.target,
         iterations=result.iterations,
         status=result.status,
-        constraint_residual=torch.linalg.vector_norm(
-            violation.detach(), dim=-1
-        ),
-        refinement_status=result.refinement_status,
-        fallback_iterations=result.fallback_iterations,
+        constraint_residual=constraint_residual,
     )

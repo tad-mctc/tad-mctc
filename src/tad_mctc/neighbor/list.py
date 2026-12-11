@@ -90,7 +90,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 import torch
 
 from ..autograd.checks import is_functorch_tensor, is_vmapped
-from ..autograd.unwrap import unwrap_gradtracking
+from ..autograd.unwrap import _pop_transform_layers, unwrap_gradtracking
 from ..batch import real_atoms
 from ..tree import Node, child, context
 from ..tree.utils import combine
@@ -1523,7 +1523,10 @@ def _ghost_shift_in_original_coordinates(
 
 
 def _split_cells_by_pair_budget(
-    numbers: Tensor, lattices: Tensor, cutoff: float
+    is_real: Tensor,
+    metric: Tensor,
+    periodics: Tensor,
+    cutoff: float,
 ) -> list[tuple[int, int]]:
     """
     Split a batch of cells into consecutive chunks of systems that are
@@ -1531,18 +1534,21 @@ def _split_cells_by_pair_budget(
     most :data:`_PAIRS_PER_CELL_SEARCH` (a chunk is never smaller than one
     system).
 
-    A cell with ``n`` atoms and volume ``V`` has about
-    ``n * (n / V) * (4 / 3) * pi * cutoff**3 / 2`` pairs: every atom sees
-    the atoms in a cutoff sphere at the cell's density, and each pair is
-    listed once. A slab or wire, whose lattice has a short placeholder
-    vector, gets an over-estimate, which only makes its chunks smaller.
+    For periodic dimensionality ``d`` (``0..3``) with active covolume
+    ``V_d`` and ``d``-ball volume ``B_d(cutoff)``, a cell with ``n`` atoms
+    has about ``n * (n / V_d) * B_d(cutoff) / 2`` pairs. Using the active
+    subspace covolume works uniformly for 3D bulks, 2D slabs, 1D wires and
+    0D cells with zero or placeholder inactive rows.
 
     Parameters
     ----------
-    numbers : Tensor
-        ``(n_systems, nat)``, ``0`` marking padding.
-    lattices : Tensor
-        ``(n_systems, 3, 3)``, lattice vectors as rows.
+    is_real : Tensor
+        ``(n_systems, nat)``, ``False`` marking padding atoms.
+    metric : Tensor
+        ``(n_systems, 3, 3)``, validated active Gram metrics from
+        :func:`_validate_lattice_periodic`.
+    periodics : Tensor
+        ``(n_systems, 3)``, periodic axes of each system.
     cutoff : float
         Search radius, including skin.
 
@@ -1551,10 +1557,22 @@ def _split_cells_by_pair_budget(
     list[tuple[int, int]]
         ``(first, stop)`` system index ranges covering the batch.
     """
-    n_real = real_atoms(numbers).sum(-1).to(lattices.dtype)
-    volume = torch.linalg.det(lattices).abs()
-    sphere = 4.0 / 3.0 * math.pi * cutoff**3
-    estimated_pairs = (n_real**2 * sphere / volume / 2).tolist()
+    n_real = is_real.sum(-1).to(dtype=metric.dtype)
+    covolume = torch.sqrt(torch.linalg.det(metric).clamp_min(0.0))
+
+    # Volume of a d-ball of radius `cutoff` for d = 0, 1, 2, 3.
+    ball_volumes = torch.tensor(
+        (
+            1.0,
+            2.0 * cutoff,
+            math.pi * cutoff**2,
+            4.0 / 3.0 * math.pi * cutoff**3,
+        ),
+        dtype=metric.dtype,
+        device=metric.device,
+    )
+    ball = ball_volumes[periodics.sum(dim=-1)]
+    estimated_pairs = (n_real**2 * ball / covolume / 2.0).tolist()
 
     chunks = []
     first, chunk_pairs = 0, 0.0
@@ -1573,6 +1591,8 @@ def _ghost_pool(
     lattices: Tensor,
     periodics: Tensor,
     cutoff: float,
+    *,
+    metric: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """
     The ghost pool of one or more cells: every real atom at every forward
@@ -1615,7 +1635,9 @@ def _ghost_pool(
     """
     nat = is_real.shape[-1]
 
-    rings = _image_rings(lattices, periodics, cutoff)  # (n_systems, 3)
+    rings = _image_rings(
+        lattices, periodics, cutoff, metric=metric
+    )  # (n_systems, 3)
     shifts = _integer_box(rings.amax(0))
     shifts = shifts[_is_forward(shifts)]
     within_rings = (shifts.abs()[None] <= rings[:, None, :]).all(-1)
@@ -1727,6 +1749,7 @@ def _search_cells(
     periodics: Tensor,
     thresholds: tuple[float, ...],
     *,
+    metric: Tensor,
     tile: int,
     distance_kernel: SearchKernelName | None,
     stage: StageHook,
@@ -1777,13 +1800,18 @@ def _search_cells(
     # caller's own, unwrapped positions.
     with stage("wrap to cell"):
         wrapped_positions, cell_shift = wrap_to_central_cell(
-            positions, lattices, periodics.unsqueeze(-2)
+            positions, lattices, periodics
         )
         cell_shift = cell_shift.reshape(n_systems * nat, 3)
 
     with stage("ghost pool"):
         ghost_positions, owner, ghost_shift, system = _ghost_pool(
-            is_real, wrapped_positions, lattices, periodics, search_cutoff
+            is_real,
+            wrapped_positions,
+            lattices,
+            periodics,
+            search_cutoff,
+            metric=metric,
         )
         is_primary = (ghost_shift == 0).all(-1)
 
@@ -1966,7 +1994,7 @@ def _build_single_neighborlists(
 
     # A singular cell would fail its inversion in `wrap_to_central_cell`
     # with an opaque linear-algebra error.
-    _validate_lattice_periodic(structure.lattice, structure.periodic)
+    metric = _validate_lattice_periodic(structure.lattice, structure.periodic)
 
     # The cell search takes a batch of cells, here a batch of one.
     per_threshold_cell_pairs = _search_cells(
@@ -1975,6 +2003,7 @@ def _build_single_neighborlists(
         structure.lattice.unsqueeze(0),
         structure.periodic.unsqueeze(0),
         thresholds,
+        metric=metric.unsqueeze(0),
         tile=tile,
         distance_kernel=distance_kernel,
         stage=stage,
@@ -2062,7 +2091,7 @@ def _build_batched_neighborlists(
         periodics = periodics.reshape(n_systems, 3)
         # Before the split, whose pair estimate divides by the volume, and
         # the cell search, whose inversion fails on a singular cell.
-        _validate_lattice_periodic(lattices, periodics)
+        metric = _validate_lattice_periodic(lattices, periodics)
 
         # Cells are searched in chunks, each with one shared ghost pool, to
         # bound the peak memory (see `_PAIRS_PER_CELL_SEARCH`).
@@ -2070,7 +2099,7 @@ def _build_batched_neighborlists(
             [] for _ in thresholds
         ]
         for first, stop in _split_cells_by_pair_budget(
-            numbers, lattices, max(thresholds)
+            is_real, metric, periodics, max(thresholds)
         ):
             searched = _search_cells(
                 is_real[first:stop],
@@ -2078,6 +2107,7 @@ def _build_batched_neighborlists(
                 lattices[first:stop],
                 periodics[first:stop],
                 thresholds,
+                metric=metric[first:stop],
                 tile=tile,
                 distance_kernel=distance_kernel,
                 stage=stage,
@@ -2121,45 +2151,6 @@ def _build_batched_neighborlists(
                 cutoffs, per_threshold_pairs
             )
         )
-
-
-try:
-    from torch._C._functorch import (  # pyright: ignore[reportMissingImports]
-        peek_interpreter_stack,
-        pop_dynamic_layer_stack,
-        push_dynamic_layer_stack,
-    )
-
-    _CAN_POP_LAYERS = True
-except ImportError:  # pragma: no cover
-    _CAN_POP_LAYERS = False
-
-
-@contextlib.contextmanager
-def _pop_transform_layers() -> Generator[None]:
-    """
-    Run the body with every ``torch.func`` layer set aside.
-
-    ``torch._functorch.pyfunctorch.temporarily_pop_interpreter_stack``
-    pops one layer only, so under ``jacrev(jacrev(f))`` the tensors made in
-    the body would still be wrapped by the outer one.
-    """
-    if not _CAN_POP_LAYERS:  # pragma: no cover
-        raise RuntimeError(
-            "Building a neighbour list inside `jacrev`/`grad` needs "
-            "`torch._C._functorch.pop_dynamic_layer_stack`, which this "
-            f"PyTorch ({torch.__version__}) does not provide. Build the "
-            "list outside the transform."
-        )
-
-    popped = []
-    try:
-        while peek_interpreter_stack() is not None:
-            popped.append(pop_dynamic_layer_stack())
-        yield
-    finally:
-        for layer in reversed(popped):
-            push_dynamic_layer_stack(layer)
 
 
 @contextlib.contextmanager

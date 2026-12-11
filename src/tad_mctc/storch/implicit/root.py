@@ -44,12 +44,10 @@ a silently wrong derivative.
 Only real floating point tensors are supported.
 
 Under ``torch.compile``, the forward pass and first derivatives through
-``Tensor.backward`` / ``torch.autograd.grad`` work, if Dynamo may break the
-graph. Everything else raises: Dynamo cannot trace ``torch.func``
-transforms (``jacrev``) of these functions inside compiled code, since the
-response solve applies an ``autograd.Function`` inside another one's
-backward (PyTorch 2.7 to 2.14), and forward-mode transforms inside compiled
-code are rejected (see :func:`~tad_mctc.tools.reject_forward_mode`).
+``Tensor.backward`` / ``torch.autograd.grad`` work, and
+``torch.compile(jacrev(f))`` works from PyTorch 2.11 on (earlier versions
+raise). Forward-mode transforms inside compiled code are rejected (see
+:func:`~tad_mctc.tools.reject_forward_mode`).
 
 The formulation follows ``jaxopt.implicit_diff`` (``custom_root``,
 ``custom_fixed_point``) and ``torchopt.diff.implicit``
@@ -72,8 +70,8 @@ from ...tools.compile import is_compiling, reject_forward_mode
 from ...typing import Tensor
 from ..linsolve.implicit import Method, implicit_solve
 from ..linsolve.result import (
-    STATUS_CONVERGED,
     LinearSolveResult,
+    converged_mask,
     require_like,
     require_real,
     require_real_params,
@@ -212,9 +210,7 @@ class _Root:
             rlinearize=lins[1],
             **options,
         )
-        converged = result.status == STATUS_CONVERGED
-        for _ in range(options["vdims"]):
-            converged = converged.unsqueeze(-1)
+        converged = converged_mask(result.status, options["vdims"])
         return torch.where(
             converged,
             result.solution,
@@ -391,7 +387,7 @@ def implicit_root(
     *params : Any
         Arguments of ``residual``. Floating point tensors receive
         derivatives; other arguments are passed through.
-    method : {"gmres", "bicgstab", "cg"} | Callable, optional
+    method : {"gmres", "cg"} | Callable, optional
         Krylov method for the response equations with :math:`F_z` and
         :math:`F_z^T` (see :func:`~tad_mctc.storch.linsolve.implicit_solve`).
         Defaults to ``"gmres"``; ``"cg"`` requires a symmetric positive
