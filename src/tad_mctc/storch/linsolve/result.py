@@ -285,6 +285,9 @@ def finalize(
     breakdown: Tensor,
     vdims: int,
     stagnation: Tensor,
+    *,
+    converged: Tensor | None = None,
+    finite: Tensor | None = None,
 ) -> LinearSolveResult:
     """
     Assemble the result from the true residual and the iteration state.
@@ -301,10 +304,20 @@ def finalize(
     stagnation = stagnation.squeeze(dims) if vdims > 0 else stagnation
     iterations = iterations.squeeze(dims) if vdims > 0 else iterations
 
+    if finite is None:
+        finite = torch.isfinite(residual)
+    else:
+        finite = finite.squeeze(dims) if vdims > 0 else finite
+
+    if converged is None:
+        converged = residual <= target
+    else:
+        converged = converged.squeeze(dims) if vdims > 0 else converged
+
     status = torch.where(stagnation, STATUS_STAGNATED, STATUS_NOT_CONVERGED)
     status = torch.where(breakdown, STATUS_BREAKDOWN, status)
-    status = torch.where(~torch.isfinite(residual), STATUS_NONFINITE, status)
-    status = torch.where(residual <= target, STATUS_CONVERGED, status)
+    status = torch.where(~finite, STATUS_NONFINITE, status)
+    status = torch.where(converged, STATUS_CONVERGED, status)
 
     return LinearSolveResult(
         solution=solution,

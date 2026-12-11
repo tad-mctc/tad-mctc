@@ -32,6 +32,7 @@ import pytest
 import torch
 from torch.func import jacfwd, jacrev, vmap
 
+from tad_mctc._version import __tversion__
 from tad_mctc.exceptions import DtypeError
 from tad_mctc.storch.implicit import (
     implicit_argmin,
@@ -310,19 +311,23 @@ def test_argmin_vmap() -> None:
 
 
 @requires_compile
-@pytest.mark.xfail(
-    raises=Exception,
-    strict=True,
-    reason="Dynamo cannot trace a Function applied in another Function's "
-    "backward (the response solve); it raises (PyTorch 2.7-2.14)",
-)
-def test_compile_jacrev_raises() -> None:
+@pytest.mark.usefixtures("reset_dynamo")
+def test_compile_jacrev() -> None:
+    """Compiled `jacrev` works on PyTorch >= 2.11 and raises earlier."""
+
+    def root_of_p(p: Tensor) -> Tensor:
+        return root_solution(p, maxiter=8)
+
     compiled = torch.compile(
-        jacrev(lambda p: root_solution(p, maxiter=8)),
+        jacrev(root_of_p),
         fullgraph=True,
         backend="aot_eager",
     )
-    compiled(P)
+    if __tversion__ < (2, 11, 0):
+        with pytest.raises(Exception):
+            compiled(P)
+    else:
+        assert_close(compiled(P), jacrev(newton)(P))
 
 
 @requires_compile

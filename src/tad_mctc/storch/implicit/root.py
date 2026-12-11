@@ -44,12 +44,10 @@ a silently wrong derivative.
 Only real floating point tensors are supported.
 
 Under ``torch.compile``, the forward pass and first derivatives through
-``Tensor.backward`` / ``torch.autograd.grad`` work, if Dynamo may break the
-graph. Everything else raises: Dynamo cannot trace ``torch.func``
-transforms (``jacrev``) of these functions inside compiled code, since the
-response solve applies an ``autograd.Function`` inside another one's
-backward (PyTorch 2.7 to 2.14), and forward-mode transforms inside compiled
-code are rejected (see :func:`~tad_mctc.tools.reject_forward_mode`).
+``Tensor.backward`` / ``torch.autograd.grad`` work, and
+``torch.compile(jacrev(f))`` works from PyTorch 2.11 on (earlier versions
+raise). Forward-mode transforms inside compiled code are rejected (see
+:func:`~tad_mctc.tools.reject_forward_mode`).
 
 The formulation follows ``jaxopt.implicit_diff`` (``custom_root``,
 ``custom_fixed_point``) and ``torchopt.diff.implicit``

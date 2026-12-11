@@ -40,11 +40,13 @@ from torch.func import jacfwd, jacrev, jvp, vmap
 from tad_mctc._version import __tversion__
 from tad_mctc.exceptions import DtypeError
 from tad_mctc.storch.linsolve import (
+    STATUS_BREAKDOWN,
     STATUS_CONVERGED,
     LinearSolveResult,
     bicgstab,
     cg,
     implicit_solve,
+    mask_converged,
 )
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
@@ -697,3 +699,190 @@ def test_rejects_complex_operator() -> None:
         implicit_solve(lambda x, a: a @ x, b, a)
     with pytest.raises(DtypeError, match="operator output"):
         implicit_solve(lambda x: a @ x.to(a.dtype), b)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("n_params", [0, 2, 3])
+def test_compile_variadic_params(n_params: int) -> None:
+    """Compiled forward, backward, and jacrev work for 0, 2, and 3 params."""
+    s, b = data(4)
+    a = build("cg", s)
+    k = torch.tensor(0.5, dtype=torch.double, device=DEVICE)
+    m = torch.tensor(0.25, dtype=torch.double, device=DEVICE)
+
+    def op0(x: Tensor) -> Tensor:
+        return 2.0 * x
+
+    def op2(x: Tensor, mat: Tensor, shift: Tensor) -> Tensor:
+        return matvec(x, mat) + shift * x
+
+    def op3(x: Tensor, mat: Tensor, s1: Tensor, s2: Tensor) -> Tensor:
+        return matvec(x, mat) + (s1 + s2) * x
+
+    if n_params == 0:
+        args: tuple[Tensor, ...] = (b,)
+
+        def fn0(rhs: Tensor) -> Tensor:
+            res = implicit_solve(op0, rhs, symmetric=True, maxiter=4)
+            return (res.solution**2).sum()
+
+        fn: Callable[..., Tensor] = fn0
+
+    elif n_params == 2:
+        args = (a, k, b)
+
+        def fn2(mat: Tensor, shift: Tensor, rhs: Tensor) -> Tensor:
+            res = implicit_solve(op2, rhs, mat, shift, maxiter=6)
+            return (res.solution**2).sum()
+
+        fn = fn2
+
+    else:
+        args = (a, k, m, b)
+
+        def fn3(mat: Tensor, s1: Tensor, s2: Tensor, rhs: Tensor) -> Tensor:
+            res = implicit_solve(op3, rhs, mat, s1, s2, maxiter=6)
+            return (res.solution**2).sum()
+
+        fn = fn3
+
+    assert_close(compile_fullgraph(fn)(*args), fn(*args))
+
+    rg_cmp = tuple(t.clone().requires_grad_(True) for t in args)
+    compile_fullgraph(fn)(*rg_cmp).backward()
+    rg_ref = tuple(t.clone().requires_grad_(True) for t in args)
+    fn(*rg_ref).backward()
+    for t_cmp, t_ref in zip(rg_cmp, rg_ref):
+        assert t_cmp.grad is not None and t_ref.grad is not None
+        assert_close(t_cmp.grad, t_ref.grad)
+
+    if __tversion__ >= (2, 11, 0):
+        argnums = tuple(range(len(args)))
+        grad_fn = jacrev(fn, argnums=argnums)
+        assert_close(compile_fullgraph(grad_fn)(*args), grad_fn(*args))
+
+
+def test_derivative_tolerances_override_primal() -> None:
+    """`derivative_rtol`/`derivative_maxiter` apply to derivatives only."""
+    s, b = data(6)
+    a = build("cg", s)
+    seen_rtols: list[float] = []
+
+    def spy_cg(
+        op: Callable[..., Tensor],
+        rhs: Tensor,
+        *params: Any,
+        **options: Any,
+    ) -> LinearSolveResult:
+        seen_rtols.append(float(options["rtol"]))
+        return cg(op, rhs, *params, **options)
+
+    def f_loss(mat: Tensor) -> Tensor:
+        res = implicit_solve(
+            matvec,
+            b,
+            mat,
+            method=spy_cg,
+            symmetric=True,
+            rtol=1e-13,
+            derivative_rtol=1e-9,
+        )
+        return (res.solution**2).sum()
+
+    jacrev(f_loss)(a)
+    assert seen_rtols[0] == 1e-13
+    assert seen_rtols[1:] == [1e-9]
+
+    seen_rtols.clear()
+    jacfwd(f_loss)(a)
+    assert seen_rtols[0] == 1e-13
+    assert all(r == 1e-9 for r in seen_rtols[1:])
+
+    seen_rtols.clear()
+    jacrev(jacrev(f_loss))(a)
+    assert seen_rtols[0] == 1e-13
+    assert len(seen_rtols) > 2
+    assert all(r == 1e-9 for r in seen_rtols[1:])
+
+    # `derivative_maxiter=0` fails derivative solve while primal converges.
+    def f_bad_deriv(rhs: Tensor) -> Tensor:
+        res = implicit_solve(
+            matvec, b + rhs, a, rtol=1e-12, derivative_maxiter=0
+        )
+        assert res.converged.item()
+        return res.solution.sum()
+
+    assert torch.isnan(jacrev(f_bad_deriv)(torch.zeros_like(b))).all()
+
+
+def test_nonfinite_failed_iterate_sanitized_for_shared_params() -> None:
+    """A failed lane's NaN iterate cannot poison a valid lane's shared grad."""
+    base = build("cg", _randn(4, 4, seed=11))
+    b = _randn(2, 4, seed=12)
+    scale = torch.tensor(1.5, dtype=torch.double, device=DEVICE)
+
+    def cg_nan_on_fail(
+        op: Callable[..., Tensor],
+        rhs: Tensor,
+        *params: Any,
+        **options: Any,
+    ) -> LinearSolveResult:
+        res = cg(op, rhs, *params, **options)
+        ok = res.status == STATUS_CONVERGED
+        bad = torch.where(ok.unsqueeze(-1), res.solution, torch.nan)
+        return LinearSolveResult(
+            solution=bad,
+            residual=res.residual,
+            target=res.target,
+            iterations=res.iterations,
+            status=res.status,
+            refinement_status=res.refinement_status,
+            fallback_iterations=res.fallback_iterations,
+        )
+
+    def batch_system(s_val: Tensor) -> tuple[Tensor, Tensor]:
+        a_good = s_val * base
+        a_bad = -s_val * base
+        a_batch = torch.stack((a_good, a_bad))
+        res = implicit_solve(
+            matvec, b, a_batch, method=cg_nan_on_fail, symmetric=True
+        )
+        assert res.status[0].item() == STATUS_CONVERGED
+        assert res.status[1].item() == STATUS_BREAKDOWN
+        assert torch.isfinite(res.solution).all()
+        energy = (res.solution**2).sum(dim=-1)
+        ok = res.status == STATUS_CONVERGED
+        return mask_converged(res.solution, ok.unsqueeze(-1)), mask_converged(
+            energy, ok
+        )
+
+    def ref_good(s_val: Tensor) -> tuple[Tensor, Tensor]:
+        x = oracle("cg", s_val * base, b[0])
+        return x, (x**2).sum()
+
+    def good_only(s_val: Tensor) -> tuple[Tensor, Tensor]:
+        sol, en = batch_system(s_val)
+        return sol[0], en[0]
+
+    for transform in (jacrev, jacfwd):
+        got = transform(good_only)(scale)
+        ref = transform(ref_good)(scale)
+        assert_close(got, ref)
+        full = transform(batch_system)(scale)
+        assert torch.isnan(full[0][1]).all()
+        assert torch.isnan(full[1][1]).all()
+
+
+def test_compiled_reverse_by_arity_table() -> None:
+    """Every pre-built compiled reverse wrapper matches its arity and clones."""
+    import inspect
+
+    from tad_mctc.storch.linsolve.implicit import _COMPILED_REVERSE_BY_ARITY
+
+    x = _randn(4, seed=21)
+    for arity, cls in enumerate(_COMPILED_REVERSE_BY_ARITY):
+        assert len(inspect.signature(cls.forward).parameters) == 3 + arity
+        out = cls.forward(x, x, None, *(x,) * arity)
+        assert out is not x
+        assert torch.equal(out, x)

@@ -68,10 +68,14 @@ def constrained_solve(
     value: Tensor,
     *params: Any,
     preconditioner: Operator | None = None,
+    residual_scale: Operator | None = None,
     x0: Tensor | None = None,
     rtol: float = 1e-10,
     atol: float = 1e-12,
     maxiter: int | None = None,
+    derivative_rtol: float | None = None,
+    derivative_atol: float | None = None,
+    derivative_maxiter: int | None = None,
     early_exit: bool | None = None,
     fast_matvec: Operator | None = None,
     inner_rtol: float = 1e-5,
@@ -107,16 +111,39 @@ def constrained_solve(
         ``preconditioner(r, *params)`` for ``r`` of shape ``(..., n)``, e.g.
         :func:`~tad_mctc.storch.linsolve.jacobi` or
         :func:`~tad_mctc.storch.linsolve.balancing`. Defaults to none.
+    residual_scale : Callable[..., Tensor] | None, optional
+        Optional operator ``residual_scale(abs_x, *params)`` for ``abs_x`` of
+        shape ``(..., n)`` bounding the pre-cancellation magnitude of
+        :math:`A x`, e.g. ``|diag(A)| * abs_x`` or ``|A| @ abs_x``. When
+        given, the stationarity roundoff floor of projected CG uses
+        ``max(||A x||, ||residual_scale(|x|, *params)||)`` instead of
+        ``||A x||`` alone, for both primal and derivative solves. Defaults to
+        none.
     x0 : Tensor | None, optional
         Initial guess for :math:`x`, moved onto the constraints. Defaults
         to zero.
     rtol : float, optional
-        Relative tolerance of the bordered system. Defaults to ``1e-10``.
+        Relative tolerance of the bordered primal system (and of derivative
+        solves unless overridden by ``derivative_rtol``). Defaults to
+        ``1e-10``.
     atol : float, optional
-        Absolute tolerance of the bordered system. Defaults to ``1e-12``.
+        Absolute tolerance of the bordered primal system (and of derivative
+        solves unless overridden by ``derivative_atol``). Defaults to
+        ``1e-12``.
     maxiter : int | None, optional
-        Iteration limit of each solve, counting the checks of the true
+        Iteration limit of the primal solve (and of derivative solves unless
+        overridden by ``derivative_maxiter``), counting the checks of the true
         residual. Defaults to twice the size of the bordered system.
+    derivative_rtol : float | None, optional
+        Relative tolerance for reverse-mode adjoint and forward-mode tangent
+        solves (at every derivative order). ``None`` (default) inherits
+        ``rtol``.
+    derivative_atol : float | None, optional
+        Absolute tolerance for derivative solves. ``None`` (default) inherits
+        ``atol``.
+    derivative_maxiter : int | None, optional
+        Iteration limit for derivative solves. ``None`` (default) inherits
+        ``maxiter``.
     early_exit : bool | None, optional
         Whether to stop once all systems are inactive. ``None`` (default)
         stops early unless a tensor is ``vmap``-batched or
@@ -203,37 +230,42 @@ def constrained_solve(
     if x0 is not None:
         x0 = torch.cat((x0.expand(*batch, n), x0.new_zeros(*batch, m)), dim=-1)
 
-    def kkt(v: Tensor, c: Tensor, *args: Any) -> Tensor:
-        x, mu = v[..., :n], v[..., n:]
-        ax = matvec(x, *args) + torch.einsum("...kn,...k->...n", c, mu)
-        return torch.cat((ax, torch.einsum("...kn,...n->...k", c, x)), -1)
-
-    fast_kkt: Operator | None = None
-    if fast_matvec is not None:
-        fast = fast_matvec
-
-        def bordered_fast(v: Tensor, c: Tensor, *args: Any) -> Tensor:
+    def _border_operator(op: Operator) -> Operator:
+        def bordered_op(v: Tensor, c: Tensor, *args: Any) -> Tensor:
             x, mu = v[..., :n], v[..., n:]
-            ax = fast(x, *args) + torch.einsum("...kn,...k->...n", c, mu)
+            ax = op(x, *args) + torch.einsum("...kn,...k->...n", c, mu)
             return torch.cat((ax, torch.einsum("...kn,...n->...k", c, x)), -1)
 
-        fast_kkt = bordered_fast
+        return bordered_op
+
+    def _lift_x_operator(op: Operator) -> Operator:
+        def lifted(v: Tensor, c: Tensor, *args: Any) -> Tensor:
+            del c
+            return torch.cat((op(v[..., :n], *args), v[..., n:]), dim=-1)
+
+        return lifted
 
     def constraint_part(v: Tensor, c: Tensor, *_: Any) -> Tensor:
         x, mu = v[..., :n], v[..., n:]
         ct_mu = torch.einsum("...kn,...k->...n", c, mu)
         return torch.cat((ct_mu, torch.einsum("...kn,...n->...k", c, x)), -1)
 
-    kkt_preconditioner: Operator | None = None
-    if preconditioner is not None:
-        prec = preconditioner
+    kkt = _border_operator(matvec)
+    fast_kkt = None if fast_matvec is None else _border_operator(fast_matvec)
+    kkt_preconditioner = (
+        None if preconditioner is None else _lift_x_operator(preconditioner)
+    )
+    operators: tuple[tuple[str, Operator], ...] = (
+        ("constraint", constraint_part),
+    )
+    if residual_scale is not None:
+        operators = (
+            *operators,
+            ("residual_scale", _lift_x_operator(residual_scale)),
+        )
 
-        def bordered_preconditioner(v: Tensor, c: Tensor, *args: Any) -> Tensor:
-            return torch.cat((prec(v[..., :n], *args), v[..., n:]), dim=-1)
-
-        kkt_preconditioner = bordered_preconditioner
-
-    # The constraint part is the same for the transposed (symmetric) system.
+    # The constraint and residual-scale operators are the same for the
+    # transposed (symmetric) system.
     result = _implicit_solve(
         kkt,
         bordered,
@@ -249,6 +281,9 @@ def constrained_solve(
         rtol=rtol,
         atol=atol,
         maxiter=maxiter,
+        derivative_rtol=derivative_rtol,
+        derivative_atol=derivative_atol,
+        derivative_maxiter=derivative_maxiter,
         vdims=1,
         early_exit=early_exit,
         fast_matvec=fast_kkt,
@@ -256,7 +291,7 @@ def constrained_solve(
         inner_rtol=inner_rtol,
         refinements=refinements,
         fallback=fallback,
-        operators=(("constraint", constraint_part),),
+        operators=operators,
     )
     solution = result.solution[..., :n]
     violation = torch.einsum("...kn,...n->...k", constraint, solution) - value

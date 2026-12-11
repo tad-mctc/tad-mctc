@@ -84,6 +84,7 @@ is the identity on the detached solution (as dxtb's implicit SCF root).
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, Literal
@@ -128,6 +129,37 @@ _METHODS: dict[str, Callable[..., LinearSolveResult]] = {
     "bicgstab": bicgstab,
     "gmres": gmres,
 }
+
+
+def _pack_options(
+    rtol: float,
+    atol: float,
+    maxiter: int | None,
+    vdims: int,
+    early_exit: bool | None,
+) -> tuple[tuple[str, Any], ...]:
+    """Pack static solver options into a hashable key-value tuple."""
+    return (
+        ("rtol", rtol),
+        ("atol", atol),
+        ("maxiter", maxiter),
+        ("vdims", vdims),
+        ("early_exit", early_exit),
+    )
+
+
+def _unsqueeze_vdims(tensor: Tensor, vdims: int) -> Tensor:
+    """Append ``vdims`` trailing size-1 dimensions to a batch-shaped tensor."""
+    for _ in range(vdims):
+        tensor = tensor.unsqueeze(-1)
+    return tensor
+
+
+def _converged_mask(status: Tensor, vdims: int) -> Tensor:
+    """Convergence mask broadcastable to vector tensors (Dynamo-safe)."""
+    # Avoid `LinearSolveResult.converged`, which Dynamo (PyTorch 2.7) does
+    # not trace.
+    return _unsqueeze_vdims(status == STATUS_CONVERGED, vdims)
 
 
 def _transpose(matvec: Operator) -> Operator:
@@ -178,6 +210,7 @@ class _LinearSystem:
     linearize: Linearization | None
     rlinearize: Linearization | None
     options: tuple[tuple[str, Any], ...]
+    derivative_options: tuple[tuple[str, Any], ...] | None = None
     fast_matvec: Operator | None = None
     fast_rmatvec: Operator | None = None
     refinement: tuple[float, int, bool] = (1e-5, 5, False)
@@ -284,9 +317,23 @@ class _LinearSystem:
             else:
                 result = self.numerical(rhs_value, detached, initial)
 
+            # Replace non-finite iterates of failed lanes with zero before
+            # saving/returning the primal solution so a failed lane's raw
+            # NaN/inf iterate cannot produce `0 * NaN` in shared-parameter
+            # pullbacks or downstream pre-mask ops. Finite partial iterates
+            # and all diagnostics remain untouched.
+            converged = _converged_mask(
+                result.status, dict(self.options)["vdims"]
+            )
+            safe_solution = torch.where(
+                converged | torch.isfinite(result.solution),
+                result.solution,
+                torch.zeros_like(result.solution),
+            )
+
         # Not `result._replace`, which Dynamo (PyTorch 2.7) does not trace
         return LinearSolveResult(
-            solution=self.attach(result.solution, rhs, params),
+            solution=self.attach(safe_solution, rhs, params),
             residual=result.residual,
             target=result.target,
             iterations=result.iterations,
@@ -332,9 +379,12 @@ class _LinearSystem:
             params = tuple(
                 p.view_as(p) if isinstance(p, Tensor) else p for p in params
             )
-            return _ImplicitLinearSolveReverse.apply(
-                solution, rhs, self, *params
+            fn_cls = (
+                _COMPILED_REVERSE_BY_ARITY[len(params)]
+                if len(params) < len(_COMPILED_REVERSE_BY_ARITY)
+                else _ImplicitLinearSolveReverse
             )
+            return fn_cls.apply(solution, rhs, self, *params)
         return _ImplicitLinearSolve.apply(solution, rhs, self, *params)
 
     def derivative(self, rhs: Tensor, params: tuple[Any, ...]) -> Tensor:
@@ -342,12 +392,15 @@ class _LinearSystem:
         Solution of a derivative system, NaN for systems that did not
         converge.
         """
-        result = self.solve(rhs, params)
-        # Not the `converged` property, which Dynamo (PyTorch 2.7) does not
-        # trace
-        converged = result.status == STATUS_CONVERGED
-        for _ in range(dict(self.options)["vdims"]):
-            converged = converged.unsqueeze(-1)
+        solver = (
+            self
+            if self.derivative_options is None
+            else replace(self, options=self.derivative_options)
+        )
+        result = solver.solve(rhs, params)
+        converged = _converged_mask(
+            result.status, dict(solver.options)["vdims"]
+        )
         return mask_converged(result.solution, converged)
 
 
@@ -432,11 +485,6 @@ def _refine(
     stagnation = torch.zeros_like(active)
     iterations = torch.zeros_like(active, dtype=torch.int64)
 
-    def keep(t: Tensor) -> Tensor:  # batch shape -> shape of `norm`
-        for _ in range(vdims):
-            t = t.unsqueeze(-1)
-        return t
-
     exit_early = _exit_early(active, options["early_exit"])
     for _ in range(steps + 1):
         if exit_early and not bool(active.any()):
@@ -455,7 +503,9 @@ def _refine(
         trial_norm = vnorm(trial_residual, vdims)
 
         worse = active & ~(trial_norm < norm)
-        failed = worse & keep(inner.status == STATUS_BREAKDOWN)
+        failed = worse & _unsqueeze_vdims(
+            inner.status == STATUS_BREAKDOWN, vdims
+        )
         breakdown = breakdown | failed
         stagnation = stagnation | (worse & ~failed)
         accept = active & ~worse
@@ -463,7 +513,9 @@ def _refine(
         x = torch.where(accept, trial, x)
         residual = torch.where(accept, trial_residual, residual)
         norm = torch.where(accept, trial_norm, norm)
-        iterations = iterations + torch.where(active, keep(inner.iterations), 0)
+        iterations = iterations + torch.where(
+            active, _unsqueeze_vdims(inner.iterations, vdims), 0
+        )
         active = accept & (norm > target)
 
     refined = finalize(
@@ -482,10 +534,10 @@ def _refine(
             **operators,
         )
         x = torch.where(retry, exact.solution, x)
-        norm = torch.where(retry, keep(exact.residual), norm)
-        extra = torch.where(retry, keep(exact.iterations), 0)
+        norm = torch.where(retry, _unsqueeze_vdims(exact.residual, vdims), norm)
+        extra = torch.where(retry, _unsqueeze_vdims(exact.iterations, vdims), 0)
         iterations = iterations + extra
-        status = keep(exact.status)
+        status = _unsqueeze_vdims(exact.status, vdims)
         breakdown = torch.where(retry, status == STATUS_BREAKDOWN, breakdown)
         stagnation = torch.where(retry, status == STATUS_STAGNATED, stagnation)
 
@@ -640,6 +692,41 @@ class _ImplicitLinearSolve(_ImplicitLinearSolveReverse):
         return _tangent(ctx.system, solution, params, rhs_dot, params_dot)
 
 
+# In PyTorch 2.7 to 2.14, Dynamo's no-grad `AutogradFunctionVariable.call_apply`
+# decides whether to omit `ctx` via `len(args) - 1 == len(sig.parameters)`.
+# A variadic `forward(solution, rhs, system, *params)` has 4 parameters and
+# only matches `len(params) == 1`; for 0 or >= 2 params (including during
+# `backward`'s own `derivative` solve), Dynamo passes `ctx` as `solution`.
+# Fixed-arity subclasses built once at import time keep `len(sig.parameters)`
+# equal to the exact argument count with zero dynamic tracing overhead.
+def _make_compiled_reverse(arity: int) -> type[_ImplicitLinearSolveReverse]:
+    def forward(solution: Tensor, *rest: Any) -> Tensor:
+        del rest
+        return solution.clone()
+
+    names = ("solution", "rhs", "system", *(f"p{i}" for i in range(arity)))
+    setattr(
+        forward,
+        "__signature__",
+        inspect.Signature(
+            [
+                inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                for name in names
+            ]
+        ),
+    )
+    return type(
+        f"_ImplicitLinearSolveReverse_{arity}",
+        (_ImplicitLinearSolveReverse,),
+        {"forward": staticmethod(forward)},
+    )
+
+
+_COMPILED_REVERSE_BY_ARITY: tuple[type[_ImplicitLinearSolveReverse], ...] = (
+    tuple(_make_compiled_reverse(arity) for arity in range(9))
+)
+
+
 def _tangent(
     system: _LinearSystem,
     solution: Tensor,
@@ -695,6 +782,9 @@ def implicit_solve(
     rtol: float = 1e-10,
     atol: float = 1e-12,
     maxiter: int | None = None,
+    derivative_rtol: float | None = None,
+    derivative_atol: float | None = None,
+    derivative_maxiter: int | None = None,
     vdims: int = 1,
     early_exit: bool | None = None,
     fast_matvec: Operator | None = None,
@@ -767,11 +857,25 @@ def implicit_solve(
     x0 : Tensor | None, optional
         Initial guess of the primal solve. Defaults to zero.
     rtol : float, optional
-        Relative tolerance of all solves. Defaults to ``1e-10``.
+        Relative tolerance of the primal solve (and of derivative solves
+        unless overridden by ``derivative_rtol``). Defaults to ``1e-10``.
     atol : float, optional
-        Absolute tolerance of all solves. Defaults to ``1e-12``.
+        Absolute tolerance of the primal solve (and of derivative solves
+        unless overridden by ``derivative_atol``). Defaults to ``1e-12``.
     maxiter : int | None, optional
-        Iteration limit of all solves. Defaults to twice the vector size.
+        Iteration limit of the primal solve (and of derivative solves unless
+        overridden by ``derivative_maxiter``). Defaults to twice the vector
+        size.
+    derivative_rtol : float | None, optional
+        Relative tolerance for reverse-mode adjoint and forward-mode tangent
+        solves (at every derivative order). ``None`` (default) inherits
+        ``rtol``.
+    derivative_atol : float | None, optional
+        Absolute tolerance for derivative solves. ``None`` (default) inherits
+        ``atol``.
+    derivative_maxiter : int | None, optional
+        Iteration limit for derivative solves. ``None`` (default) inherits
+        ``maxiter``.
     vdims : int, optional
         Number of trailing dimensions forming the vector. Defaults to ``1``.
     early_exit : bool | None, optional
@@ -863,6 +967,9 @@ def implicit_solve(
         rtol=rtol,
         atol=atol,
         maxiter=maxiter,
+        derivative_rtol=derivative_rtol,
+        derivative_atol=derivative_atol,
+        derivative_maxiter=derivative_maxiter,
         vdims=vdims,
         early_exit=early_exit,
         fast_matvec=fast_matvec,
@@ -889,6 +996,9 @@ def _implicit_solve(
     rtol: float,
     atol: float,
     maxiter: int | None,
+    derivative_rtol: float | None,
+    derivative_atol: float | None,
+    derivative_maxiter: int | None,
     vdims: int,
     early_exit: bool | None,
     fast_matvec: Operator | None,
@@ -929,6 +1039,20 @@ def _implicit_solve(
             f"The number of refinements ({refinements}) is negative."
         )
 
+    derivative_options: tuple[tuple[str, Any], ...] | None = None
+    if (
+        derivative_rtol is not None
+        or derivative_atol is not None
+        or derivative_maxiter is not None
+    ):
+        derivative_options = _pack_options(
+            rtol if derivative_rtol is None else derivative_rtol,
+            atol if derivative_atol is None else derivative_atol,
+            maxiter if derivative_maxiter is None else derivative_maxiter,
+            vdims,
+            early_exit,
+        )
+
     system = _LinearSystem(
         matvec=matvec,
         rmatvec=rmatvec,
@@ -938,13 +1062,8 @@ def _implicit_solve(
         transpose_preconditioner=transpose_preconditioner,
         linearize=linearize,
         rlinearize=rlinearize,
-        options=(
-            ("rtol", rtol),
-            ("atol", atol),
-            ("maxiter", maxiter),
-            ("vdims", vdims),
-            ("early_exit", early_exit),
-        ),
+        options=_pack_options(rtol, atol, maxiter, vdims, early_exit),
+        derivative_options=derivative_options,
         fast_matvec=fast_matvec,
         fast_rmatvec=fast_rmatvec,
         refinement=(inner_rtol, refinements, fallback),
