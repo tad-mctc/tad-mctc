@@ -14,9 +14,9 @@ radii tables and model parameters for the two EEQBC parametrizations
 described below -- mctc-lib itself has no EEQBC-specific counting function,
 since EEQBC lives in `multicharge`, one level up the Grimme-group stack.
 
-Building `gen_refs_fortran` fetches mctc-lib v0.5.2 from GitHub and builds
-it from source, via [fpm](https://fpm.fortran-lang.org/) (`fpm.toml`) or
-[Meson](https://mesonbuild.com/) (`meson.build`, `subprojects/mctc-lib.wrap`)
+Building `gen_refs_fortran` fetches the latest `mctc-lib` (`main`) from GitHub
+and builds it from source, via [fpm](https://fpm.fortran-lang.org/) (`fpm.toml`)
+or [Meson](https://mesonbuild.com/) (`meson.build`, `subprojects/mctc-lib.wrap`)
 -- whichever you prefer. Neither hardcodes a compiler: both use whatever
 Fortran compiler they default to, or `$FC`/`FPM_FC` if set.
 
@@ -103,12 +103,12 @@ directly:
    normalized Pauling EN table with actinide overrides is constructed inline
    inside `new_eeqbc2025_model` (identical in both EEQBC2025 and EEQBC g-xTB).
 3. Linking `multicharge` would pull in BLAS/LAPACK dependencies, whereas
-   `mctc-lib` v0.5.2 already provides all counting functions (`erf`/`erf_en`
-   with `norm_exp`), `get_pauling_en`, and `wrap_to_central_cell` with zero
-   extra dependencies.
+   `mctc-lib` already provides all counting functions (`erf`/`erf_en` with
+   `norm_exp`), `get_pauling_en`, and `wrap_to_central_cell` with zero extra
+   dependencies.
 
-A build against `mctc-lib` v0.5.2 reproduces all keys of all references to
-within `2e-15`.
+A build against `mctc-lib` reproduces all keys of all references to within
+`5e-15`.
 
 ## Periodic cells
 
