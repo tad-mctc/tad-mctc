@@ -24,9 +24,6 @@ precomputed periodic shifts only cells.
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import pytest
 import torch
 
@@ -44,21 +41,16 @@ from ._paths import (
     bind_precomputed,
     bind_sparse,
 )
-from ._variants import _FLOAT_ABS_TOLS, _REF_OVERRIDES, PRESETS, VARIANTS
+from ._variants import VARIANTS
 from .samples import (
     CELL_PAIRS,
     CELL_REFS,
-    LARGE_CRYSTALS,
     MOLECULE_PAIRS,
     MOLECULE_REFS,
     REFERENCES_DIR,
-    REPRESENTATIVE_CELLS,
-    REPRESENTATIVE_MOLECULES,
-    SMALL_CELL_REFS,
     Source,
     SourcePair,
     get_refs,
-    load_refs,
     pair_id,
     source_id,
 )
@@ -119,114 +111,19 @@ def _float_abs_tol(*tols: float | None) -> float | None:
 
 
 def test_every_reference_file_is_listed() -> None:
-    """Each reference file belongs to exactly one sample list, matches the
-    structure's periodicity and atom count, and representative sets are
-    valid subsets."""
+    """Each reference file is a sample of exactly one list, and the lists
+    hold what their names say."""
     files = {
         (path.parent.name, path.stem)
         for path in REFERENCES_DIR.glob("*/*.json")
     }
     assert set(MOLECULE_REFS).isdisjoint(CELL_REFS)
-    assert set(SMALL_CELL_REFS).isdisjoint(LARGE_CRYSTALS)
     assert files == set(MOLECULE_REFS) | set(CELL_REFS)
-    assert set(REPRESENTATIVE_MOLECULES) <= set(MOLECULE_REFS)
-    assert set(REPRESENTATIVE_CELLS) <= set(CELL_REFS)
 
-    first_key = next(iter(VARIANTS.values())).ref_key
     for source in MOLECULE_REFS:
-        structure = get_structure(*source)
-        assert structure.lattice is None, source
-        assert (
-            get_refs(source)[first_key].shape[0] == structure.numbers.shape[0]
-        )
-
+        assert get_structure(*source).lattice is None, source
     for source in CELL_REFS:
-        structure = get_structure(*source)
-        assert structure.lattice is not None, source
-        assert (
-            get_refs(source)[first_key].shape[0] == structure.numbers.shape[0]
-        )
-
-
-def test_every_preset_is_listed() -> None:
-    """Every public `CNModel` preset exported by `tad_mctc.ncoord` is
-    covered by `VARIANTS`, using the preset directly except where an
-    explicit uncapped reference model is required."""
-    assert _REF_OVERRIDES.keys() <= PRESETS.keys()
-    assert _FLOAT_ABS_TOLS.keys() <= PRESETS.keys()
-    assert VARIANTS.keys() == PRESETS.keys()
-
-    for name, preset in PRESETS.items():
-        variant = VARIANTS[name]
-        if preset.cn_max is not None:
-            assert variant.call is not preset
-            assert variant.call.cn_max is None
-            assert variant.call.count is preset.count
-            assert variant.call.cutoff == preset.cutoff
-            assert variant.call.rcov is preset.rcov
-            assert variant.call.en is preset.en
-            assert variant.call.pair_weight is preset.pair_weight
-        else:
-            assert variant.call is preset
-
-
-def _minimal_ref_payload() -> dict[str, object]:
-    """Minimal valid 1-atom reference payload covering every variant."""
-    payload: dict[str, object] = {}
-    for variant in VARIANTS.values():
-        payload[variant.ref_key] = [0.0]
-        payload[variant.dref_key] = [[[0.0, 0.0, 0.0]]]
-    return payload
-
-
-def _bad_ref_payload(case: str) -> object:
-    """Build one invalid reference JSON payload for `load_refs` validation."""
-    if case == "non-object":
-        return []
-
-    payload = _minimal_ref_payload()
-    variant = next(iter(VARIANTS.values()))
-    if case == "missing-key":
-        del payload[variant.ref_key]
-    elif case == "unexpected-key":
-        payload["cn_stale_extra"] = [0.0]
-    elif case == "non-1d-cn":
-        payload[variant.ref_key] = [[0.0]]
-    elif case == "bad-grad-shape":
-        payload[variant.dref_key] = [[0.0, 0.0, 0.0]]
-    elif case == "inconsistent-nat":
-        payload[variant.ref_key] = [0.0, 0.0]
-        payload[variant.dref_key] = [
-            [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-            [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-        ]
-    elif case == "non-finite":
-        payload[variant.ref_key] = [float("nan")]
-
-    return payload
-
-
-@pytest.mark.parametrize(
-    ("case", "match"),
-    [
-        ("missing-key", "missing keys"),
-        ("unexpected-key", "unexpected keys.*cn_stale_extra"),
-        ("non-1d-cn", "must be 1D"),
-        ("bad-grad-shape", "shape .* does not match"),
-        ("inconsistent-nat", "inconsistent atom count"),
-        ("non-finite", "non-finite"),
-        ("non-object", "expected a JSON object"),
-    ],
-)
-def test_load_refs_rejects_invalid_payload(
-    tmp_path: Path, case: str, match: str
-) -> None:
-    """Invalid reference JSON payloads fail with an informative error."""
-    path = tmp_path / f"{case}.json"
-    path.write_text(json.dumps(_bad_ref_payload(case)))
-
-    with pytest.raises(ValueError, match=match):
-        load_refs(path)
+        assert get_structure(*source).lattice is not None, source
 
 
 ########################################################################

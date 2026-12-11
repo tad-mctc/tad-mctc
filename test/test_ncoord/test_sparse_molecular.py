@@ -35,7 +35,18 @@ from torch.func import vmap
 from tad_mctc.autograd import dgradcheck, dgradgradcheck
 from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure
-from tad_mctc.ncoord import CNModel, cn_d3
+from tad_mctc.ncoord import (
+    CNModel,
+    cn_d3,
+    cn_d4,
+    cn_eeq,
+    cn_eeq_en,
+    cn_eeqbc2025,
+    cn_eeqbc2025_en,
+    cn_eeqbc_gxtb,
+    cn_eeqbc_gxtb_en,
+    cn_gfn2,
+)
 from tad_mctc.ncoord import common as common_module
 from tad_mctc.ncoord.common import NeighborListMode
 from tad_mctc.ncoord.count import erf_count, exp_count
@@ -44,7 +55,6 @@ from tad_mctc.typing import DD, Callable, Tensor
 
 from ..conftest import DEVICE
 from ..utils import hydrogens, jacrev
-from ._variants import PRESETS
 
 ########################################################################
 # A cutoff that truncates
@@ -69,8 +79,15 @@ from ._variants import PRESETS
 TRUNCATING_CUTOFF = 8.0
 
 truncated_variants: dict[str, CNModel] = {
-    name.removeprefix("cn_"): model.replace(cutoff=TRUNCATING_CUTOFF)
-    for name, model in PRESETS.items()
+    "d3": cn_d3.replace(cutoff=TRUNCATING_CUTOFF),
+    "gfn2": cn_gfn2.replace(cutoff=TRUNCATING_CUTOFF),
+    "eeq": cn_eeq.replace(cutoff=TRUNCATING_CUTOFF),
+    "d4": cn_d4.replace(cutoff=TRUNCATING_CUTOFF),
+    "eeq_en": cn_eeq_en.replace(cutoff=TRUNCATING_CUTOFF),
+    "eeqbc2025": cn_eeqbc2025.replace(cutoff=TRUNCATING_CUTOFF),
+    "eeqbc2025_en": cn_eeqbc2025_en.replace(cutoff=TRUNCATING_CUTOFF),
+    "eeqbc_gxtb": cn_eeqbc_gxtb.replace(cutoff=TRUNCATING_CUTOFF),
+    "eeqbc_gxtb_en": cn_eeqbc_gxtb_en.replace(cutoff=TRUNCATING_CUTOFF),
 }
 
 
