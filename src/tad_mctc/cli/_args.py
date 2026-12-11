@@ -27,7 +27,14 @@ import argparse
 
 import torch
 
-from ..ncoord import cn_d3, cn_d4, cn_eeq, cn_eeqbc, cn_gfn2
+from ..ncoord import (
+    cn_d3,
+    cn_d4,
+    cn_eeq,
+    cn_eeqbc2025,
+    cn_eeqbc_gxtb,
+    cn_gfn2,
+)
 from ..ncoord.common import CNModel
 
 __all__ = ["CN_MODELS", "DTYPES", "build_parser"]
@@ -36,7 +43,8 @@ CN_MODELS: dict[str, CNModel] = {
     "d3": cn_d3,
     "d4": cn_d4,
     "eeq": cn_eeq,
-    "eeqbc": cn_eeqbc,
+    "eeqbc2025": cn_eeqbc2025,
+    "eeqbc_gxtb": cn_eeqbc_gxtb,
     "gfn2": cn_gfn2,
 }
 """Available ``--cn`` choices, keyed by the name used on the command line."""
@@ -89,7 +97,10 @@ def build_parser() -> argparse.ArgumentParser:
         dest="cn",
         choices=sorted(CN_MODELS),
         default="d3",
-        help="Coordination number model to evaluate. Defaults to 'd3'.",
+        help=(
+            "Coordination number model to evaluate ('eeqbc2025': multicharge "
+            "EEQBC2025; 'eeqbc_gxtb': g-xTB EEQBC). Defaults to 'd3'."
+        ),
     )
     parser.add_argument(
         "--neighbor",

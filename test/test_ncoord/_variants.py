@@ -15,95 +15,83 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-The one table naming every coordination-number variant this package ships,
-each against its own :class:`~tad_mctc.ncoord.common.CNModel`, cutoff, and the two
-Fortran reference keys :mod:`samples`' ``Refs`` stores for it (the value
-``cn_<variant>`` and the derivative ``dcn_<variant>dr``). Every test that
-runs over all variants takes them from this table rather than listing
-them itself, so a new variant cannot be silently missed by one file.
+Authoritative registry of coordination-number presets and reference-test
+variants.
+
+`PRESETS` discovers every public :class:`~tad_mctc.ncoord.common.CNModel`
+exported by :mod:`tad_mctc.ncoord` (explicitly excluding private names).
+`VARIANTS` maps each variant name to the model evaluated against the stored
+Fortran references in :mod:`samples`, deriving the value key
+(``cn_<variant>``) and gradient key (``dcn_<variant>dr``) directly from the
+variant entry rather than duplicating strings. Every test that sweeps presets
+or reference variants takes them from here so a new variant cannot be silently
+missed by one file.
 """
 
 from __future__ import annotations
 
 from typing import NamedTuple
 
-from tad_mctc.ncoord import (
-    cn_d3,
-    cn_d4,
-    cn_eeq,
-    cn_eeq_en,
-    cn_eeqbc,
-    cn_eeqbc_en,
-    cn_gfn2,
-    defaults,
-)
+from tad_mctc import ncoord
 from tad_mctc.ncoord.common import CNModel
+
+PRESETS: dict[str, CNModel] = {
+    name: obj
+    for name, obj in sorted(vars(ncoord).items())
+    if not name.startswith("_") and isinstance(obj, CNModel)
+}
+"""Every public :class:`~tad_mctc.ncoord.common.CNModel` preset exported by
+:mod:`tad_mctc.ncoord`, keyed by its public name."""
 
 
 class Variant(NamedTuple):
+    """Reference-test entry binding a variant name to its evaluated model."""
+
+    name: str
     call: CNModel
-    ref_key: str
-    dref_key: str
-    cutoff: float
     abs_tol: float | None = None
+
+    @property
+    def ref_key(self) -> str:
+        """Fortran reference key for the coordination number."""
+        return self.name
+
+    @property
+    def dref_key(self) -> str:
+        """Fortran reference key for the Cartesian position Jacobian."""
+        return f"d{self.name}dr"
 
 
 # `cn_eeq`'s public preset caps at `cn_max=8`, but the stored Fortran
 # reference is the uncapped construction (matching mctc-lib's own uncapped
 # CN), so this uncapped model is what `VARIANTS["cn_eeq"]` calls; the cap
 # itself is exercised separately (`test_model.py`, `test_reference.py::
-# test_single_cnmax`).
-_cn_eeq_uncapped = cn_eeq.replace(cn_max=None)
+# test_single_cnmax`, and every test iterating `PRESETS`).
+_REF_OVERRIDES: dict[str, CNModel] = {
+    "cn_eeq": PRESETS["cn_eeq"].replace(cn_max=None),
+}
+
+# Single-precision absolute tolerances for variants whose counting function
+# or EN weighting compounds more `float32` roundoff than `pytest.approx`'s
+# default `1e-6` relative tolerance (see `test_reference._assert_close`).
+_FLOAT_ABS_TOLS: dict[str, float] = {
+    "cn_gfn2": 1e-5,
+    "cn_eeq_en": 1e-5,
+    "cn_eeqbc2025": 1e-5,
+    "cn_eeqbc2025_en": 1e-5,
+    "cn_eeqbc_gxtb": 1e-5,
+    "cn_eeqbc_gxtb_en": 1e-5,
+}
 
 # Every variant is exercised against the full shared sample list(s): every
 # stored sample carries a `cn_<variant>`/`dcn_<variant>dr` pair for every
 # variant (see `samples.py`), so there is no reason for a variant to see
 # only a subset of either.
 VARIANTS: dict[str, Variant] = {
-    "cn_d3": Variant(
-        cn_d3,
-        "cn_d3",
-        "dcn_d3dr",
-        defaults.CUTOFF_D3,
-    ),
-    "cn_d4": Variant(
-        cn_d4,
-        "cn_d4",
-        "dcn_d4dr",
-        defaults.CUTOFF_D4,
-    ),
-    "cn_gfn2": Variant(
-        cn_gfn2,
-        "cn_gfn2",
-        "dcn_gfn2dr",
-        defaults.CUTOFF_GFN2,
-        abs_tol=1e-5,
-    ),
-    "cn_eeq": Variant(
-        _cn_eeq_uncapped,
-        "cn_eeq",
-        "dcn_eeqdr",
-        _cn_eeq_uncapped.cutoff,
-    ),
-    "cn_eeqbc": Variant(
-        cn_eeqbc,
-        "cn_eeqbc",
-        "dcn_eeqbcdr",
-        defaults.CUTOFF_EEQBC,
-        abs_tol=1e-5,
-    ),
-    "cn_eeq_en": Variant(
-        cn_eeq_en,
-        "cn_eeq_en",
-        "dcn_eeq_endr",
-        _cn_eeq_uncapped.cutoff,
-        abs_tol=1e-5,
-    ),
-    "cn_eeqbc_en": Variant(
-        cn_eeqbc_en,
-        "cn_eeqbc_en",
-        "dcn_eeqbc_endr",
-        defaults.CUTOFF_EEQBC,
-        abs_tol=1e-5,
-    ),
+    name: Variant(
+        name,
+        _REF_OVERRIDES.get(name, preset),
+        abs_tol=_FLOAT_ABS_TOLS.get(name),
+    )
+    for name, preset in PRESETS.items()
 }

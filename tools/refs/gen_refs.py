@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,16 @@ TOOL_CANDIDATES = [
 ]
 OUT_DIR = Path(__file__).resolve().parents[2] / "test" / "references"
 
+SUB_ULP_TOL = 1e-16
+"""Magnitude threshold below which reference scalars are flushed to ``0``.
+
+Reference tests compare in float64 with ``ATOL_DOUBLE = 1e-11`` and ``rtol=0``
+(so ``1e-16`` is five orders of magnitude tighter than the test tolerance).
+Flushing sub-ULP ``erf``/``exp`` tail values (e.g. ``1e-24``..``1e-96``) and
+signed zeros to integer ``0`` keeps the JSON fixtures compact and removes
+``0.0``/``-0.0`` noise without touching ``NaN``/``inf`` values.
+"""
+
 # Every structure that gets a reference, as a `(collection, record)` pair for
 # `get_structure`. The tests load whatever JSON files this writes, so adding
 # an entry here and rerunning is all a new reference needs.
@@ -45,6 +56,7 @@ SAMPLE_LIST: list[tuple[str, str]] = [
     ("mb16_43", "SiH4"),
     ("heavy28", "pbh4_bih3"),
     ("other", "C6H5I-CH3SH"),
+    ("other", "AmF3"),
     ("mb16_43", "01"),
     ("mb16_43", "02"),
     ("mb16_43", "03"),
@@ -77,13 +89,53 @@ def find_tool() -> Path:
     )
 
 
+def _flush_sub_ulp(value: Any, tol: float = SUB_ULP_TOL) -> Any:
+    """Recursively flush scalars with ``abs(x) < tol`` to integer ``0``."""
+    if isinstance(value, list):
+        return [_flush_sub_ulp(item, tol) for item in value]
+
+    if isinstance(value, float) and abs(value) < tol:
+        return 0
+
+    return value
+
+
+def format_reference_json(
+    data: dict[str, Any], tol: float = SUB_ULP_TOL
+) -> str:
+    """
+    Format reference data as compact, diff-friendly standard JSON.
+
+    Top-level keys are indented by two spaces. One-dimensional CN arrays sit on
+    a single compact line, while nested ``(nat, nat, 3)`` gradient arrays place
+    one atom row (``nat`` 3-vectors) per line so adding a variant keeps diffs
+    small and readable without rewriting large lines. Scalars with magnitude
+    below ``tol`` are flushed to ``0``; non-finite floats raise ``ValueError``.
+    """
+    dump = partial(json.dumps, separators=(",", ":"), allow_nan=False)
+    entries: list[str] = []
+
+    for key, raw_value in data.items():
+        value = _flush_sub_ulp(raw_value, tol)
+        key_json = json.dumps(key)
+
+        if isinstance(value, list) and value and isinstance(value[0], list):
+            rows = ",\n".join(f"    {dump(row)}" for row in value)
+            entries.append(f"  {key_json}: [\n{rows}\n  ]")
+        else:
+            entries.append(f"  {key_json}: {dump(value)}")
+
+    body = ",\n".join(entries)
+    return f"{{\n{body}\n}}\n" if entries else "{}\n"
+
+
 def run_tool(
     tool: Path,
     numbers: list[int],
     positions: list[list[float]],
     lattice: list[list[float]] | None = None,
     periodic: list[bool] | None = None,
-) -> Any:
+) -> dict[str, Any]:
     lines = [str(len(numbers))]
     for z, (x, y, zz) in zip(numbers, positions):
         lines.append(f"{z} {x!r} {y!r} {zz!r}")
@@ -104,7 +156,13 @@ def run_tool(
         text=True,
         check=True,
     )
-    return json.loads(result.stdout)
+    parsed = json.loads(result.stdout)
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"Expected JSON object from {tool}, got {type(parsed).__name__}"
+        )
+
+    return parsed
 
 
 def main() -> None:
@@ -129,7 +187,7 @@ def main() -> None:
             )
 
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(data, indent=2) + "\n")
+        out.write_text(format_reference_json(data))
         print(f"wrote {out}")
 
 

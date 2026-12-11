@@ -51,6 +51,33 @@ from ._timing import Timings
 
 __all__ = ["main"]
 
+# Longest non-CN stage labels emitted during sparse and dense runs.
+_MIN_SPARSE_LABEL_WIDTH = len("nlist: ghost pairs to atoms")
+_MIN_DENSE_LABEL_WIDTH = len("build periodic shifts")
+
+
+def _cn_stage_label(args: argparse.Namespace) -> str:
+    """Stage label for evaluating the chosen coordination-number model."""
+    if args.neighbor == "sparse":
+        return f"cn_{args.cn} (sparse, {args.mode})"
+    return f"cn_{args.cn} (dense)"
+
+
+def _label_width(args: argparse.Namespace) -> int:
+    """Live timing column width sized to the stages of this run."""
+    width = (
+        _MIN_SPARSE_LABEL_WIDTH
+        if args.neighbor == "sparse"
+        else _MIN_DENSE_LABEL_WIDTH
+    )
+    if args.nlist_only:
+        return width
+
+    cn_label = _cn_stage_label(args)
+    if args.compile:
+        cn_label = f"torch.compile ({cn_label})"
+    return max(width, len(cn_label))
+
 
 def _build_neighborlist(
     structure: Structure, cutoff: float, timings: Timings
@@ -76,7 +103,7 @@ def _coordination_number(
 ) -> Tensor:
     """Evaluate ``model`` on ``structure`` through the path the arguments
     select, timing each step."""
-    label = f"cn_{args.cn}"
+    label = _cn_stage_label(args)
 
     if args.neighbor == "sparse":
         nbl = _build_neighborlist(structure, model.cutoff, timings)
@@ -85,7 +112,7 @@ def _coordination_number(
             lambda s, p: model(s, pairs=p, mode=args.mode),
             structure,
             nbl,
-            f"{label} (sparse, {args.mode})",
+            label,
             timings,
         )
 
@@ -95,7 +122,7 @@ def _coordination_number(
             lambda s, p: model(s),
             structure,
             None,
-            f"{label} (dense)",
+            label,
             timings,
         )
 
@@ -109,7 +136,7 @@ def _coordination_number(
         lambda s, p: model(s, pairs=p),
         structure,
         shifts,
-        f"{label} (dense)",
+        label,
         timings,
     )
 
@@ -182,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
 def _run(args: argparse.Namespace) -> None:
     """Carry out the run the parsed arguments describe."""
     model = CN_MODELS[args.cn]
-    timings = Timings(args.timing)
+    timings = Timings(args.timing, label_width=_label_width(args))
 
     with timings.stage("read structure"):
         structure = read_structure(args.structure, dtype=DTYPES[args.dtype])

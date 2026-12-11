@@ -28,14 +28,14 @@ from tad_mctc.ncoord import CNModel, erf_count, exp_count, gfn2_count
 from tad_mctc.typing import DD, CountingFunction
 
 from ..conftest import DEVICE
-from ._variants import VARIANTS
+from ._variants import PRESETS
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
 def test_fail(variant_name: str, dtype: torch.dtype) -> None:
     dd: DD = {"device": DEVICE, "dtype": dtype}
-    function = VARIANTS[variant_name].call
+    function = PRESETS[variant_name]
 
     numbers = torch.tensor([1, 1], device=DEVICE)
     positions = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], **dd)

@@ -18,9 +18,10 @@
 Coordination number references computed by mctc-lib itself (see
 ``tools/refs``), one JSON file per structure under
 ``test/references/<collection>/<record>.json``. The molecules are listed
-in `MOLECULE_REFS`, the periodic cells in `CELL_REFS`, and `refs` holds
-the references of both, keyed by the ``(collection, record)`` pair --
-the same pair `test/utils.py`'s loaders take.
+in `MOLECULE_REFS`, the periodic cells in `CELL_REFS`, and `get_refs`
+loads and caches the references of both, keyed by the
+``(collection, record)`` pair -- the same pair `test/utils.py`'s loaders
+take.
 
 Also the hand-built periodic structures that several tests share:
 `carbon_pair`, a small cell, and `bulk_and_slab`, a batch of two cells.
@@ -29,8 +30,8 @@ Also the hand-built periodic structures that several tests share:
 from __future__ import annotations
 
 import json
+from functools import cache
 from pathlib import Path
-from typing import TypedDict
 
 import torch
 
@@ -38,50 +39,100 @@ from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.typing import DD, Tensor
 
 from ..utils import load_structure
+from ._variants import VARIANTS
 
-_REFERENCES_DIR = Path(__file__).resolve().parents[1] / "references"
+REFERENCES_DIR = Path(__file__).resolve().parents[1] / "references"
 
+Source = tuple[str, str]
+"""One ``(collection, record)`` key accepted by `load_structure`."""
 
-class Refs(TypedDict):
-    """One CN/dCN-dr pair per counting-function variant: `cn_<variant>` is
-    the coordination number, `dcn_<variant>dr` its derivative w.r.t.
-    positions."""
+SourcePair = tuple[Source, Source]
+"""Two structures paired for batched tests."""
 
-    cn_d3: Tensor
-    dcn_d3dr: Tensor
-    cn_d4: Tensor
-    dcn_d4dr: Tensor
-    cn_eeq: Tensor
-    dcn_eeqdr: Tensor
-    cn_gfn2: Tensor
-    dcn_gfn2dr: Tensor
-    cn_eeq_en: Tensor
-    dcn_eeq_endr: Tensor
-    cn_eeqbc: Tensor
-    dcn_eeqbcdr: Tensor
-    cn_eeqbc_en: Tensor
-    dcn_eeqbc_endr: Tensor
+Refs = dict[str, Tensor]
+"""One CN/dCN-dr pair per counting-function variant: ``cn_<variant>`` is
+the coordination number, ``dcn_<variant>dr`` its derivative w.r.t.
+positions."""
+
+_REF_KEYS: tuple[str, ...] = tuple(
+    key
+    for variant in VARIANTS.values()
+    for key in (variant.ref_key, variant.dref_key)
+)
+_EXPECTED_KEYS: frozenset[str] = frozenset(_REF_KEYS)
 
 
-def _refs(path: Path) -> Refs:
+def load_refs(path: Path) -> Refs:
+    """Load and validate one Fortran reference JSON file."""
     data = json.loads(path.read_text())
-    return {
-        key: torch.tensor(data[key], dtype=torch.double)
-        for key in Refs.__annotations__
-    }  # type: ignore[return-value]
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"{path}: expected a JSON object, got {type(data).__name__}"
+        )
+
+    # Verify exact variant key set so missing or stale keys never go silent.
+    actual = set(data)
+    if actual != _EXPECTED_KEYS:
+        parts = [
+            f"{label}: {keys}"
+            for label, keys in (
+                ("missing keys", sorted(_EXPECTED_KEYS - actual)),
+                ("unexpected keys", sorted(actual - _EXPECTED_KEYS)),
+            )
+            if keys
+        ]
+        raise ValueError(f"{path}: reference key mismatch ({'; '.join(parts)})")
+
+    loaded: Refs = {
+        key: torch.tensor(data[key], dtype=torch.double) for key in _REF_KEYS
+    }
+
+    # Verify 1D CNs, shared atom count, (nat, nat, 3) gradients, finiteness.
+    nat: int | None = None
+    for variant in VARIANTS.values():
+        cn = loaded[variant.ref_key]
+        dcn = loaded[variant.dref_key]
+        if cn.ndim != 1:
+            raise ValueError(
+                f"{path}: '{variant.ref_key}' must be 1D, "
+                f"got shape {tuple(cn.shape)}"
+            )
+
+        if nat is None:
+            nat = cn.shape[0]
+        elif cn.shape[0] != nat:
+            raise ValueError(
+                f"{path}: inconsistent atom count for '{variant.ref_key}' "
+                f"({cn.shape[0]} vs {nat})"
+            )
+
+        expected_dshape = (nat, nat, 3)
+        if tuple(dcn.shape) != expected_dshape:
+            raise ValueError(
+                f"{path}: '{variant.dref_key}' shape {tuple(dcn.shape)} "
+                f"does not match expected {expected_dshape}"
+            )
+
+        if not (torch.isfinite(cn).all() and torch.isfinite(dcn).all()):
+            raise ValueError(
+                f"{path}: non-finite reference values for '{variant.name}'"
+            )
+
+    return loaded
 
 
-MOLECULE_REFS: list[tuple[str, str]] = [
+MOLECULE_REFS: list[Source] = [
     ("heavy28", "pbh4_bih3"),
     ("mb16_43", "01"),
     ("mb16_43", "02"),
     ("mb16_43", "03"),
     ("mb16_43", "SiH4"),
     ("other", "C6H5I-CH3SH"),
+    ("other", "AmF3"),  # actinide (EEQBC2025 / EEQBC g-xTB EN override)
 ]
 """The reference molecules."""
 
-LARGE_CRYSTALS: list[tuple[str, str]] = [
+LARGE_CRYSTALS: list[Source] = [
     ("x23", "acetic"),
     ("x23", "anthracene"),
 ]
@@ -90,7 +141,7 @@ milliseconds). Run through the all-pairs paths for every variant and
 dtype, they would be a third of the whole suite, and the smaller cells
 already cover the all-pairs periodic code."""
 
-SMALL_CELL_REFS: list[tuple[str, str]] = [
+SMALL_CELL_REFS: list[Source] = [
     ("other", "diamond"),
     ("other", "nacl"),
     ("other", "periodic_cubic"),
@@ -100,48 +151,61 @@ SMALL_CELL_REFS: list[tuple[str, str]] = [
 ]
 """The reference cells except the `LARGE_CRYSTALS`."""
 
-CELL_REFS: list[tuple[str, str]] = SMALL_CELL_REFS + LARGE_CRYSTALS
+CELL_REFS: list[Source] = SMALL_CELL_REFS + LARGE_CRYSTALS
 """The reference cells."""
 
-refs: dict[tuple[str, str], Refs] = {
-    (collection, record): _refs(_REFERENCES_DIR / collection / f"{record}.json")
-    for collection, record in MOLECULE_REFS + CELL_REFS
-}
 
-REPRESENTATIVE_MOLECULES: list[tuple[str, str]] = [
+_KNOWN_REFS: frozenset[Source] = frozenset(MOLECULE_REFS + CELL_REFS)
+
+
+@cache
+def get_refs(source: Source) -> Refs:
+    """Load and cache Fortran references for one listed
+    ``(collection, record)`` source on first access."""
+    if source not in _KNOWN_REFS:
+        raise KeyError(source)
+
+    collection, record = source
+    return load_refs(REFERENCES_DIR / collection / f"{record}.json")
+
+
+REPRESENTATIVE_MOLECULES: list[Source] = [
     ("mb16_43", "SiH4"),  # small molecule
     ("mb16_43", "01"),  # mid-size molecule, many elements
 ]
-"""Molecules for the tests that do not need every `refs` entry
+"""Molecules for the tests that do not need every reference sample
 (gradients, autograd checks)."""
 
-REPRESENTATIVE_CELLS: list[tuple[str, str]] = [
+REPRESENTATIVE_CELLS: list[Source] = [
     ("other", "periodic_one_atom"),  # interacts only with its own images
     ("other", "periodic_triclinic"),  # non-orthogonal cell
 ]
-"""Cells for the tests that do not need every `refs` entry."""
+"""Cells for the tests that do not need every reference sample."""
 
-MOLECULE_PAIRS: list[tuple[tuple[str, str], tuple[str, str]]] = [
-    # different sizes, the smaller one padded
-    (("mb16_43", "01"), ("mb16_43", "SiH4")),
-]
+MOLECULE_PAIR: SourcePair = (("mb16_43", "01"), ("mb16_43", "SiH4"))
+"""Two molecules of different sizes (the smaller one padded in a batch)."""
+
+CELL_PAIR: SourcePair = (
+    ("other", "periodic_triclinic"),
+    ("other", "periodic_one_atom"),
+)
+"""Two cells of different sizes: the one-atom cell needs far more images,
+so a shared shift table must cover the more demanding lattice."""
+
+MOLECULE_PAIRS: list[SourcePair] = [MOLECULE_PAIR]
 """Molecules to batch. Molecules and periodic cells are never mixed, as
 `pack_structures` rejects that."""
 
-CELL_PAIRS: list[tuple[tuple[str, str], tuple[str, str]]] = [
-    # different cells: the one-atom cell needs far more images, so the
-    # shared shift table must cover the more demanding lattice
-    (("other", "periodic_triclinic"), ("other", "periodic_one_atom")),
-]
+CELL_PAIRS: list[SourcePair] = [CELL_PAIR]
 """Cells to batch."""
 
 
-def source_id(source: tuple[str, str]) -> str:
+def source_id(source: Source) -> str:
     """Readable pytest id for one sample, its record name."""
     return source[1]
 
 
-def pair_id(pair: tuple[tuple[str, str], tuple[str, str]]) -> str:
+def pair_id(pair: SourcePair) -> str:
     """Readable pytest id for a pair of samples, e.g. ``01+SiH4``."""
     (_, record1), (_, record2) = pair
     return f"{record1}+{record2}"

@@ -56,7 +56,7 @@ from tad_mctc.ncoord import (
     cn_d3,
     cn_d4,
     cn_eeq,
-    cn_eeqbc,
+    cn_eeqbc2025,
     cn_gfn2,
     cut_coordination_number,
 )
@@ -829,22 +829,22 @@ def test_cn_eeq_compile() -> None:
     _assert_compile_jacrev(f, p)
 
 
-def test_cn_eeqbc_transforms() -> None:
+def test_cn_eeqbc2025_transforms() -> None:
     p = _positions()
 
     def f(x: Tensor) -> Tensor:
-        return cn_eeqbc(Structure(numbers=NUMBERS, positions=x))
+        return cn_eeqbc2025(Structure(numbers=NUMBERS, positions=x))
 
     _assert_vmap(f, p)
     _assert_jac(f, p[0])
 
 
 @requires_compile
-def test_cn_eeqbc_compile() -> None:
+def test_cn_eeqbc2025_compile() -> None:
     p = _positions()[0]
 
     def f(x: Tensor) -> Tensor:
-        return cn_eeqbc(Structure(numbers=NUMBERS, positions=x))
+        return cn_eeqbc2025(Structure(numbers=NUMBERS, positions=x))
 
     _assert_compile(f, p)
 

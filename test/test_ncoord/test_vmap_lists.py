@@ -35,19 +35,26 @@ from tad_mctc.io.structure import Structure
 from tad_mctc.ncoord.common import CNModel
 from tad_mctc.neighbor.list import NeighborList, build_neighborlist
 from tad_mctc.tree import stack
-from tad_mctc.typing import DD, Tensor
+from tad_mctc.typing import DD, Callable, Tensor
 
 from ..conftest import DEVICE
 from ..utils import load_batch
-from ._variants import VARIANTS
+from ._variants import PRESETS
+from .samples import CELL_PAIR, MOLECULE_PAIR
 
-PAIR = (("mb16_43", "01"), ("mb16_43", "SiH4"))
+_MappedMolFn = Callable[
+    [Tensor, Tensor, Tensor, Tensor, Tensor, Tensor], Tensor
+]
+_MappedCellFn = Callable[
+    [Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor], Tensor
+]
 
 
 def _systems(dtype: torch.dtype) -> list[Structure]:
-    """The padded batch `PAIR` split into single systems of equal `nat`."""
+    """The padded batch `MOLECULE_PAIR` split into single systems of equal
+    `nat`."""
     dd: DD = {"device": DEVICE, "dtype": dtype}
-    batch = load_batch(PAIR, dd)
+    batch = load_batch(MOLECULE_PAIR, dd)
     systems = [
         Structure(numbers=batch.numbers[i], positions=batch.positions[i])
         for i in range(2)
@@ -75,10 +82,12 @@ def _lists(
     ]
 
 
-def _mapped_cn(model: CNModel, systems: list[Structure]):
-    """Returns `f(numbers, positions)` and the stacked list tensors, such
-    that `vmap(f)(numbers, positions, *stacked)` is the CN of every system
-    through its own list."""
+def _mapped_cn(
+    model: CNModel, systems: list[Structure]
+) -> tuple[_MappedMolFn, list[NeighborList], tuple[Tensor, ...]]:
+    """Returns `f(numbers, positions, *stacked)`, the per-system lists, and
+    the stacked list tensors, such that `vmap(f)(numbers, positions, *stacked)`
+    is the CN of every system through its own list."""
     nbls = _lists(model, systems)
     for nbl, s in zip(nbls, systems):
         nbl.check_compatible(s, model.cutoff)
@@ -110,26 +119,25 @@ def _mapped_cn(model: CNModel, systems: list[Structure]):
         )
         return model(Structure(numbers=numbers, positions=positions), nbl)
 
-    return f, stacked
+    return f, nbls, stacked
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 @pytest.mark.parametrize(
     "dtype,atol", [(torch.double, 1e-12), (torch.float, 1e-5)]
 )
 def test_vmap_over_systems_values(
     variant_name: str, dtype: torch.dtype, atol: float
 ) -> None:
-    model = VARIANTS[variant_name].call
+    model = PRESETS[variant_name]
     systems = _systems(dtype)
-    f, stacked = _mapped_cn(model, systems)
+    f, nbls, stacked = _mapped_cn(model, systems)
     numbers = torch.stack([s.numbers for s in systems])
     positions = torch.stack([s.positions for s in systems])
 
     out = torch.func.vmap(f)(numbers, positions, *stacked)
 
     # Each system through its own list, one at a time.
-    nbls = _lists(model, systems)
     loop = torch.stack([model(s, n) for s, n in zip(systems, nbls)])
     assert torch.allclose(out, loop, atol=atol, rtol=0)
 
@@ -137,40 +145,47 @@ def test_vmap_over_systems_values(
     assert (out[numbers == 0] == 0).all()
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 def test_vmap_over_stacked_lists_matches_manual_stacking(
     variant_name: str,
 ) -> None:
     """The lists are one `vmap` argument (`in_dims=0`), stacked as a tree,
     instead of their tensors being stacked and the list rebuilt per lane."""
-    model = VARIANTS[variant_name].call
+    model = PRESETS[variant_name]
     systems = _systems(torch.double)
-    f, stacked = _mapped_cn(model, systems)
+    f, nbls, stacked = _mapped_cn(model, systems)
     numbers = torch.stack([s.numbers for s in systems])
     positions = torch.stack([s.positions for s in systems])
     manual = torch.func.vmap(f)(numbers, positions, *stacked)
 
-    nbls = _lists(model, systems)
     out = torch.func.vmap(model, in_dims=0)(stack(systems), stack(nbls))
 
     assert torch.allclose(out, manual, atol=1e-12, rtol=0)
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 def test_vmap_over_systems_gradient_finite(variant_name: str) -> None:
-    model = VARIANTS[variant_name].call
+    model = PRESETS[variant_name]
     systems = _systems(torch.double)
-    f, stacked = _mapped_cn(model, systems)
+    f, _, stacked = _mapped_cn(model, systems)
     numbers = torch.stack([s.numbers for s in systems])
     positions = torch.stack([s.positions for s in systems])
 
-    def total(pos: Tensor, num: Tensor, *rest: Tensor) -> Tensor:
-        return f(num, pos, *rest).sum()
+    def total(
+        num: Tensor,
+        pos: Tensor,
+        idx_i: Tensor,
+        idx_j: Tensor,
+        shift: Tensor,
+        mask: Tensor,
+    ) -> Tensor:
+        return f(num, pos, idx_i, idx_j, shift, mask).sum()
 
-    grad = torch.func.vmap(torch.func.grad(total))(positions, numbers, *stacked)
-    jac = torch.func.vmap(torch.func.jacrev(lambda p, n, *r: f(n, p, *r)))(
-        positions, numbers, *stacked
-    )
+    # argnums=1 differentiates with respect to `positions`.
+    grad_pos = torch.func.grad(total, argnums=1)
+    jac_pos = torch.func.jacrev(f, argnums=1)
+    grad = torch.func.vmap(grad_pos)(numbers, positions, *stacked)
+    jac = torch.func.vmap(jac_pos)(numbers, positions, *stacked)
 
     assert torch.isfinite(grad).all()
     assert torch.isfinite(jac).all()
@@ -179,7 +194,7 @@ def test_vmap_over_systems_gradient_finite(variant_name: str) -> None:
 
 
 def test_overflowed_list_is_rejected_before_vmap() -> None:
-    model = VARIANTS["cn_d3"].call
+    model = PRESETS["cn_d3"]
     systems = _systems(torch.double)
     nbls = _lists(model, systems, capacity=4)
     assert nbls[0].overflow
@@ -189,8 +204,6 @@ def test_overflowed_list_is_rejected_before_vmap() -> None:
 
 ########################################################################
 # Periodic cells, each with its own list and lattice
-
-CELL_PAIR = (("other", "periodic_triclinic"), ("other", "periodic_one_atom"))
 # The EN-weighted variants are identically zero on the one-atom cell, but
 # not on the triclinic one, so they are still checked there.
 
@@ -210,7 +223,9 @@ def _cells() -> list[Structure]:
     ]
 
 
-def _mapped_cell_cn(model: CNModel, cells: list[Structure]):
+def _mapped_cell_cn(
+    model: CNModel, cells: list[Structure]
+) -> tuple[_MappedCellFn, list[NeighborList], tuple[Tensor, ...]]:
     """`f(numbers, positions, lattice, periodic, *stacked)` and the stacked
     list tensors, for lists built per cell."""
     nbls = _lists(model, cells)
@@ -255,9 +270,9 @@ def _mapped_cell_cn(model: CNModel, cells: list[Structure]):
     return f, nbls, stacked
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 def test_vmap_over_cells_values(variant_name: str) -> None:
-    model = VARIANTS[variant_name].call
+    model = PRESETS[variant_name]
     cells = _cells()
     f, nbls, stacked = _mapped_cell_cn(model, cells)
     args = tuple(
@@ -272,11 +287,11 @@ def test_vmap_over_cells_values(variant_name: str) -> None:
     assert (out[args[0] == 0] == 0).all()
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 def test_vmap_over_cells_gradients(variant_name: str) -> None:
     """`vmap(grad)` with respect to positions and to the lattice, each
     cell through its own list, matches `grad` of each cell on its own."""
-    model = VARIANTS[variant_name].call
+    model = PRESETS[variant_name]
     cells = _cells()
     f, nbls, stacked = _mapped_cell_cn(model, cells)
     numbers, positions, lattice, periodic = (
@@ -284,12 +299,23 @@ def test_vmap_over_cells_gradients(variant_name: str) -> None:
         for name in ("numbers", "positions", "lattice", "periodic")
     )
 
-    def total(pos, lat, num, per, *rest):
-        return f(num, pos, lat, per, *rest).sum()
+    def total(
+        num: Tensor,
+        pos: Tensor,
+        lat: Tensor,
+        per: Tensor,
+        idx_i: Tensor,
+        idx_j: Tensor,
+        shift: Tensor,
+        mask: Tensor,
+    ) -> Tensor:
+        return f(num, pos, lat, per, idx_i, idx_j, shift, mask).sum()
 
     grad = torch.func.grad
-    d_pos, d_lat = torch.func.vmap(grad(total, argnums=(0, 1)))(
-        positions, lattice, numbers, periodic, *stacked
+    # argnums=(1, 2) differentiates with respect to `positions` and `lattice`.
+    grad_pos_lat = grad(total, argnums=(1, 2))
+    d_pos, d_lat = torch.func.vmap(grad_pos_lat)(
+        numbers, positions, lattice, periodic, *stacked
     )
 
     assert torch.isfinite(d_pos).all() and torch.isfinite(d_lat).all()

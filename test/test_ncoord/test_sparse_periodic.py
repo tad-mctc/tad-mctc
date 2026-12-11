@@ -41,23 +41,21 @@ from tad_mctc.typing import DD
 
 from ..conftest import DEVICE
 from ..utils import load_structure
-from ._variants import VARIANTS
-from .samples import CELL_REFS, bulk_and_slab, source_id
+from ._variants import PRESETS
+from .samples import CELL_REFS, Source, bulk_and_slab, source_id
 
 ########################################################################
 # Agreement with the dense periodic path
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 @pytest.mark.parametrize("source", CELL_REFS, ids=source_id)
-def test_matches_dense_periodic(
-    variant_name: str, source: tuple[str, str]
-) -> None:
+def test_matches_dense_periodic(variant_name: str, source: Source) -> None:
     """Sparse and dense periodic paths agree on every periodic sample --
     catches a `pair_weight` or cutoff-masking bug specific to one path
     that the reference comparison might not exercise identically."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = VARIANTS[variant_name].call
+    model = PRESETS[variant_name]
 
     structure = load_structure(*source, dd)
     nbl = build_neighborlist(structure, model.cutoff)

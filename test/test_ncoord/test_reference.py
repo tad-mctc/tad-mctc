@@ -24,8 +24,6 @@ precomputed periodic shifts only cells.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 import torch
 
@@ -49,8 +47,11 @@ from .samples import (
     CELL_REFS,
     MOLECULE_PAIRS,
     MOLECULE_REFS,
+    REFERENCES_DIR,
+    Source,
+    SourcePair,
+    get_refs,
     pair_id,
-    refs,
     source_id,
 )
 
@@ -81,9 +82,9 @@ def _assert_close(
     generated from an unwrapped periodic cell (``x23/acetic``).
 
     In single precision, the default `pytest.approx` (1e-6 relative)
-    suffices for d3/d4/eeq. `gfn2` multiplies two sigmoids and `eeqbc`
-    takes an extra `r0**norm_exp`, so they (and the EN-weighted variants)
-    compound more roundoff, up to ~1e-5, and pass `abs_tol` instead.
+    suffices for d3/d4/eeq. `gfn2` multiplies two sigmoids and the EEQBC
+    variants compound more roundoff (e.g. `r0**norm_exp` and EN weighting),
+    up to ~1e-5, so they pass `abs_tol` instead.
     """
     if dtype == torch.double:
         # `assert_close` over `allclose`: on failure it reports the max
@@ -97,10 +98,9 @@ def _assert_close(
         torch.testing.assert_close(cn, ref, atol=abs_tol, rtol=0)
 
 
-def _ref(source: tuple[str, str], key: str, dd: DD) -> Tensor:
-    """`refs[source][key]`, moved to `dd`. `key` is a plain `str` (each
-    `Variant.ref_key`), not one of `Refs`' literal keys, hence the ignore."""
-    return refs[source][key].to(**dd)  # type: ignore[literal-required]
+def _ref(source: Source, key: str, dd: DD) -> Tensor:
+    """`get_refs(source)[key]`, moved to `dd`."""
+    return get_refs(source)[key].to(**dd)
 
 
 def _float_abs_tol(*tols: float | None) -> float | None:
@@ -113,10 +113,11 @@ def _float_abs_tol(*tols: float | None) -> float | None:
 def test_every_reference_file_is_listed() -> None:
     """Each reference file is a sample of exactly one list, and the lists
     hold what their names say."""
-    references = Path(__file__).resolve().parents[1] / "references"
     files = {
-        (path.parent.name, path.stem) for path in references.glob("*/*.json")
+        (path.parent.name, path.stem)
+        for path in REFERENCES_DIR.glob("*/*.json")
     }
+    assert set(MOLECULE_REFS).isdisjoint(CELL_REFS)
     assert files == set(MOLECULE_REFS) | set(CELL_REFS)
 
     for source in MOLECULE_REFS:
@@ -131,7 +132,7 @@ def test_every_reference_file_is_listed() -> None:
 
 def _check_single(
     bind: Bind,
-    source: tuple[str, str],
+    source: Source,
     variant_name: str,
     dtype: torch.dtype,
     path_float_abs_tol: float | None = None,
@@ -152,7 +153,7 @@ def _check_single(
 @pytest.mark.parametrize("variant_name", list(VARIANTS))
 @pytest.mark.parametrize("source", MOLECULE_REFS + CELL_REFS, ids=source_id)
 def test_single_dense(
-    variant_name: str, source: tuple[str, str], dtype: torch.dtype
+    variant_name: str, source: Source, dtype: torch.dtype
 ) -> None:
     _check_single(bind_dense, source, variant_name, dtype)
 
@@ -161,7 +162,7 @@ def test_single_dense(
 @pytest.mark.parametrize("variant_name", list(VARIANTS))
 @pytest.mark.parametrize("source", CELL_REFS, ids=source_id)
 def test_single_precomputed(
-    variant_name: str, source: tuple[str, str], dtype: torch.dtype
+    variant_name: str, source: Source, dtype: torch.dtype
 ) -> None:
     _check_single(bind_precomputed, source, variant_name, dtype)
 
@@ -170,7 +171,7 @@ def test_single_precomputed(
 @pytest.mark.parametrize("variant_name", list(VARIANTS))
 @pytest.mark.parametrize("source", MOLECULE_REFS + CELL_REFS, ids=source_id)
 def test_single_sparse(
-    variant_name: str, source: tuple[str, str], dtype: torch.dtype
+    variant_name: str, source: Source, dtype: torch.dtype
 ) -> None:
     _check_single(
         bind_sparse, source, variant_name, dtype, SPARSE_FLOAT_ABS_TOL
@@ -183,7 +184,7 @@ def test_single_sparse(
 
 def _check_batch(
     bind: Bind,
-    pair: tuple[tuple[str, str], tuple[str, str]],
+    pair: SourcePair,
     variant_name: str,
     dtype: torch.dtype,
     path_float_abs_tol: float | None = None,
@@ -205,7 +206,7 @@ def _check_batch(
 @pytest.mark.parametrize("pair", MOLECULE_PAIRS + CELL_PAIRS, ids=pair_id)
 def test_batch_dense(
     variant_name: str,
-    pair: tuple[tuple[str, str], tuple[str, str]],
+    pair: SourcePair,
     dtype: torch.dtype,
 ) -> None:
     _check_batch(bind_dense, pair, variant_name, dtype)
@@ -216,7 +217,7 @@ def test_batch_dense(
 @pytest.mark.parametrize("pair", CELL_PAIRS, ids=pair_id)
 def test_batch_precomputed(
     variant_name: str,
-    pair: tuple[tuple[str, str], tuple[str, str]],
+    pair: SourcePair,
     dtype: torch.dtype,
 ) -> None:
     _check_batch(bind_precomputed, pair, variant_name, dtype)
@@ -227,7 +228,7 @@ def test_batch_precomputed(
 @pytest.mark.parametrize("pair", MOLECULE_PAIRS + CELL_PAIRS, ids=pair_id)
 def test_batch_sparse(
     variant_name: str,
-    pair: tuple[tuple[str, str], tuple[str, str]],
+    pair: SourcePair,
     dtype: torch.dtype,
 ) -> None:
     _check_batch(bind_sparse, pair, variant_name, dtype, SPARSE_FLOAT_ABS_TOL)

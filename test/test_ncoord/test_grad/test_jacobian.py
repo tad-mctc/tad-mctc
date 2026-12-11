@@ -36,25 +36,27 @@ from tad_mctc.typing import DD, Tensor
 from ...conftest import DEVICE
 from ...utils import jacrev, load_batch, load_structure
 from .._paths import Bind, bind_dense, bind_precomputed, bind_sparse
-from .._variants import VARIANTS
+from .._variants import PRESETS, VARIANTS
 from ..samples import (
     LARGE_CRYSTALS,
     MOLECULE_PAIRS,
     MOLECULE_REFS,
     SMALL_CELL_REFS,
+    Source,
+    SourcePair,
+    get_refs,
     pair_id,
-    refs,
     source_id,
 )
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
 @pytest.mark.parametrize("pair", MOLECULE_PAIRS, ids=pair_id)
 def test_batch_vmap(
     variant_name: str,
     dtype: torch.dtype,
-    pair: tuple[tuple[str, str], tuple[str, str]],
+    pair: SourcePair,
 ) -> None:
     """`jacrev` vmapped over the batch, for molecules only:
     for a periodic batch, `__call__` builds its shift table inside the
@@ -63,15 +65,15 @@ def test_batch_vmap(
     `test_dense_periodic.py`)."""
     dd: DD = {"device": DEVICE, "dtype": dtype}
     tol = torch.finfo(dtype).eps ** 0.5 * 50
-    variant = VARIANTS[variant_name]
+    model = PRESETS[variant_name]
 
     structure = load_batch(pair, dd)
 
     # numerical gradient as ref
-    numdr = numgrad(variant.call, structure)
+    numdr = numgrad(model, structure)
 
     def wrapper(numbers: Tensor, pos: Tensor) -> Tensor:
-        return variant.call(Structure(numbers=numbers, positions=pos))
+        return model(Structure(numbers=numbers, positions=pos))
 
     pos = structure.positions.detach().clone().requires_grad_(True)
     jac: Tensor = vmap(jacrev(wrapper, argnums=1))(structure.numbers, pos)
@@ -107,7 +109,7 @@ else:
 
 
 def _check_matches_fortran_reference(
-    bind: Bind, source: tuple[str, str], variant_name: str, dtype: torch.dtype
+    bind: Bind, source: Source, variant_name: str, dtype: torch.dtype
 ) -> None:
     """`jacrev` against mctc-lib's own Fortran-computed derivative -- for
     periodic cells this includes the `shift @ lattice` term."""
@@ -115,7 +117,7 @@ def _check_matches_fortran_reference(
     variant = VARIANTS[variant_name]
 
     structure = load_structure(*source, dd)
-    ref = refs[source][variant.dref_key].to(**dd)  # type: ignore[literal-required]
+    ref = get_refs(source)[variant.dref_key].to(**dd)
     cn = bind(variant.call, structure)
 
     def wrapper(pos: Tensor) -> Tensor:
@@ -131,7 +133,7 @@ def _check_matches_fortran_reference(
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
 @pytest.mark.parametrize("source", _MOLECULES + _SMALL_CELLS, ids=source_id)
 def test_matches_fortran_reference_dense(
-    variant_name: str, dtype: torch.dtype, source: tuple[str, str]
+    variant_name: str, dtype: torch.dtype, source: Source
 ) -> None:
     _check_matches_fortran_reference(bind_dense, source, variant_name, dtype)
 
@@ -140,7 +142,7 @@ def test_matches_fortran_reference_dense(
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
 @pytest.mark.parametrize("source", _SMALL_CELLS, ids=source_id)
 def test_matches_fortran_reference_precomputed(
-    variant_name: str, dtype: torch.dtype, source: tuple[str, str]
+    variant_name: str, dtype: torch.dtype, source: Source
 ) -> None:
     _check_matches_fortran_reference(
         bind_precomputed, source, variant_name, dtype
@@ -153,6 +155,6 @@ def test_matches_fortran_reference_precomputed(
     "source", _MOLECULES + _SMALL_CELLS + _LARGE_CELLS, ids=source_id
 )
 def test_matches_fortran_reference_sparse(
-    variant_name: str, dtype: torch.dtype, source: tuple[str, str]
+    variant_name: str, dtype: torch.dtype, source: Source
 ) -> None:
     _check_matches_fortran_reference(bind_sparse, source, variant_name, dtype)

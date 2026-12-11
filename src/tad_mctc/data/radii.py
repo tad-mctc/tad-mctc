@@ -33,7 +33,8 @@ from ..units import length
 __all__ = [
     "ATOMIC_RADII",
     "COV_D3",
-    "EEQBC_COV_RADII",
+    "EEQBC2025_COV_RADII",
+    "EEQBC_GXTB_COV_RADII",
     "VDW_D3",
     "VDW_PAIRWISE",
 ]
@@ -141,54 +142,143 @@ def COV_D3(
 ##############################################################################
 
 
-def EEQBC_COV_RADII(
+# fmt: off
+_EEQBC2025_COV_RADII: tuple[float, ...] = tuple(
+    0.5 * r
+    for r in (
+        0.0000000000,  # dummy
+        1.1980006149, 2.2610217725, 2.3787175190, 2.4632164676,  # H-Be
+        2.4613895807, 2.6763007964, 2.7655085211, 2.6466398902,  # B-O
+        2.0647114131, 2.2964278893, 3.0473595746, 3.3597126173,  # F-Mg
+        2.9413551863, 3.3593150082, 3.7124038217, 3.7950496861,  # Al-S
+        3.6218412465, 2.3368507550, 3.2678005729, 2.6934639460,  # Cl-Ca
+        3.0942813806, 3.1994190934, 3.1865351525, 3.0245247746,  # Sc-Cr
+        2.9516405455, 2.7967091405, 2.8624752847, 2.9325871383,  # Mn-Ni
+        2.8750457420, 3.2880254556, 3.4129389757, 3.5547538315,  # Cu-Ge
+        3.8824044195, 4.1349986852, 3.9489265588, 3.6264077864,  # As-Kr
+        3.8936921777, 3.5213571939, 3.2417303558, 3.5464510864,  # Rb-Zr
+        3.6460575764, 3.4102131328, 3.4469009914, 3.3043609242,  # Nb-Ru
+        3.3574938698, 3.4236287446, 3.6341385880, 3.8313216784,  # Rh-Cd
+        3.8271624151, 4.1254263093, 3.9895425056, 4.5341418141,  # In-Te
+        4.6758001321, 4.3188262237, 2.8314213049, 4.8914010315,  # I-Ba
+        3.6004533315, 2.8758092017, 2.9967129499, 3.1042023757,  # La-Nd
+        3.1982774792, 3.2789382603, 3.3461847191, 3.4000168555,  # Pm-Gd
+        3.4404346695, 3.4674381612, 3.4810273305, 3.4812021775,  # Tb-Er
+        3.4679627021, 3.4413089043, 3.4012407842, 3.5004027339,  # Tm-Hf
+        3.6576246465, 3.2722427492, 3.4847840299, 3.3869572767,  # Ta-Os
+        3.4600493844, 3.5857257632, 3.5138481825, 4.0752898970,  # Ir-Hg
+        4.2705802544, 4.3281934906, 4.0616856521, 4.3269140322,  # Tl-Po
+        4.7950102995, 4.0621301306, 4.7045604278, 4.3693314868,  # At-Ra
+        3.2349557337, 2.0334056417, 2.5551666814, 3.0015806363,  # Ac-U
+        3.3726475065, 3.6683672921, 3.8887399930, 4.0337656091,  # Np-Cm
+        4.1034441406, 4.0977755873, 4.0167599494, 3.8603972267,  # Bk-Fm
+        3.6286874194, 3.3216305273, 2.9392265506,  # Md-Lr
+    )
+)
+
+_EEQBC_GXTB_COV_RADII: tuple[float, ...] = tuple(
+    0.5 * r
+    for r in (
+        0.0000000000,  # dummy
+        0.5930850061, 0.6828783524, 2.5060627321, 2.1530174721,  # H-Be
+        2.0808370973, 2.1547612587, 2.3825166136, 2.3845548778,  # B-O
+        2.2785689025, 1.5895245890, 3.2262348700, 3.0085723165,  # F-Mg
+        2.4255063979, 2.8239473425, 3.1186237627, 3.3331763174,  # Al-S
+        3.1216907679, 1.5732371114, 3.2900208529, 3.4202206471,  # Cl-Ca
+        2.9200724722, 3.0066744258, 2.8630113712, 2.8148129713,  # Sc-Cr
+        2.4967937635, 3.0257979292, 3.1144574229, 2.8415686668,  # Mn-Ni
+        2.3076713228, 2.7929299468, 2.9384555000, 3.1211972610,  # Cu-Ge
+        3.3019239452, 3.5482037468, 3.5268705061, 2.3017605635,  # As-Kr
+        3.6453427844, 3.6627725418, 3.1732780680, 3.3336121647,  # Rb-Zr
+        3.1865126417, 3.1583027293, 2.9482110819, 3.1853598435,  # Nb-Ru
+        3.2430942807, 3.1951785079, 2.9793621882, 3.1543875559,  # Rh-Cd
+        3.1850367978, 3.5529181164, 3.4500895536, 3.8418786490,  # In-Te
+        3.8953057563, 2.8735372659, 3.7155011702, 3.9719089931,  # I-Ba
+        3.1569703924, 3.4936913809, 3.3335208117, 3.9243845028,  # La-Nd
+        3.8732096780, 3.1689369113, 3.4987436252, 3.5190884141,  # Pm-Gd
+        3.6663276643, 3.7941855096, 3.6947440641, 3.7383619093,  # Tb-Er
+        3.7065668579, 3.5989802683, 3.5113445936, 3.3622392888,  # Tm-Hf
+        3.0067203462, 3.0264024510, 2.8716706964, 3.2964048554,  # Ta-Os
+        3.3131562414, 3.4380505276, 2.9801688586, 3.6006573663,  # Ir-Hg
+        3.4878494275, 4.0080167544, 3.4867375894, 3.8412537998,  # Tl-Po
+        4.0986699510, 3.0264945260, 4.1292282410, 3.7772409489,  # At-Ra
+        1.8907313528, 1.0395376590, 1.9323562902, 3.0573080720,  # Ac-U
+        2.7107637944, 3.3756041761, 3.2094752255, 3.2207515613,  # Np-Cm
+        2.7188494129, 2.7941335957, 3.2020860461, 1.5623494196,  # Bk-Fm
+        2.8208057454, 2.8130190589, 2.7482546063,  # Md-Lr
+    )
+)
+# fmt: on
+
+
+def EEQBC2025_COV_RADII(
     device: torch.device | None = None, dtype: torch.dtype = torch.double
 ) -> Tensor:
     """
-    Covalent radii for the coordination number of the EEQBC charge model
-    (Froitzheim, Müller, Hansen, Grimme, J. Chem. Phys. 2025, 162, 214109),
-    taken from ``multicharge``'s ``eeqbc2025`` parametrization
-    (``multicharge_param_eeqbc2025``'s ``eeqbc_cov_radii``). Already in
-    atomic units (Bohr) in the source -- unlike :func:`COV_D3`, no
-    Angstrom-to-Bohr conversion is applied here.
+    Covalent radii (Bohr) for the EEQBC2025 coordination numbers
+    (:data:`~tad_mctc.ncoord.eeqbc.cn_eeqbc2025`,
+    :data:`~tad_mctc.ncoord.eeqbc.cn_eeqbc2025_en`), covering ``Z = 1`` to
+    ``103`` (H--Lr) with a dummy ``0.0`` entry at ``Z = 0``.
+
+    Values are already in atomic units (Bohr) with the ``0.5`` factor applied
+    once; no Angstrom-to-Bohr conversion is performed. Corresponds to the
+    ``multicharge`` EEQBC2025 parametrization (*J. Chem. Phys.* **2025**,
+    *162*, 214109, DOI:
+    `10.1063/5.0268978 <https://doi.org/10.1063/5.0268978>`__). See
+    :mod:`tad_mctc.ncoord.eeqbc` for a comparison of both EEQBC
+    parametrizations.
+
+    Parameters
+    ----------
+    device : torch.device | None, optional
+        Device of the returned tensor. Defaults to ``None``.
+    dtype : torch.dtype, optional
+        Floating-point precision of the returned tensor. Defaults to
+        ``torch.double``.
+
+    Returns
+    -------
+    Tensor
+        Covalent radii in Bohr, shape ``(104,)``.
     """
-
-    # fmt: off
-    _EEQBC_COV_RADII = [
-        0.0000000000,  # dummy
-        1.0873678902,0.0045628280,2.8385414023,2.2369359793,  # H-Be
-        2.2631432568,2.5556464299,2.6528219471,2.5471166478,  # B-O
-        2.0970520036,1.1527679853,3.9222564151,3.6628112720,  # F-Mg
-        3.1200757440,3.2311571633,3.3714412240,3.4966508157,  # Al-S
-        3.1641167151,1.4177781099,4.2825156987,4.0979720404,  # Cl-Ca
-        3.4027683492,3.1330930644,3.2083129359,3.1971240284,  # Sc-Cr
-        3.0122827243,3.0215412255,2.9286697665,2.9318983659,  # Mn-Ni
-        2.9333228012,3.4211414769,3.5543149265,3.3547895521,  # Cu-Ge
-        3.8566746758,4.0522579752,3.7055903624,2.1533955559,  # As-Kr
-        4.8750192244,4.2251415193,3.8193395754,3.7700784196,  # Rb-Zr
-        3.8026660286,3.4791250751,3.3748738252,3.3400607232,  # Nb-Ru
-        3.3194948126,3.5185381046,3.6974620558,4.2120386946,  # Rh-Cd
-        4.2834967376,4.0408029917,4.1029792717,4.5056357496,  # In-Te
-        4.1912939737,3.1889722321,5.3761906399,4.9848540155,  # I-Ba
-        4.1643020686,4.2242687055,4.0906998457,4.0483164017,  # La-Nd
-        4.0130748483,3.6618368303,3.8161213688,3.6044393411,  # Pm-Gd
-        3.7159335631,3.8610077243,3.8543967507,3.7804332520,  # Tb-Er
-        3.6171475823,3.6614908934,3.9127576452,3.7447075110,  # Tm-Hf
-        3.7737132271,3.3371881773,3.3105897209,3.3868061092,  # Ta-Os
-        3.4036207674,3.5310959808,3.5697281366,4.3942379403,  # Ir-Hg
-        4.6313791191,4.3952892419,4.2961541488,4.6294486870,  # Tl-Po
-        4.5547581691,3.6325616087,5.0182872162,4.4284455579,  # At-Ra
-        3.7478960318,2.9868700652,3.6306659286,3.8514208797,  # Ac-U
-        3.4838982283,3.5107992105,3.4255592145,3.5581888894,  # Np-Cf
-        3.3079867688,3.4972376288,3.4590842861,3.2327976004,  # Es-Md
-        3.4619632872,3.7360296053,3.5692246969,  # No-Lr
-    ]
-    # fmt: on
-
-    t = torch.tensor(
-        _EEQBC_COV_RADII, dtype=dtype, device=device, requires_grad=False
+    return torch.tensor(
+        _EEQBC2025_COV_RADII, dtype=dtype, device=device, requires_grad=False
     )
-    return 0.5 * t
+
+
+def EEQBC_GXTB_COV_RADII(
+    device: torch.device | None = None, dtype: torch.dtype = torch.double
+) -> Tensor:
+    """
+    Covalent radii (Bohr) for the g-xTB EEQBC coordination numbers
+    (:data:`~tad_mctc.ncoord.eeqbc.cn_eeqbc_gxtb`,
+    :data:`~tad_mctc.ncoord.eeqbc.cn_eeqbc_gxtb_en`), covering ``Z = 1`` to
+    ``103`` (H--Lr) with a dummy ``0.0`` entry at ``Z = 0``.
+
+    Values are already in atomic units (Bohr) with the ``0.5`` factor applied
+    once; no Angstrom-to-Bohr conversion is performed. Corresponds to the
+    g-xTB EEQBC parametrization (*ChemRxiv* **2025**, DOI:
+    `10.26434/chemrxiv-2025-bjxvt
+    <https://doi.org/10.26434/chemrxiv-2025-bjxvt>`__).
+    See :mod:`tad_mctc.ncoord.eeqbc` for a comparison of both EEQBC
+    parametrizations.
+
+    Parameters
+    ----------
+    device : torch.device | None, optional
+        Device of the returned tensor. Defaults to ``None``.
+    dtype : torch.dtype, optional
+        Floating-point precision of the returned tensor. Defaults to
+        ``torch.double``.
+
+    Returns
+    -------
+    Tensor
+        Covalent radii in Bohr, shape ``(104,)``.
+    """
+    return torch.tensor(
+        _EEQBC_GXTB_COV_RADII, dtype=dtype, device=device, requires_grad=False
+    )
 
 
 ##############################################################################

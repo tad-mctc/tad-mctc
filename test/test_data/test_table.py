@@ -27,8 +27,12 @@ import pytest
 import torch
 
 import tad_mctc.data.table as table_module
-from tad_mctc.data import radii
+from tad_mctc.convert import normalize_device
+from tad_mctc.data import en, radii
 from tad_mctc.data.table import _TABLE_CACHE, resolve_table
+from tad_mctc.typing import TableFunction
+
+from ..conftest import DEVICE
 
 
 def _table(
@@ -178,3 +182,38 @@ def test_compiling_bypasses_cache(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert calls == 2
     assert table not in _TABLE_CACHE
+
+
+@pytest.mark.parametrize(
+    "table_fn",
+    [
+        en.PAULING,
+        en.EEQBC2025_EN,
+        radii.EEQBC2025_COV_RADII,
+        radii.EEQBC_GXTB_COV_RADII,
+    ],
+    ids=[
+        "pauling",
+        "eeqbc2025_en",
+        "eeqbc2025_radii",
+        "eeqbc_gxtb_radii",
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_table_function_dtype_device_and_fresh_tensor(
+    table_fn: TableFunction, dtype: torch.dtype
+) -> None:
+    """Each table function respects requested dtype/device and returns a
+    fresh non-grad tensor on every call."""
+    first = table_fn(device=DEVICE, dtype=dtype)
+    second = table_fn(device=DEVICE, dtype=dtype)
+
+    assert first.dtype == dtype
+    assert first.device == normalize_device(DEVICE)
+    assert not first.requires_grad
+    assert first is not second
+
+    # Mutating one returned tensor must not affect subsequent calls.
+    original = second[1].item()
+    first[1] = -1.0
+    assert table_fn(device=DEVICE, dtype=dtype)[1].item() == original

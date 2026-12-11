@@ -1,24 +1,22 @@
 # tools/refs
 
 Regenerates `test/references/`, one JSON file per molecule holding the
-coordination number and its Cartesian gradient for each of the seven
+coordination number and its Cartesian gradient for each of the nine
 counting functions `tad_mctc.ncoord` implements (`cn_d3`, `cn_d4`,
-`cn_eeq`, `cn_eeq_en`, `cn_gfn2`, `cn_eeqbc`, `cn_eeqbc_en`). The first
-five are computed by mctc-lib -- the Fortran library `tad_mctc.ncoord` is
-a PyTorch port of -- via its `mctc_ncoord` module, which exposes exactly
-five counting functions through one generic constructor (`new_ncoord`)
-and one generic accessor (`get_cn`, which also returns the analytic
-gradient). The two EEQBC variants reuse mctc-lib's `erf`/`erf_en`
-counting functions with EEQBC's own steepness, radii-sum normalization
-exponent and covalent radii (see `gen_refs_fortran.f90`'s
-`eeqbc_cov_radii` parameter, copied from `multicharge`'s
-`eeqbc2025` parametrization) -- mctc-lib itself has no EEQBC-specific
-counting function, since EEQBC lives in `multicharge`, one level up the
-Grimme-group stack.
+`cn_eeq`, `cn_eeq_en`, `cn_gfn2`, `cn_eeqbc2025`, `cn_eeqbc2025_en`,
+`cn_eeqbc_gxtb`, `cn_eeqbc_gxtb_en`). The first five are computed by
+mctc-lib -- the Fortran library `tad_mctc.ncoord` is a PyTorch port of --
+via its `mctc_ncoord` module, which exposes five counting functions through
+one generic constructor (`new_ncoord`) and one generic accessor (`get_cn`,
+which also returns the analytic gradient). The four EEQBC variants reuse
+mctc-lib's `erf`/`erf_en` counting functions with self-contained covalent
+radii tables and model parameters for the two EEQBC parametrizations
+described below -- mctc-lib itself has no EEQBC-specific counting function,
+since EEQBC lives in `multicharge`, one level up the Grimme-group stack.
 
-Building `gen_refs_fortran` fetches mctc-lib v0.5.2 from GitHub and builds
-it from source, via [fpm](https://fpm.fortran-lang.org/) (`fpm.toml`) or
-[Meson](https://mesonbuild.com/) (`meson.build`, `subprojects/mctc-lib.wrap`)
+Building `gen_refs_fortran` fetches the latest `mctc-lib` (`main`) from GitHub
+and builds it from source, via [fpm](https://fpm.fortran-lang.org/) (`fpm.toml`)
+or [Meson](https://mesonbuild.com/) (`meson.build`, `subprojects/mctc-lib.wrap`)
 -- whichever you prefer. Neither hardcodes a compiler: both use whatever
 Fortran compiler they default to, or `$FC`/`FPM_FC` if set.
 
@@ -57,17 +55,60 @@ new reference needs.
 entry is resolved through `tad_mctc.data.structures.get_structure` and
 written to the same `<collection>/<record>.json` shape.
 
+To keep repository size, file sizes (well below pre-commit's 2000 KiB limit),
+and future diffs small while remaining 100% standard JSON, `gen_refs.py` uses
+a hybrid one-atom-row-per-line layout (`format_reference_json`): top-level
+keys are indented by two spaces, 1D CN arrays occupy one compact line, and
+each `(nat, nat, 3)` gradient places one atom row (`nat` compact 3-vectors)
+per line. Before serializing, scalars with `abs(x) < SUB_ULP_TOL` (`1e-16`,
+including `0.0`/`-0.0`) are flushed to integer `0` (while non-finite values
+are rejected). This removes sub-ULP `erf`/`exp` tail noise (~52% of `dcndr`
+entries) while staying five orders of magnitude tighter than the float64
+reference tolerance (`ATOL_DOUBLE = 1e-11`, `rtol=0`).
+
 The steepness/cutoff parameters `gen_refs_fortran.f90` passes to each
 `new_ncoord` call were checked against `tad_mctc.ncoord.defaults` so that
 each reproduces tad-mctc's own formula exactly (see the comments next to
-each `eval(...)` call in that file), not just mctc-lib's own library
+each `eval_and_write(...)` call in that file), not just mctc-lib's own library
 defaults, which for `cn_d4`, `cn_eeq` and `cn_eeq_en` differ slightly.
 
-The EEQBC coordination number (Froitzheim, Müller, Hansen, Grimme,
-*J. Chem. Phys.* 2025, 162, 214109) is not capped and uses its own
-steepness (`kcn=2.0`), radii-sum normalization exponent (`norm_exp=0.75`)
-and covalent radii table -- none of which match EEQ's or mctc-lib's
-`erf`/`erf_en` defaults.
+## EEQBC parametrizations and self-contained tables
+
+None of the four EEQBC variants apply a CN cap (`cut` omitted). Each uses
+mctc-lib's `erf` / `erf_en` counting function with its own parameters:
+
+| Parametrization | Variants | `kcn` | `norm_exp` | `cutoff` (Bohr) | Radii table | EN (`*_en`) |
+| --- | --- | --- | --- | --- | --- | --- |
+| EEQBC2025 | `cn_eeqbc2025`, `cn_eeqbc2025_en` | `2.0` | `0.75` | `25.0` | `eeqbc2025_cov_radii` | `get_eeqbc2025_en` |
+| EEQBC g-xTB | `cn_eeqbc_gxtb`, `cn_eeqbc_gxtb_en` | `1.80` | `1.0` | `35.0` | `eeqbc_gxtb_cov_radii` | `get_eeqbc2025_en` |
+
+References:
+
+- **EEQBC2025**: published `multicharge` EEQBC2025 parametrization
+  (Froitzheim, Müller, Hansen, Grimme, *J. Chem. Phys.* 2025, 162, 214109;
+  DOI: `10.1063/5.0268978`).
+- **EEQBC g-xTB**: updated g-xTB EEQBC parametrization (ChemRxiv 2025;
+  DOI: `10.26434/chemrxiv-2025-bjxvt`).
+
+`gen_refs_fortran.f90` intentionally retains self-contained covalent radii
+tables and depends only on `mctc-lib` rather than linking `multicharge`
+directly:
+
+1. The EEQBC parametrizations in `multicharge` share the same Fortran
+   module names (`multicharge_param_eeqbc2025`, `multicharge_param`,
+   `multicharge_model_eeqbc`) and exported symbol names
+   (`get_eeqbc_cov_radii`, `new_eeqbc2025_model`), so a single Fortran binary
+   cannot link both EEQBC2025 and EEQBC g-xTB simultaneously.
+2. `multicharge` does not export a standalone EN getter -- the fluorine-
+   normalized Pauling EN table with actinide overrides is constructed inline
+   inside `new_eeqbc2025_model` (identical in both EEQBC2025 and EEQBC g-xTB).
+3. Linking `multicharge` would pull in BLAS/LAPACK dependencies, whereas
+   `mctc-lib` already provides all counting functions (`erf`/`erf_en` with
+   `norm_exp`), `get_pauling_en`, and `wrap_to_central_cell` with zero extra
+   dependencies.
+
+A build against `mctc-lib` reproduces all keys of all references to within
+`5e-15`.
 
 ## Periodic cells
 

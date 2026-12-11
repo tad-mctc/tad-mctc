@@ -49,8 +49,14 @@ from ._paths import (
     bind_precomputed,
     bind_sparse,
 )
-from ._variants import VARIANTS
-from .samples import bulk_and_slab
+from ._variants import PRESETS
+from .samples import (
+    CELL_PAIR,
+    MOLECULE_PAIR,
+    Source,
+    SourcePair,
+    bulk_and_slab,
+)
 
 DD_DOUBLE: DD = {"device": DEVICE, "dtype": torch.double}
 
@@ -84,11 +90,12 @@ CELL_CASES = [
     ),
 ]
 
-# A cell of a single atom, which interacts only with its own images. The
-# EN-weighted variants weigh a pair by the difference of the two atoms'
-# electronegativities, which is zero for an atom and its own image, so
-# their CN is exactly zero there and every check would pass trivially.
-# They are left out for this cell; `CELL_CASES` covers them.
+# A cell of a single atom, which interacts only with its own images. Any
+# variant whose pair weight vanishes whenever both atoms have identical
+# electronegativity (e.g. antisymmetric EN-difference weights) gives an
+# identically zero CN on this cell, so transform checks there would pass
+# trivially. Those presets are excluded by mathematical behavior below;
+# `CELL_CASES` covers them on a multi-element cell.
 ONE_ATOM_CELL_CASES = [
     pytest.param(
         bind_precomputed,
@@ -101,10 +108,24 @@ ONE_ATOM_CELL_CASES = [
         id="sparse-periodic_one_atom",
     ),
 ]
-ONE_ATOM_VARIANTS = ["cn_d3", "cn_d4", "cn_gfn2", "cn_eeq", "cn_eeqbc"]
 
-MOLECULE_PAIR = (("mb16_43", "01"), ("mb16_43", "SiH4"))
-CELL_PAIR = (("other", "periodic_triclinic"), ("other", "periodic_one_atom"))
+
+def _vanishes_for_homonuclear_pairs(model: CNModel) -> bool:
+    """Return True when ``model`` assigns zero weight to pairs of atoms with
+    equal electronegativity, making any homonuclear system or single-atom
+    periodic cell identically zero."""
+    if model.pair_weight is None:
+        return False
+
+    probe = torch.tensor([1.0, 2.5, 3.98], dtype=torch.double)
+    return bool(torch.all(model.pair_weight(probe, probe) == 0.0))
+
+
+ONE_ATOM_PRESETS = [
+    name
+    for name, model in PRESETS.items()
+    if not _vanishes_for_homonuclear_pairs(model)
+]
 
 BATCH_CASES = [
     pytest.param(bind_dense, MOLECULE_PAIR, id="dense-01+SiH4"),
@@ -207,126 +228,144 @@ def _check_jacrev_wrt_lattice(
 
 
 ########################################################################
+# One-atom exclusion sanity check
+
+
+def test_one_atom_cell_exclusion_matches_zero_cn() -> None:
+    """Presets excluded from one-atom cell checks evaluate to exact zero
+    on ``periodic_one_atom``, while all included presets are non-zero."""
+    cell = load_structure("other", "periodic_one_atom", DD_DOUBLE)
+    included = set(ONE_ATOM_PRESETS)
+
+    for name, model in PRESETS.items():
+        cn = model(cell)
+        if name in included:
+            assert bool(torch.all(cn != 0.0)), name
+        else:
+            assert bool(torch.all(cn == 0.0)), name
+
+
+########################################################################
 # vmap over positions
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 @pytest.mark.parametrize("bind,source", SINGLE_CASES)
 def test_vmap_over_positions(
-    variant_name: str, bind: Bind, source: tuple[str, str]
+    variant_name: str, bind: Bind, source: Source
 ) -> None:
     structure = load_structure(*source, DD_DOUBLE)
-    _check_vmap_over_positions(VARIANTS[variant_name].call, bind, structure)
+    _check_vmap_over_positions(PRESETS[variant_name], bind, structure)
 
 
-@pytest.mark.parametrize("variant_name", ONE_ATOM_VARIANTS)
+@pytest.mark.parametrize("variant_name", ONE_ATOM_PRESETS)
 @pytest.mark.parametrize("bind,source", ONE_ATOM_CELL_CASES)
 def test_vmap_over_positions_one_atom_cell(
-    variant_name: str, bind: Bind, source: tuple[str, str]
+    variant_name: str, bind: Bind, source: Source
 ) -> None:
     structure = load_structure(*source, DD_DOUBLE)
-    _check_vmap_over_positions(VARIANTS[variant_name].call, bind, structure)
+    _check_vmap_over_positions(PRESETS[variant_name], bind, structure)
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 @pytest.mark.parametrize("bind,pair", BATCH_CASES)
 def test_vmap_over_positions_batch(
     variant_name: str,
     bind: Bind,
-    pair: tuple[tuple[str, str], tuple[str, str]],
+    pair: SourcePair,
 ) -> None:
     structure = load_batch(pair, DD_DOUBLE)
-    _check_vmap_over_positions(VARIANTS[variant_name].call, bind, structure)
+    _check_vmap_over_positions(PRESETS[variant_name], bind, structure)
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 @bulk_and_slab_paths
 def test_vmap_over_positions_bulk_and_slab(
     variant_name: str, bind: Bind
 ) -> None:
     structure = bulk_and_slab(DD_DOUBLE)
-    _check_vmap_over_positions(VARIANTS[variant_name].call, bind, structure)
+    _check_vmap_over_positions(PRESETS[variant_name], bind, structure)
 
 
 ########################################################################
 # vmap over lattices
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 @pytest.mark.parametrize("bind,source", CELL_CASES)
 def test_vmap_over_lattices(
-    variant_name: str, bind: Bind, source: tuple[str, str]
+    variant_name: str, bind: Bind, source: Source
 ) -> None:
     structure = load_structure(*source, DD_DOUBLE)
-    _check_vmap_over_lattices(VARIANTS[variant_name].call, bind, structure)
+    _check_vmap_over_lattices(PRESETS[variant_name], bind, structure)
 
 
-@pytest.mark.parametrize("variant_name", ONE_ATOM_VARIANTS)
+@pytest.mark.parametrize("variant_name", ONE_ATOM_PRESETS)
 @pytest.mark.parametrize("bind,source", ONE_ATOM_CELL_CASES)
 def test_vmap_over_lattices_one_atom_cell(
-    variant_name: str, bind: Bind, source: tuple[str, str]
+    variant_name: str, bind: Bind, source: Source
 ) -> None:
     structure = load_structure(*source, DD_DOUBLE)
-    _check_vmap_over_lattices(VARIANTS[variant_name].call, bind, structure)
+    _check_vmap_over_lattices(PRESETS[variant_name], bind, structure)
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 @pytest.mark.parametrize("bind,pair", CELL_BATCH_CASES)
 def test_vmap_over_lattices_batch(
     variant_name: str,
     bind: Bind,
-    pair: tuple[tuple[str, str], tuple[str, str]],
+    pair: SourcePair,
 ) -> None:
     structure = load_batch(pair, DD_DOUBLE)
-    _check_vmap_over_lattices(VARIANTS[variant_name].call, bind, structure)
+    _check_vmap_over_lattices(PRESETS[variant_name], bind, structure)
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 @bulk_and_slab_paths
 def test_vmap_over_lattices_bulk_and_slab(
     variant_name: str, bind: Bind
 ) -> None:
     structure = bulk_and_slab(DD_DOUBLE)
-    _check_vmap_over_lattices(VARIANTS[variant_name].call, bind, structure)
+    _check_vmap_over_lattices(PRESETS[variant_name], bind, structure)
 
 
 ########################################################################
 # jacrev with respect to the lattice
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 @pytest.mark.parametrize("bind,source", CELL_CASES)
 def test_jacrev_wrt_lattice(
-    variant_name: str, bind: Bind, source: tuple[str, str]
+    variant_name: str, bind: Bind, source: Source
 ) -> None:
     structure = load_structure(*source, DD_DOUBLE)
-    _check_jacrev_wrt_lattice(VARIANTS[variant_name].call, bind, structure)
+    _check_jacrev_wrt_lattice(PRESETS[variant_name], bind, structure)
 
 
-@pytest.mark.parametrize("variant_name", ONE_ATOM_VARIANTS)
+@pytest.mark.parametrize("variant_name", ONE_ATOM_PRESETS)
 @pytest.mark.parametrize("bind,source", ONE_ATOM_CELL_CASES)
 def test_jacrev_wrt_lattice_one_atom_cell(
-    variant_name: str, bind: Bind, source: tuple[str, str]
+    variant_name: str, bind: Bind, source: Source
 ) -> None:
     structure = load_structure(*source, DD_DOUBLE)
-    _check_jacrev_wrt_lattice(VARIANTS[variant_name].call, bind, structure)
+    _check_jacrev_wrt_lattice(PRESETS[variant_name], bind, structure)
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 @pytest.mark.parametrize("bind,pair", CELL_BATCH_CASES)
 def test_jacrev_wrt_lattice_batch(
     variant_name: str,
     bind: Bind,
-    pair: tuple[tuple[str, str], tuple[str, str]],
+    pair: SourcePair,
 ) -> None:
     structure = load_batch(pair, DD_DOUBLE)
-    _check_jacrev_wrt_lattice(VARIANTS[variant_name].call, bind, structure)
+    _check_jacrev_wrt_lattice(PRESETS[variant_name], bind, structure)
 
 
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize("variant_name", list(PRESETS))
 @bulk_and_slab_paths
 def test_jacrev_wrt_lattice_bulk_and_slab(
     variant_name: str, bind: Bind
 ) -> None:
     structure = bulk_and_slab(DD_DOUBLE)
-    _check_jacrev_wrt_lattice(VARIANTS[variant_name].call, bind, structure)
+    _check_jacrev_wrt_lattice(PRESETS[variant_name], bind, structure)

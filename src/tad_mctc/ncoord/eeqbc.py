@@ -16,61 +16,122 @@
 # limitations under the License.
 """
 Coordination number: EEQBC
-===========================
+==========================
 
-Calculation of the coordination number for the EEQBC (EEQ bond-capacitor)
-charge model of Froitzheim, Müller, Hansen and Grimme, J. Chem. Phys. 2025,
-162, 214109 (DOI: 10.1063/5.0268978), as implemented in ``multicharge``.
+Coordination numbers for the EEQBC (EEQ bond-capacitor) charge model family
+(Froitzheim, Müller, Hansen, Grimme, *J. Chem. Phys.* **2025**, *162*, 214109,
+DOI: `10.1063/5.0268978 <https://doi.org/10.1063/5.0268978>`__; g-xTB
+parametrization: *ChemRxiv* **2025**, DOI:
+`10.26434/chemrxiv-2025-bjxvt
+<https://doi.org/10.26434/chemrxiv-2025-bjxvt>`__).
 
-The counting function is the same error function used for D4 and EEQ,
-generalized by an extra exponent on the covalent-radii normalization (see
-:func:`tad_mctc.ncoord.count.erf_count`'s ``norm_exp`` argument), evaluated
-with EEQBC's own covalent radii (:func:`tad_mctc.data.radii.EEQBC_COV_RADII`)
-and steepness/normalization parameters. Unlike :func:`tad_mctc.ncoord.eeq.
-cn_eeq`, the EEQBC coordination number is not capped.
+All presets use :func:`tad_mctc.ncoord.count.erf_count`, element-specific
+covalent radii in Bohr covering ``Z = 1`` to ``103`` (H--Lr), and **no** CN
+cap (unlike :data:`tad_mctc.ncoord.eeq.cn_eeq`). Each parametrization provides
+an unweighted preset and an electronegativity-weighted preset using the
+antisymmetric pair weight :func:`tad_mctc.ncoord.eeq.en_difference`.
+
+Parametrizations
+----------------
+
+.. list-table::
+   :header-rows: 1
+
+   * - Parametrization
+     - Presets
+     - ``kcn``
+     - ``norm_exp``
+     - ``cutoff`` (Bohr)
+     - Radii
+     - EN (``*_en``)
+   * - EEQBC2025
+     - :data:`cn_eeqbc2025`, :data:`cn_eeqbc2025_en`
+     - ``2.0``
+     - ``0.75``
+     - ``25.0``
+     - :func:`~tad_mctc.data.radii.EEQBC2025_COV_RADII`
+     - :func:`~tad_mctc.data.en.EEQBC2025_EN`
+   * - EEQBC g-xTB
+     - :data:`cn_eeqbc_gxtb`, :data:`cn_eeqbc_gxtb_en`
+     - ``1.80``
+     - ``1.0``
+     - ``35.0``
+     - :func:`~tad_mctc.data.radii.EEQBC_GXTB_COV_RADII`
+     - :func:`~tad_mctc.data.en.EEQBC2025_EN`
 """
 
 from __future__ import annotations
 
 from functools import partial
 
-from ..data import radii
+from ..data import en, radii
 from . import defaults
 from .common import CNModel
 from .count import erf_count
 from .eeq import en_difference
 
-__all__ = ["cn_eeqbc", "cn_eeqbc_en"]
+__all__ = [
+    "cn_eeqbc2025",
+    "cn_eeqbc2025_en",
+    "cn_eeqbc_gxtb",
+    "cn_eeqbc_gxtb_en",
+]
 
 
-cn_eeqbc = CNModel(
+cn_eeqbc2025 = CNModel(
     count=partial(
-        erf_count, kcn=defaults.KCN_EEQBC, norm_exp=defaults.NORM_EXP_EEQBC
+        erf_count,
+        kcn=defaults.KCN_EEQBC2025,
+        norm_exp=defaults.NORM_EXP_EEQBC2025,
     ),
-    cutoff=defaults.CUTOFF_EEQBC,
-    rcov=radii.EEQBC_COV_RADII,
+    cutoff=defaults.CUTOFF_EEQBC2025,
+    rcov=radii.EEQBC2025_COV_RADII,
 )
 """
-The coordination number used by the EEQBC charge model: the error-function
-counting function generalized by EEQBC's ``norm_exp``
-(:data:`defaults.NORM_EXP_EEQBC`), EEQBC's own covalent radii
-(:func:`tad_mctc.data.radii.EEQBC_COV_RADII`) and steepness
-(:data:`defaults.KCN_EEQBC`), and no CN cap. Callable as
-``cn_eeqbc(structure)`` for a molecule or a cell. See
-:meth:`.CNModel.__call__` for how pairs are enumerated.
+Unweighted coordination number of the EEQBC2025 parametrization
+(:func:`~tad_mctc.data.radii.EEQBC2025_COV_RADII`,
+:data:`~tad_mctc.ncoord.defaults.KCN_EEQBC2025`,
+:data:`~tad_mctc.ncoord.defaults.NORM_EXP_EEQBC2025`,
+:data:`~tad_mctc.ncoord.defaults.CUTOFF_EEQBC2025`). See
+:mod:`tad_mctc.ncoord.eeqbc` and :class:`~tad_mctc.ncoord.common.CNModel`.
 """
 
-cn_eeqbc_en = CNModel(
-    count=partial(
-        erf_count, kcn=defaults.KCN_EEQBC, norm_exp=defaults.NORM_EXP_EEQBC
-    ),
-    cutoff=defaults.CUTOFF_EEQBC,
-    rcov=radii.EEQBC_COV_RADII,
+cn_eeqbc2025_en = cn_eeqbc2025.replace(
+    en=en.EEQBC2025_EN,
     pair_weight=en_difference,
 )
 """
-The electronegativity-weighted coordination number used by the EEQBC charge
-model to build its local charge contribution: same counting function as
-:data:`cn_eeqbc`, weighted by the antisymmetric electronegativity pair
-weight :func:`tad_mctc.ncoord.eeq.en_difference`.
+Electronegativity-weighted coordination number of the EEQBC2025
+parametrization: :data:`cn_eeqbc2025` weighted by
+:func:`~tad_mctc.ncoord.eeq.en_difference` with
+:func:`~tad_mctc.data.en.EEQBC2025_EN`. See :mod:`tad_mctc.ncoord.eeqbc`.
+"""
+
+cn_eeqbc_gxtb = CNModel(
+    count=partial(
+        erf_count,
+        kcn=defaults.KCN_EEQBC_GXTB,
+        norm_exp=defaults.NORM_EXP_EEQBC_GXTB,
+    ),
+    cutoff=defaults.CUTOFF_EEQBC_GXTB,
+    rcov=radii.EEQBC_GXTB_COV_RADII,
+)
+"""
+Unweighted coordination number of the g-xTB EEQBC parametrization
+(:func:`~tad_mctc.data.radii.EEQBC_GXTB_COV_RADII`,
+:data:`~tad_mctc.ncoord.defaults.KCN_EEQBC_GXTB`,
+:data:`~tad_mctc.ncoord.defaults.NORM_EXP_EEQBC_GXTB`,
+:data:`~tad_mctc.ncoord.defaults.CUTOFF_EEQBC_GXTB`). See
+:mod:`tad_mctc.ncoord.eeqbc` and :class:`~tad_mctc.ncoord.common.CNModel`.
+"""
+
+cn_eeqbc_gxtb_en = cn_eeqbc_gxtb.replace(
+    en=en.EEQBC2025_EN,
+    pair_weight=en_difference,
+)
+"""
+Electronegativity-weighted coordination number of the g-xTB EEQBC
+parametrization: :data:`cn_eeqbc_gxtb` weighted by
+:func:`~tad_mctc.ncoord.eeq.en_difference` with
+:func:`~tad_mctc.data.en.EEQBC2025_EN`. See :mod:`tad_mctc.ncoord.eeqbc`.
 """

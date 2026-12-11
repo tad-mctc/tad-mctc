@@ -58,7 +58,7 @@ In particular, the *tad-mctc* library provides:
 
 - conversion functions (numpy, atomic symbols/numbers, ...)
 
-- coordination numbers (DFT-D3, DFT-D4, EEQ)
+- coordination numbers (DFT-D3, DFT-D4, GFN2-xTB, EEQ, EEQBC)
 
 - io (reading/writing coordinate files)
 
