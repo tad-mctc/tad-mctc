@@ -1898,6 +1898,139 @@ def test_subspace_zero_row_neighborlist_single_and_batched() -> None:
     assert bnbl_zero.mask.sum().item() == bnbl_vac.mask.sum().item()
 
 
+def test_inactive_lattice_rows_ignored_by_list_and_stale() -> None:
+    """
+    Huge or non-finite inactive rows do not affect `_ghost_pool`,
+    `build_neighborlist`, or `NeighborList.stale`.
+    """
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    pos = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.5, 0.2]], **dd)
+    is_real = torch.ones((1, 2), dtype=torch.bool, device=DEVICE)
+
+    cases = [
+        (
+            torch.tensor(
+                [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]], **dd
+            ),
+            torch.tensor([True, True, False], device=DEVICE),
+            torch.tensor(
+                [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [1e10, -5e9, 2e10]], **dd
+            ),
+            torch.tensor(
+                [
+                    [5.0, 0.0, 0.0],
+                    [0.0, 5.0, 0.0],
+                    [float("nan"), float("inf"), -float("inf")],
+                ],
+                **dd,
+            ),
+        ),
+        (
+            torch.tensor(
+                [[5.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **dd
+            ),
+            torch.tensor([True, False, False], device=DEVICE),
+            torch.tensor(
+                [[5.0, 0.0, 0.0], [1e10, 0.0, 0.0], [0.0, -5e9, 2e10]], **dd
+            ),
+            torch.tensor(
+                [
+                    [5.0, 0.0, 0.0],
+                    [float("nan"), 0.0, 0.0],
+                    [0.0, float("inf"), float("nan")],
+                ],
+                **dd,
+            ),
+        ),
+        (
+            torch.zeros((3, 3), **dd),
+            torch.tensor([False, False, False], device=DEVICE),
+            torch.full((3, 3), 1e10, **dd),
+            torch.full((3, 3), float("nan"), **dd),
+        ),
+    ]
+
+    for lat_zero, per, lat_huge, lat_nan in cases:
+        ref_pool = _ghost_pool(
+            is_real,
+            pos.unsqueeze(0),
+            lat_zero.unsqueeze(0),
+            per.unsqueeze(0),
+            6.0,
+        )
+        base = hydrogens(pos, lattice=lat_zero, periodic=per)
+        ref_nbl = build_neighborlist(base, cutoff=6.0, skin=1.0)
+
+        for alt in (lat_huge, lat_nan):
+            pool = _ghost_pool(
+                is_real,
+                pos.unsqueeze(0),
+                alt.unsqueeze(0),
+                per.unsqueeze(0),
+                6.0,
+            )
+            assert torch.isfinite(pool[0]).all()
+            assert torch.equal(pool[0], ref_pool[0])
+            assert torch.equal(pool[2], ref_pool[2])
+
+            struct = hydrogens(pos, lattice=alt, periodic=per)
+            nbl = build_neighborlist(struct, cutoff=6.0, skin=1.0)
+            assert nbl.mask.sum().item() == ref_nbl.mask.sum().item()
+            assert not bool(nbl.stale(struct))
+            assert not bool(nbl.stale(base))
+
+        if bool(per.any()):
+            strained = lat_nan.clone()
+            strained[0, 0] += 0.1
+            nbl_nan = build_neighborlist(
+                hydrogens(pos, lattice=lat_nan, periodic=per),
+                cutoff=6.0,
+                skin=1.0,
+            )
+            assert bool(
+                nbl_nan.stale(hydrogens(pos, lattice=strained, periodic=per))
+            )
+
+
+def test_search_rejects_nonfinite_cutoffs_skin_and_shift_overflow() -> None:
+    """
+    `build_neighborlist` rejects non-finite/boolean cutoffs, skin, or tile,
+    as well as cells whose image ring count or shift table overflows int32.
+    """
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    mol = hydrogens(torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], **dd))
+
+    for bad in (float("nan"), float("inf"), -float("inf"), True):
+        with pytest.raises(ValueError, match="cutoff"):
+            build_neighborlist(mol, cutoff=bad)
+
+        with pytest.raises(ValueError, match="skin"):
+            build_neighborlist(mol, cutoff=2.0, skin=bad)
+
+    with pytest.raises(ValueError, match="tile"):
+        build_neighborlist(mol, cutoff=2.0, tile=True)
+
+    # Per-axis ring overflow on a valid tiny 1D wire.
+    wire = hydrogens(
+        torch.tensor([[0.0, 0.0, 0.0]], **dd),
+        lattice=torch.tensor(
+            [[1e-12, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **dd
+        ),
+        periodic=torch.tensor([True, False, False], device=DEVICE),
+    )
+    with pytest.raises(ValueError, match="integer range"):
+        build_neighborlist(wire, cutoff=5.0)
+
+    # Total shift-box overflow ((2*650 + 1)^3 > int32 max) caught pre-alloc.
+    unit = hydrogens(
+        torch.tensor([[0.0, 0.0, 0.0]], **dd),
+        lattice=torch.eye(3, **dd),
+        periodic=torch.tensor([True, True, True], device=DEVICE),
+    )
+    with pytest.raises(ValueError, match="integer range"):
+        build_neighborlist(unit, cutoff=650.0)
+
+
 def test_batched_list_is_stale_only_for_the_batch_as_a_whole() -> None:
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     bulk = load_structure("other", "periodic_cubic", dd)

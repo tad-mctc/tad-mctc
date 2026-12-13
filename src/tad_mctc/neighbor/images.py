@@ -72,6 +72,7 @@ tensor([2, 2, 2])
 from __future__ import annotations
 
 import itertools
+import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -111,6 +112,36 @@ _WRAP_EPS = 1e-14
 # `det(G) > _LINDEP_TOL_SQ * prod(diag(G))` to reject collinear or
 # degenerate active lattice vectors.
 _LINDEP_TOL_SQ = 1e-24
+
+# Maximum per-axis ring count and total shift-table size, matching
+# mctc-lib's 32-bit default integer bound (`huge(k)` in `cutoff.f90`).
+_MAX_SHIFTS = torch.iinfo(torch.int32).max
+
+
+def _check_cutoff(cutoff: float) -> None:
+    """Reject boolean, non-finite, or negative cutoffs."""
+    if isinstance(cutoff, bool) or not math.isfinite(cutoff) or cutoff < 0.0:
+        raise ValueError(
+            f"`cutoff` must be finite and non-negative, got {cutoff!r}."
+        )
+
+
+def _check_shift_count(rep: tuple[int, int, int]) -> None:
+    """Reject invalid or overflowing per-axis lattice repetition counts."""
+    if len(rep) != 3 or any(
+        isinstance(r, bool) or not isinstance(r, int) or r < 0 for r in rep
+    ):
+        raise ValueError(
+            "Lattice repetition counts must be three non-negative integers, "
+            f"got {rep!r}."
+        )
+
+    n_shifts = math.prod(2 * r + 1 for r in rep)
+    if n_shifts > _MAX_SHIFTS:
+        raise ValueError(
+            f"Number of lattice shifts ({n_shifts}) for repetitions {rep} "
+            f"exceeds the integer range ({_MAX_SHIFTS})."
+        )
 
 
 def _active_metric(lattice: Tensor, periodic: Tensor) -> tuple[Tensor, Tensor]:
@@ -157,6 +188,8 @@ class PeriodicShifts(Node):
     RuntimeError
         ``shifts`` is not an ``(n_shift, 3)`` ``torch.long`` tensor, or
         ``periodic_axes`` is not a ``(3,)`` ``torch.bool`` tensor.
+    ValueError
+        ``cutoff`` is negative or not finite.
     """
 
     shifts: Tensor = child()
@@ -170,21 +203,26 @@ class PeriodicShifts(Node):
                 f"lattice translations, but shape is "
                 f"{tuple(self.shifts.shape)}."
             )
+
         if self.shifts.dtype != torch.long:
             raise RuntimeError(
                 f"`shifts` must be a `torch.long` tensor, but dtype is "
                 f"'{self.shifts.dtype}'."
             )
+
         if self.periodic_axes.shape != (3,):
             raise RuntimeError(
                 "`periodic_axes` must be a `(3,)` tensor, but shape is "
                 f"{tuple(self.periodic_axes.shape)}."
             )
+
         if self.periodic_axes.dtype != torch.bool:
             raise RuntimeError(
                 "`periodic_axes` must be a `torch.bool` tensor, but dtype "
                 f"is '{self.periodic_axes.dtype}'."
             )
+
+        _check_cutoff(self.cutoff)
 
     def check_compatible(self, structure: Structure, cutoff: float) -> None:
         """
@@ -227,6 +265,7 @@ class PeriodicShifts(Node):
                 "lattice has nothing periodic to evaluate."
             )
 
+        _check_cutoff(cutoff)
         if self.cutoff < cutoff:
             raise ValueError(
                 f"`shifts.cutoff` ({self.cutoff}) is smaller than the "
@@ -408,11 +447,10 @@ def _validate_lattice_periodic(lattice: Tensor, periodic: Tensor) -> Tensor:
         det_g = torch.linalg.det(metric)
         g_diag = metric.diagonal(dim1=-2, dim2=-1)
         g_prod = g_diag[..., 0] * g_diag[..., 1] * g_diag[..., 2]
-        min_det = torch.finfo(lattice.dtype).eps
         ok = (
             torch.isfinite(det_g)
+            & torch.isfinite(g_prod)
             & (det_g > _LINDEP_TOL_SQ * g_prod)
-            & (det_g > min_det)
         )
         if not bool(ok.all()):
             raise RuntimeError(
@@ -424,7 +462,7 @@ def _validate_lattice_periodic(lattice: Tensor, periodic: Tensor) -> Tensor:
     return metric
 
 
-def _axis_spacing(metric: Tensor, dtype: torch.dtype) -> Tensor:
+def _axis_spacing(metric: Tensor) -> Tensor:
     """
     Full interplanar spacing along each active periodic axis via the
     active Gram metric ``G = A_act A_act^T + diag(~periodic)``.
@@ -438,7 +476,19 @@ def _axis_spacing(metric: Tensor, dtype: torch.dtype) -> Tensor:
     :func:`count_image_rings_mctclib` (which uses it as-is).
     """
     inv_diag = torch.linalg.inv(metric).diagonal(dim1=-2, dim2=-1)
-    return torch.rsqrt(inv_diag).to(dtype=dtype)
+    return torch.rsqrt(inv_diag)
+
+
+def _checked_active_extent(extent: Tensor, periodic: Tensor) -> Tensor:
+    """Mask inactive axes to zero and reject overflowing ring extents."""
+    active = torch.where(periodic, extent, 0.0)
+    if not bool((torch.isfinite(active) & (active < float(_MAX_SHIFTS))).all()):
+        raise ValueError(
+            "Number of image rings along a periodic axis exceeds the "
+            f"integer range ({_MAX_SHIFTS})."
+        )
+
+    return active
 
 
 @torch.no_grad()
@@ -496,20 +546,21 @@ def count_image_rings_cp2k(
     >>> count_image_rings_cp2k(lattice, periodic, cutoff=5.0)
     tensor([0, 0, 0])
     """
+    _check_cutoff(cutoff)
     metric = _validate_lattice_periodic(lattice, periodic)
 
-    half_spacing = 0.5 * _axis_spacing(metric, lattice.dtype)
-    rings = torch.floor(cutoff / half_spacing + _FLOOR_EPS).long()
-    return torch.where(periodic, rings, 0)
+    with _pop_transform_layers():
+        per_val = unwrap_primal(periodic)
+        extent = cutoff / (0.5 * _axis_spacing(metric)) + _FLOOR_EPS
+        return torch.floor(_checked_active_extent(extent, per_val)).long()
 
 
-def _rings_mctclib(
-    metric: Tensor, periodic: Tensor, cutoff: float, dtype: torch.dtype
-) -> Tensor:
+def _rings_mctclib(metric: Tensor, periodic: Tensor, cutoff: float) -> Tensor:
     """Image rings along each axis from a validated active metric."""
-    spacing = _axis_spacing(metric, dtype)
-    rings = torch.ceil(cutoff / spacing).long()
-    return torch.where(periodic, rings, 0)
+    with _pop_transform_layers():
+        per_val = unwrap_primal(periodic)
+        extent = cutoff / _axis_spacing(metric)
+        return torch.ceil(_checked_active_extent(extent, per_val)).long()
 
 
 @torch.no_grad()
@@ -565,8 +616,9 @@ def count_image_rings_mctclib(
     >>> count_image_rings_mctclib(lattice, periodic, cutoff=5.0)
     tensor([1, 1, 1])
     """
+    _check_cutoff(cutoff)
     metric = _validate_lattice_periodic(lattice, periodic)
-    return _rings_mctclib(metric, periodic, cutoff, lattice.dtype)
+    return _rings_mctclib(metric, periodic, cutoff)
 
 
 def _image_rings(
@@ -605,8 +657,9 @@ def _image_rings(
     if metric is None:
         metric = _validate_lattice_periodic(lattice, periodic)
 
-    rings = _rings_mctclib(metric, periodic, cutoff, lattice.dtype)
-    return torch.maximum(rings, periodic.long())
+    rings = _rings_mctclib(metric, periodic, cutoff)
+    with _pop_transform_layers():
+        return torch.maximum(rings, unwrap_primal(periodic).long())
 
 
 @torch.no_grad()
@@ -672,16 +725,24 @@ def build_periodic_shifts(
     >>> build_periodic_shifts(batch, periodic, cutoff=20.0).shifts.shape
     torch.Size([125, 3])
     """
+    _check_cutoff(cutoff)
     rings = _image_rings(lattice, periodic, cutoff)
-    if rings.numel() == 0:
-        max_rings = torch.zeros(3, dtype=torch.long, device=lattice.device)
-        periodic_axes = torch.zeros(3, dtype=torch.bool, device=lattice.device)
-    else:
-        max_rings = rings.reshape(-1, 3).amax(0)
-        periodic_axes = periodic.reshape(-1, 3).any(0)
+    with _pop_transform_layers():
+        if rings.numel() == 0:
+            max_rings = torch.zeros(3, dtype=torch.long, device=lattice.device)
+            periodic_axes = torch.zeros(
+                3, dtype=torch.bool, device=lattice.device
+            )
+        else:
+            max_rings = rings.reshape(-1, 3).amax(0)
+            periodic_axes = unwrap_primal(periodic).reshape(-1, 3).any(0)
+
+        rep = (int(max_rings[0]), int(max_rings[1]), int(max_rings[2]))
+        _check_shift_count(rep)
+        shifts = _integer_box(max_rings)
 
     return PeriodicShifts(
-        shifts=_integer_box(max_rings),
+        shifts=shifts,
         periodic_axes=periodic_axes,
         cutoff=cutoff,
     )
@@ -720,6 +781,12 @@ def lattice_shifts_mctclib(
         Integer shifts, shape ``(prod(2 * rep + 1), 3)`` (one less without
         the origin), ``torch.long``.
 
+    Raises
+    ------
+    ValueError
+        ``rep`` does not hold three non-negative integers or the resulting
+        shift count exceeds the 32-bit integer range.
+
     Example
     -------
     >>> from tad_mctc.neighbor.images import lattice_shifts_mctclib
@@ -734,10 +801,13 @@ def lattice_shifts_mctclib(
             [ 0, -1,  1],
             [ 0, -1, -1]])
     """
+    _check_shift_count(rep)
     shifts: list[tuple[int, ...]] = []
     for n in itertools.product(*(range(r + 1) for r in rep)):
         if not origin and not any(n):
             continue
+
         for signs in itertools.product(*((1, -1) if k else (1,) for k in n)):
             shifts.append(tuple(k * sign for k, sign in zip(n, signs)))
+
     return torch.tensor(shifts, dtype=torch.long, device=device).reshape(-1, 3)

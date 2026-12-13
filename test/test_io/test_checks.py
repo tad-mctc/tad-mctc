@@ -193,6 +193,18 @@ def test_coldfusion_ignores_boundary_along_open_axis() -> None:
     assert checks.coldfusion_check(wire_along_y)
 
 
+def test_coldfusion_ignores_nonfinite_inactive_lattice_rows() -> None:
+    """Non-finite inactive rows do not mask contacts on active periodic axes."""
+    slab = _cell_with_contact_across_boundary([True, True, False])
+    assert slab.lattice is not None
+    lat_nan = slab.lattice.clone()
+    lat_nan[2] = torch.tensor(
+        [float("nan"), float("inf"), -float("inf")], dtype=torch.double
+    )
+    with pytest.raises(StructureError):
+        checks.coldfusion_check(slab.replace(lattice=lat_nan))
+
+
 def test_coldfusion_catches_contact_in_batch_of_cells() -> None:
     fine = _cell_with_contact_across_boundary([False, True, True])
     fused = _cell_with_contact_across_boundary(3 * [True])

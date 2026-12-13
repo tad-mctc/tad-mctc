@@ -202,3 +202,53 @@ def test_zero_row_open_axes_and_inactive_grad(
     for axis, is_periodic in enumerate(periodic):
         if not is_periodic:
             assert torch.equal(grad[axis], torch.zeros(3, **dd))
+
+
+@path_params
+@pytest.mark.parametrize(
+    "periodic,lengths",
+    [
+        *LOWER_DIMENSIONAL,
+        ([False, False, False], [40.0, 40.0, 40.0]),
+    ],
+    ids=["slab", "wire", "0d"],
+)
+def test_nonfinite_and_huge_open_axis_rows_ignored_and_zero_grad(
+    bind: Bind, periodic: list[bool], lengths: list[float]
+) -> None:
+    """
+    Huge or non-finite open-axis rows match vacuum baselines and produce
+    finite zero gradients across dense, precomputed, and sparse paths.
+    """
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    vacuum = _silicon_pair(dd, lengths, periodic)
+    assert vacuum.lattice is not None
+
+    expected = bind(cn_d3, vacuum)(vacuum)
+    vac_lat = vacuum.lattice.clone().requires_grad_(True)
+    vac_out = bind(cn_d3, vacuum)(vacuum.replace(lattice=vac_lat))
+    (expected_grad,) = torch.autograd.grad(vac_out.sum(), vac_lat)
+
+    for bad_row in (
+        torch.tensor([1e10, -5e9, 2e10], **dd),
+        torch.tensor([float("nan"), float("inf"), -float("inf")], **dd),
+    ):
+        alt_lat = vacuum.lattice.clone()
+        for axis, is_periodic in enumerate(periodic):
+            if not is_periodic:
+                alt_lat[axis] = bad_row
+
+        alt = vacuum.replace(lattice=alt_lat)
+        lat = alt_lat.clone().requires_grad_(True)
+        out = bind(cn_d3, alt)(alt.replace(lattice=lat))
+        assert torch.allclose(out, expected, atol=1e-12, rtol=0)
+
+        (grad,) = torch.autograd.grad(out.sum(), lat)
+        assert torch.isfinite(grad).all()
+        for axis, is_periodic in enumerate(periodic):
+            if is_periodic:
+                assert torch.allclose(
+                    grad[axis], expected_grad[axis], atol=1e-12, rtol=0
+                )
+            else:
+                assert torch.equal(grad[axis], torch.zeros(3, **dd))

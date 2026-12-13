@@ -39,6 +39,7 @@ from tad_mctc.neighbor.images import (
     build_periodic_shifts,
     count_image_rings_cp2k,
     count_image_rings_mctclib,
+    lattice_shifts_mctclib,
     wrap_to_central_cell,
 )
 from tad_mctc.tools.testing import requires_compile
@@ -615,7 +616,7 @@ def test_subspace_ring_counts_ignore_inactive_rows() -> None:
 
 
 def test_subspace_validation_rejects_degenerate_active_rows() -> None:
-    """Collinear, tiny, or non-finite active lattice rows raise RuntimeError."""
+    """Collinear, zero, or non-finite active rows raise RuntimeError."""
     cases = [
         # 2D slab with collinear active rows
         (
@@ -631,13 +632,6 @@ def test_subspace_validation_rejects_degenerate_active_rows() -> None:
             ),
             torch.tensor([True, False, False], device=DEVICE),
         ),
-        # 1D wire with covolume below sqrt(eps)
-        (
-            torch.tensor(
-                [[1e-12, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **DD
-            ),
-            torch.tensor([True, False, False], device=DEVICE),
-        ),
         # NaN in an active row
         (
             torch.tensor(
@@ -646,10 +640,163 @@ def test_subspace_validation_rejects_degenerate_active_rows() -> None:
             ),
             torch.tensor([True, True, False], device=DEVICE),
         ),
+        # Inf in an active row
+        (
+            torch.tensor(
+                [[float("inf"), 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]],
+                **DD,
+            ),
+            torch.tensor([True, True, False], device=DEVICE),
+        ),
+        # Overflowing active Gram metric
+        (
+            torch.tensor(
+                [[1e200, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]], **DD
+            ),
+            torch.tensor([True, True, False], device=DEVICE),
+        ),
     ]
     for lat, per in cases:
         with pytest.raises(RuntimeError):
             count_image_rings_mctclib(lat, per, cutoff=5.0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_subspace_validation_is_scale_and_dtype_invariant(
+    dtype: torch.dtype,
+) -> None:
+    """Small valid cells are accepted identically across float32 and float64."""
+    dd: DDType = {"device": DEVICE, "dtype": dtype}
+    scale = 1e-5
+    cutoff = 2.5 * scale
+
+    lat_3d = scale * torch.eye(3, **dd)
+    per_3d = torch.tensor([True, True, True], device=DEVICE)
+    assert count_image_rings_mctclib(lat_3d, per_3d, cutoff).tolist() == [
+        3,
+        3,
+        3,
+    ]
+    assert count_image_rings_cp2k(lat_3d, per_3d, cutoff).tolist() == [5, 5, 5]
+
+    lat_1d = torch.tensor(
+        [[scale, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **dd
+    )
+    per_1d = torch.tensor([True, False, False], device=DEVICE)
+    assert count_image_rings_mctclib(lat_1d, per_1d, cutoff).tolist() == [
+        3,
+        0,
+        0,
+    ]
+    assert count_image_rings_cp2k(lat_1d, per_1d, cutoff).tolist() == [5, 0, 0]
+
+    # Non-finite inactive rows are ignored in ring counts, shifts, and wrap.
+    lat_nan = torch.tensor(
+        [
+            [6.0, 0.0, 0.0],
+            [1.5, 5.5, 0.0],
+            [float("nan"), float("inf"), -float("inf")],
+        ],
+        **dd,
+    )
+    lat_zero = torch.tensor(
+        [[6.0, 0.0, 0.0], [1.5, 5.5, 0.0], [0.0, 0.0, 0.0]], **dd
+    )
+    per_2d = torch.tensor([True, True, False], device=DEVICE)
+    for fn in (count_image_rings_cp2k, count_image_rings_mctclib):
+        assert torch.equal(
+            fn(lat_nan, per_2d, 10.0), fn(lat_zero, per_2d, 10.0)
+        )
+
+    shifts_nan = build_periodic_shifts(lat_nan, per_2d, 10.0)
+    shifts_zero = build_periodic_shifts(lat_zero, per_2d, 10.0)
+    assert torch.equal(shifts_nan.shifts, shifts_zero.shifts)
+
+    pos = torch.tensor([[13.5, -2.5, 7.25]], **dd)
+    lat_grad = lat_nan.clone().requires_grad_(True)
+    wrapped, cell_shift = wrap_to_central_cell(pos, lat_grad, per_2d)
+    ref_wrapped, ref_shift = wrap_to_central_cell(pos, lat_zero, per_2d)
+    assert torch.equal(cell_shift, ref_shift)
+    assert torch.allclose(wrapped, ref_wrapped)
+
+    (grad,) = torch.autograd.grad(wrapped.sum(), lat_grad)
+    assert torch.isfinite(grad).all()
+    assert torch.equal(grad[2], torch.zeros(3, **dd))
+
+
+def test_cutoff_and_shift_overflow_validation() -> None:
+    """
+    Invalid cutoffs, negative/malformed repetitions, and overflowing ring
+    counts or shift tables raise ValueError.
+    """
+    lat = 5.0 * torch.eye(3, **DD)
+    per_3d = torch.tensor([True, True, True], device=DEVICE)
+    per_0d = torch.tensor([False, False, False], device=DEVICE)
+    valid_shifts = build_periodic_shifts(lat, per_3d, cutoff=5.0)
+    cell = hydrogens(
+        torch.tensor([[0.0, 0.0, 0.0]], **DD), lattice=lat, periodic=per_3d
+    )
+
+    # Negative, non-finite, and boolean cutoffs fail even for 0D periodicity.
+    bad_cutoffs: list[float] = [
+        -1.0,
+        float("nan"),
+        float("inf"),
+        -float("inf"),
+        True,
+    ]
+    for bad in bad_cutoffs:
+        for per in (per_3d, per_0d):
+            for fn in (
+                count_image_rings_cp2k,
+                count_image_rings_mctclib,
+                build_periodic_shifts,
+            ):
+                with pytest.raises(ValueError, match="cutoff"):
+                    fn(lat, per, bad)
+
+        with pytest.raises(ValueError, match="cutoff"):
+            PeriodicShifts(
+                shifts=valid_shifts.shifts,
+                periodic_axes=valid_shifts.periodic_axes,
+                cutoff=bad,
+            )
+
+        with pytest.raises(ValueError, match="cutoff"):
+            valid_shifts.check_compatible(cell, bad)
+
+    # Tiny valid 1D cell: scaled cutoff works, huge cutoff overflows rings.
+    lat_tiny = torch.tensor(
+        [[1e-12, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **DD
+    )
+    per_1d = torch.tensor([True, False, False], device=DEVICE)
+    assert count_image_rings_mctclib(lat_tiny, per_1d, 5e-12).tolist() == [
+        5,
+        0,
+        0,
+    ]
+    for fn in (
+        count_image_rings_cp2k,
+        count_image_rings_mctclib,
+        build_periodic_shifts,
+    ):
+        with pytest.raises(ValueError, match="integer range"):
+            fn(lat_tiny, per_1d, 5.0)
+
+    # Per-axis repetition validation and 3D shift-table overflow (1301^3).
+    for bad_rep in ((-1, 0, 0), (1, 2), (True, 0, 0), (650, 650, 650)):
+        with pytest.raises(ValueError):
+            lattice_shifts_mctclib(bad_rep)  # type: ignore[arg-type]
+
+    # Per-axis ring count fits int32, but total shift box (1301^3) overflows.
+    unit = torch.eye(3, **DD)
+    assert count_image_rings_mctclib(unit, per_3d, 650.0).tolist() == [
+        650,
+        650,
+        650,
+    ]
+    with pytest.raises(ValueError, match="integer range"):
+        build_periodic_shifts(unit, per_3d, 650.0)
 
 
 def test_subspace_shifts_and_check_compatible_zero_rows() -> None:

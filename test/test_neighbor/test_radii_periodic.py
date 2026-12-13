@@ -216,3 +216,27 @@ def test_errors() -> None:
     batch = pack_structures([structure, structure])
     with pytest.raises(RuntimeError, match="vmap"):
         vmap(lambda s: periodic_pairs_within_radii(s, radii)[0])(batch)
+
+
+def test_inactive_nan_rows_ignored() -> None:
+    """Non-finite inactive lattice rows do not corrupt periodic radii pairs."""
+    lat_zero = torch.tensor(
+        [[5.5, 0.0, 0.0], [1.0, 6.0, 0.0], [0.0, 0.0, 0.0]], **dd
+    )
+    lat_nan = lat_zero.clone()
+    lat_nan[2] = torch.tensor([float("nan"), float("inf"), -float("inf")], **dd)
+    periodic = torch.tensor([True, True, False], device=DEVICE)
+    positions = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.5, 0.2]], **dd)
+    numbers = torch.tensor([6, 6], device=DEVICE)
+    radii = torch.tensor([2.5, 2.5], **dd)
+
+    ref = Structure(
+        numbers=numbers,
+        positions=positions,
+        lattice=lat_zero,
+        periodic=periodic,
+    )
+    alt = ref.replace(lattice=lat_nan)
+    assert _pair_set(*periodic_pairs_within_radii(alt, radii)) == _pair_set(
+        *periodic_pairs_within_radii(ref, radii)
+    )

@@ -191,6 +191,21 @@ def test_split_lattice() -> None:
     assert shared is None
     assert per_system is not None and per_system.shape == (4, 3, 3)
 
+    # Passing `periodic` masks inactive rows (including NaN/Inf) to zero.
+    lat_nan = torch.tensor(
+        [
+            [5.0, 0.0, 0.0],
+            [0.0, 5.0, 0.0],
+            [float("nan"), float("inf"), 1e10],
+        ],
+        dtype=torch.float64,
+    )
+    per = torch.tensor([True, True, False])
+    shared_masked, per_sys_masked = split_lattice(lat_nan, per)
+    assert shared_masked is not None and per_sys_masked is None
+    assert torch.isfinite(shared_masked).all()
+    assert torch.equal(shared_masked[2], torch.zeros(3, dtype=torch.float64))
+
 
 def test_baddbmm_matches_broadcast_at_large_coordinates() -> None:
     """`_baddbmm_distance_squared` computes ``|a|^2 + |b|^2 - 2 a.b``,

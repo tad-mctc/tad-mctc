@@ -135,8 +135,10 @@ def wignerseitz_cell(
     """
     shifts = lattice_shifts_mctclib((1, 1, 1), device=positions.device)
 
-    # (..., 27, 3)
-    translations = shifts.to(positions.dtype) @ lattice
+    # (..., 27, 3): mask inactive rows so non-periodic axes never leak
+    # values or gradients.
+    active_lattice = torch.where(periodic.unsqueeze(-1), lattice, 0.0)
+    translations = shifts.to(positions.dtype) @ active_lattice
 
     # entry `(i, j, k)` points from atom `i` to image `k` of atom `j`
     vectors = positions[..., None, :, :] - positions[..., :, None, :]

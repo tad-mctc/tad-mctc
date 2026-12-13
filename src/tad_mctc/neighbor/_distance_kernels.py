@@ -438,6 +438,7 @@ def select_kernel(
 
 def split_lattice(
     lattice: Tensor | None,
+    periodic: Tensor | None = None,
 ) -> tuple[Tensor | None, Tensor | None]:
     """
     Sort a structure's lattice into the two forms that
@@ -448,11 +449,18 @@ def split_lattice(
     ``(3, 3)`` tensor and never gathered per pair. Only a lattice with
     several cells is one cell per system.
 
+    When ``periodic`` is given, inactive lattice rows are zeroed before
+    splitting so non-periodic axes never leak values or gradients through
+    :func:`pair_distance_squared`.
+
     Parameters
     ----------
     lattice : Tensor | None
         ``None`` for a molecule, else the cell(s), shape ``(3, 3)`` or
         ``(..., 3, 3)``.
+    periodic : Tensor | None, optional
+        Boolean mask over the three lattice axes, shape ``(3,)`` or
+        ``(..., 3)``. Defaults to ``None``.
 
     Returns
     -------
@@ -463,9 +471,13 @@ def split_lattice(
     if lattice is None:
         return None, None
 
+    if periodic is not None:
+        lattice = torch.where(periodic.unsqueeze(-1), lattice, 0.0)
+
     cells = lattice.reshape(-1, 3, 3)
     if cells.shape[0] == 1:
         return cells[0], None
+
     return None, cells
 
 

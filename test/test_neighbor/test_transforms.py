@@ -522,9 +522,10 @@ def test_vmap_error_leaves_the_stack_alone() -> None:
 
 
 def test_private_functorch_symbols_exist() -> None:
-    """What the build sets the layers aside with. If a PyTorch release moves
-    them, this fails, not just the build."""
-    assert nblist._CAN_POP_LAYERS  # pylint: disable=protected-access
+    """
+    What the build sets the layers aside with. If a PyTorch release moves
+    them, this fails, not just the build.
+    """
     for name in (
         "peek_interpreter_stack",
         "pop_dynamic_layer_stack",

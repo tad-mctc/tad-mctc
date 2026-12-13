@@ -241,7 +241,9 @@ def _pairs_within_radii(
         )
         i, j, shift = (idx.long() for idx in neighbors.real_entries())
 
-        shared_lattice, system_lattices = split_lattice(plain.lattice)
+        shared_lattice, system_lattices = split_lattice(
+            plain.lattice, plain.periodic
+        )
         distance2 = pair_distance_squared(
             i,
             j,

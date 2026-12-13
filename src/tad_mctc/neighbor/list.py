@@ -106,6 +106,8 @@ from ._tiles import (
     tile_pairs,
 )
 from .images import (
+    _check_cutoff,
+    _check_shift_count,
     _image_rings,
     _validate_lattice_periodic,
     wrap_to_central_cell,
@@ -589,10 +591,14 @@ class NeighborList(Node):
             # displacement a consumer actually sees, so re-wrapping costs
             # one rebuild; a trajectory that never re-wraps its atoms
             # keeps the full benefit of the skin.
-            # Conservative: any change to the cell counts as stale, since a
-            # strained cell changes every pair distance, not just the ones
-            # belonging to atoms that moved in fractional coordinates.
-            lattice_changed = torch.any(lattice != self.build_lattice)
+            # Conservative: any change to an active cell vector counts as
+            # stale, since a strained cell changes every pair distance, not
+            # just atoms that moved in fractional coordinates. Inactive rows
+            # are masked so placeholder or non-finite entries are ignored.
+            active = self.periodic_axes.to(lattice.device).unsqueeze(-1)
+            lattice_changed = torch.any(
+                torch.where(active, lattice != self.build_lattice, False)
+            )
 
         drift = displacement.norm(dim=-1).max()
         return (drift > self.skin / 2) | lattice_changed | real_mask_changed
@@ -1638,7 +1644,11 @@ def _ghost_pool(
     rings = _image_rings(
         lattices, periodics, cutoff, metric=metric
     )  # (n_systems, 3)
-    shifts = _integer_box(rings.amax(0))
+    max_rings = rings.amax(0)
+    _check_shift_count(
+        (int(max_rings[0]), int(max_rings[1]), int(max_rings[2]))
+    )
+    shifts = _integer_box(max_rings)
     shifts = shifts[_is_forward(shifts)]
     within_rings = (shifts.abs()[None] <= rings[:, None, :]).all(-1)
 
@@ -1658,7 +1668,9 @@ def _ghost_pool(
     atom = real_atom[ghost_atom]
     shift_index = own_shift[first_shift[system] + position_in_run]
 
-    translations = shifts.to(wrapped_positions.dtype) @ lattices
+    # Mask inactive rows so non-periodic axes never leak into translations.
+    active_lattices = torch.where(periodics.unsqueeze(-1), lattices, 0.0)
+    translations = shifts.to(wrapped_positions.dtype) @ active_lattices
     return (
         wrapped_positions[system, atom] + translations[system, shift_index],
         system * nat + atom,
@@ -1884,17 +1896,17 @@ def _search_cells(
 def _check_search_arguments(
     cutoffs: tuple[float, ...], skin: float, tile: int
 ) -> None:
-    """Reject a negative cutoff or skin, and a tile of fewer than one
-    atom."""
-    if skin < 0:
-        raise ValueError(f"`skin` must be non-negative, got {skin}.")
+    """Reject invalid cutoffs or skin, and a tile of fewer than one atom."""
+    if isinstance(skin, bool) or not math.isfinite(skin) or skin < 0.0:
+        raise ValueError(
+            f"`skin` must be finite and non-negative, got {skin!r}."
+        )
 
     for cutoff in cutoffs:
-        if cutoff < 0:
-            raise ValueError(f"`cutoff` must be non-negative, got {cutoff}.")
+        _check_cutoff(cutoff)
 
-    if tile < 1:
-        raise ValueError(f"`tile` must be at least 1, got {tile}.")
+    if isinstance(tile, bool) or tile < 1:
+        raise ValueError(f"`tile` must be at least 1, got {tile!r}.")
 
 
 def _check_batched_search_radius(search_cutoff: float) -> None:

@@ -337,6 +337,7 @@ class CNModel(Node):
                 cutoff=self.cutoff,
                 nbl=pairs,
                 lattice=structure.lattice,
+                periodic=structure.periodic,
                 mode=mode,
             )
         else:
@@ -704,6 +705,7 @@ def _pad_atoms(
     en: Tensor | None,
     lattice: Tensor | None,
     atoms_per_system: int,
+    periodic: Tensor | None = None,
 ) -> _PaddedAtoms:
     """
     Look up each atom's table entries and append the phantom atom (and,
@@ -721,6 +723,9 @@ def _pad_atoms(
     lattice : Tensor | None
         ``None``, one cell (``(3, 3)`` or ``(1, 3, 3)``, shared by every
         system), or ``(..., 3, 3)`` per system.
+    periodic : Tensor | None, optional
+        Boolean periodicity mask, shape ``(3,)`` or ``(..., 3)``, used to
+        zero inactive lattice rows. Defaults to ``None``.
     atoms_per_system : int
         Atoms per system in the padded batch.
 
@@ -732,7 +737,7 @@ def _pad_atoms(
     species = torch.cat([numbers, numbers.new_ones(1)])
     padded_positions = torch.cat([positions, positions.new_zeros(1, 3)])
 
-    shared_lattice, system_lattices = split_lattice(lattice)
+    shared_lattice, system_lattices = split_lattice(lattice, periodic)
     if system_lattices is not None:
         system_lattices = torch.cat(
             [system_lattices, system_lattices.new_zeros(1, 3, 3)]
@@ -925,6 +930,7 @@ def _cn_sparse(
     cutoff: float,
     nbl: NeighborList,
     lattice: Tensor | None,
+    periodic: Tensor | None,
     mode: NeighborListMode,
 ) -> Tensor:
     """
@@ -961,6 +967,9 @@ def _cn_sparse(
     lattice : Tensor | None
         Lattice vectors as rows, shape ``(3, 3)`` or per system
         ``(..., 3, 3)``, forming the periodic image shift.
+    periodic : Tensor | None, optional
+        Boolean periodicity mask, shape ``(3,)`` or ``(..., 3)``, used to
+        zero inactive lattice rows. Defaults to ``None``.
     mode : NeighborListMode
         ``"graph"`` or ``"recompute"``, see :meth:`CNModel.__call__`.
 
@@ -982,6 +991,7 @@ def _cn_sparse(
         rcov=rcov,
         en=en,
         lattice=lattice,
+        periodic=periodic,
         atoms_per_system=atoms_per_system,
     )
     pair_contributions = partial(

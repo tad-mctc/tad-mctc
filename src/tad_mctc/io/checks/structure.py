@@ -213,7 +213,9 @@ def _coldfusion_check_sparse(
     nbl = build_neighborlist(structure, effective_cutoff)
 
     idx_i, idx_j, shift = nbl.real_entries()
-    shared_lattice, system_lattices = split_lattice(structure.lattice)
+    shared_lattice, system_lattices = split_lattice(
+        structure.lattice, structure.periodic
+    )
     columns = position_columns(structure.positions.reshape(-1, 3))
     # In blocks, so that the pair-sized temporaries of the distances (and,
     # before PyTorch 2.8, the widening to `int64`) stay bounded for a large
