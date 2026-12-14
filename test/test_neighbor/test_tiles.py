@@ -53,6 +53,28 @@ def dense_pair_set(positions: Tensor, cutoff: float) -> set[tuple[int, int]]:
     return set(zip(rows.tolist(), cols.tolist()))
 
 
+def _expand_tile_pairs(
+    positions: Tensor,
+    tiles: Tiles,
+    tile_a: Tensor,
+    tile_b: Tensor,
+    cutoff: float,
+) -> set[tuple[int, int]]:
+    """Expand candidate tile pairs into exact atom pairs within ``cutoff``."""
+    pairs: set[tuple[int, int]] = set()
+    for a, b in zip(tile_a.tolist(), tile_b.tolist()):
+        atoms_a = tiles.index[a][tiles.valid[a]].tolist()
+        atoms_b = tiles.index[b][tiles.valid[b]].tolist()
+
+        for i in atoms_a:
+            for j in atoms_b:
+                lo, hi = (i, j) if i <= j else (j, i)
+                if (positions[lo] - positions[hi]).norm() <= cutoff:
+                    pairs.add((lo, hi))
+
+    return pairs
+
+
 def tile_pair_atom_set(
     positions: Tensor, cutoff: float, tile: int
 ) -> tuple[set[tuple[int, int]], Tiles]:
@@ -62,20 +84,7 @@ def tile_pair_atom_set(
     a distance filter"."""
     tiles = Tiles(positions, tile=tile)
     tile_a, tile_b = tile_pairs(tiles, cutoff)
-
-    pairs: set[tuple[int, int]] = set()
-    for a, b in zip(tile_a.tolist(), tile_b.tolist()):
-        atoms_a = tiles.index[a][tiles.valid[a]].tolist()
-        atoms_b = tiles.index[b][tiles.valid[b]].tolist()
-
-        for i in atoms_a:
-            for j in atoms_b:
-                lo, hi = (i, j) if i <= j else (j, i)
-                distance = (positions[lo] - positions[hi]).norm()
-                if distance <= cutoff:
-                    pairs.add((lo, hi))
-
-    return pairs, tiles
+    return _expand_tile_pairs(positions, tiles, tile_a, tile_b, cutoff), tiles
 
 
 _GEOMETRIES: list[tuple[str, str]] = [
@@ -309,9 +318,8 @@ def test_tile_pairs_with_anchors_are_the_pairs_with_an_anchor_tile(
     anchor_fraction: float,
 ) -> None:
     """With `anchors`, exactly the tile pairs that contain an anchor tile
-    come back (as `a <= b` pairs, each once), the same ones a full
-    enumeration finds. The pairs are enumerated from the anchor tiles
-    only."""
+    come back once each, with `anchors[a]` always True and `a <= b` whenever
+    both tiles are anchors."""
     torch.manual_seed(5)
     positions = torch.rand(300, 3, device=DEVICE) * 40.0
     tiles = Tiles(positions, tile=8)
@@ -326,9 +334,12 @@ def test_tile_pairs_with_anchors_are_the_pairs_with_an_anchor_tile(
         if bool(anchors[a]) or bool(anchors[b])
     }
     got = list(zip(got_a.tolist(), got_b.tolist()))
-    assert len(got) == len(set(got)), "a tile pair was returned twice"
-    assert set(got) == want
-    assert bool((got_a <= got_b).all())
+    got_unordered = [tuple(sorted(pair)) for pair in got]
+    assert len(got) == len(set(got_unordered)), "a tile pair was returned twice"
+    assert set(got_unordered) == want
+    assert bool(anchors[got_a].all())
+    both_anchors = anchors[got_b]
+    assert bool((got_a[both_anchors] <= got_b[both_anchors]).all())
 
 
 @pytest.mark.parametrize(
@@ -360,6 +371,71 @@ def test_tile_pairs_forward_stencil_finds_every_tile_pair(
     full = set(zip(full_a.tolist(), full_b.tolist()))
     assert len(half) == len(set(half)), "a tile pair was returned twice"
     assert set(half) == full
+
+
+@pytest.mark.parametrize(
+    "flat_z,interleaved",
+    [(False, False), (True, False), (False, True)],
+    ids=["3d", "flat-sheet", "interleaved"],
+)
+def test_anchored_primary_split_tiles_match_dense(
+    flat_z: bool, interleaved: bool
+) -> None:
+    """
+    Primary-anchored, primary/ghost-separated tiles must reproduce the
+    exact dense pair set (including flat 2D sheets, interleaved masks, and
+    coarsening).
+    """
+    torch.manual_seed(8)
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    n_primary = 80
+    primary = torch.rand(n_primary, 3, **dd) * 20.0
+    extra = torch.rand(220, 3, **dd) * 40.0 - 10.0
+    if flat_z:
+        primary[:, 2] = 0.0
+        extra[:, 2] = 0.001 * torch.randn(220, **dd)
+
+    positions = torch.cat([primary, extra], dim=0)
+    is_primary = torch.zeros(
+        positions.shape[0], dtype=torch.bool, device=DEVICE
+    )
+    is_primary[:n_primary] = True
+    if interleaved:
+        perm = torch.randperm(positions.shape[0], device=DEVICE)
+        positions = positions[perm]
+        is_primary = is_primary[perm]
+
+    tiles = Tiles(positions, tile=8, is_primary=is_primary)
+    anchors = is_primary[tiles.index[:, 0]]
+    matches_tile = is_primary[tiles.index] == anchors.unsqueeze(-1)
+    assert bool((matches_tile | ~tiles.valid).all())
+
+    cutoff = 6.0
+    tile_a, tile_b = tile_pairs(tiles, cutoff, anchors=anchors)
+    assert bool(anchors[tile_a].all())
+    got = _expand_tile_pairs(positions, tiles, tile_a, tile_b, cutoff)
+
+    want = {
+        (i, j)
+        for i, j in dense_pair_set(positions, cutoff)
+        if bool(is_primary[i]) or bool(is_primary[j])
+    }
+    assert got == want
+
+
+def test_max_bin_width_coarsens_unconstrained_axes() -> None:
+    """
+    When ``max_bin_width`` forces many bins on one axis, the coarsening loop
+    halves the unconstrained axes while respecting the constrained floor.
+    """
+    torch.manual_seed(9)
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    positions = torch.rand(128, 3, **dd) * 40.0
+    max_width = torch.tensor([1.0, float("inf"), float("inf")], **dd)
+
+    tiles = Tiles(positions, tile=32, max_bin_width=max_width)
+    assert float(tiles.width[0]) < 1.0
+    assert int(tiles.n_axis[1]) == 1 and int(tiles.n_axis[2]) == 1
 
 
 @pytest.mark.cuda

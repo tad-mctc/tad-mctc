@@ -66,7 +66,7 @@ from ..utils import (
     run_compiled_or_skip,
 )
 from ._paths import bind_dense, bind_precomputed, bind_sparse
-from .samples import MOLECULE_PAIR
+from .samples import MOLECULE_PAIR, sample_molecule
 
 # ---------------------------------------------------------------------------
 # Call-time validation
@@ -592,23 +592,6 @@ def test_eeqbc_heavy_elements_fr_to_lr(model: CNModel) -> None:
 # Nested Node callables: `.to()`, cross-dtype calls, `jacrev`, and `vmap`
 
 
-def _sample_molecule(dd: DD) -> Structure:
-    """Small multi-element molecule (H, C, N, O) with padding-free indices."""
-    numbers = torch.tensor([6, 7, 8, 1, 1, 6], device=dd["device"])
-    positions = torch.tensor(
-        [
-            [0.0, 0.0, 0.0],
-            [2.4, 0.3, 0.1],
-            [-1.8, 1.5, -0.4],
-            [0.5, -1.9, 0.8],
-            [2.9, 1.8, -0.7],
-            [-0.9, -1.2, 2.2],
-        ],
-        **dd,
-    )
-    return Structure(numbers=numbers, positions=positions)
-
-
 def _tensor_d4_model(dd: DD) -> CNModel:
     """`CNModel` with tensor leaves on `ErfCount`, `D4ENWeight`, and tables."""
     return CNModel(
@@ -633,7 +616,7 @@ def test_cnmodel_node_callables_to_and_cross_dtype() -> None:
     and cross-dtype calls follow `structure.positions.dtype`.
     """
     dd64: DD = {"device": DEVICE, "dtype": torch.double}
-    mol64 = _sample_molecule(dd64)
+    mol64 = sample_molecule(dd64)
     mol32 = mol64.to(dtype=torch.float32)
     nbl64 = build_neighborlist(mol64, cutoff=25.0, tile=4)
     nbl32 = build_neighborlist(mol32, cutoff=25.0, tile=4)
@@ -667,7 +650,7 @@ def test_cnmodel_node_callables_jacrev_and_vmap(use_sparse: bool) -> None:
     `D4ENWeight` in both dense and sparse paths.
     """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = _sample_molecule(dd)
+    mol = sample_molecule(dd)
     pairs = (
         build_neighborlist(mol, cutoff=cn_d4.cutoff, tile=4, capacity=64)
         if use_sparse

@@ -550,11 +550,28 @@ def test_undersized_capacity_truncation_matches() -> None:
         distance_kernel="broadcast",
     )
 
+    is_real = torch.ones(nat, dtype=torch.bool, device=positions.device)
     native_nbl = _pad_to_capacity(
-        [native_i], [native_j], nat, cutoff, 0.0, small_capacity, positions, dd
+        [native_i],
+        [native_j],
+        nat,
+        cutoff,
+        0.0,
+        small_capacity,
+        positions,
+        is_real,
+        dd,
     )
     python_nbl = _pad_to_capacity(
-        [python_i], [python_j], nat, cutoff, 0.0, small_capacity, positions, dd
+        [python_i],
+        [python_j],
+        nat,
+        cutoff,
+        0.0,
+        small_capacity,
+        positions,
+        is_real,
+        dd,
     )
     assert native_nbl.overflow
     assert python_nbl.overflow

@@ -46,7 +46,6 @@ from tad_mctc.ncoord import (
 )
 from tad_mctc.neighbor import build_neighborlist
 from tad_mctc.tools.testing import requires_compile
-from tad_mctc.tree import Node, child
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
@@ -61,7 +60,7 @@ from ._paths import (
     bind_precomputed,
     bind_sparse,
 )
-from .samples import bulk_and_slab
+from .samples import InverseENSumWeight, bulk_and_slab, sample_molecule
 
 DD_DOUBLE: DD = {"device": DEVICE, "dtype": torch.double}
 
@@ -137,32 +136,6 @@ def test_compiles_fullgraph_with_cn_max() -> None:
     _assert_compiles_like_eager(cn_eeq, bind_dense, structure)
 
 
-def _sample_molecule(dd: DD) -> Structure:
-    """Small multi-element molecule (H, C, N, O) with padding-free indices."""
-    numbers = torch.tensor([6, 7, 8, 1, 1, 6], device=dd["device"])
-    positions = torch.tensor(
-        [
-            [0.0, 0.0, 0.0],
-            [2.4, 0.3, 0.1],
-            [-1.8, 1.5, -0.4],
-            [0.5, -1.9, 0.8],
-            [2.9, 1.8, -0.7],
-            [-0.9, -1.2, 2.2],
-        ],
-        **dd,
-    )
-    return Structure(numbers=numbers, positions=positions)
-
-
-class _InverseENSumWeight(Node):
-    """Custom pair weight singular at ``en_i + en_j == 0`` (e.g. ``Z = 0``)."""
-
-    scale: Tensor | float = child(default=1.0)
-
-    def __call__(self, en_i: Tensor, en_j: Tensor) -> Tensor:
-        return self.scale / (en_i + en_j)
-
-
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
 def test_sparse_pair_table_compile_fullgraph() -> None:
@@ -170,7 +143,7 @@ def test_sparse_pair_table_compile_fullgraph() -> None:
     Sparse pair table compiles under ``fullgraph=True`` in ``recompute`` mode,
     matching eager values and ``rcov`` derivatives.
     """
-    mol = _sample_molecule(DD_DOUBLE)
+    mol = sample_molecule(DD_DOUBLE)
     nbl = build_neighborlist(
         mol, cutoff=cn_eeqbc2025_en.cutoff, tile=4, capacity=64
     )
@@ -202,7 +175,7 @@ def test_cnmodel_node_callables_compile_fullgraph() -> None:
     `D4ENWeight` leaves compiles under ``fullgraph=True`` and matches eager
     values and `jacrev` gradients.
     """
-    mol = _sample_molecule(DD_DOUBLE)
+    mol = sample_molecule(DD_DOUBLE)
     nbl = build_neighborlist(mol, cutoff=cn_d4.cutoff, tile=4, capacity=64)
     rcov_base = radii.COV_D3(**DD_DOUBLE)
     weight = torch.linspace(0.5, 1.5, mol.numbers.numel(), **DD_DOUBLE)
@@ -240,7 +213,7 @@ def test_cnmodel_node_callables_compile_fullgraph() -> None:
 def test_sparse_custom_pair_weight_compile_fullgraph() -> None:
     """Custom singular-at-zero `pair_weight` compiles under ``fullgraph=True``
     with matching `jacrev` gradients."""
-    mol = _sample_molecule(DD_DOUBLE)
+    mol = sample_molecule(DD_DOUBLE)
     nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
     en_base = eneg.PAULING(**DD_DOUBLE)
     weight = torch.linspace(0.5, 1.5, mol.numbers.numel(), **DD_DOUBLE)
@@ -250,7 +223,7 @@ def test_sparse_custom_pair_weight_compile_fullgraph() -> None:
             count=ErfCount(),
             cutoff=25.0,
             en=en,
-            pair_weight=_InverseENSumWeight(scale=scale),
+            pair_weight=InverseENSumWeight(scale=scale),
         )
         out = model(mol.replace(positions=positions), pairs=nbl)
         return (out * weight).sum()

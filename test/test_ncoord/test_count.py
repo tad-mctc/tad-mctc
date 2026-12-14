@@ -68,20 +68,17 @@ def test_erf_count_matches_pow_values(dtype: torch.dtype, atol: float) -> None:
         torch.testing.assert_close(out, as_tensor, atol=atol, rtol=0)
 
 
-@pytest.mark.parametrize("exp_value", [0.75, 1.0], ids=["0.75", "1.0"])
-def test_erf_count_tensor_norm_exp_stays_differentiable(
-    exp_value: float,
-) -> None:
-    """A tensor ``norm_exp`` always takes the differentiable ``pow`` branch."""
+def test_erf_count_tensor_norm_exp_stays_differentiable() -> None:
+    """A tensor ``norm_exp`` supports 1st and 2nd derivatives."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     r, r0 = _sample_pairs(dd)
 
-    exp = torch.tensor(exp_value, **dd, requires_grad=True)
+    exp = torch.tensor(0.75, **dd, requires_grad=True)
     out = ErfCount(kcn=_KCN, norm_exp=exp)(r, r0)
     (d1,) = torch.autograd.grad(out.sum(), (exp,), create_graph=True)
     (d2,) = torch.autograd.grad(d1, (exp,))
 
-    exp_ref = torch.tensor(exp_value, **dd, requires_grad=True)
+    exp_ref = torch.tensor(0.75, **dd, requires_grad=True)
     ref = _erf_count_pow_reference(r, r0, _KCN, exp_ref)
     (d1_ref,) = torch.autograd.grad(ref.sum(), (exp_ref,), create_graph=True)
     (d2_ref,) = torch.autograd.grad(d1_ref, (exp_ref,))

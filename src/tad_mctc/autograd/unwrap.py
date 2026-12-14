@@ -103,6 +103,7 @@ def unwrap_all(x: Tensor) -> Tensor:
     ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
     while ft.is_functorch_wrapped_tensor(x):
         x = ft.get_unwrapped(x)
+
     return x
 
 

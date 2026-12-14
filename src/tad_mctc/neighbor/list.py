@@ -252,10 +252,9 @@ class NeighborList(Node):
         from, ``(nat,)`` or ``(batch, nat)`` for a batch. A plain Python
         tuple, so :meth:`check_compatible` compares it under any
         transform.
-    build_real_mask : Tensor | None
+    build_real_mask : Tensor
         Detached copy of which atoms were real (``numbers != 0``) at
-        build time. ``None`` only for lists created directly without a
-        build-time mask.
+        build time.
     overflow : bool
         ``True`` when an explicitly requested ``capacity`` was too small
         to hold every real pair. The list is then truncated silently
@@ -272,7 +271,7 @@ class NeighborList(Node):
     # otherwise move this snapshot along with them, and `stale()` would
     # never see any drift.
     build_positions: Tensor = child()
-    build_real_mask: Tensor | None = child(default=None)
+    build_real_mask: Tensor = child()
     build_lattice: Tensor | None = child(default=None)
     periodic_axes: Tensor | None = child(default=None)
     cutoff: float = context()
@@ -289,17 +288,17 @@ class NeighborList(Node):
         shift: Tensor,
         mask: Tensor,
         build_positions: Tensor,
+        build_real_mask: Tensor,
         cutoff: float,
         skin: float,
         overflow: bool,
         lattice: Tensor | None = None,
         periodic_axes: Tensor | None = None,
-        build_real_mask: Tensor | None = None,
     ) -> NeighborList:
         """
         Build a list from its pair data and the state it was built from.
 
-        The fields ``periodic``, ``numbers_shape`` and the two build
+        The fields ``periodic``, ``numbers_shape`` and the detached build
         snapshots are derived here, so the constructor of the class itself
         takes them as they are stored.
 
@@ -315,6 +314,9 @@ class NeighborList(Node):
             ``True`` for a real pair.
         build_positions : Tensor
             Positions the list was built from. Detached and copied.
+        build_real_mask : Tensor
+            Boolean mask of which atoms were real (``numbers != 0``) at
+            build time. Detached and copied.
         cutoff : float
             Real-space cutoff the list was built for.
         skin : float
@@ -326,9 +328,6 @@ class NeighborList(Node):
             periodic. Detached and copied.
         periodic_axes : Tensor | None, optional
             Axes the list was built periodic along. Detached and copied.
-        build_real_mask : Tensor | None, optional
-            Whether each atom was real at build time. Lists made by
-            :func:`build_neighborlist` always provide this mask.
 
         Returns
         -------
@@ -351,11 +350,7 @@ class NeighborList(Node):
             shift=shift,
             mask=mask,
             build_positions=build_positions.detach().clone(),
-            build_real_mask=(
-                None
-                if build_real_mask is None
-                else build_real_mask.detach().clone()
-            ),
+            build_real_mask=build_real_mask.detach().clone(),
             build_lattice=None if lattice is None else lattice.detach().clone(),
             periodic_axes=(
                 None
@@ -378,20 +373,23 @@ class NeighborList(Node):
                 f"{'set' if self.build_lattice is not None else 'None'}; a "
                 "list is periodic exactly if it was built with a lattice."
             )
+
         if self.numbers_shape != tuple(self.build_positions.shape[:-1]):
             raise ValueError(
                 f"`numbers_shape` {self.numbers_shape} does not match "
                 "`build_positions`, whose atoms have shape "
                 f"{tuple(self.build_positions.shape[:-1])}."
             )
-        if self.build_real_mask is not None:
-            if self.build_real_mask.dtype != torch.bool:
-                raise ValueError("`build_real_mask` must have dtype `bool`.")
-            if tuple(self.build_real_mask.shape) != self.numbers_shape:
-                raise ValueError(
-                    "`build_real_mask` shape does not match the atoms the "
-                    "list was built for."
-                )
+
+        if self.build_real_mask.dtype != torch.bool:
+            raise ValueError("`build_real_mask` must have dtype `bool`.")
+
+        if tuple(self.build_real_mask.shape) != self.numbers_shape:
+            raise ValueError(
+                "`build_real_mask` shape does not match the atoms the "
+                "list was built for."
+            )
+
         for name in ("idx_i", "idx_j"):
             dtype = getattr(self, name).dtype
             if dtype != _IDX_DTYPE:
@@ -399,6 +397,7 @@ class NeighborList(Node):
                     f"`{name}` must be a `{_IDX_DTYPE}` tensor, but dtype is "
                     f"'{dtype}'."
                 )
+
         if self.mask.dtype != torch.bool:
             raise ValueError(
                 f"`mask` must be a `torch.bool` tensor, but dtype is "
@@ -469,16 +468,15 @@ class NeighborList(Node):
                 "at the wrong atoms. Rebuild it from this `Structure`."
             )
 
-        if self.build_real_mask is not None:
-            real_mask = real_atoms(structure.numbers)
-            if not is_functorch_tensor(real_mask):
-                build_real_mask = self.build_real_mask.to(real_mask.device)
-                if (real_mask != build_real_mask).any():
-                    raise ValueError(
-                        "`structure.numbers` has a different real-atom mask "
-                        "than this neighbour list; rebuild it after changing "
-                        "padding."
-                    )
+        real_mask = real_atoms(structure.numbers)
+        if not is_functorch_tensor(real_mask):
+            build_real_mask = self.build_real_mask.to(real_mask.device)
+            if (real_mask != build_real_mask).any():
+                raise ValueError(
+                    "`structure.numbers` has a different real-atom mask "
+                    "than this neighbour list; rebuild it after changing "
+                    "padding."
+                )
 
         if self.periodic and structure.lattice is None:
             raise ValueError(
@@ -559,15 +557,14 @@ class NeighborList(Node):
         if self.skin == 0.0:
             return torch.tensor(True, device=positions.device)
 
-        real_mask_changed = torch.tensor(False, device=positions.device)
-        if self.build_real_mask is not None:
-            real_mask = real_atoms(structure.numbers)
-            if tuple(real_mask.shape) != self.numbers_shape:
-                return torch.tensor(True, device=positions.device)
+        real_mask = real_atoms(structure.numbers)
+        if tuple(real_mask.shape) != self.numbers_shape:
+            return torch.tensor(True, device=positions.device)
 
-            if not is_functorch_tensor(real_mask):
-                build_real_mask = self.build_real_mask.to(real_mask.device)
-                real_mask_changed = (real_mask != build_real_mask).any()
+        real_mask_changed = torch.tensor(False, device=positions.device)
+        if not is_functorch_tensor(real_mask):
+            build_real_mask = self.build_real_mask.to(real_mask.device)
+            real_mask_changed = (real_mask != build_real_mask).any()
 
         displacement = positions - self.build_positions
         lattice_changed = torch.tensor(False, device=positions.device)
@@ -1239,7 +1236,7 @@ def _atom_pairs_within_thresholds(
     if native_result is not None:
         return [pairs for pairs, _ in native_result]
 
-    py_kernel = None if distance_kernel == "native" else distance_kernel
+    assert distance_kernel != "native"
     return _python_atom_pairs_within_thresholds(
         tiles,
         tile_a,
@@ -1247,7 +1244,7 @@ def _atom_pairs_within_thresholds(
         reference_positions,
         thresholds,
         max_block=max_block,
-        distance_kernel=py_kernel,
+        distance_kernel=distance_kernel,
         anchor_atoms=anchor_atoms,
         padding=padding,
     )
@@ -1258,30 +1255,26 @@ def _ghost_pairs_to_atom_pairs(
     ghost_j: Tensor,
     owner: Tensor,
     shift: Tensor,
-    is_primary: Tensor,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """
     Turn pairs of ghost-pool indices into the ``(idx_i, idx_j, shift)``
     entries of a periodic :class:`.NeighborList`.
 
-    Every pair has at least one primary side, because the search keeps
-    only those (``anchor_atoms`` in :func:`_atom_pairs_within_thresholds`).
-    That side becomes ``idx_i``, so the entry's shift reaches from the
-    primary ghost to the other one.
+    ``ghost_i`` is already a primary ghost, guaranteed by pure primary/ghost
+    tiles and anchor-first ordering in
+    :func:`~tad_mctc.neighbor._tiles.tile_pairs`, so the entry's shift reaches
+    from ``ghost_i`` to ``ghost_j``.
 
     Parameters
     ----------
     ghost_i, ghost_j : Tensor
-        ``(n_pair,)``, indices into the ghost pool, in no particular
-        order.
+        ``(n_pair,)``, indices into the ghost pool, ``ghost_i`` primary.
     owner : Tensor
         ``(n_ghost,)``, the atom each ghost is an image of.
     shift : Tensor
         ``(n_ghost, 3)``, the integer shift of each ghost relative to its
         atom's caller coordinates
         (:func:`_ghost_shift_in_original_coordinates`).
-    is_primary : Tensor
-        ``(n_ghost,)``, ``True`` for a ghost with the zero image shift.
 
     Returns
     -------
@@ -1289,16 +1282,12 @@ def _ghost_pairs_to_atom_pairs(
         ``idx_i`` and ``idx_j``, both ``(n_pair,)``, and ``shift``,
         ``(n_pair, 3)``, in the dtype of the ghosts' ``shift``.
     """
-    # `index_select` rather than advanced indexing: its CPU gather is
-    # about twice as fast on these pair-sized index tensors.
-    i_is_primary = is_primary.index_select(0, ghost_i)
-    anchor = torch.where(i_is_primary, ghost_i, ghost_j)
-    other = torch.where(i_is_primary, ghost_j, ghost_i)
-    # `owner` is `_IDX_DTYPE`, and so are the results: an index operation
-    # returns the dtype of its table, not of its index.
-    idx_i = owner.index_select(0, anchor)
-    idx_j = owner.index_select(0, other)
-    pair_shift = shift.index_select(0, other) - shift.index_select(0, anchor)
+    # `index_select` rather than advanced indexing: its CPU gather is about
+    # twice as fast on pair-sized index tensors. `owner` is `_IDX_DTYPE`, so
+    # `idx_i` and `idx_j` keep that dtype.
+    idx_i = owner.index_select(0, ghost_i)
+    idx_j = owner.index_select(0, ghost_j)
+    pair_shift = shift.index_select(0, ghost_j) - shift.index_select(0, ghost_i)
     return idx_i, idx_j, pair_shift
 
 
@@ -1310,11 +1299,11 @@ def _pad_to_capacity(
     skin: float,
     capacity: int | None,
     build_positions: Tensor,
+    build_real_mask: Tensor,
     dd: DD,
     shift_raw: Tensor | None = None,
     lattice: Tensor | None = None,
     periodic_axes: Tensor | None = None,
-    build_real_mask: Tensor | None = None,
 ) -> NeighborList:
     """
     Pad raw, exact pairs, given as fragments (see :func:`_join_pairs`), out
@@ -1332,11 +1321,11 @@ def _pad_to_capacity(
         cutoff,
         skin,
         build_positions,
+        build_real_mask,
         dd,
         shift_raw=shift_raw,
         lattice=lattice,
         periodic_axes=periodic_axes,
-        build_real_mask=build_real_mask,
     )
 
 
@@ -1345,11 +1334,11 @@ def _neighbor_list(
     cutoff: float,
     skin: float,
     build_positions: Tensor,
+    build_real_mask: Tensor,
     dd: DD,
     shift_raw: Tensor | None = None,
     lattice: Tensor | None = None,
     periodic_axes: Tensor | None = None,
-    build_real_mask: Tensor | None = None,
 ) -> NeighborList:
     """
     A :class:`NeighborList` from pairs already padded to their capacity.
@@ -1437,7 +1426,12 @@ def _neighbor_list(
 
 @torch.no_grad()
 def _tiles_of_separated_systems(
-    positions: Tensor, system: Tensor, search_cutoff: float, *, tile: int
+    positions: Tensor,
+    system: Tensor,
+    search_cutoff: float,
+    *,
+    tile: int,
+    is_primary: Tensor | None = None,
 ) -> Tiles:
     """
     :class:`.Tiles` of the concatenated atoms of several independent
@@ -1458,10 +1452,14 @@ def _tiles_of_separated_systems(
         The largest cutoff of the search, including skin.
     tile : int
         Maximum number of atoms per tile.
+    is_primary : Tensor | None, optional
+        Passed to :class:`.Tiles` so periodic batches keep primary and ghost
+        atoms in separate tiles.
     """
     separated_positions, gap = _separate_systems(
         positions, system, search_cutoff
     )
+
     # `_separate_systems` only ever shifts along axis 0 (see its
     # docstring), so only that axis needs a bound, and the bound is
     # the minimum inter-system gap it guarantees: the coarsening loop
@@ -1476,33 +1474,12 @@ def _tiles_of_separated_systems(
         device=positions.device,
     )
     max_bin_width[0] = gap
-    return Tiles(separated_positions, tile=tile, max_bin_width=max_bin_width)
-
-
-def _tiles_holding_primary(tiles: Tiles, is_primary: Tensor) -> Tensor:
-    """
-    Which tiles of a ghost pool hold a primary-cell atom.
-
-    A periodic list keeps only pairs with a primary side (see
-    :func:`_ghost_pairs_to_atom_pairs`), and such a pair can only come from
-    a tile pair with a tile of this kind. Most tile pairs of a ghost pool
-    have none, so searching only those that have one (``anchors`` of
-    :func:`.tile_pairs`) spares most of the work and changes no result.
-
-    Parameters
-    ----------
-    tiles : Tiles
-        Tiles built on the ghost pool.
-    is_primary : Tensor
-        ``(n_ghost,)``, ``True`` for a ghost that is the un-translated
-        copy of its atom.
-
-    Returns
-    -------
-    Tensor
-        ``(ntile,)``, boolean.
-    """
-    return (is_primary[tiles.index] & tiles.valid).any(-1)
+    return Tiles(
+        separated_positions,
+        tile=tile,
+        max_bin_width=max_bin_width,
+        is_primary=is_primary,
+    )
 
 
 def _ghost_shift_in_original_coordinates(
@@ -1647,19 +1624,18 @@ def _expand_extra_forward_shifts(
     extra_atom = torch.repeat_interleave(n_extra, output_size=total_extra)
 
     # Combine `skip + 1 - run_start` at atom length so only one pair-sized
-    # gather is needed for `rank`.
-    run_offset = (skip + 1).to(torch.int64) - (ends - n_extra)
-    rank = (
-        torch.arange(total_extra, device=n_extra.device)
-        + run_offset.index_select(0, extra_atom)
-    ).to(torch.int32)
+    # gather is needed for `rank`. Both `skip + 1` and `total_extra` fit in
+    # `int32` (`_MAX_SHIFTS` and `_check_index_range` above).
+    run_offset = (skip + 1) - (ends - n_extra).to(torch.int32)
+    rank = torch.arange(total_extra, dtype=torch.int32, device=n_extra.device)
+    rank.add_(run_offset.index_select(0, extra_atom))
 
     d1_g = d1.index_select(0, extra_atom)
     d2_g = d2.index_select(0, extra_atom)
     q = torch.div(rank, d2_g, rounding_mode="trunc")
-    s2 = lo2.index_select(0, extra_atom) + (rank - q * d2_g)
+    s2 = rank.sub_(d2_g.mul_(q)).add_(lo2.index_select(0, extra_atom))
     s0 = torch.div(q, d1_g, rounding_mode="trunc")
-    s1 = lo1.index_select(0, extra_atom) + (q - s0 * d1_g)
+    s1 = q.sub_(d1_g.mul_(s0)).add_(lo1.index_select(0, extra_atom))
     return extra_atom, torch.stack((s0, s1, s2), dim=-1)
 
 
@@ -1736,7 +1712,7 @@ def _ghost_pool(
         f_real = fractional[0]  # (nat, 3)
         f_lo = f_real.amin(dim=0, keepdim=True)  # (1, 3)
         f_hi = f_real.amax(dim=0, keepdim=True)  # (1, 3)
-        pos_scale = primary_pos.to(dtype=torch.float64).abs().amax()
+        pos_scale = primary_pos.abs().amax().to(dtype=torch.float64)
     else:
         atom_system, real_atom = is_real.nonzero(as_tuple=True)
         if atom_system.numel() == 0:
@@ -1755,10 +1731,10 @@ def _ghost_pool(
         f_lo = torch.where(real_3, fractional, float("inf")).amin(dim=1)
         f_hi = torch.where(real_3, fractional, -float("inf")).amax(dim=1)
         f_real = fractional[atom_system, real_atom]
-        pos_abs = torch.where(
-            real_3, wrapped_positions.to(dtype=torch.float64).abs(), 0.0
-        )
-        pos_scale = pos_abs.amax(dim=(1, 2)).unsqueeze(-1)  # (B, 1)
+        pos_abs = torch.where(real_3, wrapped_positions.abs(), 0.0)
+        pos_scale = (
+            pos_abs.amax(dim=(1, 2)).unsqueeze(-1).to(dtype=torch.float64)
+        )  # (B, 1)
 
     # Account for dtype roundoff in `wrapped + s @ A_act` and pair
     # distances, projected onto each active dual normal.
@@ -1795,10 +1771,10 @@ def _ghost_pool(
     n_extra = extra_atom.shape[0]
     total = n_primary + n_extra
 
-    primary_shift = torch.zeros(
-        (n_primary, 3), dtype=torch.int32, device=device
-    )
     if n_extra == 0:
+        primary_shift = torch.zeros(
+            (n_primary, 3), dtype=torch.int32, device=device
+        )
         system = (
             torch.zeros((), dtype=torch.long, device=device).expand(n_primary)
             if primary_sys is None
@@ -1809,27 +1785,35 @@ def _ghost_pool(
 
     dtype = wrapped_positions.dtype
     active_lattices = cell.a_act.to(dtype=dtype)
-    extra_base = primary_pos.index_select(0, extra_atom)
-    extra_owner = primary_owner.index_select(0, extra_atom)
+
+    ghost_positions = torch.empty((total, 3), dtype=dtype, device=device)
+    ghost_positions[:n_primary] = primary_pos
+    extra_pos = ghost_positions[n_primary:]
+
     if primary_sys is None:
-        extra_trans = extra_shift.to(dtype) @ active_lattices[0]
+        torch.mm(extra_shift.to(dtype), active_lattices[0], out=extra_pos)
+        extra_pos.add_(primary_pos.index_select(0, extra_atom))
         system = torch.zeros((), dtype=torch.long, device=device).expand(total)
     else:
+        torch.index_select(primary_pos, 0, extra_atom, out=extra_pos)
         extra_sys = primary_sys.index_select(0, extra_atom)
         s0, s1, s2 = extra_shift.to(dtype).unbind(-1)
-        extra_trans = (
-            s0.unsqueeze(-1)
-            * active_lattices[:, 0].contiguous().index_select(0, extra_sys)
-            + s1.unsqueeze(-1)
-            * active_lattices[:, 1].contiguous().index_select(0, extra_sys)
-            + s2.unsqueeze(-1)
-            * active_lattices[:, 2].contiguous().index_select(0, extra_sys)
-        )
+        for axis, s_axis in enumerate((s0, s1, s2)):
+            lat_axis = active_lattices[:, axis].contiguous()
+            extra_pos.addcmul_(
+                s_axis.unsqueeze(-1), lat_axis.index_select(0, extra_sys)
+            )
+
         system = torch.cat((primary_sys, extra_sys))
 
-    ghost_positions = torch.cat((primary_pos, extra_base + extra_trans))
-    owner = torch.cat((primary_owner, extra_owner))
-    shift = torch.cat((primary_shift, extra_shift))
+    owner = torch.empty(total, dtype=primary_owner.dtype, device=device)
+    owner[:n_primary] = primary_owner
+    torch.index_select(primary_owner, 0, extra_atom, out=owner[n_primary:])
+
+    shift = torch.empty((total, 3), dtype=torch.int32, device=device)
+    shift[:n_primary].zero_()
+    shift[n_primary:] = extra_shift
+
     is_primary = torch.empty(total, dtype=torch.bool, device=device)
     is_primary[:n_primary] = True
     is_primary[n_primary:] = False
@@ -1986,24 +1970,31 @@ def _search_cells(
 
     with stage("tiles"):
         if n_systems == 1:
-            tiles = Tiles(ghost_positions, tile=tile)
+            tiles = Tiles(ghost_positions, tile=tile, is_primary=is_primary)
         else:
             tiles = _tiles_of_separated_systems(
-                ghost_positions, system, search_cutoff, tile=tile
+                ghost_positions,
+                system,
+                search_cutoff,
+                tile=tile,
+                is_primary=is_primary,
             )
 
         del system
 
     with stage("tile pairs"):
         tile_cutoff = _tile_screen_cutoff(search_cutoff, positions.dtype)
-        tile_a, tile_b = tile_pairs(
-            tiles,
-            tile_cutoff,
-            anchors=_tiles_holding_primary(tiles, is_primary),
-        )
 
-    # The native CPU path fuses ghost orientation, atom-index remapping,
-    # shift subtraction, and final padding into its single write pass.
+        # `is_primary` split puts primary and ghost atoms into disjoint tiles,
+        # so slot 0 identifies the whole tile's anchor status. `tile_pairs`
+        # keeps `tile_a` anchored, so every atom in `tile_a` is primary.
+        primary_tiles = is_primary[tiles.index[:, 0]]
+        tile_a, tile_b = tile_pairs(tiles, tile_cutoff, anchors=primary_tiles)
+
+    # Pure primary/ghost tiles plus anchor-first `tile_a` mean every pair
+    # already starts at a primary ghost and needs no per-atom anchor mask.
+    # The native CPU path fuses atom-index remapping, shift subtraction, and
+    # final padding into its single write pass.
     with stage("pair filter"):
         native_result = _try_native_pair_filter(
             tiles,
@@ -2012,7 +2003,6 @@ def _search_cells(
             ghost_positions,
             thresholds,
             distance_kernel=distance_kernel,
-            anchor_atoms=is_primary,
             padding=padding,
             owner=owner,
             shift=shift_from_original,
@@ -2031,15 +2021,14 @@ def _search_cells(
         ghost_padding = (
             None if padding is None else _Padding(padding.capacity, n_ghost)
         )
-        py_kernel = None if distance_kernel == "native" else distance_kernel
+        assert distance_kernel != "native"
         per_threshold_ghost_pairs = _python_atom_pairs_within_thresholds(
             tiles,
             tile_a,
             tile_b,
             ghost_positions,
             thresholds,
-            distance_kernel=py_kernel,
-            anchor_atoms=is_primary,
+            distance_kernel=distance_kernel,
             padding=ghost_padding,
         )
         del tiles, tile_a, tile_b, ghost_positions
@@ -2049,7 +2038,6 @@ def _search_cells(
         shift_from_original = torch.cat(
             [shift_from_original, shift_from_original.new_zeros(1, 3)]
         )
-        is_primary = torch.cat([is_primary, is_primary.new_ones(1)])
 
     with stage("ghost pairs to atoms"):
         per_threshold_pairs = []
@@ -2060,7 +2048,6 @@ def _search_cells(
                 ghost_pairs.idx_j,
                 owner,
                 shift_from_original,
-                is_primary,
             )
             pairs = _Pairs(idx_i, idx_j, ghost_pairs.n_found)
             per_threshold_pairs.append((pairs, shift))
@@ -2138,8 +2125,8 @@ def _build_single_neighborlists(
                         cutoff,
                         skin,
                         positions,
+                        is_real,
                         dd,
-                        build_real_mask=is_real,
                     )
                     for cutoff, pairs in zip(cutoffs, per_threshold_pairs)
                 )
@@ -2166,8 +2153,8 @@ def _build_single_neighborlists(
                     skin,
                     capacity,
                     positions,
+                    is_real,
                     dd,
-                    build_real_mask=is_real,
                 )
                 for cutoff, pairs in zip(cutoffs, per_threshold_pairs)
             )
@@ -2198,11 +2185,11 @@ def _build_single_neighborlists(
                 cutoff,
                 skin,
                 positions,
+                is_real,
                 dd,
                 shift_raw=shift,
                 lattice=structure.lattice,
                 periodic_axes=structure.periodic,
-                build_real_mask=is_real,
             )
             for cutoff, (pairs, shift) in zip(cutoffs, per_threshold_cell_pairs)
         )
@@ -2320,11 +2307,11 @@ def _build_batched_neighborlists(
                 skin,
                 capacity,
                 structure.positions,
+                is_real,
                 dd,
                 shift_raw=shift,
                 lattice=structure.lattice,
                 periodic_axes=structure.periodic,
-                build_real_mask=is_real,
             )
             for cutoff, (fragments_i, fragments_j, shift) in zip(
                 cutoffs, per_threshold_pairs
@@ -2374,11 +2361,6 @@ def _outside_transforms(structure: Structure) -> Generator[Structure]:
             yield structure
             return
 
-        # The list keeps `periodic` as its `periodic_axes`; a copy, made
-        # with the layers aside so that it is not wrapped, so that no tensor
-        # that sat under a wrapper outlives the transform inside the list.
-        if unwrapped.get("periodic") is not None:
-            unwrapped["periodic"] = unwrapped["periodic"].clone()
         yield structure.replace(**unwrapped)
 
 
@@ -2672,19 +2654,18 @@ def split_by_system(
     # The list of system 0 gives the layout, whose leaves are then replaced
     # by those of all systems: constructing the stack itself would check
     # it against the shapes of the list of one system.
-    real_mask = nbl.build_real_mask
     template = NeighborList.create(
         idx_i[0],
         idx_j[0],
         shift[0],
         mask[0],
         nbl.build_positions[0],
+        nbl.build_real_mask[0],
         cutoff=nbl.cutoff,
         skin=nbl.skin,
         overflow=nbl.overflow or most > capacity,
         lattice=None if lattice is None else lattice[0],
         periodic_axes=None if periodic_axes is None else periodic_axes[0],
-        build_real_mask=None if real_mask is None else real_mask[0],
     )
     stacked = {
         "idx_i": idx_i,
@@ -2692,7 +2673,7 @@ def split_by_system(
         "shift": shift,
         "mask": mask,
         "build_positions": nbl.build_positions,
-        "build_real_mask": real_mask,
+        "build_real_mask": nbl.build_real_mask,
         "build_lattice": lattice,
         "periodic_axes": periodic_axes,
     }

@@ -86,6 +86,7 @@ from typing import Literal, NamedTuple
 import torch
 
 from .._version import __tversion__
+from ..autograd.checks import in_transform
 from ..tools import is_compiling
 from ..typing import Tensor
 
@@ -718,41 +719,78 @@ def pair_distance_squared_from_columns(
     # real entries) it is handed, never a whole stored list.
     idx_i = gather_index(idx_i)
     idx_j = gather_index(idx_j)
-    x, y, z = (
-        gather_rows(column, idx_j) - gather_rows(column, idx_i)
-        for column in columns
-    )
+
+    # Reuse freshly gathered chunk buffers in place during eager execution
+    # outside transforms; `torch.compile` fuses out-of-place ops on its own,
+    # and functorch / forward-AD can fail or alias on in-place ops.
+    in_place = not in_transform()
+    if in_place:
+        x, y, z = (
+            gather_rows(column, idx_j).sub_(gather_rows(column, idx_i))
+            for column in columns
+        )
+    else:
+        x, y, z = (
+            gather_rows(column, idx_j) - gather_rows(column, idx_i)
+            for column in columns
+        )
 
     # The translation of each pair's lattice shift, one column at a time:
     # `sum_m shift[m] * cell[m, k]` for k = x, y, z. A `(n, 3) @ (3, 3)`
     # product (per system, a batch of `(1, 3) @ (3, 3)`) writes an `(n, 3)`
-    # temporary that is then read through stride-3 slices; this is 12% (one
-    # cell) to 28% (a cell per system) faster for 131k float64 pairs on CPU,
-    # with the same bits.
+    # temporary that is then read through stride-3 slices; chained `addcmul`
+    # avoids intermediate products while keeping full differentiability in
+    # `lattice`.
+    entry: Callable[[int, int], Tensor] | None = None
     if shared_lattice is not None:
         # One `(3, 3)` cell for every pair: nine scalars.
-        def entry(m: int, k: int) -> Tensor:
+        def _shared_entry(m: int, k: int) -> Tensor:
             return shared_lattice[m, k]
 
+        entry = _shared_entry
     elif system_lattices is not None:
         # Each pair takes the cell of its own system: nine `(n,)` columns.
-        # `int64`, because `gather_rows` needs it before PyTorch 2.8.
-        system = (idx_i // atoms_per_system).long()
+        # `idx_i` already has a gather-safe integer dtype; truncating division
+        # preserves it without copying on PyTorch >= 2.8.
+        system = torch.div(idx_i, atoms_per_system, rounding_mode="trunc")
+        lattice_cols = system_lattices.permute(1, 2, 0).contiguous()
 
-        def entry(m: int, k: int) -> Tensor:
-            return gather_rows(system_lattices[:, m, k].contiguous(), system)
+        def _system_entry(m: int, k: int) -> Tensor:
+            return gather_rows(lattice_cols[m, k], system)
 
-    else:
-        return x * x + y * y + z * z  # a molecule: nothing to translate
+        entry = _system_entry
 
-    s0, s1, s2 = (step.to(x.dtype) for step in shift.unbind(-1))
-    x, y, z = (
-        c + (s0 * entry(0, k) + s1 * entry(1, k) + s2 * entry(2, k))
-        for k, c in enumerate((x, y, z))
-    )
+    if entry is not None:
+        shift_0, shift_1, shift_2 = (
+            step.to(x.dtype) for step in shift.unbind(-1)
+        )
+        if in_place:
+            for axis, diff in enumerate((x, y, z)):
+                diff.addcmul_(shift_0, entry(0, axis))
+                diff.addcmul_(shift_1, entry(1, axis))
+                diff.addcmul_(shift_2, entry(2, axis))
+        else:
+            translated = []
+            for axis, diff in enumerate((x, y, z)):
+                diff = torch.addcmul(diff, shift_0, entry(0, axis))
+                diff = torch.addcmul(diff, shift_1, entry(1, axis))
+                diff = torch.addcmul(diff, shift_2, entry(2, axis))
+                translated.append(diff)
+
+            x, y, z = translated
 
     # Written out over the three components: `(difference**2).sum(-1)` is a
     # reduction over an axis of length 3, which PyTorch evaluates ~10x slower
     # than the same sum of three columns (0.54 ms vs 5.8 ms for 131k float64
     # pairs on CPU), and dominated the sparse coordination number.
+    if in_place:
+        # `x.mul_(x)` overwrites `x`, which autograd saves for `d(x^2)/dx =
+        # 2x`, so it only runs under `no_grad`. With grad enabled, accumulate
+        # into a fresh `x * x` buffer (`addcmul_` backward is slower on CPU
+        # than `add_(y * y)`).
+        if not torch.is_grad_enabled():
+            return x.mul_(x).addcmul_(y, y).addcmul_(z, z)
+
+        return (x * x).add_(y * y).add_(z * z)
+
     return x * x + y * y + z * z

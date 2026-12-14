@@ -89,9 +89,9 @@ from typing import Any, Literal, Protocol
 import torch
 
 from ...autograd._function import (
-    is_differentiable,
-    jvp_tangent,
-    replace_at,
+    differentiable_grad_indices,
+    param_jvp,
+    param_vjp,
     save_function_params,
     unpack_function_params,
     vmap_to_front,
@@ -126,48 +126,43 @@ _METHODS: dict[str, Callable[..., LinearSolveResult]] = {
 }
 
 
-def _pack_options(
-    rtol: float,
-    atol: float,
-    maxiter: int | None,
-    vdims: int,
-    early_exit: bool | None,
-) -> tuple[tuple[str, Any], ...]:
-    """Pack static solver options into a hashable key-value tuple."""
-    return (
-        ("rtol", rtol),
-        ("atol", atol),
-        ("maxiter", maxiter),
-        ("vdims", vdims),
-        ("early_exit", early_exit),
-    )
+@dataclass(frozen=True)
+class _SolveOptions:
+    """Static numerical options for a linear solve."""
 
+    rtol: float
+    atol: float
+    maxiter: int | None
+    vdims: int = 1
+    early_exit: bool | None = None
 
-def _build_derivative_options(
-    rtol: float,
-    atol: float,
-    maxiter: int | None,
-    derivative_rtol: float | None,
-    derivative_atol: float | None,
-    derivative_maxiter: int | None,
-    vdims: int,
-    early_exit: bool | None,
-) -> tuple[tuple[str, Any], ...] | None:
-    """Pack derivative solver options when any override is given."""
-    if (
-        derivative_rtol is None
-        and derivative_atol is None
-        and derivative_maxiter is None
-    ):
-        return None
+    def __post_init__(self) -> None:
+        if self.maxiter is not None and self.maxiter < 0:
+            raise ValueError(
+                f"The iteration limit ({self.maxiter}) is negative."
+            )
 
-    return _pack_options(
-        rtol if derivative_rtol is None else derivative_rtol,
-        atol if derivative_atol is None else derivative_atol,
-        maxiter if derivative_maxiter is None else derivative_maxiter,
-        vdims,
-        early_exit,
-    )
+    def for_derivative(
+        self,
+        rtol: float | None,
+        atol: float | None,
+        maxiter: int | None,
+    ) -> _SolveOptions | None:
+        """Return overridden options for derivative solves, or ``None``."""
+        if maxiter is not None and maxiter < 0:
+            raise ValueError(
+                f"The derivative iteration limit ({maxiter}) is negative."
+            )
+
+        if rtol is None and atol is None and maxiter is None:
+            return None
+
+        return replace(
+            self,
+            rtol=self.rtol if rtol is None else rtol,
+            atol=self.atol if atol is None else atol,
+            maxiter=self.maxiter if maxiter is None else maxiter,
+        )
 
 
 def _transpose(matvec: Operator) -> Operator:
@@ -177,10 +172,11 @@ def _transpose(matvec: Operator) -> Operator:
     """
 
     def rmatvec(v: Tensor, *params: Any) -> Tensor:
+        def apply_matvec(x: Tensor) -> Tensor:
+            return matvec(x, *params)
+
         # `matvec` is linear in `x`, so the pullback at any point is A^T.
-        pullback = torch.func.vjp(
-            lambda x: matvec(x, *params), torch.zeros_like(v)
-        )[1]
+        pullback = torch.func.vjp(apply_matvec, torch.zeros_like(v))[1]
         return pullback(v)[0]
 
     return rmatvec
@@ -223,7 +219,7 @@ class _Solver(Protocol):
         rhs: Tensor,
         params: tuple[Any, ...],
         x0: Tensor | None,
-        options: dict[str, Any],
+        options: _SolveOptions,
     ) -> LinearSolveResult:
         """Run the detached numerical solve."""
 
@@ -245,7 +241,7 @@ class _KrylovSolver:
         rhs: Tensor,
         params: tuple[Any, ...],
         x0: Tensor | None,
-        options: dict[str, Any],
+        options: _SolveOptions,
     ) -> LinearSolveResult:
         op = self.matvec
         if self.linearize is not None:
@@ -260,7 +256,11 @@ class _KrylovSolver:
             *params,
             x0=x0,
             preconditioner=self.preconditioner,
-            **options,
+            rtol=options.rtol,
+            atol=options.atol,
+            maxiter=options.maxiter,
+            vdims=options.vdims,
+            early_exit=options.early_exit,
         )
 
     def batched(self, dims: tuple[Any, ...]) -> _KrylovSolver:
@@ -288,8 +288,8 @@ class _LinearSystem:
     rmatvec: Operator
     solver: _Solver
     transpose_solver: _Solver
-    options: tuple[tuple[str, Any], ...]
-    derivative_options: tuple[tuple[str, Any], ...] | None = None
+    options: _SolveOptions
+    derivative_options: _SolveOptions | None = None
 
     def transposed(self) -> _LinearSystem:
         """The system with the transposed operator."""
@@ -335,9 +335,7 @@ class _LinearSystem:
             # NaN/inf iterate cannot produce `0 * NaN` in shared-parameter
             # pullbacks or downstream pre-mask ops. Finite partial iterates
             # and all diagnostics remain untouched.
-            converged = converged_mask(
-                result.status, dict(self.options)["vdims"]
-            )
+            converged = converged_mask(result.status, self.options.vdims)
             safe_solution = torch.where(
                 converged | torch.isfinite(result.solution),
                 result.solution,
@@ -357,7 +355,7 @@ class _LinearSystem:
         self, rhs: Tensor, params: tuple[Any, ...], x0: Tensor | None
     ) -> LinearSolveResult:
         """Evaluate the detached iteration without attaching derivatives."""
-        return self.solver.solve(rhs, params, x0, dict(self.options))
+        return self.solver.solve(rhs, params, x0, self.options)
 
     def attach(
         self, solution: Tensor, rhs: Tensor, params: tuple[Any, ...]
@@ -365,6 +363,7 @@ class _LinearSystem:
         """Attach the implicit derivatives to a (detached) solution."""
         if is_compiling():  # pragma: no cover - Dynamo-traced
             reject_forward_mode("implicit_solve", rhs, *params)
+
             # Under `torch.compile`, `jacrev` returns zero gradients for an
             # input of the compiled function that reaches the Function
             # directly and is unused by its `forward` (PyTorch 2.7 to 2.14).
@@ -390,7 +389,7 @@ class _LinearSystem:
             else replace(self, options=self.derivative_options)
         )
         result = solver.solve(rhs, params)
-        converged = converged_mask(result.status, dict(solver.options)["vdims"])
+        converged = converged_mask(result.status, solver.options.vdims)
         return mask_converged(result.solution, converged)
 
 
@@ -432,25 +431,10 @@ class _ImplicitLinearSolveReverse(torch.autograd.Function):
         adjoint = system.transposed().derivative(grad, params)
 
         # grad_p = -(d(A x)/dp)^T lambda
-        index = [
-            i
-            for i, p in enumerate(params)
-            if is_differentiable(p) and ctx.needs_input_grad[3 + i]
-        ]
-        grads: list[Tensor | None] = [None] * len(params)
-        if len(index) > 0:
-
-            def matvec_params(*values: Tensor) -> Tensor:
-                return system.matvec(
-                    solution, *replace_at(params, index, values)
-                )
-
-            pullback = torch.func.vjp(
-                matvec_params, *(params[i] for i in index)
-            )[1]
-            for i, g in zip(index, pullback(adjoint)):
-                grads[i] = -g
-
+        index = differentiable_grad_indices(params, ctx.needs_input_grad, 3)
+        grads = param_vjp(
+            system.matvec, solution, params, index, adjoint, negate=True
+        )
         return (None, adjoint, None, *grads)
 
     @staticmethod
@@ -507,20 +491,9 @@ def _tangent(
         else rhs_dot.expand_as(solution)
     )
 
-    active = [
-        (i, p, t)
-        for i, (p, t) in enumerate(zip(params, params_dot))
-        if is_differentiable(p) and t is not None
-    ]
-    if len(active) > 0:
-        index = [i for i, _, _ in active]
-        primals = tuple(p for _, p, _ in active)
-        tangents = tuple(t for _, _, t in active)
-
-        def matvec_params(*values: Tensor) -> Tensor:
-            return system.matvec(solution, *replace_at(params, index, values))
-
-        tangent = tangent - jvp_tangent(matvec_params, primals, tangents)
+    dp = param_jvp(system.matvec, solution, params, params_dot)
+    if dp is not None:
+        tangent = tangent - dp
 
     return system.derivative(tangent, params)
 
@@ -698,21 +671,16 @@ def implicit_solve(
             rmatvec, method, transpose_preconditioner, rlinearize
         )
 
+    options = _SolveOptions(rtol, atol, maxiter, vdims, early_exit)
+    derivative_options = options.for_derivative(
+        derivative_rtol, derivative_atol, derivative_maxiter
+    )
     system = _LinearSystem(
         matvec=matvec,
         rmatvec=rmatvec,
         solver=solver,
         transpose_solver=transpose_solver,
-        options=_pack_options(rtol, atol, maxiter, vdims, early_exit),
-        derivative_options=_build_derivative_options(
-            rtol,
-            atol,
-            maxiter,
-            derivative_rtol,
-            derivative_atol,
-            derivative_maxiter,
-            vdims,
-            early_exit,
-        ),
+        options=options,
+        derivative_options=derivative_options,
     )
     return system.solve(rhs, params, x0=x0)

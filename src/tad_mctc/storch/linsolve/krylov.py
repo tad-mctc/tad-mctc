@@ -181,6 +181,17 @@ def _any_host(mask: Tensor) -> bool:
         return bool(unwrap_all(mask).any())
 
 
+def _any2_host(first: Tensor, second: Tensor) -> tuple[bool, bool]:
+    """
+    Whether each boolean mask has any element set, read in one host sync.
+    """
+    with without_transforms():
+        flags = torch.stack(
+            (unwrap_all(first).any(), unwrap_all(second).any())
+        ).tolist()
+        return bool(flags[0]), bool(flags[1])
+
+
 def cg(
     matvec: Operator,
     rhs: Tensor,
@@ -231,7 +242,7 @@ def cg(
     early_exit : bool | None, optional
         Whether to stop once all systems are inactive, which needs a
         host-device synchronization per iteration. ``None`` (default) stops
-        early unless compiling, tracing or on the meta device.
+        early unless compiling or on the meta device.
 
     Returns
     -------
@@ -271,47 +282,79 @@ def cg(
     exit_early = _exit_early(active, early_exit)
     stopped = False
     for _ in range(maxiter):
-        if exit_early and not _any_host(active | checking):
-            stopped = True
-            break
+        if exit_early:
+            any_active, any_checking = _any2_host(active, checking)
+            if not any_active and not any_checking:
+                stopped = True
+                break
+        else:
+            any_active = any_checking = True
 
         # One product per trip: of the search direction, or of the solution
         # of a system whose recursive residual met the target.
-        ap = matvec(torch.where(checking, x, p), *params)
-        pap = vdot(p, ap, vdims)
+        if not any_checking:
+            vec = p
+        elif not any_active:
+            vec = x
+        else:
+            vec = torch.where(checking, x, p)
 
-        # Non-positive curvature: the operator (or the preconditioner) is
-        # not positive definite, and the step would be meaningless.
-        bad = ~((pap > 0) & (rz > 0))
-        breakdown = breakdown | (active & bad)
-        update = active & ~bad
+        ap = matvec(vec, *params)
 
-        alpha = safe_divide(rz, pap)
-        x = torch.where(update, x + alpha * p, x)
-        r = torch.where(update, r - alpha * ap, r)
+        if any_active:
+            pap = vdot(p, ap, vdims)
 
-        # Check the true residual of systems whose recursive residual met the
-        # target; restart if it still decreases, else mark as stagnated.
-        true_residual = rhs - ap
-        true_norm = vnorm(true_residual, vdims)
-        failed = checking & (true_norm > target)
-        stagnated = failed & ~(true_norm < checked)
-        restart = failed & ~stagnated
-        norm = torch.where(checking, true_norm, norm)
-        checked = torch.where(checking, true_norm, checked)
-        stagnation = stagnation | stagnated
-        r = torch.where(restart, true_residual, r)
+            # Non-positive curvature: the operator (or the preconditioner) is
+            # not positive definite, and the step would be meaningless.
+            bad = ~((pap > 0) & (rz > 0))
+            breakdown = breakdown | (active & bad)
+            update = active & ~bad
+
+            alpha = safe_divide(rz, pap)
+            x = torch.where(update, x + alpha * p, x)
+            r = torch.where(update, r - alpha * ap, r)
+            iterations = iterations + update.to(torch.int64)
+
+        if any_checking:
+            # Check the true residual of systems whose recursive residual met
+            # the target; restart if it still decreases, else mark stagnated.
+            true_residual = rhs - ap
+            true_norm = vnorm(true_residual, vdims)
+            failed = checking & (true_norm > target)
+            stagnated = failed & ~(true_norm < checked)
+            restart = failed & ~stagnated
+            norm = torch.where(checking, true_norm, norm)
+            checked = torch.where(checking, true_norm, checked)
+            stagnation = stagnation | stagnated
+            r = torch.where(restart, true_residual, r)
+
+            if not any_active and not _any_host(restart):
+                stopped = True
+                break
 
         z = precondition(r)
         rz_new = vdot(r, z, vdims)
-        beta = safe_divide(rz_new, rz)
-        p = torch.where(update, z + beta * p, torch.where(restart, z, p))
-        rz = torch.where(update | restart, rz_new, rz)
+        if any_active:
+            beta = safe_divide(rz_new, rz)
+            if any_checking:
+                p = torch.where(
+                    update, z + beta * p, torch.where(restart, z, p)
+                )
+                rz = torch.where(update | restart, rz_new, rz)
+            else:
+                p = torch.where(update, z + beta * p, p)
+                rz = torch.where(update, rz_new, rz)
 
-        iterations = iterations + update.to(torch.int64)
-        met = vnorm(r, vdims) <= target
-        checking = update & met
-        active = (update & ~met) | restart
+            met = vnorm(r, vdims) <= target
+            checking = update & met
+            active = (
+                (update & ~met) | restart if any_checking else update & ~met
+            )
+        else:
+            p = torch.where(restart, z, p)
+            rz = torch.where(restart, rz_new, rz)
+            checking = torch.zeros_like(active)
+            active = restart
 
     residual = (
         norm
@@ -420,6 +463,7 @@ def gmres(
     while remaining > 0:
         if exit_early and not _any_host(active):
             break
+
         steps = min(restart, remaining)
         remaining -= steps
 
@@ -444,6 +488,7 @@ def gmres(
                 h.append(projection)
                 w = w - projection * basis[i]
 
+            # Reorthogonalize (second modified Gram-Schmidt pass).
             for i in range(j + 1):
                 projection = vdot(w, basis[i], vdims)
                 h[i] = h[i] + projection
@@ -518,14 +563,15 @@ def _constraint_factors(
     precondition: Callable[[Tensor], Tensor] | None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """
-    Build ``(singular, mc, gram_l_inv, schur_l_inv)`` for ``c`` of shape
+    Build ``(singular, mc, gram_factor, schur_factor)`` for ``c`` of shape
     ``(..., m, n)``.
 
-    For ``m == 1``, exact scalar ``rsqrt`` avoids 1x1 LAPACK Cholesky
-    overhead and PyTorch 2.7 Inductor miscompilations; for ``m > 1``,
-    inverting the small triangular Cholesky factors once keeps the unrolled
-    CG loop on plain ``einsum`` matvecs. When ``precondition`` is ``None``,
-    ``M = I`` so ``mc`` and ``schur_l_inv`` alias ``c`` and ``gram_l_inv``.
+    For ``m == 1``, exact scalar reciprocals avoid 1x1 LAPACK Cholesky
+    overhead, PyTorch 2.7 Inductor miscompilations, and ``einsum`` dispatch in
+    the CG loop; for ``m > 1``, inverting the small triangular Cholesky
+    factors once keeps the unrolled loop on plain ``einsum`` matvecs. When
+    ``precondition`` is ``None``, ``M = I`` so ``mc`` and ``schur_factor``
+    alias ``c`` and ``gram_factor``.
     """
     m = c.shape[-2]
     mc = (
@@ -538,16 +584,16 @@ def _constraint_factors(
         c_vec = c.squeeze(-2)
         gram = vdot(c_vec, c_vec, 1)
         bad_gram = ~(gram > tiny)
-        gram_l_inv = torch.rsqrt(torch.where(bad_gram, 1.0, gram)).unsqueeze(-1)
+        gram_inv = torch.reciprocal(torch.where(bad_gram, 1.0, gram))
         if precondition is None:
-            return bad_gram, mc, gram_l_inv, gram_l_inv
+            return bad_gram, mc, gram_inv, gram_inv
 
         schur = vdot(c_vec, mc.squeeze(-2), 1)
         bad_schur = ~(schur > tiny)
-        schur_l_inv = torch.rsqrt(torch.where(bad_schur, 1.0, schur)).unsqueeze(
-            -1
-        )
-        return bad_gram | bad_schur, mc, gram_l_inv, schur_l_inv
+        schur_inv = torch.reciprocal(torch.where(bad_schur, 1.0, schur))
+        return bad_gram | bad_schur, mc, gram_inv, schur_inv
+
+    eye = torch.eye(m, dtype=c.dtype, device=c.device)
 
     def invert_lower(factor: Tensor, bad: Tensor) -> Tensor:
         safe = torch.where(bad.unsqueeze(-1), eye, factor)
@@ -555,7 +601,6 @@ def _constraint_factors(
             safe, eye.expand_as(safe), upper=False
         )
 
-    eye = torch.eye(m, dtype=c.dtype, device=c.device)
     gram, info_gram = torch.linalg.cholesky_ex(c @ c.mT)
     bad_gram = (info_gram != 0).unsqueeze(-1)
     if precondition is None:
@@ -676,24 +721,49 @@ def projected_cg(
         def precondition(r: Tensor) -> Tensor:
             return preconditioner(r, *params)
 
-    singular, mc, gram_l_inv, schur_l_inv = _constraint_factors(c, precondition)
+    singular, mc, gram_factor, schur_factor = _constraint_factors(
+        c, precondition
+    )
     c_abs = c.abs()
 
-    def times_c(x_vec: Tensor) -> Tensor:
-        return torch.einsum("...kn,...n->...k", c, x_vec)
+    if m == 1:
+        c_vec = c.squeeze(-2)
+        c_abs_vec = c_abs.squeeze(-2)
+        mc_vec = mc.squeeze(-2)
 
-    def times_c_abs(x_vec: Tensor) -> Tensor:
-        return torch.einsum("...kn,...n->...k", c_abs, x_vec)
+        def times_c(x_vec: Tensor) -> Tensor:
+            return vdot(c_vec, x_vec, 1)
 
-    def times_ct(mu_vec: Tensor) -> Tensor:
-        return torch.einsum("...kn,...k->...n", c, mu_vec)
+        def times_c_abs(x_vec: Tensor) -> Tensor:
+            return vdot(c_abs_vec, x_vec, 1)
 
-    def times_mct(mu_vec: Tensor) -> Tensor:
-        return torch.einsum("...kn,...k->...n", mc, mu_vec)
+        def times_ct(mu_vec: Tensor) -> Tensor:
+            return c_vec * mu_vec
 
-    def solve_factor(l_inv: Tensor, v: Tensor) -> Tensor:
-        y = torch.einsum("...ij,...j->...i", l_inv, v)
-        return torch.einsum("...ji,...j->...i", l_inv, y)
+        def times_mct(mu_vec: Tensor) -> Tensor:
+            return mc_vec * mu_vec
+
+        def solve_factor(factor: Tensor, v: Tensor) -> Tensor:
+            return factor * v
+
+    else:
+
+        def times_c(x_vec: Tensor) -> Tensor:
+            return torch.einsum("...kn,...n->...k", c, x_vec)
+
+        def times_c_abs(x_vec: Tensor) -> Tensor:
+            return torch.einsum("...kn,...n->...k", c_abs, x_vec)
+
+        def times_ct(mu_vec: Tensor) -> Tensor:
+            return torch.einsum("...kn,...k->...n", c, mu_vec)
+
+        def times_mct(mu_vec: Tensor) -> Tensor:
+            return torch.einsum("...kn,...k->...n", mc, mu_vec)
+
+        def solve_factor(factor: Tensor, v: Tensor) -> Tensor:
+            """Solve ``(L L^T) u = v`` using precomputed ``L^{-1}``."""
+            y = torch.einsum("...ij,...j->...i", factor, v)
+            return torch.einsum("...ji,...j->...i", factor, y)
 
     roundoff_factor = _EPS_MULTIPLIER * torch.finfo(b.dtype).eps
     stat_base = convergence_target(b, rtol, atol, 1)
@@ -733,7 +803,7 @@ def projected_cg(
         # Reuse `z = M r` across the multiplier update and re-orthogonalized
         # projection so each iteration applies `preconditioner` only once.
         z = r_vec if precondition is None else precondition(r_vec)
-        lam = solve_factor(schur_l_inv, times_c(z))
+        lam = solve_factor(schur_factor, times_c(z))
         r_new = r_vec - times_ct(lam)
         mu_new = mu_vec - lam
         if mask is not None:
@@ -747,13 +817,13 @@ def projected_cg(
             if mask is not None:
                 z_new = torch.where(mask, z_new, z)
 
-        g_vec = z_new - times_mct(solve_factor(schur_l_inv, times_c(z_new)))
+        g_vec = z_new - times_mct(solve_factor(schur_factor, times_c(z_new)))
         return r_new, mu_new, g_vec
 
     # Feasible start: the minimum-norm correction onto C x = d.
     x = torch.zeros_like(b) if x0 is None else x0
     mu = torch.zeros_like(d)
-    x = x + times_ct(solve_factor(gram_l_inv, d - times_c(x)))
+    x = x + times_ct(solve_factor(gram_factor, d - times_c(x)))
 
     ax0 = matvec(x, *params)
     _check_image(ax0, b)
@@ -762,15 +832,13 @@ def projected_cg(
 
     ctmu = times_ct(mu)
     ctmu_norm = vnorm(ctmu, 1)
-    last_scale, last_cons_target = x_scale_and_cons_target(x)
+    last_scale, cons_target = x_scale_and_cons_target(x)
     stat_target = stat_target_for(ax0, ctmu_norm, last_scale)
-    cons_target = last_cons_target
     p = -g
     rg = vdot(r, g, 1)
 
     stat_norm = vnorm(r, 1)
-    last_cons_norm = vnorm(times_c(x) - d, 1)
-    cons_norm = last_cons_norm
+    cons_norm = vnorm(times_c(x) - d, 1)
     initial_ok = block_ok(stat_norm, stat_target) & block_ok(
         cons_norm, cons_target
     )
@@ -788,74 +856,111 @@ def projected_cg(
     exit_early = _exit_early(active, early_exit)
     stopped = False
     for _ in range(maxiter):
-        if exit_early and not _any_host(active | checking):
-            stopped = True
-            break
+        if exit_early:
+            any_active, any_checking = _any2_host(active, checking)
+            if not any_active and not any_checking:
+                stopped = True
+                break
+        else:
+            any_active = any_checking = True
 
         # One product per trip: of the search direction, or of the solution
         # of a system whose recursive residual met both block targets.
-        vec = torch.where(checking, x, p)
+        if not any_checking:
+            vec = p
+        elif not any_active:
+            vec = x
+        else:
+            vec = torch.where(checking, x, p)
+
         avec = matvec(vec, *params)
-        pap = vdot(p, avec, 1)
 
-        # Non-positive curvature on the constraints: A is not positive
-        # definite on the null space of C.
-        bad = ~((pap > 0) & (rg > 0))
-        breakdown = breakdown | (active & bad)
-        update = active & ~bad
+        if any_active:
+            pap = vdot(p, avec, 1)
 
-        alpha = safe_divide(rg, pap)
-        x = torch.where(update, x + alpha * p, x)
-        r = torch.where(update, r + alpha * avec, r)
+            # Non-positive curvature on the constraints: A is not positive
+            # definite on the null space of C.
+            bad = ~((pap > 0) & (rg > 0))
+            breakdown = breakdown | (active & bad)
+            update = active & ~bad
 
-        # `x` does not change for the rest of the trip, so compute its
-        # `residual_scale` norm, constraint residual, and target once.
-        last_scale, last_cons_target = x_scale_and_cons_target(x)
-        last_cons_norm = vnorm(times_c(x) - d, 1)
-        check_stat_target = stat_target_for(avec, ctmu_norm, last_scale)
-        true_stat = avec + ctmu - b
-        true_stat_norm = vnorm(true_stat, 1)
-        stat_ok = block_ok(true_stat_norm, check_stat_target)
-        cons_ok = block_ok(last_cons_norm, last_cons_target)
-        failed = checking & ~(stat_ok & cons_ok)
-        stagnated = failed & (
-            (~stat_ok & ~(true_stat_norm < checked_stat))
-            | (~cons_ok & ~(last_cons_norm < checked_cons))
+            alpha = safe_divide(rg, pap)
+            x = torch.where(update, x + alpha * p, x)
+            r = torch.where(update, r + alpha * avec, r)
+            iterations = iterations + update.to(torch.int64)
+
+            # `x` does not change for the rest of the trip, so compute its
+            # `residual_scale` norm, constraint residual, and target once.
+            last_scale, cons_target = x_scale_and_cons_target(x)
+            cons_norm = vnorm(times_c(x) - d, 1)
+
+        cons_ok = block_ok(cons_norm, cons_target)
+
+        if any_checking:
+            # Check the true residual of checking lanes (`avec == A x`);
+            # restart if it regressed, or mark stagnated if it stopped
+            # shrinking.
+            check_stat_target = stat_target_for(avec, ctmu_norm, last_scale)
+            true_stat = avec + ctmu - b
+            true_stat_norm = vnorm(true_stat, 1)
+            stat_ok = block_ok(true_stat_norm, check_stat_target)
+            failed = checking & ~(stat_ok & cons_ok)
+            stagnated = failed & (
+                (~stat_ok & ~(true_stat_norm < checked_stat))
+                | (~cons_ok & ~(cons_norm < checked_cons))
+            )
+            restart = failed & ~stagnated
+            stagnation = stagnation | stagnated
+            stat_norm = torch.where(checking, true_stat_norm, stat_norm)
+            stat_target = torch.where(checking, check_stat_target, stat_target)
+            checked_stat = torch.where(checking, true_stat_norm, checked_stat)
+            checked_cons = torch.where(checking, cons_norm, checked_cons)
+            r = torch.where(restart, true_stat, r)
+
+            if not any_active and not _any_host(restart):
+                stopped = True
+                break
+
+        moved = (
+            update | restart
+            if any_active and any_checking
+            else (update if any_active else restart)
         )
-        restart = failed & ~stagnated
-        stagnation = stagnation | stagnated
-        stat_norm = torch.where(checking, true_stat_norm, stat_norm)
-        cons_norm = torch.where(checking, last_cons_norm, cons_norm)
-        stat_target = torch.where(checking, check_stat_target, stat_target)
-        cons_target = torch.where(checking, last_cons_target, cons_target)
-        checked_stat = torch.where(checking, true_stat_norm, checked_stat)
-        checked_cons = torch.where(checking, last_cons_norm, checked_cons)
-        r = torch.where(restart, true_stat, r)
-
-        moved = update | restart
         r, mu, g = project_step(r, mu, moved)
 
         rg_new = vdot(r, g, 1)
-        beta = safe_divide(rg_new, rg)
-        p = torch.where(update, -g + beta * p, torch.where(restart, -g, p))
-        rg = torch.where(moved, rg_new, rg)
-
-        iterations = iterations + update.to(torch.int64)
         ctmu = times_ct(mu)
         ctmu_norm = vnorm(ctmu, 1)
+        if any_active:
+            beta = safe_divide(rg_new, rg)
+            if any_checking:
+                p = torch.where(
+                    update, -g + beta * p, torch.where(restart, -g, p)
+                )
+            else:
+                p = torch.where(update, -g + beta * p, p)
 
-        # Recover A x from r = A x + C^T mu - b without an extra matvec.
-        step_stat_target = stat_target_for(r + b - ctmu, ctmu_norm, last_scale)
-        met = block_ok(vnorm(r, 1), step_stat_target) & cons_ok
-        checking = update & met
-        active = (update & ~met) | restart
+            rg = torch.where(moved, rg_new, rg)
+
+            # Recover A x from r = A x + C^T mu - b without an extra matvec.
+            step_stat_target = stat_target_for(
+                r + b - ctmu, ctmu_norm, last_scale
+            )
+            met = block_ok(vnorm(r, 1), step_stat_target) & cons_ok
+            checking = update & met
+            active = (
+                (update & ~met) | restart if any_checking else update & ~met
+            )
+        else:
+            p = torch.where(restart, -g, p)
+            rg = torch.where(restart, rg_new, rg)
+            checking = torch.zeros_like(active)
+            active = restart
 
     solution = torch.cat((x, mu), dim=-1)
     if maxiter > 0 and (not stopped or _any_host(breakdown)):
         ax_final = matvec(x, *params)
         stat_norm = vnorm(ax_final + ctmu - b, 1)
-        cons_norm = last_cons_norm
-        cons_target = last_cons_target
         stat_target = stat_target_for(ax_final, ctmu_norm, last_scale)
 
     residual = torch.hypot(stat_norm, cons_norm)

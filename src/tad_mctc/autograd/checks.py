@@ -45,10 +45,36 @@ from ..tools.compile import is_compiling
 from ..typing import Tensor
 
 __all__ = [
+    "in_transform",
     "is_active_transform",
     "is_functorch_tensor",
     "is_vmapped",
 ]
+
+
+def in_transform() -> bool:
+    """
+    Check if execution is inside ``torch.compile`` tracing, any
+    ``torch.func`` transform, or an eager ``torch.autograd.forward_ad``
+    dual level.
+
+    Intended as an O(1) guard for eager-only in-place buffer reuse and
+    host-side reads, without scanning individual tensor operands.
+
+    Returns
+    -------
+    bool
+        ``True`` if a compile trace, ``torch.func`` layer, or forward-AD
+        dual level is active, ``False`` otherwise.
+    """
+    if is_compiling():
+        return True
+
+    ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
+    return (
+        ft.peek_interpreter_stack() is not None
+        or torch.autograd.forward_ad._current_level >= 0
+    )
 
 
 def is_vmapped(x: Tensor) -> bool:

@@ -56,9 +56,8 @@ import torch
 
 from ...typing import Tensor
 from .implicit import (
-    _build_derivative_options,
     _LinearSystem,
-    _pack_options,
+    _SolveOptions,
     _vmapped,
     _vmapped_optional,
 )
@@ -93,7 +92,7 @@ class _ProjectedCGSolver:
         rhs: Tensor,
         params: tuple[Any, ...],
         x0: Tensor | None,
-        options: dict[str, Any],
+        options: _SolveOptions,
     ) -> LinearSolveResult:
         c, *user_params = params
         n = rhs.shape[-1] - self.m
@@ -107,10 +106,10 @@ class _ProjectedCGSolver:
             x0=x0,
             preconditioner=self.preconditioner,
             residual_scale=self.residual_scale,
-            rtol=options["rtol"],
-            atol=options["atol"],
-            maxiter=options["maxiter"],
-            early_exit=options["early_exit"],
+            rtol=options.rtol,
+            atol=options.atol,
+            maxiter=options.maxiter,
+            early_exit=options.early_exit,
         )
 
     def batched(self, dims: tuple[Any, ...]) -> _ProjectedCGSolver:
@@ -197,13 +196,13 @@ def constrained_solve(
         Initial guess for :math:`x`, moved onto the constraints. Defaults
         to zero.
     rtol : float, optional
-        Relative tolerance of the bordered primal system (and of derivative
-        solves unless overridden by ``derivative_rtol``). Defaults to
-        ``1e-10``.
+        Relative tolerance applied separately to the stationarity and
+        constraint blocks of the primal system (and of derivative solves
+        unless overridden by ``derivative_rtol``). Defaults to ``1e-10``.
     atol : float, optional
-        Absolute tolerance of the bordered primal system (and of derivative
-        solves unless overridden by ``derivative_atol``). Defaults to
-        ``1e-12``.
+        Absolute tolerance applied separately to the stationarity and
+        constraint blocks of the primal system (and of derivative solves
+        unless overridden by ``derivative_atol``). Defaults to ``1e-12``.
     maxiter : int | None, optional
         Iteration limit of the primal solve (and of derivative solves unless
         overridden by ``derivative_maxiter``), counting the checks of the true
@@ -290,14 +289,10 @@ def constrained_solve(
             f"right-hand side, not {x0.shape[-1]}."
         )
 
-    if maxiter is not None and maxiter < 0:
-        raise ValueError(f"The iteration limit ({maxiter}) is negative.")
-
-    if derivative_maxiter is not None and derivative_maxiter < 0:
-        raise ValueError(
-            f"The derivative iteration limit ({derivative_maxiter}) is "
-            "negative."
-        )
+    options = _SolveOptions(rtol, atol, maxiter, vdims=1, early_exit=early_exit)
+    derivative_options = options.for_derivative(
+        derivative_rtol, derivative_atol, derivative_maxiter
+    )
 
     batch = torch.broadcast_shapes(
         rhs.shape[:-1], value.shape[:-1], constraint.shape[:-2]
@@ -321,17 +316,8 @@ def constrained_solve(
         rmatvec=kkt,
         solver=solver,
         transpose_solver=solver,
-        options=_pack_options(rtol, atol, maxiter, 1, early_exit),
-        derivative_options=_build_derivative_options(
-            rtol,
-            atol,
-            maxiter,
-            derivative_rtol,
-            derivative_atol,
-            derivative_maxiter,
-            1,
-            early_exit,
-        ),
+        options=options,
+        derivative_options=derivative_options,
     )
     result = system.solve(bordered, (constraint, *params), x0=x0)
     solution = result.solution[..., :n]

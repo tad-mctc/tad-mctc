@@ -538,10 +538,11 @@ def atom_pairs_within_thresholds_native(
     ``anchor_atoms``. ``padding`` is ``(capacity, value)``, as in that
     function's ``_Padding``, and ``capacity_bucket`` is the multiple a
     ``None`` capacity is rounded up to. When ``owner`` and ``shift`` are
-    passed alongside ``anchor_atoms``, ghost pairs are oriented and remapped
-    directly into atom indices and relative image shifts in the write pass.
-    ``selected`` requests the extension for a caller that selects it
-    explicitly (see :func:`_not_requested`).
+    passed (without ``anchor_atoms``), ghost pairs are remapped directly
+    into atom indices and relative image shifts in the write pass, assuming
+    ``tile_a`` already holds the primary side. ``selected`` requests the
+    extension for a caller that selects it explicitly (see
+    :func:`_not_requested`).
 
     Returns
     -------

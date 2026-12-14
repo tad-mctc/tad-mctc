@@ -524,16 +524,21 @@ def _row_formula(
 
 
 @pytest.mark.parametrize("case", ["molecule", "shared_cell", "cell_per_system"])
-def test_column_gathers_give_the_row_formula_bit_for_bit(case: str) -> None:
+def test_column_gathers_match_the_row_formula(case: str) -> None:
+    """
+    Column gathers match the row formula exactly for molecules and to
+    rounding for periodic cells (chained ``addcmul``).
+    """
     positions, idx_i, idx_j, shift, lattices = _three_cases()[case]
 
     result = pair_distance_squared(
         idx_i, idx_j, shift, positions, atoms_per_system=3, **lattices
     )
-
-    assert torch.equal(
-        result, _row_formula(positions, idx_i, idx_j, shift, lattices)
-    )
+    expected = _row_formula(positions, idx_i, idx_j, shift, lattices)
+    if case == "molecule":
+        assert torch.equal(result, expected)
+    else:
+        assert torch.allclose(result, expected, rtol=1e-14, atol=1e-14)
 
 
 @pytest.mark.parametrize("case", ["molecule", "shared_cell", "cell_per_system"])
@@ -676,8 +681,8 @@ def test_int32_distances_compiled_jacrev(case: str) -> None:
 
 @pytest.mark.parametrize("case", ["shared_cell", "cell_per_system"])
 def test_lattice_gradient_matches_the_row_formula(case: str) -> None:
-    """The translation is summed column by column: the values are the same
-    bits as the matrix product, the lattice gradient the same to rounding."""
+    """The translation is summed column by column via chained ``addcmul``:
+    values and lattice gradients match the matrix product to rounding."""
     positions, idx_i, idx_j, shift, lattices = _three_cases()[case]
     key = "shared_lattice" if case == "shared_cell" else "system_lattices"
     lattice = lattices[key].clone().requires_grad_(True)
@@ -692,7 +697,7 @@ def test_lattice_gradient_matches_the_row_formula(case: str) -> None:
         **lattices,
     )
     old = _row_formula(positions, idx_i, idx_j, shift, lattices)
-    assert torch.equal(new, old)
+    assert torch.allclose(new, old, rtol=1e-14, atol=1e-14)
 
     (g_new,) = torch.autograd.grad(new.sum(), lattice)
     (g_old,) = torch.autograd.grad(old.sum(), lattice)

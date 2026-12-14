@@ -109,27 +109,17 @@ class ErfCount(Node):
         Precompute ``-kcn * r0**(-norm_exp)`` at ``r0``'s shape.
 
         Non-positive entries (such as dummy element 0) are masked before
-        dividing or taking ``pow`` so gradients with respect to ``r0``,
-        ``kcn``, and ``norm_exp`` remain finite.
+        taking ``pow`` so gradients with respect to ``r0``, ``kcn``, and
+        ``norm_exp`` remain finite.
         """
-        # `norm_exp = 1.0` is the default (D4/EEQ/g-xTB EEQBC) and `r0**1.0`
-        # still runs a full elementwise `pow` kernel. The `isinstance` check
-        # keeps the branch static so a `Tensor`-valued `norm_exp` never syncs
-        # under `vmap`/`torch.compile`.
         valid = r0 > 0
         safe_r0 = torch.where(valid, r0, 1.0)
         if isinstance(self.norm_exp, (float, int)) and self.norm_exp == 1.0:
-            return torch.where(valid, -self.kcn / safe_r0, 0.0)
+            alpha = -self.kcn / safe_r0
+        else:
+            alpha = -self.kcn * safe_r0.pow(-self.norm_exp)
 
-        return torch.where(valid, -self.kcn * safe_r0.pow(-self.norm_exp), 0.0)
-
-    @staticmethod
-    def _from_alpha(r: Tensor, r0: Tensor, alpha: Tensor) -> Tensor:
-        """Evaluate ``0.5 * (1 + erf(alpha * (r - r0)))``."""
-        # `torch.special.ndtr` would fold `0.5 * (1 + erf(...))` into one
-        # call, but its CPU kernel is slower than `erf` (2.07s vs 1.32s on a
-        # 188M-element float32 array), so `erf` stays.
-        return 0.5 * (1.0 + torch.erf(alpha * (r - r0)))
+        return torch.where(valid, alpha, 0.0)
 
     def __call__(self, r: Tensor, r0: Tensor) -> Tensor:
         """
@@ -147,7 +137,12 @@ class ErfCount(Node):
         Tensor
             Count of coordination number contribution.
         """
-        return self._from_alpha(r, r0, self._alpha(r0))
+        alpha = self._alpha(r0)
+
+        # `torch.special.ndtr` would fold `0.5 * (1 + erf(...))` into one
+        # call, but its CPU kernel is slower than `erf` (2.07s vs 1.32s on a
+        # 188M-element float32 array), so `erf` stays.
+        return 0.5 * (1.0 + torch.erf(alpha * (r - r0)))
 
 
 class GFN2Count(Node):

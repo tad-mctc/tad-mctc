@@ -63,11 +63,11 @@ from tad_mctc.ncoord.common import (
 )
 from tad_mctc.ncoord.count import ErfCount, ExpCount
 from tad_mctc.neighbor.list import build_neighborlist
-from tad_mctc.tree import Node, child
 from tad_mctc.typing import DD, Callable, PairWeightFunction, Tensor
 
 from ..conftest import DEVICE
 from ..utils import hydrogens, jacrev
+from .samples import InverseENSumWeight, sample_molecule
 
 ########################################################################
 # A cutoff that truncates
@@ -172,6 +172,28 @@ def test_sparse_matches_dense_masked_at_same_cutoff(
     torch.testing.assert_close(sparse, dense, atol=tol, rtol=0)
 
 
+@pytest.mark.parametrize("name", ["eeqbc2025", "eeqbc2025_en", "d4"])
+def test_sparse_no_grad_matches_grad_enabled(name: str) -> None:
+    """
+    In-place ``no_grad`` evaluation matches grad-enabled sparse and dense
+    results, including pairs outside the cutoff from a nonzero skin.
+    """
+    structure = _condensed_cloud(80, torch.double, seed=2)
+    model = truncated_variants[name]
+    nbl = build_neighborlist(
+        structure, cutoff=TRUNCATING_CUTOFF, skin=2.0, tile=8
+    )
+
+    with torch.no_grad():
+        no_grad_cn = model(structure, pairs=nbl)
+
+    grad_cn = model(structure, pairs=nbl)
+    dense_cn = model(structure)
+
+    torch.testing.assert_close(no_grad_cn, grad_cn, atol=1e-14, rtol=0)
+    torch.testing.assert_close(no_grad_cn, dense_cn, atol=1e-12, rtol=0)
+
+
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
 def test_sparse_matches_dense_with_skin(dtype: torch.dtype) -> None:
     """A list built with extra `skin` holds pairs beyond the cutoff. The
@@ -202,37 +224,18 @@ def test_sparse_matches_dense_with_skin(dtype: torch.dtype) -> None:
 # Species-pair lookup table and pair weights
 
 
-def _sample_molecule(dd: DD) -> Structure:
-    """Small multi-element molecule (H, C, N, O) with padding-free indices."""
-    numbers = torch.tensor([6, 7, 8, 1, 1, 6], device=dd["device"])
-    positions = torch.tensor(
-        [
-            [0.0, 0.0, 0.0],
-            [2.4, 0.3, 0.1],
-            [-1.8, 1.5, -0.4],
-            [0.5, -1.9, 0.8],
-            [2.9, 1.8, -0.7],
-            [-0.9, -1.2, 2.2],
-        ],
-        **dd,
-    )
-    return Structure(numbers=numbers, positions=positions)
-
-
-class _InverseENSumWeight(Node):
-    """Custom pair weight singular at ``en_i + en_j == 0`` (e.g. ``Z = 0``)."""
-
-    scale: Tensor | float = child(default=1.0)
-
-    def __call__(self, en_i: Tensor, en_j: Tensor) -> Tensor:
-        return self.scale / (en_i + en_j)
-
-
 class _D4SubclassSingularWeight(D4ENWeight):
     """Subclass overriding ``__call__`` so LUT opt-in is not inherited."""
 
     def __call__(self, en_i: Tensor, en_j: Tensor) -> Tensor:
         return self.k4 / (en_i + en_j)
+
+
+class _ErfSubclassCount(ErfCount):
+    """Subclass overriding ``__call__`` so `ErfCount` LUT is not inherited."""
+
+    def __call__(self, r: Tensor, r0: Tensor) -> Tensor:
+        return 0.5 * super().__call__(r, r0)
 
 
 @pytest.mark.parametrize("weight_kind", ["en_diff", "d4"])
@@ -245,7 +248,7 @@ def test_sparse_pair_table_parameter_derivatives_first_and_second_order(
     parameters, keeping zero dummy and absent table entries finite and zero.
     """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = _sample_molecule(dd)
+    mol = sample_molecule(dd)
     nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
 
     rcov_base = radii.COV_D3(**dd).clone()
@@ -329,7 +332,7 @@ def test_sparse_pair_table_mismatched_table_lengths(
 ) -> None:
     """Mismatched ``rcov`` and ``en`` table lengths use ``min`` cleanly."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = _sample_molecule(dd)
+    mol = sample_molecule(dd)
     nbl = build_neighborlist(mol, cutoff=25.0, tile=4)
 
     model = cn_eeqbc2025_en.replace(
@@ -344,7 +347,7 @@ def test_sparse_pair_table_mismatched_table_lengths(
 def test_sparse_pair_table_vmap_over_rcov_and_positions() -> None:
     """Sparse pair table supports ``vmap`` over ``rcov`` and ``positions``."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = _sample_molecule(dd)
+    mol = sample_molecule(dd)
     nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
 
     rcov_base = radii.COV_D3(**dd)
@@ -367,11 +370,36 @@ def test_sparse_pair_table_vmap_over_rcov_and_positions() -> None:
     torch.testing.assert_close(got, expected, atol=1e-13, rtol=0)
 
 
+def test_sparse_no_grad_vmap_over_numbers() -> None:
+    """
+    ``vmap`` over ``numbers`` with fixed ``positions`` and ``nbl`` under
+    ``no_grad`` disables in-place mutation of unbatched distance buffers.
+    """
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    mol = sample_molecule(dd)
+    nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
+
+    alt_numbers = mol.numbers.clone()
+    alt_numbers[0] = 7
+    numbers_batch = torch.stack([mol.numbers, alt_numbers])
+
+    def eval_sparse(numbers: Tensor) -> Tensor:
+        return cn_eeqbc2025_en(mol.replace(numbers=numbers), pairs=nbl)
+
+    with torch.no_grad():
+        got = vmap(eval_sparse)(numbers_batch)
+
+    expected = torch.stack(
+        [cn_eeqbc2025_en(mol.replace(numbers=nums)) for nums in numbers_batch]
+    )
+    torch.testing.assert_close(got, expected, atol=1e-13, rtol=0)
+
+
 def test_sparse_pair_table_custom_count_and_asymmetric_weight() -> None:
     """Custom counting function and general asymmetric pair weight match
     dense values and position gradients."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = _sample_molecule(dd)
+    mol = sample_molecule(dd)
     nbl = build_neighborlist(mol, cutoff=25.0, tile=4)
 
     def custom_count(r: Tensor, r0: Tensor) -> Tensor:
@@ -395,11 +423,14 @@ def test_sparse_pair_table_custom_count_and_asymmetric_weight() -> None:
     torch.testing.assert_close(gs, gd, atol=1e-13, rtol=0)
 
 
-def test_sparse_pair_weight_lut_dispatch() -> None:
-    """Built-in weights use ``_PairWeightLUT``; custom weights and subclasses
-    fall back to ``_DirectPairWeight``."""
+def test_sparse_pair_table_lut_dispatch() -> None:
+    """
+    Built-in weights use ``_PairWeightLUT``; custom weights and subclasses
+    fall back to ``_DirectPairWeight``, and ``ErfCount`` subclasses bypass
+    the ``alpha_mat`` LUT.
+    """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = _sample_molecule(dd)
+    mol = sample_molecule(dd)
     rcov = radii.COV_D3(**dd)
     en = eneg.PAULING(**dd)
 
@@ -411,6 +442,7 @@ def test_sparse_pair_weight_lut_dispatch() -> None:
             count=ErfCount(),
             pair_weight=builtin,
         )
+        assert table.alpha_mat is not None
         assert isinstance(table.weights, _PairWeightLUT)
 
     def plain_weight(en_i: Tensor, en_j: Tensor) -> Tensor:
@@ -418,7 +450,7 @@ def test_sparse_pair_weight_lut_dispatch() -> None:
 
     for custom in (
         plain_weight,
-        _InverseENSumWeight(),
+        InverseENSumWeight(),
         _D4SubclassSingularWeight(),
     ):
         table = _build_pair_table(
@@ -430,6 +462,22 @@ def test_sparse_pair_weight_lut_dispatch() -> None:
         )
         assert isinstance(table.weights, _DirectPairWeight)
 
+    sub_count = _ErfSubclassCount()
+    sub_table = _build_pair_table(
+        mol.numbers,
+        rcov=rcov,
+        en=en,
+        count=sub_count,
+        pair_weight=None,
+    )
+    assert sub_table.alpha_mat is None
+
+    sub_model = CNModel(count=sub_count, cutoff=25.0)
+    nbl = build_neighborlist(mol, cutoff=25.0, tile=4)
+    torch.testing.assert_close(
+        sub_model(mol, pairs=nbl), sub_model(mol), atol=1e-14, rtol=0
+    )
+
 
 @pytest.mark.parametrize("mode", ["graph", "recompute"])
 def test_sparse_custom_pair_weight_singular_at_zero_grad(
@@ -439,7 +487,7 @@ def test_sparse_custom_pair_weight_singular_at_zero_grad(
     derivatives finite and matches dense in both ``graph`` and ``recompute``
     modes."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = _sample_molecule(dd)
+    mol = sample_molecule(dd)
     nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
     en_base = eneg.PAULING(**dd)
     assert en_base[0].item() == 0.0
@@ -457,7 +505,7 @@ def test_sparse_custom_pair_weight_singular_at_zero_grad(
             count=ErfCount(),
             cutoff=25.0,
             en=en,
-            pair_weight=_InverseENSumWeight(scale=scale),
+            pair_weight=InverseENSumWeight(scale=scale),
         )
         cn = model(
             mol.replace(positions=pos),
@@ -484,75 +532,12 @@ def test_sparse_custom_pair_weight_singular_at_zero_grad(
     assert d2_s[1][0].item() == 0.0
 
 
-def test_sparse_custom_pair_weight_padding_and_empty_with_zero_en1() -> None:
-    """
-    Leading all-padding, all-padding, and empty structures with
-    ``en[0] == en[1] == 0.0`` stay finite in both sparse and dense paths.
-    """
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    sparse_en = torch.zeros(10, **dd)
-    sparse_en[6] = 2.55
-    sparse_en[8] = 3.44
-    cases = (
-        Structure(
-            numbers=torch.tensor([[0, 0], [6, 8]], device=DEVICE),
-            positions=torch.tensor(
-                [
-                    [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-                    [[0.0, 0.0, 0.0], [2.1, 0.0, 0.0]],
-                ],
-                **dd,
-            ),
-        ),
-        Structure(
-            numbers=torch.zeros(1, 2, dtype=torch.long, device=DEVICE),
-            positions=torch.zeros(1, 2, 3, **dd),
-        ),
-        Structure(
-            numbers=torch.zeros(0, dtype=torch.long, device=DEVICE),
-            positions=torch.zeros(0, 3, **dd),
-        ),
-    )
-    for struct in cases:
-        nbl = build_neighborlist(struct, cutoff=25.0, capacity=16)
-        scale_s = torch.tensor(1.0, **dd, requires_grad=True)
-        scale_d = torch.tensor(1.0, **dd, requires_grad=True)
-        en_s = sparse_en.clone().requires_grad_(True)
-        en_d = sparse_en.clone().requires_grad_(True)
-        cn_s = CNModel(
-            count=ErfCount(),
-            cutoff=25.0,
-            en=en_s,
-            pair_weight=_InverseENSumWeight(scale=scale_s),
-        )(struct, pairs=nbl)
-        cn_d = CNModel(
-            count=ErfCount(),
-            cutoff=25.0,
-            en=en_d,
-            pair_weight=_InverseENSumWeight(scale=scale_d),
-        )(struct)
-        g_s = torch.autograd.grad(cn_s.sum(), (scale_s, en_s))
-        g_d = torch.autograd.grad(cn_d.sum(), (scale_d, en_d))
-        assert torch.isfinite(cn_s).all()
-        assert torch.isfinite(cn_d).all()
-        torch.testing.assert_close(cn_s, cn_d, atol=1e-14, rtol=0)
-        for gs, gd in zip(g_s, g_d):
-            assert torch.isfinite(gs).all()
-            assert torch.isfinite(gd).all()
-            torch.testing.assert_close(gs, gd, atol=1e-12, rtol=0)
-
-        assert g_s[1][0].item() == 0.0
-        assert g_s[1][1].item() == 0.0
-        assert g_d[1][0].item() == 0.0
-        assert g_d[1][1].item() == 0.0
-
-
 def test_sparse_custom_pair_weight_vmap_and_jacrev() -> None:
     """
     Custom singular-at-zero `Node` pair weight supports `vmap` and `jacrev`.
     """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = _sample_molecule(dd)
+    mol = sample_molecule(dd)
     nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
     en_base = eneg.PAULING(**dd)
     weight = torch.linspace(0.5, 1.5, mol.numbers.numel(), **dd)
@@ -562,7 +547,7 @@ def test_sparse_custom_pair_weight_vmap_and_jacrev() -> None:
             count=ErfCount(),
             cutoff=25.0,
             en=en,
-            pair_weight=_InverseENSumWeight(scale=scale),
+            pair_weight=InverseENSumWeight(scale=scale),
         )
         return model(mol, pairs=nbl)
 
@@ -574,7 +559,7 @@ def test_sparse_custom_pair_weight_vmap_and_jacrev() -> None:
             count=ErfCount(),
             cutoff=25.0,
             en=en,
-            pair_weight=_InverseENSumWeight(scale=scale),
+            pair_weight=InverseENSumWeight(scale=scale),
         )
         return (model(mol) * weight).sum()
 
@@ -587,7 +572,7 @@ def test_sparse_custom_pair_weight_vmap_and_jacrev() -> None:
                 count=ErfCount(),
                 cutoff=25.0,
                 en=e,
-                pair_weight=_InverseENSumWeight(scale=s),
+                pair_weight=InverseENSumWeight(scale=s),
             )(mol)
             for e, s in zip(en_batch, scale_batch)
         ]

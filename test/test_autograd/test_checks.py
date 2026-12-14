@@ -32,8 +32,43 @@ from ..utils import compile_fullgraph
 def test_plain_tensor_behavior() -> None:
     """Plain tensors report False for every functorch check."""
     t = torch.tensor([1.0, 2.0, 3.0])
+    assert checks.in_transform() is False
     assert checks.is_vmapped(t) is False
     assert checks.is_functorch_tensor(t) is False
+
+
+def test_in_transform_under_transforms_and_forward_ad() -> None:
+    """`in_transform` detects functorch transforms and eager forward AD."""
+    assert checks.in_transform() is False
+
+    seen: list[bool] = []
+
+    def f(x: torch.Tensor) -> torch.Tensor:
+        seen.append(checks.in_transform())
+        return x * x
+
+    t = torch.tensor([1.0, 2.0], dtype=torch.double)
+    _ = torch.func.jacrev(f)(t)
+    _ = torch.func.vmap(f)(t)
+    assert seen == [True, True]
+
+    with torch.autograd.forward_ad.dual_level():
+        assert checks.in_transform() is True
+
+    assert checks.in_transform() is False
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_in_transform_true_under_compile() -> None:
+    """`in_transform` traces cleanly under `torch.compile(fullgraph=True)`."""
+
+    def f(x: torch.Tensor) -> torch.Tensor:
+        return x + (1.0 if checks.in_transform() else 0.0)
+
+    x = torch.zeros(3)
+    assert torch.equal(compile_fullgraph(f)(x), torch.ones(3))
+    assert torch.equal(f(x), torch.zeros(3))
 
 
 def test_gradtracking_tensor_via_grad() -> None:
@@ -166,6 +201,7 @@ def test_checks_true_while_compiling(
     """While tracing, every check is `True` without touching functorch."""
     monkeypatch.setattr(checks, "is_compiling", lambda: True)
     assert check(torch.zeros(3)) is True
+    assert checks.in_transform() is True
 
 
 def test_is_active_transform_plain_and_forward_ad() -> None:

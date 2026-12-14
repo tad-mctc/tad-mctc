@@ -36,6 +36,7 @@ from pathlib import Path
 import torch
 
 from tad_mctc.io.structure import Structure, pack_structures
+from tad_mctc.tree import Node, child
 from tad_mctc.typing import DD, Tensor
 
 from ..utils import load_structure
@@ -240,3 +241,29 @@ def carbon_pair(dd: DD, lattice: Tensor, periodic: list[bool]) -> Structure:
         lattice=lattice,
         periodic=torch.tensor(periodic, device=dd["device"]),
     )
+
+
+def sample_molecule(dd: DD) -> Structure:
+    """Small multi-element molecule (H, C, N, O) with padding-free indices."""
+    numbers = torch.tensor([6, 7, 8, 1, 1, 6], device=dd["device"])
+    positions = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [2.4, 0.3, 0.1],
+            [-1.8, 1.5, -0.4],
+            [0.5, -1.9, 0.8],
+            [2.9, 1.8, -0.7],
+            [-0.9, -1.2, 2.2],
+        ],
+        **dd,
+    )
+    return Structure(numbers=numbers, positions=positions)
+
+
+class InverseENSumWeight(Node):
+    """Custom pair weight singular at ``en_i + en_j == 0`` (e.g. ``Z = 0``)."""
+
+    scale: Tensor | float = child(default=1.0)
+
+    def __call__(self, en_i: Tensor, en_j: Tensor) -> Tensor:
+        return self.scale / (en_i + en_j)

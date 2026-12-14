@@ -63,9 +63,10 @@ from typing import Any
 import torch
 
 from ...autograd._function import (
-    is_differentiable,
+    differentiable_grad_indices,
     jvp_tangent,
-    replace_at,
+    param_jvp,
+    param_vjp,
     save_function_params,
     unpack_function_params,
     vmap_to_front,
@@ -73,7 +74,7 @@ from ...autograd._function import (
 from ...autograd.nested import nested_jvp
 from ...tools.compile import is_compiling, reject_forward_mode
 from ...typing import Tensor
-from ..linsolve.implicit import Method, implicit_solve
+from ..linsolve.implicit import Method, _SolveOptions, implicit_solve
 from ..linsolve.result import (
     LinearSolveResult,
     converged_mask,
@@ -98,7 +99,7 @@ class _Root:
     method: Method | Callable[..., LinearSolveResult]
     preconditioner: Callable[..., Tensor] | None
     transpose_preconditioner: Callable[..., Tensor] | None
-    options: tuple[tuple[str, Any], ...]
+    options: _SolveOptions
 
     def batched(self, dims: tuple[Any, ...]) -> _Root:
         """The problem for a leading batch dimension of the root."""
@@ -168,7 +169,6 @@ class _Root:
         if adjoint:
             ops, lins, precs = ops[::-1], lins[::-1], precs[::-1]
 
-        options = dict(self.options)
         result = implicit_solve(
             ops[0],
             rhs,
@@ -181,9 +181,12 @@ class _Root:
             transpose_preconditioner=precs[1],
             linearize=lins[0],
             rlinearize=lins[1],
-            **options,
+            rtol=self.options.rtol,
+            atol=self.options.atol,
+            maxiter=self.options.maxiter,
+            vdims=self.options.vdims,
         )
-        converged = converged_mask(result.status, options["vdims"])
+        converged = converged_mask(result.status, self.options.vdims)
         return torch.where(
             converged,
             result.solution,
@@ -227,27 +230,15 @@ class _ImplicitRootReverse(torch.autograd.Function):
         root, params = unpack_function_params(ctx)
         problem: _Root = ctx.problem
 
-        index = [
-            i
-            for i, p in enumerate(params)
-            if is_differentiable(p) and ctx.needs_input_grad[2 + i]
-        ]
-        grads: list[Tensor | None] = [None] * len(params)
+        index = differentiable_grad_indices(params, ctx.needs_input_grad, 2)
         if len(index) == 0:  # pragma: no cover - the root is detached
-            return (None, None, *grads)
+            return (None, None, *([None] * len(params)))
 
         # F_z^T lambda = grad, grad_p = -F_p^T lambda
         adjoint = problem.solve(grad, root, params, adjoint=True)
-
-        def residual_params(*values: Tensor) -> Tensor:
-            return problem.residual(root, *replace_at(params, index, values))
-
-        pullback = torch.func.vjp(residual_params, *(params[i] for i in index))[
-            1
-        ]
-        for i, g in zip(index, pullback(adjoint)):
-            grads[i] = -g
-
+        grads = param_vjp(
+            problem.residual, root, params, index, adjoint, negate=True
+        )
         return (None, None, *grads)
 
     @staticmethod
@@ -289,23 +280,11 @@ class _ImplicitRoot(_ImplicitRootReverse):
         root, params = unpack_function_params(ctx)
         problem: _Root = ctx.problem
 
-        active = [
-            (i, p, t)
-            for i, (p, t) in enumerate(zip(params, params_dot))
-            if is_differentiable(p) and t is not None
-        ]
-        if len(active) == 0:  # pragma: no cover - the root is detached
+        # F_z z_dot = -F_p p_dot
+        rhs = param_jvp(problem.residual, root, params, params_dot)
+        if rhs is None:  # pragma: no cover - the root is detached
             return torch.zeros_like(root)
 
-        index = [i for i, _, _ in active]
-        primals = tuple(p for _, p, _ in active)
-        tangents = tuple(t for _, _, t in active)
-
-        def residual_params(*values: Tensor) -> Tensor:
-            return problem.residual(root, *replace_at(params, index, values))
-
-        # F_z z_dot = -F_p p_dot
-        rhs = jvp_tangent(residual_params, primals, tangents)
         return problem.solve(-rhs, root, params, adjoint=False)
 
 
@@ -413,11 +392,8 @@ def implicit_root(
         method=method,
         preconditioner=preconditioner,
         transpose_preconditioner=transpose_preconditioner,
-        options=(
-            ("rtol", rtol),
-            ("atol", atol),
-            ("maxiter", maxiter),
-            ("vdims", vdims),
+        options=_SolveOptions(
+            rtol=rtol, atol=atol, maxiter=maxiter, vdims=vdims
         ),
     )
     out = problem.attach(root.detach(), params)

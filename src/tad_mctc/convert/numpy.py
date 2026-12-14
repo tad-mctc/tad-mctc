@@ -99,9 +99,11 @@ def tensor_to_numpy(x: Tensor, dtype: DTypeLike | None = None) -> NDArray[Any]:
         Converted numpy array.
     """
     with without_transforms():
-        arr: NDArray[Any] = unwrap_primal(x).cpu().numpy()
+        primal = unwrap_primal(x)
+        on_cpu = primal.device.type == "cpu"
+        arr: NDArray[Any] = primal.cpu().numpy()
 
     if dtype is None:
-        return arr.copy()
+        return arr.copy() if on_cpu else arr
 
-    return arr.astype(dtype, copy=True)
+    return arr.astype(dtype, copy=on_cpu)

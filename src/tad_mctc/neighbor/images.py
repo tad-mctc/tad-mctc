@@ -202,18 +202,17 @@ class _ActiveCell(NamedTuple):
         return _wrap_with_pinv(positions, self.a_act, self.periodic, self.pinv)
 
 
-def _active_metric(lattice: Tensor, periodic: Tensor) -> tuple[Tensor, Tensor]:
+def _active_metric(a_act: Tensor, periodic: Tensor) -> Tensor:
     """
-    Active lattice rows ``A_act`` and Gram metric ``G`` on periodic axes.
+    Gram metric ``G = A_act @ A_act.mT + diag(~periodic)`` on active axes.
 
-    ``G = A_act @ A_act.mT + diag(~periodic)`` equals ``A @ A.mT`` for 3D
-    periodic cells and places a unit diagonal on every non-periodic axis,
-    so ``G`` is symmetric positive definite iff the active rows are
-    linearly independent, regardless of zero or placeholder inactive rows.
+    Equals ``A @ A.mT`` for 3D periodic cells and places a unit diagonal on
+    every non-periodic axis, so ``G`` is symmetric positive definite iff the
+    active rows are linearly independent, regardless of zero or placeholder
+    inactive rows.
     """
-    a_act = active_lattice(lattice, periodic)
-    inactive = (~periodic).to(dtype=lattice.dtype)
-    return a_act, a_act @ a_act.mT + torch.diag_embed(inactive)
+    inactive = (~periodic).to(dtype=a_act.dtype)
+    return a_act @ a_act.mT + torch.diag_embed(inactive)
 
 
 class PeriodicShifts(Node):
@@ -364,9 +363,7 @@ class PeriodicShifts(Node):
         with without_transforms():
             # The table spans `-rings..rings` along each axis (see
             # `build_periodic_shifts`). Every cell of a batch must fit in it.
-            cell = _validate_active_cell(
-                unwrap_primal(lattice), unwrap_primal(periodic)
-            )
+            cell = _validate_active_cell(unwrap_primal(lattice), periodic_val)
             needed = cell.rings(cutoff).reshape(-1, 3).amax(0)
             table_rings = self._table_rings.to(needed.device)
             if bool((table_rings < needed).any()):
@@ -481,8 +478,8 @@ def wrap_to_central_cell(
     """
     a_act = active_lattice(lattice, periodic)
     with torch.no_grad():
-        lat64 = lattice.detach().to(dtype=torch.float64)
-        a_det, metric = _active_metric(lat64, periodic.detach())
+        a_det = a_act.detach().to(dtype=torch.float64)
+        metric = _active_metric(a_det, periodic.detach())
         pinv = torch.linalg.solve(metric, a_det).mT
 
     return _wrap_with_pinv(positions, a_act, periodic, pinv)
@@ -513,26 +510,8 @@ def _validate_active_cell(lattice: Tensor, periodic: Tensor) -> _ActiveCell:
             f"'{tuple(periodic.shape)}'."
         )
 
-    batch_shape = lattice.shape[:-2]
-    if lattice.numel() == 0:
-        return _ActiveCell(
-            a_act=torch.empty(
-                (*batch_shape, 3, 3), dtype=lattice.dtype, device=lattice.device
-            ),
-            pinv=torch.empty(
-                (*batch_shape, 3, 3), dtype=torch.float64, device=lattice.device
-            ),
-            spacing=torch.empty(
-                (*batch_shape, 3), dtype=torch.float64, device=lattice.device
-            ),
-            covolume=torch.empty(
-                batch_shape, dtype=torch.float64, device=lattice.device
-            ),
-            periodic=periodic,
-        )
-
-    lat64 = lattice.to(dtype=torch.float64)
-    a_act64, metric = _active_metric(lat64, periodic)
+    a_act64 = active_lattice(lattice.to(dtype=torch.float64), periodic)
+    metric = _active_metric(a_act64, periodic)
     det_g = torch.linalg.det(metric)
     g_diag = metric.diagonal(dim1=-2, dim2=-1)
     g_prod = g_diag[..., 0] * g_diag[..., 1] * g_diag[..., 2]
@@ -551,7 +530,7 @@ def _validate_active_cell(lattice: Tensor, periodic: Tensor) -> _ActiveCell:
     inv_metric = torch.linalg.inv(metric)
     pinv = a_act64.mT @ inv_metric
     spacing = torch.rsqrt(inv_metric.diagonal(dim1=-2, dim2=-1))
-    covolume = torch.sqrt(det_g.clamp_min(0.0))
+    covolume = det_g.sqrt()
     return _ActiveCell(
         a_act=a_act64.to(dtype=lattice.dtype),
         pinv=pinv,

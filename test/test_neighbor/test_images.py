@@ -699,6 +699,8 @@ def test_subspace_shifts_and_check_compatible_zero_rows() -> None:
     empty_per = torch.empty((0, 3), dtype=torch.bool, device=DEVICE)
     empty_shifts = build_periodic_shifts(empty_lat, empty_per, cutoff=8.0)
     assert empty_shifts.shifts.shape == (1, 3)
+    assert count_image_rings(empty_lat, empty_per, 8.0).shape == (0, 3)
+    assert count_image_rings(empty_lat.float(), per_2d, 8.0).shape == (0, 3)
     empty_struct = hydrogens(
         torch.empty((0, 1, 3), **DD), lattice=empty_lat, periodic=empty_per
     )

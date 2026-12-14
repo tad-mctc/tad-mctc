@@ -24,7 +24,7 @@ compose with ``vmap``, ``jacrev``, ``jacfwd``, and ``torch.autograd.forward_ad``
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, TypeGuard
 
 import torch
@@ -35,8 +35,11 @@ from torch._C._functorch import (  # pylint: disable=no-name-in-module
 from ..typing import Tensor
 
 __all__ = [
+    "differentiable_grad_indices",
     "is_differentiable",
     "jvp_tangent",
+    "param_jvp",
+    "param_vjp",
     "replace_at",
     "save_function_params",
     "unpack_function_params",
@@ -60,7 +63,7 @@ def is_differentiable(value: Any) -> TypeGuard[Tensor]:
 
 
 def replace_at(
-    params: tuple[Any, ...], index: list[int], values: tuple[Tensor, ...]
+    params: Sequence[Any], index: Sequence[int], values: Sequence[Tensor]
 ) -> tuple[Any, ...]:
     """Return ``params`` with entries at ``index`` replaced by ``values``."""
     full = list(params)
@@ -68,6 +71,19 @@ def replace_at(
         full[i] = value
 
     return tuple(full)
+
+
+def differentiable_grad_indices(
+    params: Sequence[Any], needs_input_grad: Sequence[bool], offset: int
+) -> list[int]:
+    """
+    Return indices of differentiable parameter tensors that need gradients.
+    """
+    return [
+        i
+        for i, p in enumerate(params)
+        if is_differentiable(p) and needs_input_grad[offset + i]
+    ]
 
 
 def save_function_params(
@@ -92,11 +108,7 @@ def save_function_params(
 def unpack_function_params(ctx: Any) -> tuple[Tensor, tuple[Any, ...]]:
     """Reconstruct ``(output, params)`` saved by :func:`save_function_params`."""
     output, *tensors = ctx.saved_tensors
-    params = list(ctx.static_params)
-    for i, tensor in zip(ctx.tensor_index, tensors):
-        params[i] = tensor
-
-    return output, tuple(params)
+    return output, replace_at(ctx.static_params, ctx.tensor_index, tensors)
 
 
 def jvp_tangent(
@@ -119,3 +131,59 @@ def jvp_tangent(
     out, pullback = recorded[0], recorded[1]
     double = torch.func.vjp(pullback, torch.zeros_like(out))[1]
     return double(tangents)[0]
+
+
+def param_vjp(
+    fn: Callable[..., Tensor],
+    fixed: Tensor,
+    params: tuple[Any, ...],
+    index: Sequence[int],
+    cotangent: Tensor,
+    *,
+    negate: bool = False,
+) -> list[Tensor | None]:
+    """
+    Pull ``cotangent`` back through ``fn(fixed, *params)`` into ``params`` at
+    ``index``, returning a parameter-aligned list (negated when ``negate`` is
+    set).
+    """
+    grads: list[Tensor | None] = [None] * len(params)
+    if len(index) == 0:
+        return grads
+
+    def fn_params(*values: Tensor) -> Tensor:
+        return fn(fixed, *replace_at(params, index, values))
+
+    pullback = torch.func.vjp(fn_params, *(params[i] for i in index))[1]
+    for i, grad in zip(index, pullback(cotangent)):
+        grads[i] = -grad if negate else grad
+
+    return grads
+
+
+def param_jvp(
+    fn: Callable[..., Tensor],
+    fixed: Tensor,
+    params: tuple[Any, ...],
+    params_dot: tuple[Tensor | None, ...],
+) -> Tensor | None:
+    """
+    Directional derivative of ``fn(fixed, *params)`` along ``params_dot``, or
+    ``None`` when no differentiable parameter carries a tangent.
+    """
+    active = [
+        (i, p, t)
+        for i, (p, t) in enumerate(zip(params, params_dot))
+        if is_differentiable(p) and t is not None
+    ]
+    if len(active) == 0:
+        return None
+
+    index = [i for i, _, _ in active]
+    primals = tuple(p for _, p, _ in active)
+    tangents = tuple(t for _, _, t in active)
+
+    def fn_params(*values: Tensor) -> Tensor:
+        return fn(fixed, *replace_at(params, index, values))
+
+    return jvp_tangent(fn_params, primals, tangents)

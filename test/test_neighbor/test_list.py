@@ -47,7 +47,6 @@ from tad_mctc.neighbor.list import (
     _Pairs,
     _split_cells_by_pair_budget,
     _tile_screen_cutoff,
-    _tiles_holding_primary,
     build_neighborlist,
     build_neighborlists,
 )
@@ -378,18 +377,6 @@ def test_stale_sees_padding_change() -> None:
     numbers = padded.numbers.clone()
     numbers[-1] = 0
     assert bool(nbl.stale(padded.replace(numbers=numbers)))
-
-
-def test_stale_without_build_real_mask_only_checks_drift() -> None:
-    """A list created without a build-time mask skips the padding check."""
-    positions = torch.rand(6, 3, dtype=torch.double)
-    nbl = build_neighborlist(hydrogens(positions), cutoff=3.0, tile=8, skin=2.0)
-    nbl = nbl.replace(build_real_mask=None)
-
-    padded = hydrogens(positions)
-    numbers = padded.numbers.clone()
-    numbers[-1] = 0
-    assert not bool(nbl.stale(padded.replace(numbers=numbers)))
 
 
 def test_stale_under_vmap_skips_the_padding_comparison() -> None:
@@ -942,6 +929,7 @@ def test_shift_range_is_checked_only_for_the_pairs_kept() -> None:
         cutoff=3.0,
         skin=0.0,
         build_positions=torch.zeros(2, 3, **dd),
+        build_real_mask=torch.ones(2, dtype=torch.bool, device=DEVICE),
         dd=dd,
         shift_raw=shift_raw,
         lattice=10.0 * torch.eye(3, **dd),
@@ -965,6 +953,7 @@ def test_shift_at_both_ends_of_its_dtype_is_stored() -> None:
         cutoff=3.0,
         skin=0.0,
         build_positions=torch.zeros(2, 3, **dd),
+        build_real_mask=torch.ones(2, dtype=torch.bool, device=DEVICE),
         dd=dd,
         shift_raw=shift_raw,
         lattice=10.0 * torch.eye(3, **dd),
@@ -991,6 +980,7 @@ def test_shift_just_beyond_either_end_of_its_dtype_raises() -> None:
                 cutoff=3.0,
                 skin=0.0,
                 build_positions=torch.zeros(2, 3, **dd),
+                build_real_mask=torch.ones(2, dtype=torch.bool, device=DEVICE),
                 dd=dd,
                 shift_raw=shift_raw,
                 lattice=10.0 * torch.eye(3, **dd),
@@ -1570,18 +1560,23 @@ def test_periodic_list_stores_each_bond_once() -> None:
     assert any(i == j for i, j in zip(idx_i, idx_j)), "no self-image bond"
 
 
-def test_tiles_holding_primary_finds_the_tiles_with_a_primary_atom() -> None:
+def test_primary_split_tiles_are_pure_and_cover_all_anchors() -> None:
+    """
+    Primary-split tiles never mix primary and ghost atoms and cover every
+    primary atom.
+    """
     torch.manual_seed(4)
     positions = torch.rand(200, 3, device=DEVICE) * 30.0
-    is_primary = torch.rand(200, device=DEVICE) < 0.05
+    is_primary = torch.rand(200, device=DEVICE) < 0.15
 
-    tiles = Tiles(positions, tile=8)
-    holds = _tiles_holding_primary(tiles, is_primary)
+    tiles = Tiles(positions, tile=8, is_primary=is_primary)
+    tile_primary = is_primary[tiles.index[:, 0]]
 
-    for t in range(tiles.ntile):
-        atoms = tiles.index[t][tiles.valid[t]]
-        assert bool(holds[t]) == bool(is_primary[atoms].any())
-    assert 0 < int(holds.sum()) < tiles.ntile
+    # Every valid atom in a tile must share the tile's primary status.
+    matches_tile = is_primary[tiles.index] == tile_primary.unsqueeze(-1)
+    assert bool((matches_tile | ~tiles.valid).all())
+    assert 0 < int(tile_primary.sum()) < tiles.ntile
+    assert int(tiles.valid[tile_primary].sum()) == int(is_primary.sum())
 
 
 ########################################################################
@@ -2386,11 +2381,7 @@ def test_ghost_pool_strongly_skewed_float32_boundary() -> None:
         ii, jj = within.nonzero(as_tuple=True)
         for i, j in zip(ii.tolist(), jj.tolist()):
             sv = (shift + cell_shift[j] - cell_shift[i]).tolist()
-            a, b = i, j
-            if a > b or (a == b and tuple(sv) < (0, 0, 0)):
-                a, b, sv = b, a, [-c for c in sv]
-
-            ref.add((a, b, sv[0], sv[1], sv[2]))
+            ref.add(_canonical_periodic_pair(i, j, sv))
 
     assert got == ref
 

@@ -130,7 +130,8 @@ class ConstrainedSolveResult(NamedTuple):
     """Norm of the true residual of the bordered system (batch shape)."""
 
     target: Tensor
-    """Residual norm required for convergence (batch shape)."""
+    """Combined norm of the stationarity and constraint block targets (batch
+    shape); convergence requires each block to meet its own target."""
 
     iterations: Tensor
     """Number of iterations each system took (batch shape, ``int64``)."""
@@ -143,7 +144,7 @@ class ConstrainedSolveResult(NamedTuple):
     """Norm of the constraint violation ``C x - d`` (batch shape). It is
     part of :attr:`residual`, and on its own at the level of rounding (the
     iterates are feasible): e.g. a check of a total charge independent of
-    the tolerances, which are relative to the whole bordered system."""
+    the stationarity block."""
 
     @property
     def converged(self) -> Tensor:
@@ -399,6 +400,7 @@ def require_convergence(
                 f"Worst system: residual {residual:.3e}, target "
                 f"{target:.3e}."
             )
+
         return result.solution
 
     return mask_converged(result.solution, converged_mask(result.status, vdims))
