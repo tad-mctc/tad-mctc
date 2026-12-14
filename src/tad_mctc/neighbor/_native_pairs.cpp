@@ -518,11 +518,8 @@ inline void for_each_row_hit(
 // subtraction avoids signed-integer-overflow UB in C++ while matching PyTorch
 // wrap-around semantics.
 template <typename shift_t>
-inline void write_shift_diff(
-  shift_t *dst,
-  const shift_t *other,
-  const shift_t *anchor
-) {
+inline void
+  write_shift_diff(shift_t *dst, const shift_t *other, const shift_t *anchor) {
   using unsigned_t = std::make_unsigned_t<shift_t>;
   dst[0] = static_cast<shift_t>(
     static_cast<unsigned_t>(other[0]) - static_cast<unsigned_t>(anchor[0])
@@ -570,7 +567,9 @@ void for_each_write_row(
       for (int64_t row = 0; row < tile_width && slot < stop; ++row) {
         const MaskWord *row_mask = mask + row * n_words;
         MaskWord any_hit = 0;
-        for (int64_t w = 0; w < n_words; ++w) { any_hit |= row_mask[w]; }
+        for (int64_t w = 0; w < n_words; ++w) {
+          any_hit |= row_mask[w];
+        }
         if (any_hit == 0) { continue; }
 
         on_row(k, index_a, index_b, row, row_mask, slot, stop);
@@ -625,11 +624,7 @@ void write_pairs(
       int32_t *dst_i = out_i[k];
       int32_t *dst_j = out_j[k];
       for_each_row_hit(
-        row_mask,
-        n_words,
-        slot,
-        stop,
-        [&](int64_t col, int64_t s) {
+        row_mask, n_words, slot, stop, [&](int64_t col, int64_t s) {
           dst_i[s] = atom_a;
           dst_j[s] = static_cast<int32_t>(index_b[col]);
         }
@@ -690,11 +685,7 @@ void write_remapped_pairs(
       int32_t *dst_j = out_j[k];
       shift_t *dst_shift = out_shift[k];
       for_each_row_hit(
-        row_mask,
-        n_words,
-        slot,
-        stop,
-        [&](int64_t col, int64_t s) {
+        row_mask, n_words, slot, stop, [&](int64_t col, int64_t s) {
           const int64_t b = index_b[col];
           dst_i[s] = owner_a;
           dst_j[s] = owner_ptr[b];
