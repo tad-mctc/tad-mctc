@@ -31,7 +31,7 @@ from . import defaults
 from .common import CNModel
 from .count import ErfCount
 
-__all__ = ["ENDifference", "cn_eeq", "cn_eeq_en", "en_difference"]
+__all__ = ["ENDifference", "cn_eeq", "cn_eeq_en"]
 
 
 class ENDifference(Node):
@@ -40,7 +40,7 @@ class ENDifference(Node):
     EN-weighted EEQ and EEQBC coordination numbers.
     """
 
-    symmetry: ClassVar[Literal["symmetric", "antisymmetric"] | None] = (
+    _lut_symmetry: ClassVar[Literal["symmetric", "antisymmetric"]] = (
         "antisymmetric"
     )
 
@@ -51,9 +51,6 @@ class ENDifference(Node):
         """
         return en_j - en_i
 
-
-en_difference = ENDifference()
-"""Default :class:`ENDifference` instance used by EN-weighted presets."""
 
 cn_eeq = CNModel(
     count=ErfCount(kcn=defaults.KCN_EEQ),
@@ -70,10 +67,10 @@ See :meth:`.CNModel.__call__` for how pairs are enumerated.
 cn_eeq_en = CNModel(
     count=ErfCount(kcn=defaults.KCN_EEQ_EN),
     cutoff=defaults.CUTOFF_EEQ,
-    pair_weight=en_difference,
+    pair_weight=ENDifference(),
 )
 """
 The electronegativity-weighted EEQ coordination number: same steepness
 family as :data:`cn_eeq` but with :data:`defaults.KCN_EEQ_EN`, no CN cap,
-and the antisymmetric electronegativity pair weight :data:`en_difference`.
+and the antisymmetric electronegativity pair weight :class:`ENDifference`.
 """

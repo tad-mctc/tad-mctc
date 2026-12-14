@@ -325,7 +325,7 @@ class NeighborList(Node):
             Lattice the list was built from; its presence makes the list
             periodic. Detached and copied.
         periodic_axes : Tensor | None, optional
-            Axes the list was built periodic along.
+            Axes the list was built periodic along. Detached and copied.
         build_real_mask : Tensor | None, optional
             Whether each atom was real at build time. Lists made by
             :func:`build_neighborlist` always provide this mask.
@@ -357,7 +357,11 @@ class NeighborList(Node):
                 else build_real_mask.detach().clone()
             ),
             build_lattice=None if lattice is None else lattice.detach().clone(),
-            periodic_axes=periodic_axes,
+            periodic_axes=(
+                None
+                if periodic_axes is None
+                else periodic_axes.detach().clone()
+            ),
             cutoff=cutoff,
             skin=skin,
             overflow=overflow,
@@ -527,7 +531,7 @@ class NeighborList(Node):
         """
         Whether this list should be rebuilt: any atom has drifted more
         than ``skin / 2`` since it was built, or, for a periodic list,
-        the cell has changed at all.
+        the cell or its periodic axes have changed at all.
 
         With ``skin == 0.0``, this always returns ``True``: there is no
         buffer to spend, so every evaluation should rebuild.
@@ -576,10 +580,14 @@ class NeighborList(Node):
                     "is periodic; pass the current state of the `Structure` "
                     "it was built from."
                 )
+
+            periodic = structure.periodic
             assert (
-                self.periodic_axes is not None
+                periodic is not None
+                and self.periodic_axes is not None
                 and self.build_lattice is not None
             ), "a periodic list always records its axes and lattice"
+
             # `displacement` is deliberately *not* wrapped to its minimum
             # image: `shift` counts cells relative to the caller's own
             # positions, so an atom re-wrapped into the cell (moved by a
@@ -588,12 +596,15 @@ class NeighborList(Node):
             # displacement a consumer actually sees, so re-wrapping costs
             # one rebuild; a trajectory that never re-wraps its atoms
             # keeps the full benefit of the skin.
-            # Conservative: any change to an active cell vector counts as
-            # stale, since a strained cell changes every pair distance, not
-            # just atoms that moved in fractional coordinates. Inactive rows
-            # are masked so placeholder or non-finite entries are ignored.
-            active = self.periodic_axes.to(lattice.device).unsqueeze(-1)
-            lattice_changed = torch.any(
+            # Conservative: any change to the periodic-axis mask or to an
+            # active cell vector counts as stale, since activating/changing
+            # periodicity or straining a cell alters the image topology and
+            # pair distances. Inactive rows are masked so placeholder or
+            # non-finite entries are ignored while periodicity is unchanged.
+            list_axes = self.periodic_axes.to(lattice.device)
+            periodic_changed = torch.any(periodic != list_axes)
+            active = list_axes.unsqueeze(-1)
+            lattice_changed = periodic_changed | torch.any(
                 torch.where(active, lattice != self.build_lattice, False)
             )
 
@@ -1598,9 +1609,9 @@ def _split_cells_by_pair_budget(
     return chunks
 
 
-# Extra fractional margin absorbed around each active cell boundary in
-# `_ghost_pool` so floating-point roundoff in fractional projections or
-# `float32` coordinate wrapping can never drop a real periodic pair.
+# Minimum fractional margin absorbed around each active cell boundary in
+# `_ghost_pool`, combined with a dtype- and geometry-scaled Cartesian
+# roundoff bound so strongly skewed or low-precision cells never drop pairs.
 _GHOST_SHELL_SLACK = 1e-4
 
 
@@ -1634,6 +1645,7 @@ def _expand_extra_forward_shifts(
     _check_index_range(lo_s.shape[0] + total_extra, "ghost pool")
 
     extra_atom = torch.repeat_interleave(n_extra, output_size=total_extra)
+
     # Combine `skip + 1 - run_start` at atom length so only one pair-sized
     # gather is needed for `rank`.
     run_offset = (skip + 1).to(torch.int64) - (ends - n_extra)
@@ -1716,16 +1728,15 @@ def _ghost_pool(
     # `[ceil(f_lo - f_a - margin), floor(f_hi - f_a + margin)]`.
     fractional = wrapped_positions.to(dtype=torch.float64) @ cell.pinv
     screen_cutoff = _tile_screen_cutoff(cutoff, wrapped_positions.dtype)
-    margin = screen_cutoff / cell.spacing + _GHOST_SHELL_SLACK  # (B, 3)
 
     if n_systems == 1 and nat > 0 and bool(is_real.all()):
         primary_pos = wrapped_positions[0]
         primary_owner = torch.arange(nat, device=device)
         primary_sys: Tensor | None = None
         f_real = fractional[0]  # (nat, 3)
-        lo_bound = f_real.amin(dim=0, keepdim=True) - margin  # (1, 3)
-        hi_bound = f_real.amax(dim=0, keepdim=True) + margin  # (1, 3)
-        atom_rings = rings_f  # (1, 3)
+        f_lo = f_real.amin(dim=0, keepdim=True)  # (1, 3)
+        f_hi = f_real.amax(dim=0, keepdim=True)  # (1, 3)
+        pos_scale = primary_pos.to(dtype=torch.float64).abs().amax()
     else:
         atom_system, real_atom = is_real.nonzero(as_tuple=True)
         if atom_system.numel() == 0:
@@ -1744,9 +1755,28 @@ def _ghost_pool(
         f_lo = torch.where(real_3, fractional, float("inf")).amin(dim=1)
         f_hi = torch.where(real_3, fractional, -float("inf")).amax(dim=1)
         f_real = fractional[atom_system, real_atom]
-        lo_bound = (f_lo - margin).index_select(0, atom_system)
-        hi_bound = (f_hi + margin).index_select(0, atom_system)
-        atom_rings = rings_f.index_select(0, atom_system)
+        pos_abs = torch.where(
+            real_3, wrapped_positions.to(dtype=torch.float64).abs(), 0.0
+        )
+        pos_scale = pos_abs.amax(dim=(1, 2)).unsqueeze(-1)  # (B, 1)
+
+    # Account for dtype roundoff in `wrapped + s @ A_act` and pair
+    # distances, projected onto each active dual normal.
+    eps = torch.finfo(wrapped_positions.dtype).eps
+    a_norm = cell.a_act.to(dtype=torch.float64).norm(dim=-1)
+    shift_scale = ((rings_f + 1.0) * a_norm).sum(dim=-1, keepdim=True)
+    cart_slack = 8.0 * eps * (pos_scale + shift_scale)
+    margin = (
+        screen_cutoff + cart_slack
+    ) / cell.spacing + _GHOST_SHELL_SLACK  # (B, 3)
+
+    lo_bound = f_lo - margin  # (B, 3)
+    hi_bound = f_hi + margin  # (B, 3)
+    atom_rings = rings_f
+    if primary_sys is not None:
+        lo_bound = lo_bound.index_select(0, primary_sys)
+        hi_bound = hi_bound.index_select(0, primary_sys)
+        atom_rings = atom_rings.index_select(0, primary_sys)
 
     n_primary = primary_owner.shape[0]
     _check_index_range(n_primary, "ghost pool")
@@ -1961,6 +1991,7 @@ def _search_cells(
             tiles = _tiles_of_separated_systems(
                 ghost_positions, system, search_cutoff, tile=tile
             )
+
         del system
 
     with stage("tile pairs"):
@@ -1991,6 +2022,7 @@ def _search_cells(
             for pairs, pair_shift in native_result:
                 assert pair_shift is not None
                 per_threshold_pairs.append((pairs, pair_shift))
+
             return per_threshold_pairs
 
         # On the Python/GPU path, pad ghost pairs with a phantom ghost one

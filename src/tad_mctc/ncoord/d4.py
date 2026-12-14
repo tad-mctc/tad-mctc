@@ -55,9 +55,7 @@ class D4ENWeight(Node):
         :data:`tad_mctc.ncoord.defaults.D4_K6`.
     """
 
-    symmetry: ClassVar[Literal["symmetric", "antisymmetric"] | None] = (
-        "symmetric"
-    )
+    _lut_symmetry: ClassVar[Literal["symmetric", "antisymmetric"]] = "symmetric"
     k4: Tensor | float | int = child(default=defaults.D4_K4)
     k5: Tensor | float | int = child(default=defaults.D4_K5)
     k6: Tensor | float | int = child(default=defaults.D4_K6)

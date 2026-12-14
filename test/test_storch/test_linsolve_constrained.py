@@ -35,6 +35,7 @@ from tad_mctc.exceptions import DtypeError
 from tad_mctc.storch.linsolve import (
     STATUS_BREAKDOWN,
     STATUS_CONVERGED,
+    STATUS_NONFINITE,
     STATUS_NOT_CONVERGED,
     STATUS_STAGNATED,
     ConstrainedSolveResult,
@@ -785,3 +786,22 @@ def test_compile_residual_scale() -> None:
     sol, status = compile_fullgraph(solve_fn)(a, b, c, d, x0)
     assert status.item() == STATUS_CONVERGED
     assert_close(sol, ref_x, 1e-7)
+
+
+def test_nonfinite_infinite_rhs_constrained() -> None:
+    """Infinite rhs or constraint values report `STATUS_NONFINITE`."""
+    dd = _dd()
+    a = torch.eye(3, **dd)
+    c = torch.ones(1, 3, **dd)
+    b_inf = torch.tensor([math.inf, 0.0, 1.0], **dd)
+    d_fin = torch.zeros(1, **dd)
+
+    res_b = constrained_solve(matvec, b_inf, c, d_fin, a)
+    assert res_b.status.item() == STATUS_NONFINITE
+    assert not res_b.converged.item()
+
+    b_fin = torch.zeros(3, **dd)
+    d_inf = torch.tensor([math.inf], **dd)
+    res_d = constrained_solve(matvec, b_fin, c, d_inf, a)
+    assert res_d.status.item() == STATUS_NONFINITE
+    assert not res_d.converged.item()

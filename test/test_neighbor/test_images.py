@@ -408,10 +408,11 @@ def test_wrap_to_central_cell_reports_the_offset_it_applied() -> None:
 
 
 def test_wrap_to_central_cell_leaves_a_non_periodic_axis_alone() -> None:
-    """A slab is periodic in two axes only, and folding the third would
-    move an atom to a physically different place. This is a deliberate
-    departure from the Fortran original, which folds all three components
-    as soon as any axis is periodic."""
+    """
+    A slab is periodic in two axes only, and folding the third would move an
+    atom to a physically different place, so non-periodic axes remain
+    untouched.
+    """
     lattice = _CUBIC.to(DEVICE)
     periodic = torch.tensor([True, True, False], device=DEVICE)
 

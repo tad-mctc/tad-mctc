@@ -443,6 +443,7 @@ def tile_pairs(
     # Cartesian (non-modular) binning they are simply empty, so this clamp
     # only avoids wasted stencil steps, it is not needed for correctness.
     span = torch.clamp(tiles.n_axis - 1, max=raw_span)
+
     # `int()` per element, not `tolist()`: `span` can come from a
     # transform-wrapped tensor whose `tolist()` fails.
     s0, s1, s2 = (int(width) for width in span)

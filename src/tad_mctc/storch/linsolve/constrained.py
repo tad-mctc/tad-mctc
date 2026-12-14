@@ -60,6 +60,7 @@ from .implicit import (
     _LinearSystem,
     _pack_options,
     _vmapped,
+    _vmapped_optional,
 )
 from .krylov import Operator, projected_cg
 from .result import (
@@ -113,22 +114,29 @@ class _ProjectedCGSolver:
         )
 
     def batched(self, dims: tuple[Any, ...]) -> _ProjectedCGSolver:
-        c_dim, *user_dims = dims
-        u_dims = tuple(user_dims)
+        """
+        Return a solver whose operators are ``vmap``-ped over ``dims``.
+
+        ``dims`` follows the bordered-system parameter order
+        ``(c, *user_params)``: ``dims[0]`` maps the constraint matrix ``c``
+        and ``dims[1:]`` map the user operator parameters.
+        """
+        c_dim = dims[0]
+        param_dims = dims[1:]
+
+        # Map each length-`n` operator over its vector input and user params.
+        matvec = _vmapped(self.matvec, param_dims)
+        preconditioner = _vmapped_optional(self.preconditioner, param_dims)
+        residual_scale = _vmapped_optional(self.residual_scale, param_dims)
+
+        # Broadcast each mapped slice's constraint matrix `c` against `b`.
+        align_c = torch.vmap(self.align_c, in_dims=(0, c_dim))
         return replace(
             self,
-            matvec=_vmapped(self.matvec, u_dims),
-            preconditioner=(
-                None
-                if self.preconditioner is None
-                else _vmapped(self.preconditioner, u_dims)
-            ),
-            residual_scale=(
-                None
-                if self.residual_scale is None
-                else _vmapped(self.residual_scale, u_dims)
-            ),
-            align_c=torch.vmap(self.align_c, in_dims=(0, c_dim)),
+            matvec=matvec,
+            preconditioner=preconditioner,
+            residual_scale=residual_scale,
+            align_c=align_c,
         )
 
 

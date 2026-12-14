@@ -166,6 +166,7 @@ def _exit_early(active: Tensor, early_exit: bool | None) -> bool:
     """
     if early_exit is None:
         return not (is_compiling() or active.device.type == "meta")
+
     return early_exit
 
 

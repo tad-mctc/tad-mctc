@@ -227,7 +227,7 @@ class CNModel(Node):
         weight on atom ``j``'s count as it is added to ``cn[i]``. Accepts
         either a :class:`~tad_mctc.tree.Node` callable (such as
         :class:`~tad_mctc.ncoord.d4.D4ENWeight` or
-        :data:`~tad_mctc.ncoord.eeq.en_difference`) or a plain function.
+        :class:`~tad_mctc.ncoord.eeq.ENDifference`) or a plain function.
     """
 
     count: CountingFunction = child()
@@ -602,6 +602,7 @@ def _cn_dense(
     else:
         translations = images.translations[..., None, None, :, :]
         difference = pair_vector[..., None, :] + translations
+
     distance_squared = (difference * difference).sum(-1)
     del pair_vector, difference
 
@@ -612,6 +613,7 @@ def _cn_dense(
         count=count,
         cutoff=cutoff,
     )
+
     # Not needed any more; free it before the pair weight allocates its
     # own `(..., nat, nat, n_shift)` tensors.
     del distance_squared
@@ -623,12 +625,15 @@ def _cn_dense(
     if pair_weight is not None:
         assert en is not None
         en_species = en[species]  # (..., nat)
+        if _lut_symmetry(pair_weight) is None:
+            fallback = _safe_en_fallback(numbers, en_species)
+            en_species = torch.where(numbers != 0, en_species, fallback)
+
         # Entry `(i, j)` is what atom `i` receives from atom `j` across all
         # periodic images.
-        counts = (
-            pair_weight(en_species[..., :, None], en_species[..., None, :])
-            * counts
-        )
+        en_i = en_species[..., :, None]
+        en_j = en_species[..., None, :]
+        counts = pair_weight(en_i, en_j) * counts
 
     return counts.sum(dim=-1)
 
@@ -695,18 +700,59 @@ def _materialize_lut(table: Tensor) -> Tensor:
     return torch.cat([table, table.new_zeros(1)])
 
 
-class _PairWeights(NamedTuple):
+def _lut_symmetry(
+    pair_weight: PairWeightFunction | None,
+) -> Literal["symmetric", "antisymmetric"] | None:
     """
-    Precomputed flattened ``(n_species, n_species)`` pair-weight table.
+    Return the LUT symmetry tag for known-safe built-in pair weights, or
+    ``None`` for unweighted models and custom callables (including subclasses
+    that may override ``__call__``).
+    """
+    if pair_weight is None:
+        return None
 
-    Symmetric (``w_ji == w_ij``) and antisymmetric (``w_ji == -w_ij``)
-    weights store only ``w_ij`` with ``w_ji=None`` and ``sign`` set to ``+1``
-    or ``-1``; general weights store both oriented tables.
+    return type(pair_weight).__dict__.get("_lut_symmetry")
+
+
+def _safe_en_fallback(numbers: Tensor, en_atoms: Tensor) -> Tensor:
+    """
+    A detached scalar electronegativity from the first real atom in
+    ``numbers``, or ``1.0`` when no real atom is present.
+
+    Fills padding and phantom slots for custom ``pair_weight`` callables so
+    absent elements (such as ``en[1] == 0`` in a hydrogen-free custom table)
+    never enter ``pair_weight``.
+    """
+    if en_atoms.numel() == 0:
+        return en_atoms.new_ones(())
+
+    flat_real = (numbers != 0).reshape(-1)
+    first_real = flat_real.to(torch.int64).argmax().unsqueeze(0)
+    fallback = en_atoms.reshape(-1).gather(0, first_real).squeeze(0).detach()
+    return torch.where(flat_real.any(), fallback, 1.0)
+
+
+class _PairWeightLUT(NamedTuple):
+    """
+    Precomputed flattened ``(n_species, n_species)`` pair-weight table for
+    LUT-safe built-in weighting functions.
+
+    Symmetric weights (``w_ji == w_ij``) use ``sign = +1`` and
+    antisymmetric weights (``w_ji == -w_ij``) use ``sign = -1``.
     """
 
     w_ij: Tensor
-    w_ji: Tensor | None = None
     sign: Literal[1, -1] = 1
+
+
+class _DirectPairWeight(NamedTuple):
+    """
+    Per-atom electronegativities and callable for direct per-pair weight
+    evaluation of custom ``pair_weight`` functions.
+    """
+
+    en_atoms: Tensor
+    fn: PairWeightFunction
 
 
 class _PairTable(NamedTuple):
@@ -729,8 +775,9 @@ class _PairTable(NamedTuple):
     """Flattened :class:`ErfCount` ``alpha`` table, or ``None`` for other
     counting functions."""
 
-    weights: _PairWeights | None
-    """Precomputed pair weights, or ``None`` for unweighted models."""
+    weights: _PairWeightLUT | _DirectPairWeight | None
+    """Pair-weight representation (precomputed LUT for built-ins, direct
+    evaluator for custom callables, or ``None`` for unweighted models)."""
 
 
 def _build_pair_table(
@@ -743,10 +790,20 @@ def _build_pair_table(
 ) -> _PairTable:
     """
     Precompute flattened ``(n_el, n_el)`` species-pair tables for sparse
-    evaluation so pair loops gather ``r0``, ``ErfCount`` ``alpha``, and pair
-    weights by species pair rather than recomputing them per pair.
+    evaluation so pair loops gather ``r0``, ``ErfCount`` ``alpha``, and
+    known-safe built-in pair weights by species pair rather than
+    recomputing them per pair.
+
+    Custom ``pair_weight`` callables are evaluated directly on real pairs
+    rather than on the full ``(n_el, n_el)`` grid so unused species entries
+    (including dummy ``Z = 0``) cannot introduce non-finite derivatives.
     """
-    n_el = rcov.shape[0] if en is None else min(rcov.shape[0], en.shape[0])
+    lut_symmetry = _lut_symmetry(pair_weight)
+    n_el = (
+        rcov.shape[0]
+        if lut_symmetry is None or en is None
+        else min(rcov.shape[0], en.shape[0])
+    )
     rc = rcov[:n_el]
     rc_mat = (rc[:, None] + rc[None, :]).reshape(-1)
     alpha_mat = (
@@ -755,22 +812,27 @@ def _build_pair_table(
         else None
     )
 
-    weights: _PairWeights | None = None
+    atom_species = _species(numbers.to(dtype=gather_index_dtype()))
+    species = torch.cat([atom_species, atom_species.new_ones(1)])
+
+    weights: _PairWeightLUT | _DirectPairWeight | None = None
     if pair_weight is not None:
         assert en is not None
-        en_sub = en[:n_el]
-        w_2d = pair_weight(en_sub[:, None], en_sub[None, :]).expand(n_el, n_el)
-        w_ij = _materialize_lut(w_2d.reshape(-1))
-        symmetry = getattr(pair_weight, "symmetry", None)
-        if symmetry == "symmetric":
-            weights = _PairWeights(w_ij)
-        elif symmetry == "antisymmetric":
-            weights = _PairWeights(w_ij, sign=-1)
+        if lut_symmetry is not None:
+            en_sub = en[:n_el]
+            en_i = en_sub[:, None]
+            en_j = en_sub[None, :]
+            w_2d = pair_weight(en_i, en_j).expand(n_el, n_el)
+            w_ij = _materialize_lut(w_2d.reshape(-1))
+            sign: Literal[1, -1] = -1 if lut_symmetry == "antisymmetric" else 1
+            weights = _PairWeightLUT(w_ij, sign=sign)
         else:
-            weights = _PairWeights(w_ij, _materialize_lut(w_2d.T.reshape(-1)))
+            en_real = gather_rows(en, atom_species)
+            phantom_en = _safe_en_fallback(numbers, en_real).unsqueeze(0)
+            weights = _DirectPairWeight(
+                torch.cat([en_real, phantom_en]), pair_weight
+            )
 
-    species = _species(numbers.to(dtype=gather_index_dtype()))
-    species = torch.cat([species, species.new_ones(1)])
     return _PairTable(
         species=species,
         n_species=n_el,
@@ -868,9 +930,10 @@ def _sparse_pair_contributions(
     atom ``idx_i`` and to atom ``idx_j``.
 
     One list entry stands for the pair in both directions. Without a pair
-    weight (or with a symmetric one), both atoms receive the same amount;
-    with an antisymmetric weight, ``j`` receives ``-to_i``; with a general
-    weight, each orientation gathers its own table entry.
+    weight (or with a symmetric LUT weight), both atoms receive the same
+    amount; with an antisymmetric LUT weight, ``j`` receives ``-to_i``;
+    with a custom weight, each orientation is evaluated directly on the
+    pair's electronegativities.
     """
     distance_squared = pair_distance_squared_from_columns(
         idx_i,
@@ -902,14 +965,18 @@ def _sparse_pair_contributions(
 
     # A masked count is exactly zero, so it stays zero for any finite
     # weight. The weight is taken as seen from the receiving atom.
-    to_i = gather_rows(weights.w_ij, pair_key) * counts
-    if weights.w_ji is not None:
-        return to_i, gather_rows(weights.w_ji, pair_key) * counts
+    if isinstance(weights, _PairWeightLUT):
+        to_i = gather_rows(weights.w_ij, pair_key) * counts
+        if weights.sign < 0:
+            return to_i, -to_i
 
-    if weights.sign < 0:
-        return to_i, -to_i
+        return to_i, to_i
 
-    return to_i, to_i
+    en_i = gather_rows(weights.en_atoms, idx_i)
+    en_j = gather_rows(weights.en_atoms, idx_j)
+    to_i = weights.fn(en_i, en_j) * counts
+    to_j = weights.fn(en_j, en_i) * counts
+    return to_i, to_j
 
 
 def sum_over_neighborlist(
@@ -983,6 +1050,7 @@ def sum_over_neighborlist(
     # is still part of the graph of `positions` (with a zero gradient).
     for start in range(0, max(capacity, 1), chunk):
         stop = min(start + chunk, capacity)
+
         # The list stores `int32`. From PyTorch 2.8 the slices are used as
         # they are: views, so autograd keeps them for the backward pass at no
         # cost. Before 2.8 the backward pass needs `int64` indices, and

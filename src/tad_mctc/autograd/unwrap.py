@@ -59,6 +59,7 @@ class without_transforms:
         popped: list[Any] = []
         while ft.peek_interpreter_stack() is not None:
             popped.append(ft.pop_dynamic_layer_stack())
+
         self._popped = popped
 
     def __exit__(
@@ -73,6 +74,7 @@ class without_transforms:
         ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
         for layer in reversed(self._popped):
             ft.push_dynamic_layer_stack(layer)
+
         self._popped = None
 
 

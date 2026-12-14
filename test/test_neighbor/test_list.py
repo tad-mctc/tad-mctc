@@ -21,6 +21,8 @@ Test the padded neighbour list: `NeighborList`, `build_neighborlist` and
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 
@@ -28,9 +30,11 @@ from tad_mctc.batch import real_atoms
 from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.ncoord import cn_d3
-from tad_mctc.neighbor._tiles import Tiles, _is_forward
+from tad_mctc.neighbor._distance_kernels import squared_threshold
+from tad_mctc.neighbor._tiles import Tiles, _integer_box, _is_forward
 from tad_mctc.neighbor.images import (
     _validate_active_cell,
+    _wrap_with_pinv,
     build_periodic_shifts,
     count_image_rings,
     wrap_to_central_cell,
@@ -42,6 +46,7 @@ from tad_mctc.neighbor.list import (
     _neighbor_list,
     _Pairs,
     _split_cells_by_pair_budget,
+    _tile_screen_cutoff,
     _tiles_holding_primary,
     build_neighborlist,
     build_neighborlists,
@@ -675,6 +680,7 @@ def _canonical_periodic_pair(
     """Orient a periodic pair so ``i < j`` (or positive shift for ``i == j``)."""
     if i > j or (i == j and tuple(shift) < (0, 0, 0)):
         i, j, shift = j, i, [-component for component in shift]
+
     return (i, j, shift[0], shift[1], shift[2])
 
 
@@ -2249,6 +2255,144 @@ def test_batched_list_is_stale_only_for_the_batch_as_a_whole() -> None:
     strained_lattice = batch.lattice.clone()
     strained_lattice[1] *= 1.01
     assert bool(nbl.stale(batch.replace(lattice=strained_lattice)))
+
+
+def test_stale_detects_periodic_axis_changes_and_inplace_mutation() -> None:
+    """
+    `NeighborList.stale` flags activating, deactivating, mutating in place,
+    or batch-modifying `structure.periodic`, and works under `vmap`.
+    """
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    pos = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.5, 0.2]], **dd)
+    slab_lat = torch.tensor(
+        [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]], **dd
+    )
+    slab_per = torch.tensor([True, True, False], device=DEVICE)
+    slab = hydrogens(pos, lattice=slab_lat, periodic=slab_per)
+    nbl = build_neighborlist(slab, cutoff=4.0, skin=1.0)
+    assert not bool(nbl.stale(slab))
+
+    # Activating the open axis (with or without setting its lattice row).
+    bulk_per = torch.tensor([True, True, True], device=DEVICE)
+    bulk_lat = slab_lat.clone()
+    bulk_lat[2, 2] = 10.0
+    assert bool(nbl.stale(hydrogens(pos, lattice=bulk_lat, periodic=bulk_per)))
+    assert bool(nbl.stale(hydrogens(pos, lattice=slab_lat, periodic=bulk_per)))
+
+    # Deactivating a periodic axis also invalidates the list.
+    bulk = hydrogens(pos, lattice=bulk_lat, periodic=bulk_per)
+    nbl_bulk = build_neighborlist(bulk, cutoff=4.0, skin=1.0)
+    assert bool(nbl_bulk.stale(bulk.replace(periodic=slab_per)))
+
+    # In-place mutation of the caller's periodic mask cannot alias the list.
+    slab_per[2] = True
+    assert nbl.periodic_axes is not None
+    assert nbl.periodic_axes.tolist() == [True, True, False]
+    assert bool(nbl.stale(slab))
+
+    # Batched list detects periodic-axis change on any member or broadcast.
+    slab_fresh = hydrogens(
+        pos,
+        lattice=slab_lat,
+        periodic=torch.tensor([True, True, False], device=DEVICE),
+    )
+    batch = pack_structures([bulk, slab_fresh])
+    bnbl = build_neighborlist(batch, cutoff=4.0, skin=1.0)
+    assert not bool(bnbl.stale(batch))
+
+    assert batch.periodic is not None
+    changed_per = batch.periodic.clone()
+    changed_per[1, 2] = True
+    assert bool(bnbl.stale(batch.replace(periodic=changed_per)))
+    assert bool(bnbl.stale(batch.replace(periodic=bulk_per)))
+
+    # Pure tensor comparison works inside `vmap` over per-lane masks.
+    def is_stale_for_mask(mask: Tensor) -> Tensor:
+        return nbl.stale(slab_fresh.replace(periodic=mask))
+
+    per_batch = torch.stack(
+        [
+            torch.tensor([True, True, False], device=DEVICE),
+            torch.tensor([True, True, True], device=DEVICE),
+        ]
+    )
+    vmapped = torch.func.vmap(is_stale_for_mask)(per_batch)
+    assert vmapped.tolist() == [False, True]
+
+
+def test_ghost_pool_strongly_skewed_float32_boundary() -> None:
+    """
+    Adaptive Cartesian roundoff slack keeps all cutoff-boundary pairs in a
+    rotated, strongly skewed `float32` cell compared to an unpruned scan.
+    """
+    angle = 0.7
+    cos_a, sin_a = math.cos(angle), math.sin(angle)
+    rot = torch.tensor(
+        [[cos_a, sin_a, 0.0], [-sin_a, cos_a, 0.0], [0.0, 0.0, 1.0]],
+        dtype=torch.double,
+        device=DEVICE,
+    )
+    lat64 = (
+        torch.tensor(
+            [[500.0, 0.0, 0.0], [499.87, 0.05, 0.0], [0.0, 0.0, 20.0]],
+            dtype=torch.double,
+            device=DEVICE,
+        )
+        @ rot
+    )
+    lat = lat64.to(torch.float32)
+    per = torch.tensor([True, True, True], device=DEVICE)
+    cutoff = 1.0
+
+    cell = _validate_active_cell(lat, per)
+    n0 = cell.pinv[:, 0] * cell.spacing[0]
+    rings = cell.image_rings(cutoff)
+    r_max = min(int(rings[0]), 20)
+    s_vec = torch.tensor([r_max, -r_max, 0], dtype=torch.double, device=DEVICE)
+    origin = 0.01 * lat[0].double() + 0.01 * lat[1].double()
+    screen_cutoff = _tile_screen_cutoff(cutoff, torch.float32)
+
+    pts = [origin]
+    for mult in (-20, -5, -1, 0, 1, 5, 20, 50):
+        delta = mult * 1e-4 * float(cell.spacing[0])
+        w1 = origin - s_vec @ lat.double() + (screen_cutoff + delta) * n0
+        f1 = w1 @ cell.pinv
+        pts.append(w1 - torch.floor(f1) @ lat.double())
+
+    pos = torch.stack(pts).to(torch.float32)
+    wrapped, cell_shift = _wrap_with_pinv(pos, lat, per, cell.pinv)
+
+    nbl = build_neighborlist(
+        hydrogens(pos, lattice=lat, periodic=per),
+        cutoff=cutoff,
+        distance_kernel="broadcast",
+    )
+    got = periodic_neighborlist_pair_set(nbl)
+
+    # Compare against an unpruned forward-shift `float32` scan.
+    all_shifts = _integer_box(rings)
+    all_shifts = all_shifts[_is_forward(all_shifts)]
+    a_act = cell.a_act.to(torch.float32)
+    thresh_sq = squared_threshold(cutoff, torch.float32)
+    ref: set[tuple[int, int, int, int, int]] = set()
+    for shift in all_shifts:
+        ghost_j = wrapped + (shift.to(torch.float32) @ a_act)
+        diff = ghost_j.unsqueeze(0) - wrapped.unsqueeze(1)
+        dist_sq = (diff * diff).sum(-1)
+        within = dist_sq <= thresh_sq
+        if not bool((shift != 0).any()):
+            within = torch.triu(within, diagonal=1)
+
+        ii, jj = within.nonzero(as_tuple=True)
+        for i, j in zip(ii.tolist(), jj.tolist()):
+            sv = (shift + cell_shift[j] - cell_shift[i]).tolist()
+            a, b = i, j
+            if a > b or (a == b and tuple(sv) < (0, 0, 0)):
+                a, b, sv = b, a, [-c for c in sv]
+
+            ref.add((a, b, sv[0], sv[1], sv[2]))
+
+    assert got == ref
 
 
 def test_to_without_a_change_returns_the_list_itself() -> None:

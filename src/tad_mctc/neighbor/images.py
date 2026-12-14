@@ -429,9 +429,10 @@ def wrap_to_central_cell(
     atoms written more than that many cells apart would simply not be in
     it -- the ordinary case for an unwrapped MD trajectory.
 
-    Unlike the Fortran original, which folds all three components as soon
-    as *any* axis is periodic, this wraps each axis independently: a slab
-    must keep its non-periodic axis untouched.
+    Each axis is wrapped independently along the active periodic subspace
+    via the active Gram pseudoinverse, so a slab or wire keeps its
+    non-periodic axes untouched even when inactive lattice rows are zero
+    or arbitrary placeholders.
 
     The integer cell offset applied is returned alongside the coordinates
     rather than discarded, because ``positions`` here is the caller's

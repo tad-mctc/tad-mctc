@@ -29,7 +29,7 @@ All presets use :class:`tad_mctc.ncoord.count.ErfCount`, element-specific
 covalent radii in Bohr covering ``Z = 1`` to ``103`` (H--Lr), and **no** CN
 cap (unlike :data:`tad_mctc.ncoord.eeq.cn_eeq`). Each parametrization provides
 an unweighted preset and an electronegativity-weighted preset using the
-antisymmetric pair weight :data:`tad_mctc.ncoord.eeq.en_difference`.
+antisymmetric pair weight :class:`tad_mctc.ncoord.eeq.ENDifference`.
 
 Parametrizations
 ----------------
@@ -66,7 +66,7 @@ from ..data import en, radii
 from . import defaults
 from .common import CNModel
 from .count import ErfCount
-from .eeq import en_difference
+from .eeq import ENDifference
 
 __all__ = [
     "cn_eeqbc2025",
@@ -95,12 +95,12 @@ Unweighted coordination number of the EEQBC2025 parametrization
 
 cn_eeqbc2025_en = cn_eeqbc2025.replace(
     en=en.EEQBC2025_EN,
-    pair_weight=en_difference,
+    pair_weight=ENDifference(),
 )
 """
 Electronegativity-weighted coordination number of the EEQBC2025
 parametrization: :data:`cn_eeqbc2025` weighted by
-:data:`~tad_mctc.ncoord.eeq.en_difference` with
+:class:`~tad_mctc.ncoord.eeq.ENDifference` with
 :func:`~tad_mctc.data.en.EEQBC2025_EN`. See :mod:`tad_mctc.ncoord.eeqbc`.
 """
 
@@ -123,11 +123,11 @@ Unweighted coordination number of the g-xTB EEQBC parametrization
 
 cn_eeqbc_gxtb_en = cn_eeqbc_gxtb.replace(
     en=en.EEQBC2025_EN,
-    pair_weight=en_difference,
+    pair_weight=ENDifference(),
 )
 """
 Electronegativity-weighted coordination number of the g-xTB EEQBC
 parametrization: :data:`cn_eeqbc_gxtb` weighted by
-:data:`~tad_mctc.ncoord.eeq.en_difference` with
+:class:`~tad_mctc.ncoord.eeq.ENDifference` with
 :func:`~tad_mctc.data.en.EEQBC2025_EN`. See :mod:`tad_mctc.ncoord.eeqbc`.
 """

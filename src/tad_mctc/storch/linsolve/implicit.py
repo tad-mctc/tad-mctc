@@ -191,6 +191,16 @@ def _vmapped(fn: Operator, dims: tuple[Any, ...]) -> Operator:
     return torch.vmap(fn, in_dims=(0, *dims))
 
 
+def _vmapped_optional(
+    fn: Operator | None, dims: tuple[Any, ...]
+) -> Operator | None:
+    """Map an optional operator over ``dims``, preserving ``None``."""
+    if fn is None:
+        return None
+
+    return _vmapped(fn, dims)
+
+
 def _batched_linearization(
     factory: Linearization | None, dims: tuple[Any, ...]
 ) -> Linearization | None:
@@ -254,18 +264,19 @@ class _KrylovSolver:
         )
 
     def batched(self, dims: tuple[Any, ...]) -> _KrylovSolver:
+        """Return a solver with its operators ``vmap``-ped over ``dims``."""
+        matvec = _vmapped(self.matvec, dims)
+        preconditioner = _vmapped_optional(self.preconditioner, dims)
+
+        # A shared factory can run once on ordinary arguments. A mapped
+        # factory would return per-system Python closures, which cannot
+        # cross the public vmap output boundary.
+        linearize = _batched_linearization(self.linearize, dims)
         return replace(
             self,
-            matvec=_vmapped(self.matvec, dims),
-            preconditioner=(
-                None
-                if self.preconditioner is None
-                else _vmapped(self.preconditioner, dims)
-            ),
-            # A shared factory can run once on ordinary arguments. A mapped
-            # factory would return per-system Python closures, which cannot
-            # cross the public vmap output boundary.
-            linearize=_batched_linearization(self.linearize, dims),
+            matvec=matvec,
+            preconditioner=preconditioner,
+            linearize=linearize,
         )
 
 

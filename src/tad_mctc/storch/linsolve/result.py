@@ -294,19 +294,19 @@ def finalize(
     iterations = iterations.squeeze(dims) if vdims > 0 else iterations
 
     if finite is None:
-        finite = torch.isfinite(residual)
+        finite = torch.isfinite(residual) & torch.isfinite(target)
     else:
         finite = finite.squeeze(dims) if vdims > 0 else finite
 
     if converged is None:
-        converged = residual <= target
+        converged = finite & (residual <= target)
     else:
         converged = converged.squeeze(dims) if vdims > 0 else converged
 
     status = torch.where(stagnation, STATUS_STAGNATED, STATUS_NOT_CONVERGED)
     status = torch.where(breakdown, STATUS_BREAKDOWN, status)
-    status = torch.where(~finite, STATUS_NONFINITE, status)
     status = torch.where(converged, STATUS_CONVERGED, status)
+    status = torch.where(~finite, STATUS_NONFINITE, status)
 
     return LinearSolveResult(
         solution=solution,

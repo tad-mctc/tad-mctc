@@ -43,6 +43,7 @@ from tad_mctc.storch.linsolve import (
     gmres,
     require_convergence,
 )
+from tad_mctc.storch.linsolve.result import finalize
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
@@ -440,6 +441,50 @@ def test_nonfinite(name: str) -> None:
     assert result.status[1].item() == STATUS_CONVERGED
     ref = torch.linalg.solve(a[1], b[1])
     torch.testing.assert_close(result.solution[1], ref, atol=1e-10, rtol=0)
+
+
+@pytest.mark.parametrize("name", SOLVERS)
+def test_nonfinite_infinite_rhs_and_target(name: str) -> None:
+    """Infinite right-hand sides or tolerances report `STATUS_NONFINITE`."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+
+    def identity(x: Tensor) -> Tensor:
+        return x
+
+    # Single infinite rhs (`inf <= inf` must not mark convergence).
+    for sign in (1.0, -1.0):
+        res = SOLVERS[name](identity, torch.tensor([sign * math.inf], **dd))
+        assert res.status.item() == STATUS_NONFINITE
+        assert not res.converged.item()
+
+    # Batched finite + infinite rhs leaves the finite lane converged.
+    a, b = matrix(name, 4, dd, batch=(2,)), rhs((2, 4), dd)
+    b[0, 0] = math.inf
+    batched = SOLVERS[name](matvec, b, a)
+    assert batched.status.tolist() == [STATUS_NONFINITE, STATUS_CONVERGED]
+    ref = torch.linalg.solve(a[1], b[1])
+    torch.testing.assert_close(batched.solution[1], ref, atol=1e-10, rtol=0)
+
+    # Non-finite target tolerance with finite rhs also reports non-finite.
+    inf_tol = SOLVERS[name](identity, torch.tensor([1.0], **dd), atol=math.inf)
+    assert inf_tol.status.item() == STATUS_NONFINITE
+
+
+def test_finalize_nonfinite_beats_converged() -> None:
+    """`finalize` prioritizes `STATUS_NONFINITE` over `STATUS_CONVERGED`."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    res = finalize(
+        solution=torch.zeros(2, **dd),
+        residual=torch.tensor([math.inf], **dd),
+        target=torch.tensor([math.inf], **dd),
+        iterations=torch.zeros(1, dtype=torch.int64, device=DEVICE),
+        breakdown=torch.zeros(1, dtype=torch.bool, device=DEVICE),
+        vdims=1,
+        stagnation=torch.zeros(1, dtype=torch.bool, device=DEVICE),
+        converged=torch.ones(1, dtype=torch.bool, device=DEVICE),
+        finite=torch.zeros(1, dtype=torch.bool, device=DEVICE),
+    )
+    assert res.status.item() == STATUS_NONFINITE
 
 
 @pytest.mark.parametrize("name", SOLVERS)
