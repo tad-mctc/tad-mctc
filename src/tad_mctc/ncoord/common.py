@@ -905,36 +905,6 @@ def _pad_atoms(
     )
 
 
-def _masked_erf_counts_2x(
-    distance: Tensor,
-    r0: Tensor,
-    alpha: Tensor,
-    within_cutoff: Tensor,
-    *,
-    in_place: bool,
-    outside: Tensor | None,
-) -> Tensor:
-    """
-    Evaluate masked ``1 + erf(alpha * (distance - r0))`` (twice
-    :class:`ErfCount`), reusing chunk buffers in place where safe.
-    """
-    if outside is not None:
-        return (
-            distance.sub_(r0)
-            .mul_(alpha)
-            .erf_()
-            .add_(1.0)
-            .masked_fill_(outside, 0.0)
-        )
-
-    # Under autograd, `add_(1.0)` is safe because `erf`'s backward saves its
-    # input `arg`, not its output.
-    arg = alpha * (distance - r0)
-    raw_counts = torch.erf(arg)
-    raw_counts = raw_counts.add_(1.0) if in_place else 1.0 + raw_counts
-    return torch.where(within_cutoff, raw_counts, 0.0)
-
-
 def _sparse_pair_contributions(
     idx_i: Tensor,
     idx_j: Tensor,
@@ -968,43 +938,22 @@ def _sparse_pair_contributions(
         system_lattices=atoms.system_lattices,
         atoms_per_system=atoms.atoms_per_system,
     )
-    table = atoms.pair_table
-    in_place = not in_transform()
-    no_grad_in_place = in_place and not torch.is_grad_enabled()
-
-    if no_grad_in_place:
-        within_cutoff = mask & (distance_squared <= cutoff**2)
-        outside_mask = ~within_cutoff
-        distance = distance_squared.masked_fill_(outside_mask, 1.0).sqrt_()
-        outside: Tensor | None = outside_mask
-    else:
-        within_cutoff, distance = _masked_distance(
-            distance_squared, mask, cutoff
-        )
-        outside = None
+    within_cutoff, distance = _masked_distance(distance_squared, mask, cutoff)
 
     # Flat `(n_species, n_species)` index: `sp_i * n_species + sp_j`.
+    table = atoms.pair_table
     sp_j = gather_rows(table.species, idx_j)
     sp_i = gather_rows(table.species, idx_i)
-    if in_place:
-        pair_key = sp_j.add_(sp_i, alpha=table.n_species)
-    else:
-        pair_key = torch.add(sp_j, sp_i, alpha=table.n_species)
+    pair_key = torch.add(sp_j, sp_i, alpha=table.n_species)
 
     r0 = gather_rows(table.rc_mat, pair_key)
     if table.alpha_mat is not None:
         alpha = gather_rows(table.alpha_mat, pair_key)
-        counts = _masked_erf_counts_2x(
-            distance,
-            r0,
-            alpha,
-            within_cutoff,
-            in_place=in_place,
-            outside=outside,
-        )
+        raw_counts = 1.0 + torch.erf(alpha * (distance - r0))
     else:
         raw_counts = count(distance, r0)
-        counts = torch.where(within_cutoff, raw_counts, 0.0)
+
+    counts = torch.where(within_cutoff, raw_counts, 0.0)
 
     weights = table.weights
     if weights is None:
@@ -1013,8 +962,7 @@ def _sparse_pair_contributions(
     # A masked count is exactly zero, so it stays zero for any finite
     # weight. The weight is taken as seen from the receiving atom.
     if isinstance(weights, _PairWeightLUT):
-        w = gather_rows(weights.w_ij, pair_key)
-        to_i = counts.mul_(w) if no_grad_in_place else w * counts
+        to_i = gather_rows(weights.w_ij, pair_key) * counts
         if weights.sign < 0:
             return to_i, -to_i
 
