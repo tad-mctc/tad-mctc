@@ -25,14 +25,14 @@ from __future__ import annotations
 
 from . import defaults
 from .common import CNModel
-from .count import gfn2_count
+from .count import GFN2Count
 
 __all__ = ["cn_gfn2"]
 
 
-cn_gfn2 = CNModel(count=gfn2_count, cutoff=defaults.CUTOFF_GFN2)
+cn_gfn2 = CNModel(count=GFN2Count(), cutoff=defaults.CUTOFF_GFN2)
 """
 The double-exponential (GFN2-xTB) coordination number
-(:mod:`tad_mctc.ncoord.defaults`). Callable as ``cn_gfn2(structure)`` for a molecule or a cell.
-See :meth:`.CNModel.__call__` for how pairs are enumerated.
+(:mod:`tad_mctc.ncoord.defaults`). Callable as ``cn_gfn2(structure)`` for a
+molecule or a cell. See :meth:`.CNModel.__call__` for how pairs are enumerated.
 """

@@ -28,7 +28,10 @@ that same search, rather than changing it.
 """
 
 from ._distance_kernels import (
+    active_lattice,
     gather_index,
+    gather_index_dtype,
+    gather_rows,
     pair_distance_squared,
     pair_distance_squared_from_columns,
     position_columns,

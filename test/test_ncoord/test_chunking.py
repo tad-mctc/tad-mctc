@@ -58,7 +58,8 @@ MODEL_IDS = ["d3", "d4", "eeq_en"]
 
 
 def _set_chunk_size(monkeypatch: pytest.MonkeyPatch, size: int) -> None:
-    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU", size)
+    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU_PER_THREAD", size)
+    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU_MAX", size)
     monkeypatch.setattr(common_module, "_CHUNK_SIZE_GPU", size)
 
 
@@ -256,13 +257,48 @@ def test_sum_over_neighborlist_is_reusable(
             assert torch.equal(total, expected.to(total.dtype))
 
 
-def test_chunk_size_depends_on_the_device() -> None:
-    """The CPU and the other devices each have their own chunk size."""
-    assert common_module._chunk_size(torch.empty(1, device="cpu")) == (
-        common_module._CHUNK_SIZE_CPU
+@pytest.mark.parametrize(
+    "threads,expected",
+    [
+        pytest.param(1, common_module._CHUNK_SIZE_CPU_PER_THREAD, id="t1"),
+        pytest.param(4, 4 * common_module._CHUNK_SIZE_CPU_PER_THREAD, id="t4"),
+        pytest.param(64, common_module._CHUNK_SIZE_CPU_MAX, id="t64-capped"),
+    ],
+)
+def test_chunk_size_scales_with_cpu_threads(
+    monkeypatch: pytest.MonkeyPatch, threads: int, expected: int
+) -> None:
+    """CPU chunk size scales with thread count, caps, and differs on meta."""
+    monkeypatch.setattr(torch, "get_num_threads", lambda: threads)
+    assert (
+        common_module._chunk_size(torch.empty(1, device="cpu"), capacity=100)
+        == expected
     )
-    assert common_module._chunk_size(torch.empty(1, device="meta")) == (
-        common_module._CHUNK_SIZE_GPU
+    assert (
+        common_module._chunk_size(torch.empty(1, device="meta"), capacity=100)
+        == common_module._CHUNK_SIZE_GPU
+    )
+
+
+def test_chunk_size_under_compiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    While compiling, ``"graph"`` takes one chunk and ``"recompute"`` falls
+    back to ``_CHUNK_SIZE_CPU_PER_THREAD`` without querying threads.
+    """
+
+    def fail_if_called() -> int:
+        raise AssertionError("get_num_threads must not run while compiling")
+
+    monkeypatch.setattr(torch, "get_num_threads", fail_if_called)
+    monkeypatch.setattr(common_module, "is_compiling", lambda: True)
+    cpu = torch.empty(1, device="cpu")
+    assert common_module._chunk_size(cpu, capacity=500, mode="graph") == 500
+    assert common_module._chunk_size(cpu, capacity=0, mode="graph") == 1
+    assert (
+        common_module._chunk_size(cpu, capacity=500, mode="recompute")
+        == common_module._CHUNK_SIZE_CPU_PER_THREAD
     )
 
 

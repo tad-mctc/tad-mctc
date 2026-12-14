@@ -140,7 +140,10 @@ except ImportError:
 __all__ = [
     "DistanceKernel",
     "DistanceKernelName",
+    "active_lattice",
     "gather_index",
+    "gather_index_dtype",
+    "gather_rows",
     "is_available",
     "pair_distance_squared",
     "pair_distance_squared_from_columns",
@@ -436,9 +439,32 @@ def select_kernel(
     )
 
 
+def active_lattice(lattice: Tensor, periodic: Tensor) -> Tensor:
+    """
+    Zero inactive (non-periodic) lattice rows without multiplying by zero.
+
+    Uses ``torch.where`` rather than multiplication so placeholder or
+    non-finite inactive rows never leak ``0 * NaN`` values or gradients.
+
+    Parameters
+    ----------
+    lattice : Tensor
+        Lattice vectors as rows, shape ``(..., 3, 3)``.
+    periodic : Tensor
+        Boolean mask over the three lattice axes, shape ``(3,)`` or
+        ``(..., 3)``.
+
+    Returns
+    -------
+    Tensor
+        ``lattice`` with inactive rows replaced by zero.
+    """
+    return torch.where(periodic.unsqueeze(-1), lattice, 0.0)
+
+
 def split_lattice(
     lattice: Tensor | None,
-    periodic: Tensor | None = None,
+    periodic: Tensor | None,
 ) -> tuple[Tensor | None, Tensor | None]:
     """
     Sort a structure's lattice into the two forms that
@@ -449,7 +475,7 @@ def split_lattice(
     ``(3, 3)`` tensor and never gathered per pair. Only a lattice with
     several cells is one cell per system.
 
-    When ``periodic`` is given, inactive lattice rows are zeroed before
+    Inactive lattice rows are zeroed via :func:`active_lattice` before
     splitting so non-periodic axes never leak values or gradients through
     :func:`pair_distance_squared`.
 
@@ -458,23 +484,30 @@ def split_lattice(
     lattice : Tensor | None
         ``None`` for a molecule, else the cell(s), shape ``(3, 3)`` or
         ``(..., 3, 3)``.
-    periodic : Tensor | None, optional
+    periodic : Tensor | None
         Boolean mask over the three lattice axes, shape ``(3,)`` or
-        ``(..., 3)``. Defaults to ``None``.
+        ``(..., 3)``. Required whenever ``lattice`` is not ``None``.
 
     Returns
     -------
     tuple[Tensor | None, Tensor | None]
         ``(shared_lattice, system_lattices)``: ``(3, 3)`` or ``None``, and
         ``(n_systems, 3, 3)`` or ``None``. At most one is set.
+
+    Raises
+    ------
+    ValueError
+        ``lattice`` is given without a ``periodic`` mask.
     """
     if lattice is None:
         return None, None
 
-    if periodic is not None:
-        lattice = torch.where(periodic.unsqueeze(-1), lattice, 0.0)
+    if periodic is None:
+        raise ValueError(
+            "`periodic` mask is required whenever `lattice` is provided."
+        )
 
-    cells = lattice.reshape(-1, 3, 3)
+    cells = active_lattice(lattice, periodic).reshape(-1, 3, 3)
     if cells.shape[0] == 1:
         return cells[0], None
 
@@ -522,6 +555,11 @@ def gather_rows(table: Tensor, index: Tensor) -> Tensor:
     if _COMPILED_INDEX_SELECT_JACREV_BUG and is_compiling():
         return table[index]
     return table.index_select(0, index)
+
+
+def gather_index_dtype() -> torch.dtype:
+    """Index dtype accepted by every gather and its backward pass."""
+    return torch.int32 if _INT32_INDEX_BACKWARD else torch.int64
 
 
 def gather_index(index: Tensor) -> Tensor:

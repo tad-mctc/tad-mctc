@@ -448,11 +448,9 @@ def test_mapped_linearization(
     assert calls["setup"] > 0
     if order == 0:
         assert calls["ordinary"] == 0
-        if mapped_parameter:
-            # Preserve the base implementation's cache and fixed budget.
-            assert calls["cached"] == 42
-        else:
-            assert calls["cached"] < 40
+
+        # Mapped solves also stop once every system has converged.
+        assert calls["cached"] < 40
     else:
         assert calls["ordinary"] > 0
         if not mapped_parameter:

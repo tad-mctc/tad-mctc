@@ -159,6 +159,7 @@ def assert_compiled_matches_eager(
     *,
     backend: str | None = None,
     tol: float = 1e-8,
+    check_jacrev: bool = True,
 ) -> None:
     """Assert compiled forward, `.backward()`, and `jacrev` match eager."""
     torch.testing.assert_close(
@@ -176,7 +177,7 @@ def assert_compiled_matches_eager(
         assert t_cmp.grad is not None and t_ref.grad is not None
         torch.testing.assert_close(t_cmp.grad, t_ref.grad, atol=tol, rtol=tol)
 
-    if __tversion__ >= (2, 11, 0):
+    if check_jacrev and __tversion__ >= (2, 11, 0):
         grad_fn = jacrev(fn, argnums=tuple(range(len(args))))
         got = compile_fullgraph(grad_fn, backend=backend)(*args)
         ref = grad_fn(*args)

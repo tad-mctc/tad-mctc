@@ -175,37 +175,6 @@ def test_left_handed_cell_matches_right_handed(
 
 @path_params
 @pytest.mark.parametrize(
-    "periodic,lengths", LOWER_DIMENSIONAL, ids=["slab", "wire"]
-)
-def test_zero_row_open_axes_and_inactive_grad(
-    bind: Bind, periodic: list[bool], lengths: list[float]
-) -> None:
-    """Zero open-axis rows match vacuum placeholders and get zero grad."""
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    zero_lengths = [
-        length if is_periodic else 0.0
-        for length, is_periodic in zip(lengths, periodic)
-    ]
-
-    vacuum = _silicon_pair(dd, lengths, periodic)
-    zero_row = _silicon_pair(dd, zero_lengths, periodic)
-    assert zero_row.lattice is not None
-
-    expected = bind(cn_d3, vacuum)(vacuum)
-    got = bind(cn_d3, zero_row)(zero_row)
-    assert torch.allclose(got, expected, atol=1e-12, rtol=0)
-
-    lat = zero_row.lattice.clone().requires_grad_(True)
-    bound = bind(cn_d3, zero_row)
-    out = bound(zero_row.replace(lattice=lat))
-    (grad,) = torch.autograd.grad(out.sum(), lat)
-    for axis, is_periodic in enumerate(periodic):
-        if not is_periodic:
-            assert torch.equal(grad[axis], torch.zeros(3, **dd))
-
-
-@path_params
-@pytest.mark.parametrize(
     "periodic,lengths",
     [
         *LOWER_DIMENSIONAL,
@@ -213,30 +182,32 @@ def test_zero_row_open_axes_and_inactive_grad(
     ],
     ids=["slab", "wire", "0d"],
 )
-def test_nonfinite_and_huge_open_axis_rows_ignored_and_zero_grad(
+def test_open_axis_rows_ignored_and_zero_grad(
     bind: Bind, periodic: list[bool], lengths: list[float]
 ) -> None:
     """
-    Huge or non-finite open-axis rows match vacuum baselines and produce
-    finite zero gradients across dense, precomputed, and sparse paths.
+    Zero, huge, or non-finite open-axis rows match vacuum baselines and
+    produce finite zero gradients across dense, precomputed, and sparse
+    paths.
     """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
+    per_mask = torch.tensor(periodic, device=DEVICE)
     vacuum = _silicon_pair(dd, lengths, periodic)
     assert vacuum.lattice is not None
 
-    expected = bind(cn_d3, vacuum)(vacuum)
     vac_lat = vacuum.lattice.clone().requires_grad_(True)
     vac_out = bind(cn_d3, vacuum)(vacuum.replace(lattice=vac_lat))
+    expected = vac_out.detach()
     (expected_grad,) = torch.autograd.grad(vac_out.sum(), vac_lat)
 
-    for bad_row in (
+    bad_rows = (
+        torch.zeros(3, **dd),
         torch.tensor([1e10, -5e9, 2e10], **dd),
         torch.tensor([float("nan"), float("inf"), -float("inf")], **dd),
-    ):
+    )
+    for bad_row in bad_rows:
         alt_lat = vacuum.lattice.clone()
-        for axis, is_periodic in enumerate(periodic):
-            if not is_periodic:
-                alt_lat[axis] = bad_row
+        alt_lat[~per_mask] = bad_row
 
         alt = vacuum.replace(lattice=alt_lat)
         lat = alt_lat.clone().requires_grad_(True)
@@ -245,10 +216,7 @@ def test_nonfinite_and_huge_open_axis_rows_ignored_and_zero_grad(
 
         (grad,) = torch.autograd.grad(out.sum(), lat)
         assert torch.isfinite(grad).all()
-        for axis, is_periodic in enumerate(periodic):
-            if is_periodic:
-                assert torch.allclose(
-                    grad[axis], expected_grad[axis], atol=1e-12, rtol=0
-                )
-            else:
-                assert torch.equal(grad[axis], torch.zeros(3, **dd))
+        assert torch.allclose(
+            grad[per_mask], expected_grad[per_mask], atol=1e-12, rtol=0
+        )
+        assert torch.equal(grad[~per_mask], torch.zeros_like(grad[~per_mask]))

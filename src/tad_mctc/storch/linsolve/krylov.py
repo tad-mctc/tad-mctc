@@ -28,13 +28,14 @@ matrix ``a`` is used as ``matvec = lambda x, a: (a @ x.unsqueeze(-1)).squeeze(-1
 
 Every system iterates under a tensor mask. Converged, failed or padding
 systems are frozen, so the solvers are usable under ``torch.func.vmap`` and
-``torch.compile(fullgraph=True)``, where the loop runs for the full
-``maxiter`` trips, each with a product of the operator for all systems.
-Outside these transforms, the loop exits as soon as all systems are
-inactive. The default ``maxiter`` (twice the vector size) is a safety limit
-for eager mode; under ``vmap`` or ``torch.compile``, and for large systems,
-set it to the iteration count the (preconditioned) problem actually needs,
-plus one per check of the true residual (see below).
+``torch.compile(fullgraph=True)``. The loop exits as soon as all systems are
+inactive, also under ``vmap``, where the mask is read through the batching
+wrappers. While compiling, and on the meta device, it runs for
+the full ``maxiter`` trips, each with a product of the operator for all
+systems. The default ``maxiter`` (twice the vector size) is a safety limit;
+under ``torch.compile``, and for large systems, set it to the iteration
+count the (preconditioned) problem actually needs, plus one per check of
+the true residual (see below).
 
 A system converges when its true residual ``b - A x`` satisfies the
 tolerance. When the recursive residual of CG does, the next operator
@@ -70,7 +71,8 @@ from typing import Any
 
 import torch
 
-from ...autograd.checks import is_vmapped
+from ...autograd.unwrap import unwrap_all, without_transforms
+from ...tools.compile import is_compiling
 from ...typing import Tensor
 from .result import (
     _EPS_MULTIPLIER,
@@ -158,12 +160,24 @@ def _exit_early(active: Tensor, early_exit: bool | None) -> bool:
     """
     Whether the loop may stop once all systems are inactive.
 
-    Stopping requires inspecting a tensor in Python, which ``vmap`` forbids
-    and which breaks the graph under ``torch.compile``.
+    Stopping requires inspecting a tensor in Python, which breaks the graph
+    under ``torch.compile``. Under ``vmap``, the values are read through the
+    batching wrappers (see :func:`_any_host`).
     """
     if early_exit is None:
-        return not is_vmapped(active)
+        return not (is_compiling() or active.device.type == "meta")
     return early_exit
+
+
+def _any_host(mask: Tensor) -> bool:
+    """
+    Whether any element of ``mask`` is set, read on the host.
+
+    The ``torch.func`` wrappers (``vmap``, ``grad``) are peeled off, so that
+    under ``vmap`` the read covers all systems of the batch.
+    """
+    with without_transforms():
+        return bool(unwrap_all(mask).any())
 
 
 def cg(
@@ -216,8 +230,7 @@ def cg(
     early_exit : bool | None, optional
         Whether to stop once all systems are inactive, which needs a
         host-device synchronization per iteration. ``None`` (default) stops
-        early unless a tensor is ``vmap``-batched or ``torch.compile`` is
-        tracing.
+        early unless compiling, tracing or on the meta device.
 
     Returns
     -------
@@ -257,7 +270,7 @@ def cg(
     exit_early = _exit_early(active, early_exit)
     stopped = False
     for _ in range(maxiter):
-        if exit_early and not bool((active | checking).any()):
+        if exit_early and not _any_host(active | checking):
             stopped = True
             break
 
@@ -301,7 +314,7 @@ def cg(
 
     residual = (
         norm
-        if stopped and not bool(breakdown.any())
+        if stopped and not _any_host(breakdown)
         else vnorm(rhs - matvec(x, *params), vdims)
     )
     return finalize(
@@ -361,8 +374,7 @@ def gmres(
         Number of trailing dimensions forming the vector. Defaults to ``1``.
     early_exit : bool | None, optional
         Whether to stop once all systems are inactive. ``None`` (default)
-        stops early unless a tensor is ``vmap``-batched or
-        ``torch.compile`` is tracing.
+        stops early unless compiling or on the meta device.
     restart : int, optional
         Dimension of the Krylov subspace before a restart. Defaults to
         ``20``, capped at the vector size.
@@ -405,7 +417,7 @@ def gmres(
     exit_early = _exit_early(active, early_exit)
     remaining = maxiter
     while remaining > 0:
-        if exit_early and not bool(active.any()):
+        if exit_early and not _any_host(active):
             break
         steps = min(restart, remaining)
         remaining -= steps
@@ -421,7 +433,7 @@ def gmres(
         stepping = active
 
         for j in range(steps):
-            if exit_early and not bool(stepping.any()):
+            if j > 0 and exit_early and not _any_host(stepping):
                 break
 
             w = matvec(precondition(basis[j]), *params)
@@ -536,24 +548,27 @@ def _constraint_factors(
         )
         return bad_gram | bad_schur, mc, gram_l_inv, schur_l_inv
 
+    def invert_lower(factor: Tensor, bad: Tensor) -> Tensor:
+        safe = torch.where(bad.unsqueeze(-1), eye, factor)
+        return torch.linalg.solve_triangular(
+            safe, eye.expand_as(safe), upper=False
+        )
+
     eye = torch.eye(m, dtype=c.dtype, device=c.device)
     gram, info_gram = torch.linalg.cholesky_ex(c @ c.mT)
     bad_gram = (info_gram != 0).unsqueeze(-1)
     if precondition is None:
-        gram = torch.where(bad_gram.unsqueeze(-1), eye, gram)
-        gram_l_inv = torch.linalg.solve_triangular(
-            gram, eye.expand_as(gram), upper=False
-        )
+        gram_l_inv = invert_lower(gram, bad_gram)
         return bad_gram, mc, gram_l_inv, gram_l_inv
 
     schur, info_schur = torch.linalg.cholesky_ex(c @ mc.mT)
     singular = bad_gram | (info_schur != 0).unsqueeze(-1)
-    gram = torch.where(singular.unsqueeze(-1), eye, gram)
-    schur = torch.where(singular.unsqueeze(-1), eye, schur)
-    eye_b = eye.expand_as(gram)
-    gram_l_inv = torch.linalg.solve_triangular(gram, eye_b, upper=False)
-    schur_l_inv = torch.linalg.solve_triangular(schur, eye_b, upper=False)
-    return singular, mc, gram_l_inv, schur_l_inv
+    return (
+        singular,
+        mc,
+        invert_lower(gram, singular),
+        invert_lower(schur, singular),
+    )
 
 
 def projected_cg(
@@ -627,8 +642,7 @@ def projected_cg(
         to twice the bordered vector size ``n + m``.
     early_exit : bool | None, optional
         Whether to stop once all systems are inactive. ``None`` (default)
-        stops early unless a tensor is ``vmap``-batched or
-        ``torch.compile`` is tracing.
+        stops early unless compiling or on the meta device.
 
     Returns
     -------
@@ -773,7 +787,7 @@ def projected_cg(
     exit_early = _exit_early(active, early_exit)
     stopped = False
     for _ in range(maxiter):
-        if exit_early and not bool((active | checking).any()):
+        if exit_early and not _any_host(active | checking):
             stopped = True
             break
 
@@ -836,7 +850,7 @@ def projected_cg(
         active = (update & ~met) | restart
 
     solution = torch.cat((x, mu), dim=-1)
-    if maxiter > 0 and (not stopped or bool(breakdown.any())):
+    if maxiter > 0 and (not stopped or _any_host(breakdown)):
         ax_final = matvec(x, *params)
         stat_norm = vnorm(ax_final + ctmu - b, 1)
         cons_norm = last_cons_norm

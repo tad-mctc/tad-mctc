@@ -39,6 +39,7 @@ import pytest
 import torch
 import torch.utils.cpp_extension
 
+from tad_mctc.io.structure import pack_structures
 from tad_mctc.neighbor import _native, _native_flags
 from tad_mctc.neighbor._tiles import Tiles, tile_pairs
 from tad_mctc.neighbor.list import (
@@ -46,10 +47,11 @@ from tad_mctc.neighbor.list import (
     _pad_to_capacity,
     _Padding,
     build_neighborlist,
+    build_neighborlists,
 )
 from tad_mctc.typing import DD
 
-from ..utils import hydrogens
+from ..utils import hydrogens, load_structure
 
 
 def test_is_available_type() -> None:
@@ -384,7 +386,7 @@ def test_matches_python_path(dtype: torch.dtype, tile: int) -> None:
     tile_a, tile_b = tile_pairs(tiles, cutoff)
 
     ((native_i, native_j, _),) = _atom_pairs_within_thresholds(
-        tiles, tile_a, tile_b, positions, (cutoff,), pair_filter="native"
+        tiles, tile_a, tile_b, positions, (cutoff,), distance_kernel="native"
     )
     ((python_i, python_j, _),) = _atom_pairs_within_thresholds(
         tiles,
@@ -393,7 +395,6 @@ def test_matches_python_path(dtype: torch.dtype, tile: int) -> None:
         positions,
         (cutoff,),
         distance_kernel="broadcast",
-        pair_filter="python",
     )
 
     assert native_i.shape[0] > 0, "test needs a system with real pairs"
@@ -427,7 +428,7 @@ def test_pair_right_at_a_float32_threshold_matches_python_path(
     tile_a, tile_b = tile_pairs(tiles, cutoff)
 
     ((native_i, native_j, _),) = _atom_pairs_within_thresholds(
-        tiles, tile_a, tile_b, positions, (cutoff,), pair_filter="native"
+        tiles, tile_a, tile_b, positions, (cutoff,), distance_kernel="native"
     )
     ((python_i, python_j, _),) = _atom_pairs_within_thresholds(
         tiles,
@@ -436,7 +437,6 @@ def test_pair_right_at_a_float32_threshold_matches_python_path(
         positions,
         (cutoff,),
         distance_kernel="broadcast",
-        pair_filter="python",
     )
 
     assert python_i.shape[0] == 1
@@ -457,7 +457,7 @@ def test_matches_python_path_multiple_thresholds() -> None:
     tile_a, tile_b = tile_pairs(tiles, max(thresholds))
 
     native_results = _atom_pairs_within_thresholds(
-        tiles, tile_a, tile_b, positions, thresholds, pair_filter="native"
+        tiles, tile_a, tile_b, positions, thresholds, distance_kernel="native"
     )
     python_results = _atom_pairs_within_thresholds(
         tiles,
@@ -466,7 +466,6 @@ def test_matches_python_path_multiple_thresholds() -> None:
         positions,
         thresholds,
         distance_kernel="broadcast",
-        pair_filter="python",
     )
 
     for native, python in zip(native_results, python_results):
@@ -492,7 +491,7 @@ def test_matches_python_path_with_anchor_atoms() -> None:
         tile_b,
         positions,
         (cutoff,),
-        pair_filter="native",
+        distance_kernel="native",
         anchor_atoms=anchor_atoms,
     )
     ((python_i, python_j, _),) = _atom_pairs_within_thresholds(
@@ -502,11 +501,10 @@ def test_matches_python_path_with_anchor_atoms() -> None:
         positions,
         (cutoff,),
         distance_kernel="broadcast",
-        pair_filter="python",
         anchor_atoms=anchor_atoms,
     )
     ((all_i, all_j, _),) = _atom_pairs_within_thresholds(
-        tiles, tile_a, tile_b, positions, (cutoff,), pair_filter="native"
+        tiles, tile_a, tile_b, positions, (cutoff,), distance_kernel="native"
     )
 
     assert torch.equal(native_i, python_i)
@@ -522,15 +520,9 @@ def test_matches_python_path_with_anchor_atoms() -> None:
 def test_undersized_capacity_truncation_matches() -> None:
     """`_pad_to_capacity` truncates by slicing `[:npair]` when `capacity`
     is too small, which makes pair *order* observable -- build a
-    `NeighborList` both ways (`pair_filter="native"` and `"python"`) with
-    a deliberately undersized `capacity` and check the truncated, padded
-    tensors agree exactly, not just the full untruncated ones.
-
-    Goes through `_atom_pairs_within_thresholds`/`_pad_to_capacity`
-    directly rather than the public `build_neighborlist`: `pair_filter`
-    is deliberately not exposed on the public builders (see its
-    docstring), so forcing one implementation from a test means calling
-    the private functions it wraps."""
+    `NeighborList` both ways (`distance_kernel="native"` and `"broadcast"`)
+    with a deliberately undersized `capacity` and check the truncated, padded
+    tensors agree exactly, not just the full untruncated ones."""
     torch.manual_seed(2)
     positions = torch.randn(300, 3, device="cpu") * 12.0
     cutoff = 4.0
@@ -547,7 +539,7 @@ def test_undersized_capacity_truncation_matches() -> None:
     tile_a, tile_b = tile_pairs(tiles, cutoff)
 
     ((native_i, native_j, _),) = _atom_pairs_within_thresholds(
-        tiles, tile_a, tile_b, positions, (cutoff,), pair_filter="native"
+        tiles, tile_a, tile_b, positions, (cutoff,), distance_kernel="native"
     )
     ((python_i, python_j, _),) = _atom_pairs_within_thresholds(
         tiles,
@@ -556,7 +548,6 @@ def test_undersized_capacity_truncation_matches() -> None:
         positions,
         (cutoff,),
         distance_kernel="broadcast",
-        pair_filter="python",
     )
 
     native_nbl = _pad_to_capacity(
@@ -597,7 +588,7 @@ def test_padded_output_matches_python_path(capacity: int | None) -> None:
         tile_b,
         positions,
         thresholds,
-        pair_filter="native",
+        distance_kernel="native",
         padding=padding,
     )
     python_results = _atom_pairs_within_thresholds(
@@ -607,11 +598,10 @@ def test_padded_output_matches_python_path(capacity: int | None) -> None:
         positions,
         thresholds,
         distance_kernel="broadcast",
-        pair_filter="python",
         padding=padding,
     )
     unpadded_results = _atom_pairs_within_thresholds(
-        tiles, tile_a, tile_b, positions, thresholds, pair_filter="native"
+        tiles, tile_a, tile_b, positions, thresholds, distance_kernel="native"
     )
 
     for native, python, unpadded in zip(
@@ -644,7 +634,7 @@ def test_padded_output_without_candidates() -> None:
         tile_b,
         positions,
         (2.0,),
-        pair_filter="native",
+        distance_kernel="native",
         padding=_Padding(capacity=None, value=2),
     )
 
@@ -688,49 +678,9 @@ def test_native_matches_dense_reference() -> None:
     assert native_pairs == dense_pairs
 
 
-def test_pair_filter_native_conflicts_with_distance_kernel() -> None:
-    """`pair_filter="native"` combined with an explicit `distance_kernel`
-    must raise, not silently ignore one or the other: the native path
-    computes distances itself and has no way to honour a requested
-    formula."""
-    positions = torch.randn(20, 3)
-    tiles = Tiles(positions, tile=8)
-    tile_a, tile_b = tile_pairs(tiles, 3.0)
-
-    with pytest.raises(ValueError, match="explicit distance_kernel"):
-        _atom_pairs_within_thresholds(
-            tiles,
-            tile_a,
-            tile_b,
-            positions,
-            (3.0,),
-            distance_kernel="broadcast",
-            pair_filter="native",
-        )
-
-
-def test_native_distance_kernel_conflicts_with_python_pair_filter() -> None:
-    """`distance_kernel="native"` selects the native pair filter, so it
-    cannot be combined with `pair_filter="python"`."""
-    positions = torch.randn(20, 3)
-    tiles = Tiles(positions, tile=8)
-    tile_a, tile_b = tile_pairs(tiles, 3.0)
-
-    with pytest.raises(ValueError, match="pair_filter='python'"):
-        _atom_pairs_within_thresholds(
-            tiles,
-            tile_a,
-            tile_b,
-            positions,
-            (3.0,),
-            distance_kernel="native",
-            pair_filter="python",
-        )
-
-
 @pytest.mark.cuda
-def test_pair_filter_native_not_applicable_off_cpu() -> None:
-    """`pair_filter="native"` is CPU-only; requesting it on another device
+def test_native_kernel_not_applicable_off_cpu() -> None:
+    """`distance_kernel="native"` is CPU-only; requesting it on another device
     must raise rather than silently falling back to the Python path."""
     device = torch.device("cuda")
     positions = torch.randn(20, 3, device=device)
@@ -739,7 +689,7 @@ def test_pair_filter_native_not_applicable_off_cpu() -> None:
 
     with pytest.raises(ValueError, match="not applicable"):
         _atom_pairs_within_thresholds(
-            tiles, tile_a, tile_b, positions, (3.0,), pair_filter="native"
+            tiles, tile_a, tile_b, positions, (3.0,), distance_kernel="native"
         )
 
 
@@ -760,7 +710,7 @@ def test_half_precision_uses_the_python_path(dtype: torch.dtype) -> None:
         tiles, tile_a, tile_b, positions, (cutoff,)
     )
     ((python_i, python_j, _),) = _atom_pairs_within_thresholds(
-        tiles, tile_a, tile_b, positions, (cutoff,), pair_filter="python"
+        tiles, tile_a, tile_b, positions, (cutoff,), distance_kernel="baddbmm"
     )
 
     assert automatic_i.shape[0] > 0, "test needs a system with real pairs"
@@ -768,8 +718,8 @@ def test_half_precision_uses_the_python_path(dtype: torch.dtype) -> None:
     assert torch.equal(automatic_j, python_j)
 
 
-def test_pair_filter_native_not_applicable_for_half_precision() -> None:
-    """`pair_filter="native"` with positions of a dtype the kernel is not
+def test_native_kernel_not_applicable_for_half_precision() -> None:
+    """`distance_kernel="native"` with positions of a dtype the kernel is not
     compiled for must raise and name the dtype, not fail inside the
     native dispatch."""
     positions = torch.randn(20, 3, dtype=torch.float16)
@@ -778,7 +728,7 @@ def test_pair_filter_native_not_applicable_for_half_precision() -> None:
 
     with pytest.raises(ValueError, match="float32 or float64"):
         _atom_pairs_within_thresholds(
-            tiles, tile_a, tile_b, positions, (3.0,), pair_filter="native"
+            tiles, tile_a, tile_b, positions, (3.0,), distance_kernel="native"
         )
 
 
@@ -855,7 +805,7 @@ def test_without_the_extension_the_pair_filter_returns_nothing(
     assert result is None
 
 
-def test_pair_filter_native_without_the_extension_raises(
+def test_native_kernel_without_the_extension_raises(
     monkeypatch: pytest.MonkeyPatch, fresh_load: None
 ) -> None:
     """Requested explicitly, a missing extension is an error, where the
@@ -867,14 +817,14 @@ def test_pair_filter_native_without_the_extension_raises(
 
     with pytest.raises(ValueError, match="selected, but it is disabled"):
         _atom_pairs_within_thresholds(
-            tiles, tile_a, tile_b, positions, (3.0,), pair_filter="native"
+            tiles, tile_a, tile_b, positions, (3.0,), distance_kernel="native"
         )
 
     ((automatic_i, automatic_j, _),) = _atom_pairs_within_thresholds(
         tiles, tile_a, tile_b, positions, (3.0,)
     )
     ((python_i, python_j, _),) = _atom_pairs_within_thresholds(
-        tiles, tile_a, tile_b, positions, (3.0,), pair_filter="python"
+        tiles, tile_a, tile_b, positions, (3.0,), distance_kernel="baddbmm"
     )
     assert torch.equal(automatic_i, python_i)
     assert torch.equal(automatic_j, python_j)
@@ -979,3 +929,82 @@ def test_a_failed_build_with_added_flags_warns(
         info = _native.build_info()
 
     assert info.origin == "unavailable"
+
+
+@pytest.mark.native
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_periodic_neighborlist_native_matches_python_bit_for_bit(
+    dtype: torch.dtype,
+) -> None:
+    """
+    End-to-end periodic `build_neighborlist` and `build_neighborlists` with
+    `distance_kernel="native"` match `distance_kernel="broadcast"` bit-for-bit
+    across wrapped, unwrapped, int64-shift, truncated-capacity, empty,
+    multi-threshold, and batched cells.
+    """
+    dd: DD = {"device": torch.device("cpu"), "dtype": dtype}
+    gen = torch.Generator().manual_seed(9)
+    lat = torch.tensor(
+        [[9.0, 0.0, 0.0], [1.5, 8.5, 0.0], [0.5, -1.0, 9.5]], **dd
+    )
+    per = torch.tensor([True, True, True])
+    pos = torch.rand((40, 3), generator=gen, dtype=dtype) @ lat
+    wrapped_cell = hydrogens(pos, lattice=lat, periodic=per)
+
+    # Unwrapped cell with moderate offsets (int16 shifts).
+    unwrapped_pos = pos.clone()
+    unwrapped_pos[::2] += 12.0 * lat[0] - 7.0 * lat[1]
+    unwrapped_cell = wrapped_cell.replace(positions=unwrapped_pos)
+
+    # Batched mixed periodicity with padding.
+    cubic = load_structure("other", "periodic_cubic", dd)
+    slab = cubic.replace(periodic=torch.tensor([True, True, False]))
+    wire = cubic.replace(periodic=torch.tensor([True, False, False]))
+    mixed_batch = pack_structures([cubic, slab, wire])
+
+    cases = [
+        (wrapped_cell, 5.5, None),
+        (wrapped_cell, 5.5, 32),  # truncated capacity + phantom padding
+        (unwrapped_cell, 5.5, None),
+        (mixed_batch, 6.0, None),
+        (
+            hydrogens(
+                torch.tensor([[0.0, 0.0, 0.0], [4.0, 4.0, 4.0]], **dd),
+                lattice=lat,
+                periodic=per,
+            ),
+            0.05,  # empty 0-pair periodic list
+            None,
+        ),
+    ]
+    if dtype == torch.float64:
+        # Huge unwrapped offset forces int64 shifts (> 16383 cells away).
+        far_pos = pos.clone()
+        far_pos[0] += 20_000.0 * lat[0]
+        cases.append((wrapped_cell.replace(positions=far_pos), 5.5, None))
+
+    for structure, cutoff, capacity in cases:
+        nbl_nat = build_neighborlist(
+            structure, cutoff, capacity=capacity, distance_kernel="native"
+        )
+        nbl_py = build_neighborlist(
+            structure, cutoff, capacity=capacity, distance_kernel="broadcast"
+        )
+        assert nbl_nat.overflow == nbl_py.overflow
+        assert torch.equal(nbl_nat.idx_i, nbl_py.idx_i)
+        assert torch.equal(nbl_nat.idx_j, nbl_py.idx_j)
+        assert torch.equal(nbl_nat.shift, nbl_py.shift)
+        assert torch.equal(nbl_nat.mask, nbl_py.mask)
+
+    # Multi-threshold fused periodic search matches Python on every threshold.
+    multi_nat = build_neighborlists(
+        wrapped_cell, (3.5, 5.5), distance_kernel="native"
+    )
+    multi_py = build_neighborlists(
+        wrapped_cell, (3.5, 5.5), distance_kernel="broadcast"
+    )
+    for nbl_nat, nbl_py in zip(multi_nat, multi_py):
+        assert torch.equal(nbl_nat.idx_i, nbl_py.idx_i)
+        assert torch.equal(nbl_nat.idx_j, nbl_py.idx_j)
+        assert torch.equal(nbl_nat.shift, nbl_py.shift)
+        assert torch.equal(nbl_nat.mask, nbl_py.mask)

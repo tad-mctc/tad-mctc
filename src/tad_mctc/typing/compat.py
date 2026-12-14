@@ -35,7 +35,6 @@ __all__ = [
     "CacheKey",
     "Callable",
     "CountingFunction",
-    "DampingFunction",
     "Generator",
     "NotRequired",
     "PairWeightFunction",
@@ -43,7 +42,6 @@ __all__ = [
     "Self",
     "Sequence",
     "Size",
-    "Sliceable",
     "TableFunction",
     "Tensor",
     "TensorOrTensors",
@@ -71,15 +69,10 @@ else:
 from collections.abc import Callable, Generator, Sequence
 from typing import TypeAlias, TypeGuard
 
-CountingFunction = Callable[..., Tensor]
+CountingFunction = Callable[[Tensor, Tensor], Tensor]
 """
-Signature every counting function (``exp_count``, ``erf_count``,
-``gfn2_count``, and their derivatives) satisfies: ``(r, r0, *params) ->
-Tensor``, where ``*params`` is each function's own set of optional
-control parameters (a single ``kcn`` for ``exp_count``, ``kcn`` and
-``norm_exp`` for ``erf_count``, ``ka``/``kb``/``r_shift`` for
-``gfn2_count``). ``Callable[[Tensor, Tensor], Tensor]`` would reject
-every call that passes one of those.
+Signature every counting callable (``ExpCount``, ``ErfCount``, ``GFN2Count``,
+or a custom function) satisfies: ``(r, r0) -> Tensor``.
 """
 
 # `(en_i, en_j) -> Tensor`: the weight on atom j's count as it is added to
@@ -105,14 +98,9 @@ class TableFunction(Protocol):
     ) -> Tensor: ...
 
 
-# "from __future__ import annotations" only affects type annotations
-# not type aliases, hence "|" is not allowed before Python 3.10
-
 PathLike = str | Path
-Sliceable = list[Tensor] | tuple[Tensor, ...]
 Size = list[int] | tuple[int, ...] | torch.Size
 TensorOrTensors = list[Tensor] | tuple[Tensor, ...] | Tensor
-DampingFunction = Callable[[int, Tensor, Tensor, dict[str, Tensor]], Tensor]
 
 CacheKey = tuple[int, str, tuple[Any, ...], frozenset[tuple[str, Any]]]
 

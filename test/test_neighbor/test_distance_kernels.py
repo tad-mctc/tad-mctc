@@ -178,20 +178,25 @@ def test_build_neighborlist_distance_kernel_triton_off_cuda_raises() -> None:
 
 
 def test_split_lattice() -> None:
+    """`split_lattice` masks inactive rows and requires `periodic` for cells."""
     cell = torch.eye(3)
+    per_3d = torch.tensor([True, True, True])
 
-    assert split_lattice(None) == (None, None)
+    assert split_lattice(None, None) == (None, None)
+
+    with pytest.raises(ValueError, match="periodic"):
+        split_lattice(cell, None)
 
     for single in (cell, cell.unsqueeze(0)):
-        shared, per_system = split_lattice(single)
+        shared, per_system = split_lattice(single, per_3d)
         assert per_system is None
         assert shared is not None and shared.shape == (3, 3)
 
-    shared, per_system = split_lattice(cell.expand(4, 3, 3))
+    shared, per_system = split_lattice(cell.expand(4, 3, 3), per_3d)
     assert shared is None
     assert per_system is not None and per_system.shape == (4, 3, 3)
 
-    # Passing `periodic` masks inactive rows (including NaN/Inf) to zero.
+    # Inactive rows (including NaN/Inf) are masked to zero.
     lat_nan = torch.tensor(
         [
             [5.0, 0.0, 0.0],

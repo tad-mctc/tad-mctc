@@ -27,7 +27,7 @@ from __future__ import annotations
 import torch
 
 from tad_mctc.ncoord.common import _masked_pair_counts
-from tad_mctc.ncoord.count import exp_count
+from tad_mctc.ncoord.count import ExpCount
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
@@ -70,7 +70,7 @@ def test_masked_zero_distance_has_finite_derivatives() -> None:
     valid = torch.tensor([False, True], device=DEVICE)
 
     counts = _masked_pair_counts(
-        distance_squared, rcov_pair_sum, valid, count=exp_count, cutoff=25.0
+        distance_squared, rcov_pair_sum, valid, count=ExpCount(), cutoff=25.0
     )
     (first,) = torch.autograd.grad(
         counts.sum(), distance_squared, create_graph=True

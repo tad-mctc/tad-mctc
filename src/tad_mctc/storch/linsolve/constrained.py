@@ -86,7 +86,6 @@ class _ProjectedCGSolver:
     residual_scale: Operator | None
     m: int
     align_c: Callable[[Tensor, Tensor], Tensor] = _align_constraint
-    has_cache: bool = False
 
     def solve(
         self,
@@ -213,8 +212,8 @@ def constrained_solve(
         ``maxiter``.
     early_exit : bool | None, optional
         Whether to stop once all systems are inactive. ``None`` (default)
-        stops early unless a tensor is ``vmap``-batched or
-        ``torch.compile`` is tracing.
+        stops early unless ``torch.compile`` is tracing or on the meta
+        device.
 
     Returns
     -------

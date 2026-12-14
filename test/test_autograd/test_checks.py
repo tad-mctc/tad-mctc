@@ -29,43 +29,17 @@ from tad_mctc.tools.testing import requires_compile
 from ..utils import compile_fullgraph
 
 
-def test_is_gradtracking_true(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Should return True when torch._C._functorch.is_gradtrackingtensor is True."""
-    dummy = object()
-    monkeypatch.setattr(
-        getattr(torch._C, "_functorch"),
-        "is_gradtrackingtensor",
-        lambda x: True,
-    )
-    assert checks.is_gradtracking(dummy) is True  # type: ignore[arg-type]
-
-
-def test_is_gradtracking_false(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Should return False when torch._C._functorch.is_gradtrackingtensor is False."""
-    dummy = object()
-    monkeypatch.setattr(
-        getattr(torch._C, "_functorch"),
-        "is_gradtrackingtensor",
-        lambda x: False,
-    )
-    assert checks.is_gradtracking(dummy) is False  # type: ignore[arg-type]
-
-
-###############################################################################
-
-
 def test_plain_tensor_behavior() -> None:
-    # A plain torch.Tensor should not be seen as grad-tracking or batched
+    """Plain tensors report False for every functorch check."""
     t = torch.tensor([1.0, 2.0, 3.0])
-    assert checks.is_gradtracking(t) is False
     assert checks.is_vmapped(t) is False
     assert checks.is_functorch_tensor(t) is False
 
 
 def test_gradtracking_tensor_via_grad() -> None:
-    # grad(f) returns a grad-tracking tensor when applied
+    """`jacrev` produces a functorch tensor that is not `vmap`-batched."""
+
     def f(x: torch.Tensor) -> torch.Tensor:
-        assert checks.is_gradtracking(x) is True
         assert checks.is_vmapped(x) is False
         assert checks.is_functorch_tensor(x) is True
 
@@ -76,9 +50,9 @@ def test_gradtracking_tensor_via_grad() -> None:
 
 
 def test_batched_tensor_via_vmap() -> None:
-    # vmap wraps a tensor into a batched tensor
+    """`vmap` produces a batched functorch tensor."""
+
     def f(x: torch.Tensor) -> torch.Tensor:
-        assert checks.is_gradtracking(x) is False
         assert checks.is_vmapped(x) is True
         assert checks.is_functorch_tensor(x) is True
 
@@ -89,10 +63,9 @@ def test_batched_tensor_via_vmap() -> None:
 
 
 def test_grad_and_batched_tensor() -> None:
-    # Combine grad + vmap to get a tensor that is both
+    """Nested `vmap(grad(...))` is reported as both batched and functorch."""
+
     def f(x: torch.Tensor) -> torch.Tensor:
-        assert checks.is_gradtracking(x) is True
-        # found below the grad-tracking layer
         assert checks.is_vmapped(x) is True
         assert checks.is_functorch_tensor(x) is True
 
@@ -154,7 +127,6 @@ def test_vmapped_vs_functorch_under_transforms(
 @pytest.mark.parametrize(
     "check",
     [
-        checks.is_gradtracking,
         checks.is_vmapped,
         checks.is_functorch_tensor,
         checks.is_active_transform,
@@ -183,7 +155,6 @@ def test_true_under_compile(check: Callable[[torch.Tensor], bool]) -> None:
 @pytest.mark.parametrize(
     "check",
     [
-        checks.is_gradtracking,
         checks.is_vmapped,
         checks.is_functorch_tensor,
         checks.is_active_transform,

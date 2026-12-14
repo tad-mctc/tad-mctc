@@ -22,18 +22,12 @@ from typing import Any
 
 import torch
 
+from ...autograd._function import vmap_to_front
 from ...autograd.nested import nested_jvp
 from ...tools.compile import is_compiling, reject_forward_mode
 from ...typing import Tensor
 
 __all__ = ["mask_converged"]
-
-
-def _front(value: Tensor, dim: int | None, size: int) -> Tensor:
-    """Make a vmap dimension an ordinary leading batch dimension."""
-    if dim is None:
-        return value.expand(size, *value.shape)
-    return value.movedim(dim, 0)
 
 
 class _ConvergenceMaskReverse(torch.autograd.Function):
@@ -71,8 +65,8 @@ class _ConvergenceMaskReverse(torch.autograd.Function):
     ) -> tuple[Tensor, int]:
         return (
             mask_converged(
-                _front(solution, in_dims[0], info.batch_size),
-                _front(converged, in_dims[1], info.batch_size),
+                vmap_to_front(solution, in_dims[0], info.batch_size),
+                vmap_to_front(converged, in_dims[1], info.batch_size),
             ),
             0,
         )
@@ -137,9 +131,9 @@ class _ConvergenceTangent(torch.autograd.Function):
     ) -> tuple[Tensor, int]:
         return (
             _ConvergenceTangent.apply(
-                _front(tangent, in_dims[0], info.batch_size),
-                _front(primal, in_dims[1], info.batch_size),
-                _front(converged, in_dims[2], info.batch_size),
+                vmap_to_front(tangent, in_dims[0], info.batch_size),
+                vmap_to_front(primal, in_dims[1], info.batch_size),
+                vmap_to_front(converged, in_dims[2], info.batch_size),
             ),
             0,
         )

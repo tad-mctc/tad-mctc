@@ -66,6 +66,7 @@
 #include <numeric>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 #include <omp.h>
@@ -540,6 +541,84 @@ void write_pairs(
   }
 }
 
+// Writes remapped ghost pairs directly into `(idx_i, idx_j, pair_shift)`,
+// orienting each pair with its primary side first and writing relative shifts
+// `shift[other] - shift[anchor]` without intermediate ghost-pair buffers.
+template <typename scalar_t, typename shift_t>
+void write_remapped_pairs(
+  const CandidateSearch<scalar_t> &search,
+  const HitMasks &masks,
+  int64_t n_candidates,
+  int nthreads,
+  const std::vector<std::vector<int64_t>> &offsets,
+  const int32_t *owner_ptr,
+  const shift_t *shift_ptr,
+  std::vector<torch::Tensor> &idx_i,
+  std::vector<torch::Tensor> &idx_j,
+  std::vector<torch::Tensor> &pair_shift
+) {
+  using unsigned_t = std::make_unsigned_t<shift_t>;
+
+  const size_t n_thresholds = offsets.size();
+  const int64_t tile_width = masks.tile_width;
+  const int64_t n_words = masks.n_words;
+  std::vector<int32_t *> out_i(n_thresholds);
+  std::vector<int32_t *> out_j(n_thresholds);
+  std::vector<shift_t *> out_shift(n_thresholds);
+  std::vector<int64_t> length(n_thresholds);
+  for (size_t k = 0; k < n_thresholds; ++k) {
+    out_i[k] = idx_i[k].data_ptr<int32_t>();
+    out_j[k] = idx_j[k].data_ptr<int32_t>();
+    out_shift[k] = pair_shift[k].data_ptr<shift_t>();
+    length[k] = idx_i[k].size(0);
+  }
+
+#pragma omp parallel for num_threads(nthreads)                                 \
+  schedule(dynamic, kCandidatesPerChunk)
+  for (int64_t c = 0; c < n_candidates; ++c) {
+    const int64_t *index_a =
+      search.index_ptr + search.tile_a_ptr[c] * tile_width;
+    const int64_t *index_b =
+      search.index_ptr + search.tile_b_ptr[c] * tile_width;
+
+    for (size_t k = 0; k < n_thresholds; ++k) {
+      int64_t slot = offsets[k][static_cast<size_t>(c)];
+      const int64_t stop =
+        std::min(offsets[k][static_cast<size_t>(c + 1)], length[k]);
+      const MaskWord *mask = masks.rows(c, static_cast<int64_t>(k));
+
+      for (int64_t row = 0; row < tile_width && slot < stop; ++row) {
+        for (int64_t w = 0; w < n_words; ++w) {
+          MaskWord word = mask[row * n_words + w];
+          while (word != 0 && slot < stop) {
+            const int64_t col = w * kBitsPerWord + lowest_bit(word);
+            word &= word - 1;
+            const int64_t a = index_a[row];
+            const int64_t b = index_b[col];
+            const bool a_primary = search.anchor_ptr[a];
+            const int64_t anchor_g = a_primary ? a : b;
+            const int64_t other_g = a_primary ? b : a;
+
+            out_i[k][slot] = owner_ptr[anchor_g];
+            out_j[k][slot] = owner_ptr[other_g];
+
+            const shift_t *s_other = shift_ptr + other_g * 3;
+            const shift_t *s_anchor = shift_ptr + anchor_g * 3;
+            shift_t *s_out = out_shift[k] + slot * 3;
+            for (int axis = 0; axis < 3; ++axis) {
+              s_out[axis] = static_cast<shift_t>(
+                static_cast<unsigned_t>(s_other[axis]) -
+                static_cast<unsigned_t>(s_anchor[axis])
+              );
+            }
+            ++slot;
+          }
+        }
+      }
+    }
+  }
+}
+
 // Intel's and LLVM's OpenMP runtimes, which `icpx` and `clang++` link,
 // keep their threads spinning for a while after a parallel region (the
 // "blocktime", 200 ms by default). Torch runs its own thread pool, usually
@@ -583,8 +662,14 @@ int64_t capacity_for(
 // Both passes, templated on the positions' scalar type. A function of its
 // own because the `#pragma omp` lines of the passes may not appear inside
 // the macro call `AT_DISPATCH_FLOATING_TYPES(...)`.
+using SearchResult = std::tuple<
+  torch::Tensor,
+  torch::Tensor,
+  std::optional<torch::Tensor>,
+  int64_t>;
+
 template <typename scalar_t>
-std::vector<std::tuple<torch::Tensor, torch::Tensor, int64_t>> search_pairs(
+std::vector<SearchResult> search_pairs(
   const torch::Tensor &index,
   const torch::Tensor &valid,
   const torch::Tensor &tile_a,
@@ -592,6 +677,8 @@ std::vector<std::tuple<torch::Tensor, torch::Tensor, int64_t>> search_pairs(
   const torch::Tensor &positions,
   const std::vector<double> &thresholds_sq,
   const bool *anchor_ptr,
+  const int32_t *owner_ptr,
+  const torch::Tensor *shift_c,
   std::optional<int64_t> pad_value,
   std::optional<int64_t> capacity,
   int64_t capacity_bucket
@@ -636,9 +723,11 @@ std::vector<std::tuple<torch::Tensor, torch::Tensor, int64_t>> search_pairs(
 
   const auto offsets = record_hit_masks(search, n_candidates, nthreads, masks);
 
+  const bool remap = shift_c != nullptr;
   std::vector<int64_t> n_found(n_thresholds);
   std::vector<torch::Tensor> idx_i(n_thresholds);
   std::vector<torch::Tensor> idx_j(n_thresholds);
+  std::vector<torch::Tensor> pair_shift(remap ? n_thresholds : 0);
   for (size_t k = 0; k < n_thresholds; ++k) {
     n_found[k] = offsets[k].back();
     const int64_t length =
@@ -649,41 +738,82 @@ std::vector<std::tuple<torch::Tensor, torch::Tensor, int64_t>> search_pairs(
     idx_j[k] = torch::empty({length}, torch::kInt);
     request_huge_pages(idx_i[k].data_ptr(), idx_i[k].nbytes());
     request_huge_pages(idx_j[k].data_ptr(), idx_j[k].nbytes());
+    if (remap) {
+      pair_shift[k] = torch::empty({length, 3}, shift_c->options());
+      request_huge_pages(pair_shift[k].data_ptr(), pair_shift[k].nbytes());
+    }
   }
 
-  write_pairs(search, masks, n_candidates, nthreads, offsets, idx_i, idx_j);
+  if (!remap) {
+    write_pairs(search, masks, n_candidates, nthreads, offsets, idx_i, idx_j);
+  } else if (shift_c->scalar_type() == torch::kShort) {
+    write_remapped_pairs<scalar_t, int16_t>(
+      search,
+      masks,
+      n_candidates,
+      nthreads,
+      offsets,
+      owner_ptr,
+      shift_c->data_ptr<int16_t>(),
+      idx_i,
+      idx_j,
+      pair_shift
+    );
+  } else {
+    write_remapped_pairs<scalar_t, int64_t>(
+      search,
+      masks,
+      n_candidates,
+      nthreads,
+      offsets,
+      owner_ptr,
+      shift_c->data_ptr<int64_t>(),
+      idx_i,
+      idx_j,
+      pair_shift
+    );
+  }
 
-  std::vector<std::tuple<torch::Tensor, torch::Tensor, int64_t>> results;
+  std::vector<SearchResult> results;
+  results.reserve(n_thresholds);
   for (size_t k = 0; k < n_thresholds; ++k) {
     const int64_t n_padding = idx_i[k].size(0) - n_found[k];
     if (n_padding > 0) {
       idx_i[k].narrow(0, n_found[k], n_padding).fill_(*pad_value);
       idx_j[k].narrow(0, n_found[k], n_padding).fill_(*pad_value);
+      if (remap) { pair_shift[k].narrow(0, n_found[k], n_padding).zero_(); }
     }
-    results.emplace_back(idx_i[k], idx_j[k], n_found[k]);
+    if (remap) {
+      results.emplace_back(idx_i[k], idx_j[k], pair_shift[k], n_found[k]);
+    } else {
+      results.emplace_back(idx_i[k], idx_j[k], std::nullopt, n_found[k]);
+    }
   }
   return results;
 }
 
 } // namespace
 
-// Returns, per threshold, `(idx_i, idx_j, n_found)`. Without `pad_value`,
-// `idx_i`/`idx_j` hold exactly the `n_found` pairs. With it, they have the
-// capacity of `capacity_for`: the pairs first (truncated to that capacity)
-// and `pad_value` in the slots after them.
-std::vector<std::tuple<torch::Tensor, torch::Tensor, int64_t>>
-  atom_pairs_within_thresholds_cpu(
-    torch::Tensor index,
-    torch::Tensor valid,
-    torch::Tensor tile_a,
-    torch::Tensor tile_b,
-    torch::Tensor positions,
-    std::vector<double> thresholds_sq,
-    std::optional<torch::Tensor> anchor,
-    std::optional<int64_t> pad_value,
-    std::optional<int64_t> capacity,
-    int64_t capacity_bucket
-  ) {
+// Returns, per threshold, `(idx_i, idx_j, pair_shift, n_found)`. Without
+// `owner`/`shift`, `pair_shift` is `None`. With `owner`/`shift` (and
+// `anchor`), ghost pairs are oriented and remapped directly into atom indices
+// and relative image shifts in the write pass. Without `pad_value`, outputs
+// hold exactly `n_found` pairs; with it, they have `capacity_for` slots with
+// `pad_value` (and zero shifts) in the trailing padding slots.
+std::vector<SearchResult> atom_pairs_within_thresholds_cpu(
+  torch::Tensor index,
+  torch::Tensor valid,
+  torch::Tensor tile_a,
+  torch::Tensor tile_b,
+  torch::Tensor positions,
+  std::vector<double> thresholds_sq,
+  std::optional<torch::Tensor> anchor,
+  std::optional<int64_t> pad_value,
+  std::optional<int64_t> capacity,
+  int64_t capacity_bucket,
+  std::optional<torch::Tensor> owner,
+  std::optional<torch::Tensor> shift
+) {
   TORCH_CHECK(index.device().is_cpu(), "index must be a CPU tensor");
   TORCH_CHECK(valid.device().is_cpu(), "valid must be a CPU tensor");
   TORCH_CHECK(tile_a.device().is_cpu(), "tile_a must be a CPU tensor");
@@ -703,6 +833,10 @@ std::vector<std::tuple<torch::Tensor, torch::Tensor, int64_t>>
   );
   TORCH_CHECK(capacity_bucket >= 1, "capacity_bucket must be positive");
   TORCH_CHECK(!thresholds_sq.empty(), "at least one threshold is required");
+  TORCH_CHECK(
+    owner.has_value() == shift.has_value(),
+    "owner and shift must both be provided or both omitted"
+  );
 
   // The pair indices are written as `int32_t`. Every real index is below
   // the number of positions, and the padding value is written as it is. The
@@ -743,7 +877,36 @@ std::vector<std::tuple<torch::Tensor, torch::Tensor, int64_t>>
     anchor_ptr = anchor_c.data_ptr<bool>();
   }
 
-  std::vector<std::tuple<torch::Tensor, torch::Tensor, int64_t>> results;
+  torch::Tensor owner_c;
+  torch::Tensor shift_c;
+  const int32_t *owner_ptr = nullptr;
+  const torch::Tensor *shift_ptr = nullptr;
+  if (owner.has_value()) {
+    TORCH_CHECK(anchor.has_value(), "owner and shift require anchor");
+    TORCH_CHECK(owner->device().is_cpu(), "owner must be a CPU tensor");
+    TORCH_CHECK(shift->device().is_cpu(), "shift must be a CPU tensor");
+    TORCH_CHECK(
+      owner->dim() == 1 && owner->scalar_type() == torch::kInt &&
+        owner->size(0) == positions.size(0),
+      "owner must be a 1D int32 tensor matching positions"
+    );
+    TORCH_CHECK(
+      shift->dim() == 2 && shift->size(0) == positions.size(0) &&
+        shift->size(1) == 3,
+      "shift must have shape (nat, 3) matching positions"
+    );
+    TORCH_CHECK(
+      shift->scalar_type() == torch::kShort ||
+        shift->scalar_type() == torch::kLong,
+      "shift must be int16 or int64"
+    );
+    owner_c = owner->contiguous();
+    shift_c = shift->contiguous();
+    owner_ptr = owner_c.data_ptr<int32_t>();
+    shift_ptr = &shift_c;
+  }
+
+  std::vector<SearchResult> results;
   AT_DISPATCH_FLOATING_TYPES(
     positions.scalar_type(), "atom_pairs_within_thresholds_cpu", [&] {
       results = search_pairs<scalar_t>(
@@ -754,6 +917,8 @@ std::vector<std::tuple<torch::Tensor, torch::Tensor, int64_t>>
         positions.contiguous(),
         thresholds_sq,
         anchor_ptr,
+        owner_ptr,
+        shift_ptr,
         pad_value,
         capacity,
         capacity_bucket
@@ -789,6 +954,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::arg("anchor") = py::none(),
     py::arg("pad_value") = py::none(),
     py::arg("capacity") = py::none(),
-    py::arg("capacity_bucket") = 1
+    py::arg("capacity_bucket") = 1,
+    py::arg("owner") = py::none(),
+    py::arg("shift") = py::none()
   );
 }

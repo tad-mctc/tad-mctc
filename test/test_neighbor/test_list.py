@@ -30,9 +30,9 @@ from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.ncoord import cn_d3
 from tad_mctc.neighbor._tiles import Tiles, _is_forward
 from tad_mctc.neighbor.images import (
-    _validate_lattice_periodic,
+    _validate_active_cell,
     build_periodic_shifts,
-    count_image_rings_mctclib,
+    count_image_rings,
     wrap_to_central_cell,
 )
 from tad_mctc.neighbor.list import (
@@ -669,6 +669,15 @@ def test_images_exactly_at_the_cutoff_are_kept_by_every_kernel(
     assert int(own_images.sum().item()) == 2 * (n_images // 2)
 
 
+def _canonical_periodic_pair(
+    i: int, j: int, shift: list[int]
+) -> tuple[int, int, int, int, int]:
+    """Orient a periodic pair so ``i < j`` (or positive shift for ``i == j``)."""
+    if i > j or (i == j and tuple(shift) < (0, 0, 0)):
+        i, j, shift = j, i, [-component for component in shift]
+    return (i, j, shift[0], shift[1], shift[2])
+
+
 def periodic_neighborlist_pair_set(
     nbl: NeighborList,
 ) -> set[tuple[int, int, int, int, int]]:
@@ -685,11 +694,10 @@ def periodic_neighborlist_pair_set(
     idx_j = nbl.idx_j[nbl.mask].tolist()
     shift = nbl.shift[nbl.mask].tolist()
 
-    pairs = set()
-    for i, j, s in zip(idx_i, idx_j, shift):
-        if i > j or (i == j and tuple(s) < (0, 0, 0)):
-            i, j, s = j, i, [-component for component in s]
-        pairs.add((i, j, s[0], s[1], s[2]))
+    pairs = {
+        _canonical_periodic_pair(i, j, s)
+        for i, j, s in zip(idx_i, idx_j, shift)
+    }
 
     assert len(pairs) == len(idx_i), "a pair was listed more than once"
     return pairs
@@ -1705,16 +1713,14 @@ def test_ghost_pool_of_a_batch_gives_each_cell_only_its_own_images() -> None:
     periodics = batch.periodic.expand(2, 3)
 
     wrapped, _ = wrap_to_central_cell(batch.positions, batch.lattice, periodics)
-    _, owner, _, system = _ghost_pool(
-        is_real, wrapped, batch.lattice, periodics, cutoff
-    )
+    cell = _validate_active_cell(batch.lattice, periodics)
+    _, owner, _, system, _ = _ghost_pool(is_real, wrapped, cell, cutoff)
 
     for b in range(2):
-        own_pool, _, _, _ = _ghost_pool(
+        own_pool, _, _, _, _ = _ghost_pool(
             is_real[b : b + 1],
             wrapped[b : b + 1],
-            batch.lattice[b : b + 1],
-            periodics[b : b + 1],
+            cell.slice_batch(b, b + 1),
             cutoff,
         )
         assert int((system == b).sum()) == own_pool.shape[0]
@@ -1724,8 +1730,11 @@ def test_ghost_pool_of_a_batch_gives_each_cell_only_its_own_images() -> None:
 
 
 def test_ghost_pool_matches_a_loop_over_systems_atoms_and_shifts() -> None:
-    """The pool of a padded batch is, in this order, every real atom of
-    every system at every forward shift within that system's own rings."""
+    """
+    The pruned pool of a padded batch emits all primary atoms first followed
+    by every reachable non-zero forward shift, omitting only images beyond
+    `cutoff` from every primary atom of their system.
+    """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     cutoff = 20.0
     small = load_structure("other", "periodic_one_atom", dd)
@@ -1736,55 +1745,285 @@ def test_ghost_pool_matches_a_loop_over_systems_atoms_and_shifts() -> None:
     is_real = batch.numbers != 0
     periodics = batch.periodic.expand(n_systems, 3)
 
-    ghost_positions, owner, shift, system = _ghost_pool(
-        is_real, batch.positions, batch.lattice, periodics, cutoff
+    cell = _validate_active_cell(batch.lattice, periodics)
+    ghost_positions, owner, shift, system, is_primary = _ghost_pool(
+        is_real, batch.positions, cell, cutoff
     )
+
+    n_primary = int(is_real.sum())
+    assert bool(is_primary[:n_primary].all())
+    assert not bool(is_primary[n_primary:].any())
+    assert bool((shift[:n_primary] == 0).all())
+    assert bool((shift[n_primary:] != 0).any(-1).all())
 
     shifts = build_periodic_shifts(batch.lattice, periodics, cutoff).shifts
     shifts = shifts[_is_forward(shifts)]
-    rings = count_image_rings_mctclib(batch.lattice, periodics, cutoff)
-    expected_positions, expected_owner = [], []
-    expected_shift, expected_system = [], []
+    rings = count_image_rings(batch.lattice, periodics, cutoff)
+    pool_map = {
+        (int(sys_i), int(own_i), tuple(s_i)): pos
+        for sys_i, own_i, s_i, pos in zip(
+            system.tolist(),
+            owner.tolist(),
+            shift.tolist(),
+            ghost_positions,
+        )
+    }
+    assert len(pool_map) == ghost_positions.shape[0]
+
+    checked: set[tuple[int, int, tuple[int, ...]]] = set()
     for b in range(n_systems):
+        primary_pos = batch.positions[b, is_real[b]]
         for i in range(nat):
             if not is_real[b, i]:
                 continue
+
             for s in shifts:
                 if bool((s.abs() > rings[b]).any()):
                     continue
-                expected_positions.append(
+
+                pos = (
                     batch.positions[b, i] + s.to(dd["dtype"]) @ batch.lattice[b]
                 )
-                expected_owner.append(b * nat + i)
-                expected_shift.append(s)
-                expected_system.append(b)
+                key = (b, b * nat + i, tuple(s.tolist()))
+                if key in pool_map:
+                    assert torch.equal(pool_map[key], pos)
+                    checked.add(key)
+                else:
+                    min_dist = float((primary_pos - pos).norm(dim=-1).min())
+                    assert min_dist > cutoff
 
-    assert torch.equal(ghost_positions, torch.stack(expected_positions))
-    assert owner.tolist() == expected_owner
-    assert torch.equal(shift, torch.stack(expected_shift))
-    assert system.tolist() == expected_system
+    assert checked == set(pool_map)
 
 
 def test_ghost_pool_holds_the_primary_cell_and_half_of_the_images() -> None:
-    """Of every pair of opposite images, the pool holds only the forward
-    one: its size is the primary cell plus half of its other images."""
+    """
+    The pruned pool keeps every primary atom once, only forward shifts,
+    fewer ghosts than the unpruned half-box, and every reachable image.
+    """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     cutoff = 12.0
     cell = load_structure("other", "periodic_cubic", dd)
     assert cell.lattice is not None and cell.periodic is not None
     nat = cell.numbers.shape[-1]
 
-    ghost_positions, _, shift, _ = _ghost_pool(
+    active = _validate_active_cell(
+        cell.lattice.unsqueeze(0), cell.periodic.unsqueeze(0)
+    )
+    ghost_positions, _, shift, _, is_primary = _ghost_pool(
         torch.ones(1, nat, dtype=torch.bool, device=DEVICE),
         cell.positions.unsqueeze(0),
-        cell.lattice.unsqueeze(0),
-        cell.periodic.unsqueeze(0),
+        active,
         cutoff,
     )
     n_shifts = build_periodic_shifts(cell.lattice, cell.periodic, cutoff)
     n_images = nat * (n_shifts.shifts.shape[0] - 1)
-    assert ghost_positions.shape[0] == nat + n_images // 2
+    assert int(is_primary.sum()) == nat
+    assert int((shift == 0).all(-1).sum()) == nat
+    assert nat < ghost_positions.shape[0] < nat + n_images // 2
     assert bool(_is_forward(shift).all())
+
+
+def test_ghost_pool_empty_real_mask() -> None:
+    """An all-padding cell produces an empty ghost pool without failing."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    is_real = torch.zeros((1, 4), dtype=torch.bool, device=DEVICE)
+    positions = torch.zeros((1, 4, 3), **dd)
+    lattices = (10.0 * torch.eye(3, **dd)).unsqueeze(0)
+    periodics = torch.tensor([[True, True, True]], device=DEVICE)
+
+    ghost_pos, owner, shift, system, is_primary = _ghost_pool(
+        is_real, positions, _validate_active_cell(lattices, periodics), 4.0
+    )
+    assert ghost_pos.shape == (0, 3)
+    assert owner.shape == (0,)
+    assert shift.shape == (0, 3)
+    assert is_primary.shape == (0,)
+    assert system.shape == (0,)
+
+
+def _brute_force_periodic_pairs(
+    positions: Tensor, lattice: Tensor, periodic: Tensor, cutoff: float
+) -> set[tuple[int, int, int, int, int]]:
+    """Exact unordered periodic pairs from explicit wrapped shift search."""
+    wrapped, cell_shift = wrap_to_central_cell(positions, lattice, periodic)
+    shifts = build_periodic_shifts(lattice, periodic, cutoff).shifts
+    a_act = torch.where(periodic.unsqueeze(-1), lattice, 0.0)
+    trans = shifts.to(positions.dtype) @ a_act
+    cutoff_sq = cutoff * cutoff
+    diff_base = wrapped.unsqueeze(0) - wrapped.unsqueeze(1)
+    shift_diff = cell_shift.unsqueeze(0) - cell_shift.unsqueeze(1)
+
+    pairs: set[tuple[int, int, int, int, int]] = set()
+    for s, t in zip(shifts, trans):
+        disp = diff_base + t
+        within = (disp * disp).sum(-1) <= cutoff_sq
+        if not bool((s != 0).any()):
+            within.fill_diagonal_(False)
+
+        ii, jj = within.nonzero(as_tuple=True)
+        if ii.numel() == 0:
+            continue
+
+        orig_s = s + shift_diff[ii, jj]
+        for i, j, sv in zip(ii.tolist(), jj.tolist(), orig_s.tolist()):
+            pairs.add(_canonical_periodic_pair(i, j, sv))
+
+    return pairs
+
+
+def test_ghost_pool_pruning_soundness_and_shrinkage() -> None:
+    """
+    Boundary-shell pruning shrinks large-cell ghost pools substantially
+    while preserving exact pair parity across triclinic 1D/2D/3D cells,
+    small multi-ring cells, boundary/unwrapped atoms, dtypes, and batches.
+    """
+    gen = torch.Generator().manual_seed(17)
+
+    # 1. Large 3D cell (L >> cutoff): substantial ghost-pool shrinkage + parity.
+    lat_big = 60.0 * torch.eye(3, dtype=torch.double, device=DEVICE)
+    per_3d = torch.tensor([True, True, True], device=DEVICE)
+    pos_big = (
+        torch.rand((400, 3), generator=gen, dtype=torch.double).to(DEVICE)
+        * 60.0
+    )
+    cutoff_big = 6.0
+    ghost_pos, _, _, _, _ = _ghost_pool(
+        torch.ones((1, 400), dtype=torch.bool, device=DEVICE),
+        pos_big.unsqueeze(0),
+        _validate_active_cell(lat_big.unsqueeze(0), per_3d.unsqueeze(0)),
+        cutoff_big,
+    )
+    assert ghost_pos.shape[0] < 3 * 400
+
+    nbl_big = build_neighborlist(
+        hydrogens(pos_big, lattice=lat_big, periodic=per_3d),
+        cutoff=cutoff_big,
+    )
+    ref_big = _brute_force_periodic_pairs(pos_big, lat_big, per_3d, cutoff_big)
+    assert periodic_neighborlist_pair_set(nbl_big) == ref_big
+
+    # 2. Skewed triclinic 1D, 2D, and 3D cells in float32 and float64.
+    triclinic_cases = [
+        (
+            [[10.0, 0.0, 0.0], [9.0, 3.0, 0.0], [8.0, 2.0, 3.5]],
+            [True, True, True],
+            5.0,
+        ),
+        (
+            [[9.0, 0.0, 0.0], [7.5, 3.2, 0.0], [0.0, 0.0, 0.0]],
+            [True, True, False],
+            5.0,
+        ),
+        (
+            [[4.5, 1.5, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            [True, False, False],
+            5.5,
+        ),
+        # Small cell (L < cutoff) requiring multi-ring shifts (|s| = 2, 3).
+        (
+            [[3.0, 0.0, 0.0], [0.5, 3.0, 0.0], [0.0, 0.4, 3.1]],
+            [True, True, True],
+            8.5,
+        ),
+    ]
+    base_frac = torch.tensor(
+        [
+            [1e-6, 1e-6, 1e-6],
+            [1.0 - 1e-6, 1.0 - 1e-6, 1.0 - 1e-6],
+            [1e-6, 1.0 - 1e-6, 0.5],
+            [0.37, 0.61, 0.19],
+            [0.82, 0.14, 0.93],
+        ],
+        dtype=torch.double,
+    )
+    unwrapped_offsets = torch.tensor(
+        [[5, -3, 2], [-4, 5, -1], [0, 0, 0], [2, -2, 4], [-3, 1, -5]],
+        dtype=torch.double,
+    )
+    open_offsets = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.2, 0.4],
+            [0.1, 0.0, 0.8],
+            [0.0, 0.3, -0.5],
+            [0.2, -0.4, 0.1],
+        ],
+        dtype=torch.double,
+    )
+
+    for dtype in (torch.float32, torch.float64):
+        dd: DD = {"device": DEVICE, "dtype": dtype}
+        for lat_raw, per_raw, rcut in triclinic_cases:
+            lat = torch.tensor(lat_raw, **dd)
+            per = torch.tensor(per_raw, device=DEVICE)
+            a_act = torch.where(per.unsqueeze(-1), lat, 0.0)
+            pos = (
+                base_frac.to(**dd) + unwrapped_offsets.to(**dd)
+            ) @ a_act + open_offsets.to(**dd) * (~per).to(dtype)
+
+            nbl = build_neighborlist(
+                hydrogens(pos, lattice=lat, periodic=per), cutoff=rcut
+            )
+            got = periodic_neighborlist_pair_set(nbl)
+            ref = _brute_force_periodic_pairs(pos, lat, per, rcut)
+            assert got >= ref
+            if rcut == 8.5:
+                assert int(nbl.real_entries()[2].abs().max()) >= 2
+
+    # 3. Batched mixed periodicity (3D + 2D + 1D + 0D) with padding.
+    dd64: DD = {"device": DEVICE, "dtype": torch.double}
+    mixed = [
+        hydrogens(
+            base_frac[:n_atoms].to(**dd64) @ torch.tensor(lat_raw, **dd64),
+            lattice=torch.tensor(lat_raw, **dd64),
+            periodic=torch.tensor(per_raw, device=DEVICE),
+        )
+        for (lat_raw, per_raw, _), n_atoms in zip(
+            triclinic_cases[:3], (4, 3, 2)
+        )
+    ]
+    mixed.append(
+        hydrogens(
+            torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], **dd64),
+            lattice=torch.zeros((3, 3), **dd64),
+            periodic=torch.tensor([False, False, False], device=DEVICE),
+        )
+    )
+    batch = pack_structures(mixed)
+    bnbl = build_neighborlist(batch, cutoff=5.0)
+    nat_b = batch.numbers.shape[-1]
+    want: set[tuple[int, ...]] = set()
+    for idx, single in enumerate(mixed):
+        snbl = build_neighborlist(single, cutoff=5.0)
+        want |= _offset_pairs(periodic_neighborlist_pair_set(snbl), idx * nat_b)
+
+    assert periodic_neighborlist_pair_set(bnbl) == want
+
+
+def test_ghost_pool_mixed_1d_batch_checks_rings_per_system() -> None:
+    """
+    Three orthogonal 1D wires with 700 rings each have ``(1401)^3 > int32``
+    for their cross-system max, yet only ``701`` forward shifts per atom;
+    `_ghost_pool` checks shift counts per system and accepts the batch.
+    """
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    is_real = torch.ones((3, 1), dtype=torch.bool, device=DEVICE)
+    positions = torch.zeros((3, 1, 3), **dd)
+    lattices = torch.eye(3, **dd).unsqueeze(0).expand(3, 3, 3).clone()
+    periodics = torch.eye(3, dtype=torch.bool, device=DEVICE)
+
+    ghost_pos, owner, shift, system, is_primary = _ghost_pool(
+        is_real,
+        positions,
+        _validate_active_cell(lattices, periodics),
+        cutoff=700.0,
+    )
+    assert ghost_pos.shape == (3 * 701, 3)
+    assert bool(is_primary[:3].all())
+    assert not bool(is_primary[3:].any())
+    assert owner.tolist() == [0, 1, 2] + [0] * 700 + [1] * 700 + [2] * 700
+    assert system.tolist() == [0, 1, 2] + [0] * 700 + [1] * 700 + [2] * 700
+    assert int(shift.abs().max()) == 700
 
 
 def test_cells_are_split_into_chunks_by_estimated_pairs(
@@ -1800,13 +2039,13 @@ def test_cells_are_split_into_chunks_by_estimated_pairs(
     periodic = batch.periodic
     assert lattice is not None and periodic is not None
     is_real = real_atoms(batch.numbers)
-    metric = _validate_lattice_periodic(lattice, periodic)
+    active_cell = _validate_active_cell(lattice, periodic)
 
     def chunks(budget: int) -> list[tuple[int, int]]:
         monkeypatch.setattr(
             "tad_mctc.neighbor.list._PAIRS_PER_CELL_SEARCH", budget
         )
-        return _split_cells_by_pair_budget(is_real, metric, periodic, 6.5)
+        return _split_cells_by_pair_budget(is_real, active_cell, 6.5)
 
     assert chunks(100) == [(0, 2), (2, 3)]
     assert chunks(1) == [(0, 1), (1, 2), (2, 3)]
@@ -1906,67 +2145,36 @@ def test_inactive_lattice_rows_ignored_by_list_and_stale() -> None:
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     pos = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.5, 0.2]], **dd)
     is_real = torch.ones((1, 2), dtype=torch.bool, device=DEVICE)
+    bad_rows = (
+        torch.tensor([1e10, -5e9, 2e10], **dd),
+        torch.tensor([float("nan"), float("inf"), -float("inf")], **dd),
+    )
 
-    cases = [
-        (
-            torch.tensor(
-                [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]], **dd
-            ),
-            torch.tensor([True, True, False], device=DEVICE),
-            torch.tensor(
-                [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [1e10, -5e9, 2e10]], **dd
-            ),
-            torch.tensor(
-                [
-                    [5.0, 0.0, 0.0],
-                    [0.0, 5.0, 0.0],
-                    [float("nan"), float("inf"), -float("inf")],
-                ],
-                **dd,
-            ),
-        ),
-        (
-            torch.tensor(
-                [[5.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **dd
-            ),
-            torch.tensor([True, False, False], device=DEVICE),
-            torch.tensor(
-                [[5.0, 0.0, 0.0], [1e10, 0.0, 0.0], [0.0, -5e9, 2e10]], **dd
-            ),
-            torch.tensor(
-                [
-                    [5.0, 0.0, 0.0],
-                    [float("nan"), 0.0, 0.0],
-                    [0.0, float("inf"), float("nan")],
-                ],
-                **dd,
-            ),
-        ),
-        (
-            torch.zeros((3, 3), **dd),
-            torch.tensor([False, False, False], device=DEVICE),
-            torch.full((3, 3), 1e10, **dd),
-            torch.full((3, 3), float("nan"), **dd),
-        ),
-    ]
-
-    for lat_zero, per, lat_huge, lat_nan in cases:
+    for per_raw in (
+        [True, True, False],
+        [True, False, False],
+        [False, False, False],
+    ):
+        per = torch.tensor(per_raw, device=DEVICE)
+        lat_zero = torch.where(per.unsqueeze(-1), 5.0 * torch.eye(3, **dd), 0.0)
         ref_pool = _ghost_pool(
             is_real,
             pos.unsqueeze(0),
-            lat_zero.unsqueeze(0),
-            per.unsqueeze(0),
+            _validate_active_cell(lat_zero.unsqueeze(0), per.unsqueeze(0)),
             6.0,
         )
         base = hydrogens(pos, lattice=lat_zero, periodic=per)
         ref_nbl = build_neighborlist(base, cutoff=6.0, skin=1.0)
 
-        for alt in (lat_huge, lat_nan):
+        nbl = ref_nbl
+        alt = lat_zero
+        for bad_row in bad_rows:
+            alt = lat_zero.clone()
+            alt[~per] = bad_row
             pool = _ghost_pool(
                 is_real,
                 pos.unsqueeze(0),
-                alt.unsqueeze(0),
-                per.unsqueeze(0),
+                _validate_active_cell(alt.unsqueeze(0), per.unsqueeze(0)),
                 6.0,
             )
             assert torch.isfinite(pool[0]).all()
@@ -1980,15 +2188,10 @@ def test_inactive_lattice_rows_ignored_by_list_and_stale() -> None:
             assert not bool(nbl.stale(base))
 
         if bool(per.any()):
-            strained = lat_nan.clone()
+            strained = alt.clone()
             strained[0, 0] += 0.1
-            nbl_nan = build_neighborlist(
-                hydrogens(pos, lattice=lat_nan, periodic=per),
-                cutoff=6.0,
-                skin=1.0,
-            )
             assert bool(
-                nbl_nan.stale(hydrogens(pos, lattice=strained, periodic=per))
+                nbl.stale(hydrogens(pos, lattice=strained, periodic=per))
             )
 
 

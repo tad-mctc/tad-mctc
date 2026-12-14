@@ -62,6 +62,7 @@ from typing import NamedTuple
 import torch
 
 from ..typing import Tensor
+from ._distance_kernels import active_lattice
 from .images import lattice_shifts_mctclib
 
 __all__ = ["WignerSeitzCell", "wignerseitz_cell"]
@@ -137,8 +138,9 @@ def wignerseitz_cell(
 
     # (..., 27, 3): mask inactive rows so non-periodic axes never leak
     # values or gradients.
-    active_lattice = torch.where(periodic.unsqueeze(-1), lattice, 0.0)
-    translations = shifts.to(positions.dtype) @ active_lattice
+    translations = shifts.to(positions.dtype) @ active_lattice(
+        lattice, periodic
+    )
 
     # entry `(i, j, k)` points from atom `i` to image `k` of atom `j`
     vectors = positions[..., None, :, :] - positions[..., :, None, :]

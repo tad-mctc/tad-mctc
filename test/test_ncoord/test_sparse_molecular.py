@@ -49,7 +49,7 @@ from tad_mctc.ncoord import (
 )
 from tad_mctc.ncoord import common as common_module
 from tad_mctc.ncoord.common import NeighborListMode
-from tad_mctc.ncoord.count import erf_count, exp_count
+from tad_mctc.ncoord.count import ErfCount, ExpCount
 from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.typing import DD, Callable, Tensor
 
@@ -125,8 +125,8 @@ def test_truncation_bites_at_condensed_density(dtype: torch.dtype) -> None:
     mask."""
     structure = _condensed_cloud(500, dtype, seed=1)
 
-    truncated = CNModel(count=exp_count, cutoff=TRUNCATING_CUTOFF)
-    untruncated = CNModel(count=exp_count, cutoff=1.0e6)
+    truncated = CNModel(count=ExpCount(), cutoff=TRUNCATING_CUTOFF)
+    untruncated = CNModel(count=ExpCount(), cutoff=1.0e6)
 
     diff = (truncated(structure) - untruncated(structure)).abs()
     assert diff.max() > 0.1
@@ -166,7 +166,7 @@ def test_sparse_matches_dense_with_skin(dtype: torch.dtype) -> None:
     the dense one masked at the model's own cutoff, not the list's larger
     search radius."""
     structure = _condensed_cloud(300, dtype, seed=0)
-    model = CNModel(count=exp_count, cutoff=TRUNCATING_CUTOFF)
+    model = CNModel(count=ExpCount(), cutoff=TRUNCATING_CUTOFF)
 
     dense = model(structure)
 
@@ -198,7 +198,7 @@ def test_matches_dense_for_arbitrary_pair_weight() -> None:
     def arbitrary_weight(en_i: Tensor, en_j: Tensor) -> Tensor:
         return 1.0 + 0.1 * en_i - 0.3 * en_j
 
-    model = CNModel(count=erf_count, cutoff=25.0, pair_weight=arbitrary_weight)
+    model = CNModel(count=ErfCount(), cutoff=25.0, pair_weight=arbitrary_weight)
     structure = get_structure("mb16_43", "01", **dd)
 
     nbl = build_neighborlist(structure, model.cutoff, tile=4)
@@ -223,7 +223,7 @@ NUMBERS = torch.randint(1, 18, (NAT,))
 POSITIONS = torch.rand(NAT, 3, dtype=torch.float64) * 9.0
 WEIGHT = torch.rand(NAT, dtype=torch.float64)
 STRUCTURE = Structure(numbers=NUMBERS, positions=POSITIONS)
-MODEL = CNModel(count=exp_count, cutoff=25.0)
+MODEL = CNModel(count=ExpCount(), cutoff=25.0)
 
 # An explicit, small capacity keeps the nested-derivative checks fast: the
 # default auto-bucketed capacity rounds up to 4096, and every consumption op
@@ -351,7 +351,8 @@ def test_gradcheck_recompute(monkeypatch: pytest.MonkeyPatch) -> None:
     multi-chunk `index_add` accumulation; patching them down forces
     several checkpointed chunks to accumulate into one gradient, which is
     the part actually worth distrusting."""
-    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU", 16)
+    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU_PER_THREAD", 16)
+    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU_MAX", 16)
     monkeypatch.setattr(common_module, "_CHUNK_SIZE_GPU", 16)
     p = POSITIONS.clone().requires_grad_(True)
 
@@ -369,7 +370,8 @@ def test_gradgradcheck_recompute(monkeypatch: pytest.MonkeyPatch) -> None:
     saving its activations, and that recomputation builds a graph when
     invoked under `create_graph=True`, which is what a second backward
     needs."""
-    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU", 16)
+    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU_PER_THREAD", 16)
+    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU_MAX", 16)
     monkeypatch.setattr(common_module, "_CHUNK_SIZE_GPU", 16)
     p = POSITIONS.clone().requires_grad_(True)
 
@@ -442,7 +444,7 @@ def test_list_without_pairs_has_zero_gradient(
 def test_cpu_built_list_moved_to_cuda_matches_cuda_built() -> None:
     """A `NeighborList` built on CPU and moved with `.to(cuda)` must give
     the same coordination number as one built on CUDA directly."""
-    model = CNModel(count=erf_count, cutoff=25.0)
+    model = CNModel(count=ErfCount(), cutoff=25.0)
 
     cpu = get_structure("mb16_43", "01", dtype=torch.double)
     cuda = cpu.to(torch.device("cuda"))

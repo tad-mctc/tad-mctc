@@ -31,7 +31,7 @@ Results and status
    :members:
 
 Application convergence masks
-----------------------------
+-----------------------------
 
 Applications with their own physical residual checks can use the public
 mask below without constructing a linear-solver result. The caller chooses

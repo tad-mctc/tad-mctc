@@ -15,14 +15,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-Test the periodic images: `count_image_rings_cp2k`,
-`count_image_rings_mctclib`, `build_periodic_shifts` and
+Test the periodic images: `count_image_rings`, `build_periodic_shifts` and
 `wrap_to_central_cell`.
 
-The unit tests check each ring-count formula against an independent,
-literal port of its own source (CP2K's while-loop, mctc-lib's Fortran
-subroutine), plus a brute-force comparison between the two, and the shift
-table built from them directly.
+The unit tests check the ring-count formula against an independent, literal
+port of mctc-lib's Fortran subroutine, and test the shift table and cell
+wrapping built on top of it.
 """
 
 from __future__ import annotations
@@ -37,8 +35,7 @@ from torch.func import jacfwd, jacrev, vmap
 from tad_mctc.neighbor.images import (
     PeriodicShifts,
     build_periodic_shifts,
-    count_image_rings_cp2k,
-    count_image_rings_mctclib,
+    count_image_rings,
     lattice_shifts_mctclib,
     wrap_to_central_cell,
 )
@@ -53,7 +50,7 @@ DD: DDType = {"device": DEVICE, "dtype": torch.double}
 
 
 ##############################################################################
-# count_image_rings_cp2k / count_image_rings_mctclib
+# count_image_rings
 ##############################################################################
 
 
@@ -74,39 +71,13 @@ def _dot(u: list[float], v: list[float]) -> float:
     return sum(x * y for x, y in zip(u, v))
 
 
-def _reference_pbc_copies(
-    lattice: Tensor, periodic: Tensor, cutoff: float
-) -> list[int]:
-    """
-    Literal, independent port of CP2K's while-loop
-    ``nnp_compute_pbc_copies`` (``cp2k/src/nnp_cell_list.F``), used as
-    ground truth for :func:`count_image_rings_cp2k`'s closed-form
-    (``floor``-based) version of the same formula.
-    """
-    a, b, c = lattice[0].tolist(), lattice[1].tolist(), lattice[2].tolist()
-
-    bxc, axc, axb = _cross(b, c), _cross(a, c), _cross(a, b)
-    proja = 0.5 * abs(_dot(a, _unit(bxc)))
-    projb = 0.5 * abs(_dot(b, _unit(axc)))
-    projc = 0.5 * abs(_dot(c, _unit(axb)))
-
-    copies = [0, 0, 0]
-    for axis, proj in enumerate((proja, projb, projc)):
-        while (copies[axis] + 1) * proj <= cutoff:
-            copies[axis] += 1
-
-    periodic_list = periodic.tolist()
-    return [n if p else 0 for n, p in zip(copies, periodic_list)]
-
-
 def _reference_get_translations(
     lattice: Tensor, periodic: Tensor, cutoff: float
 ) -> list[int]:
     """
     Literal, independent port of mctc-lib's ``get_translations``
     (``src/mctc/cutoff.f90``), used as ground truth for
-    :func:`count_image_rings_mctclib`'s (full-spacing, ``ceil``-based)
-    version of the same formula.
+    :func:`count_image_rings`.
     """
     a, b, c = lattice[0].tolist(), lattice[1].tolist(), lattice[2].tolist()
 
@@ -141,111 +112,51 @@ _SLAB = torch.tensor(
         (_SLAB, [True, True, False], 8.0),
     ],
 )
-def test_count_image_rings_cp2k_matches_reference_loop(
-    lattice: Tensor, periodic: list[bool], cutoff: float
-) -> None:
-    """The vectorised, `floor`-based ring count agrees exactly with a
-    literal port of CP2K's own while-loop version of the same formula."""
-    periodic_t = torch.tensor(periodic, device=DEVICE)
-    rings = count_image_rings_cp2k(lattice.to(DEVICE), periodic_t, cutoff)
-    expected = _reference_pbc_copies(lattice, periodic_t, cutoff)
-    assert rings.tolist() == expected
-
-
-@pytest.mark.parametrize(
-    "lattice, periodic, cutoff",
-    [
-        (_CUBIC, [True, True, True], 14.0),
-        (_CUBIC, [True, True, True], 5.0),
-        (_SMALL_CUBIC, [True, True, True], 10.0),
-        (_TRICLINIC, [True, True, True], 9.0),
-        (_SLAB, [True, True, False], 8.0),
-    ],
-)
-def test_count_image_rings_mctclib_matches_reference_loop(
+def test_count_image_rings_matches_reference_loop(
     lattice: Tensor, periodic: list[bool], cutoff: float
 ) -> None:
     """The vectorised, `ceil`-based ring count agrees exactly with a
     literal port of mctc-lib's own `get_translations` formula."""
     periodic_t = torch.tensor(periodic, device=DEVICE)
-    rings = count_image_rings_mctclib(lattice.to(DEVICE), periodic_t, cutoff)
+    rings = count_image_rings(lattice.to(DEVICE), periodic_t, cutoff)
     expected = _reference_get_translations(lattice, periodic_t, cutoff)
     assert rings.tolist() == expected
 
 
-@pytest.mark.parametrize(
-    "lattice, periodic, cutoff",
-    [
-        (_CUBIC, [True, True, True], 6.0),
-        (_CUBIC, [True, True, True], 12.0),
-        (_CUBIC, [True, True, True], 18.0),
-        (_CUBIC, [True, True, True], 25.0),
-        (_SMALL_CUBIC, [True, True, True], 10.0),
-        (_TRICLINIC, [True, True, True], 9.0),
-        (_SLAB, [True, True, False], 8.0),
-    ],
-)
-def test_count_image_rings_mctclib_never_looser_than_cp2k(
-    lattice: Tensor, periodic: list[bool], cutoff: float
-) -> None:
-    """mctc-lib's formula is the tighter (or equal) one everywhere it's
-    been checked -- never more rings than CP2K's, which is the whole
-    reason `build_periodic_shifts` prefers it."""
-    periodic_t = torch.tensor(periodic, device=DEVICE)
-    cp2k = count_image_rings_cp2k(lattice.to(DEVICE), periodic_t, cutoff)
-    mctclib = count_image_rings_mctclib(lattice.to(DEVICE), periodic_t, cutoff)
-    assert bool((mctclib <= cp2k).all())
-
-
 def test_count_image_rings_zero_on_nonperiodic_axis() -> None:
-    """A non-periodic axis gets zero rings, however large the cutoff, for
-    either formula."""
+    """A non-periodic axis gets zero rings, however large the cutoff."""
     lattice = _SLAB.to(DEVICE)
     periodic = torch.tensor([True, True, False], device=DEVICE)
 
-    for count_image_rings in (
-        count_image_rings_cp2k,
-        count_image_rings_mctclib,
-    ):
-        rings = count_image_rings(lattice, periodic, cutoff=50.0)
-        assert rings[2].item() == 0
-        assert rings[0].item() > 0
-        assert rings[1].item() > 0
+    rings = count_image_rings(lattice, periodic, cutoff=50.0)
+    assert rings[2].item() == 0
+    assert rings[0].item() > 0
+    assert rings[1].item() > 0
 
 
 def test_count_image_rings_accepts_batched_lattice() -> None:
     """A batch of lattices, `(..., 3, 3)`, gives each one its own ring
-    count, matching calling the unbatched function once per lattice, for
-    either formula."""
+    count, matching calling the unbatched function once per lattice."""
     periodic = torch.tensor([True, True, True], device=DEVICE)
     batch = torch.stack(
         [_CUBIC.to(DEVICE), _SMALL_CUBIC.to(DEVICE), _TRICLINIC.to(DEVICE)]
     )
 
-    for count_image_rings in (
-        count_image_rings_cp2k,
-        count_image_rings_mctclib,
-    ):
-        batched_rings = count_image_rings(batch, periodic, cutoff=9.0)
-        expected = torch.stack(
-            [count_image_rings(lat, periodic, cutoff=9.0) for lat in batch]
-        )
-        assert torch.equal(batched_rings, expected)
+    batched_rings = count_image_rings(batch, periodic, cutoff=9.0)
+    expected = torch.stack(
+        [count_image_rings(lat, periodic, cutoff=9.0) for lat in batch]
+    )
+    assert torch.equal(batched_rings, expected)
 
 
 def test_count_image_rings_rejects_degenerate_cell() -> None:
     """A cell with zero volume cannot define an interplanar spacing, so it
-    is rejected rather than looping forever or dividing by zero, for
-    either formula."""
+    is rejected rather than looping forever or dividing by zero."""
     lattice = torch.zeros(3, 3, device=DEVICE, dtype=torch.double)
     periodic = torch.tensor([True, True, True], device=DEVICE)
 
-    for count_image_rings in (
-        count_image_rings_cp2k,
-        count_image_rings_mctclib,
-    ):
-        with pytest.raises(RuntimeError):
-            count_image_rings(lattice, periodic, cutoff=10.0)
+    with pytest.raises(RuntimeError):
+        count_image_rings(lattice, periodic, cutoff=10.0)
 
 
 def test_count_image_rings_rejects_malformed_lattice_shape() -> None:
@@ -254,12 +165,8 @@ def test_count_image_rings_rejects_malformed_lattice_shape() -> None:
     lattice = torch.zeros(3, 2, device=DEVICE, dtype=torch.double)
     periodic = torch.tensor([True, True, True], device=DEVICE)
 
-    for count_image_rings in (
-        count_image_rings_cp2k,
-        count_image_rings_mctclib,
-    ):
-        with pytest.raises(RuntimeError):
-            count_image_rings(lattice, periodic, cutoff=10.0)
+    with pytest.raises(RuntimeError):
+        count_image_rings(lattice, periodic, cutoff=10.0)
 
 
 def test_count_image_rings_rejects_malformed_periodic_shape() -> None:
@@ -268,12 +175,8 @@ def test_count_image_rings_rejects_malformed_periodic_shape() -> None:
     lattice = _TRICLINIC.to(DEVICE)
     periodic = torch.tensor([True, True], device=DEVICE)
 
-    for count_image_rings in (
-        count_image_rings_cp2k,
-        count_image_rings_mctclib,
-    ):
-        with pytest.raises(RuntimeError):
-            count_image_rings(lattice, periodic, cutoff=10.0)
+    with pytest.raises(RuntimeError):
+        count_image_rings(lattice, periodic, cutoff=10.0)
 
 
 def test_count_image_rings_left_handed_cell() -> None:
@@ -284,13 +187,9 @@ def test_count_image_rings_left_handed_cell() -> None:
     assert torch.linalg.det(left_handed) < 0
     periodic = torch.tensor([True, True, True], device=DEVICE)
 
-    for count_image_rings in (
-        count_image_rings_cp2k,
-        count_image_rings_mctclib,
-    ):
-        rings = count_image_rings(lattice, periodic, cutoff=9.0)
-        swapped = count_image_rings(left_handed, periodic, cutoff=9.0)
-        assert torch.equal(swapped, rings[[1, 0, 2]])
+    rings = count_image_rings(lattice, periodic, cutoff=9.0)
+    swapped = count_image_rings(left_handed, periodic, cutoff=9.0)
+    assert torch.equal(swapped, rings[[1, 0, 2]])
 
 
 ##############################################################################
@@ -305,15 +204,13 @@ def test_build_periodic_shifts_forces_minimum_one_ring() -> None:
     however small ``cutoff`` is.
 
     mctc-lib's ``ceil``-based formula already returns at least one ring
-    for any ``cutoff > 0`` on its own -- unlike CP2K's ``floor``-based one,
-    see :func:`count_image_rings_cp2k`'s docstring -- so the only case
-    where the formula itself calls for zero rings is ``cutoff == 0.0``
-    exactly.
+    for any ``cutoff > 0`` on its own, so the only case where the formula
+    itself calls for zero rings is ``cutoff == 0.0`` exactly.
     """
     lattice = _CUBIC.to(DEVICE)
     periodic = torch.tensor([True, True, True], device=DEVICE)
 
-    rings = count_image_rings_mctclib(lattice, periodic, cutoff=0.0)
+    rings = count_image_rings(lattice, periodic, cutoff=0.0)
     assert rings.tolist() == [0, 0, 0]
 
     bundle = build_periodic_shifts(lattice, periodic, cutoff=0.0)
@@ -349,7 +246,7 @@ def test_build_periodic_shifts_includes_zero_shift() -> None:
 def test_build_periodic_shifts_batch_matches_elementwise_max() -> None:
     """For a batch of lattices with genuinely different sizes (not just
     uniform scaling), the shared table's ring count in each axis equals
-    the max of calling `count_image_rings_mctclib` on each lattice
+    the max of calling `count_image_rings` on each lattice
     individually and taking the elementwise max by hand."""
     periodic = torch.tensor([True, True, True], device=DEVICE)
     lattices = [
@@ -363,7 +260,7 @@ def test_build_periodic_shifts_batch_matches_elementwise_max() -> None:
     bundle = build_periodic_shifts(batch, periodic, cutoff)
 
     per_lattice_rings = torch.stack(
-        [count_image_rings_mctclib(lat, periodic, cutoff) for lat in lattices]
+        [count_image_rings(lat, periodic, cutoff) for lat in lattices]
     )
     expected_max_rings = per_lattice_rings.amax(dim=0)
     expected_max_rings = torch.maximum(expected_max_rings, periodic.long())
@@ -588,11 +485,14 @@ def test_subspace_ring_counts_ignore_inactive_rows() -> None:
         [[6.0, 0.0, 0.0], [1.5, 5.5, 0.0], [12.0, 4.0, 0.5]], **DD
     )
 
-    for fn in (count_image_rings_cp2k, count_image_rings_mctclib):
-        ref = fn(lat_2d_orth, periodic_2d, cutoff=10.0)
-        assert ref[2].item() == 0
-        assert torch.equal(fn(lat_2d_zero, periodic_2d, cutoff=10.0), ref)
-        assert torch.equal(fn(lat_2d_tilt, periodic_2d, cutoff=10.0), ref)
+    ref = count_image_rings(lat_2d_orth, periodic_2d, cutoff=10.0)
+    assert ref[2].item() == 0
+    assert torch.equal(
+        count_image_rings(lat_2d_zero, periodic_2d, cutoff=10.0), ref
+    )
+    assert torch.equal(
+        count_image_rings(lat_2d_tilt, periodic_2d, cutoff=10.0), ref
+    )
 
     periodic_1d = torch.tensor([False, True, False], device=DEVICE)
     lat_1d_zero = torch.tensor(
@@ -601,18 +501,20 @@ def test_subspace_ring_counts_ignore_inactive_rows() -> None:
     lat_1d_tilt = torch.tensor(
         [[2.0, 2.0, 0.0], [3.0, 4.0, 0.0], [9.0, 1.0, 0.2]], **DD
     )
-    for fn in (count_image_rings_cp2k, count_image_rings_mctclib):
-        r_zero = fn(lat_1d_zero, periodic_1d, cutoff=12.0)
-        r_tilt = fn(lat_1d_tilt, periodic_1d, cutoff=12.0)
-        assert torch.equal(r_zero, r_tilt)
-        assert r_zero[0].item() == 0 and r_zero[2].item() == 0
-        assert r_zero[1].item() > 0
+    r_zero = count_image_rings(lat_1d_zero, periodic_1d, cutoff=12.0)
+    r_tilt = count_image_rings(lat_1d_tilt, periodic_1d, cutoff=12.0)
+    assert torch.equal(r_zero, r_tilt)
+    assert r_zero[0].item() == 0 and r_zero[2].item() == 0
+    assert r_zero[1].item() > 0
 
     # 0D cell with all-zero lattice is valid and yields zero rings.
     periodic_0d = torch.tensor([False, False, False], device=DEVICE)
     lat_0d = torch.zeros((3, 3), **DD)
-    for fn in (count_image_rings_cp2k, count_image_rings_mctclib):
-        assert fn(lat_0d, periodic_0d, cutoff=12.0).tolist() == [0, 0, 0]
+    assert count_image_rings(lat_0d, periodic_0d, cutoff=12.0).tolist() == [
+        0,
+        0,
+        0,
+    ]
 
 
 def test_subspace_validation_rejects_degenerate_active_rows() -> None:
@@ -658,7 +560,7 @@ def test_subspace_validation_rejects_degenerate_active_rows() -> None:
     ]
     for lat, per in cases:
         with pytest.raises(RuntimeError):
-            count_image_rings_mctclib(lat, per, cutoff=5.0)
+            count_image_rings(lat, per, cutoff=5.0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -672,23 +574,13 @@ def test_subspace_validation_is_scale_and_dtype_invariant(
 
     lat_3d = scale * torch.eye(3, **dd)
     per_3d = torch.tensor([True, True, True], device=DEVICE)
-    assert count_image_rings_mctclib(lat_3d, per_3d, cutoff).tolist() == [
-        3,
-        3,
-        3,
-    ]
-    assert count_image_rings_cp2k(lat_3d, per_3d, cutoff).tolist() == [5, 5, 5]
+    assert count_image_rings(lat_3d, per_3d, cutoff).tolist() == [3, 3, 3]
 
     lat_1d = torch.tensor(
         [[scale, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **dd
     )
     per_1d = torch.tensor([True, False, False], device=DEVICE)
-    assert count_image_rings_mctclib(lat_1d, per_1d, cutoff).tolist() == [
-        3,
-        0,
-        0,
-    ]
-    assert count_image_rings_cp2k(lat_1d, per_1d, cutoff).tolist() == [5, 0, 0]
+    assert count_image_rings(lat_1d, per_1d, cutoff).tolist() == [3, 0, 0]
 
     # Non-finite inactive rows are ignored in ring counts, shifts, and wrap.
     lat_nan = torch.tensor(
@@ -703,10 +595,10 @@ def test_subspace_validation_is_scale_and_dtype_invariant(
         [[6.0, 0.0, 0.0], [1.5, 5.5, 0.0], [0.0, 0.0, 0.0]], **dd
     )
     per_2d = torch.tensor([True, True, False], device=DEVICE)
-    for fn in (count_image_rings_cp2k, count_image_rings_mctclib):
-        assert torch.equal(
-            fn(lat_nan, per_2d, 10.0), fn(lat_zero, per_2d, 10.0)
-        )
+    assert torch.equal(
+        count_image_rings(lat_nan, per_2d, 10.0),
+        count_image_rings(lat_zero, per_2d, 10.0),
+    )
 
     shifts_nan = build_periodic_shifts(lat_nan, per_2d, 10.0)
     shifts_zero = build_periodic_shifts(lat_zero, per_2d, 10.0)
@@ -747,11 +639,7 @@ def test_cutoff_and_shift_overflow_validation() -> None:
     ]
     for bad in bad_cutoffs:
         for per in (per_3d, per_0d):
-            for fn in (
-                count_image_rings_cp2k,
-                count_image_rings_mctclib,
-                build_periodic_shifts,
-            ):
+            for fn in (count_image_rings, build_periodic_shifts):
                 with pytest.raises(ValueError, match="cutoff"):
                     fn(lat, per, bad)
 
@@ -770,16 +658,8 @@ def test_cutoff_and_shift_overflow_validation() -> None:
         [[1e-12, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **DD
     )
     per_1d = torch.tensor([True, False, False], device=DEVICE)
-    assert count_image_rings_mctclib(lat_tiny, per_1d, 5e-12).tolist() == [
-        5,
-        0,
-        0,
-    ]
-    for fn in (
-        count_image_rings_cp2k,
-        count_image_rings_mctclib,
-        build_periodic_shifts,
-    ):
+    assert count_image_rings(lat_tiny, per_1d, 5e-12).tolist() == [5, 0, 0]
+    for fn in (count_image_rings, build_periodic_shifts):
         with pytest.raises(ValueError, match="integer range"):
             fn(lat_tiny, per_1d, 5.0)
 
@@ -790,11 +670,7 @@ def test_cutoff_and_shift_overflow_validation() -> None:
 
     # Per-axis ring count fits int32, but total shift box (1301^3) overflows.
     unit = torch.eye(3, **DD)
-    assert count_image_rings_mctclib(unit, per_3d, 650.0).tolist() == [
-        650,
-        650,
-        650,
-    ]
+    assert count_image_rings(unit, per_3d, 650.0).tolist() == [650, 650, 650]
     with pytest.raises(ValueError, match="integer range"):
         build_periodic_shifts(unit, per_3d, 650.0)
 

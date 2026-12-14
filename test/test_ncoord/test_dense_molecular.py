@@ -36,7 +36,7 @@ from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure
 from tad_mctc.ncoord import cn_d3, cn_eeq_en
 from tad_mctc.ncoord.common import CNModel
-from tad_mctc.ncoord.count import erf_count, exp_count, gfn2_count
+from tad_mctc.ncoord.count import ErfCount, ExpCount, GFN2Count
 from tad_mctc.typing import CountingFunction
 
 from ..conftest import DEVICE
@@ -64,7 +64,9 @@ def test_float32_matches_float64(model: CNModel) -> None:
 # Cutoff
 
 
-@pytest.mark.parametrize("cfunc", [erf_count, exp_count, gfn2_count])
+@pytest.mark.parametrize(
+    "cfunc", [ErfCount(), ExpCount(), GFN2Count()], ids=["erf", "exp", "gfn2"]
+)
 def test_cutoff_excludes_pair(cfunc: CountingFunction) -> None:
     """A cutoff shorter than the interatomic distance excludes the pair
     entirely, giving CN == 0."""
@@ -79,18 +81,18 @@ def test_cutoff_excludes_pair(cfunc: CountingFunction) -> None:
 
 
 def test_cutoff_excludes_pair_exp_count_strictly() -> None:
-    """`exp_count` is strictly positive for any finite distance (it
+    """`ExpCount` is strictly positive for any finite distance (it
     asymptotes to ``exp(-kcn) ~ 1e-7`` rather than to exactly zero), which
     allows asserting a strict inequality once the pair is inside the
-    cutoff, unlike `erf_count`/`gfn2_count`, which underflow to exactly
+    cutoff, unlike `ErfCount`/`GFN2Count`, which underflow to exactly
     zero at this distance regardless of cutoff."""
     numbers = torch.tensor([1, 1], dtype=torch.long)
     positions = torch.tensor(
         [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]], dtype=torch.float64
     )
 
-    tight = CNModel(count=exp_count, cutoff=50.0)
-    wide = CNModel(count=exp_count, cutoff=150.0)
+    tight = CNModel(count=ExpCount(), cutoff=50.0)
+    wide = CNModel(count=ExpCount(), cutoff=150.0)
 
     structure = Structure(numbers=numbers, positions=positions)
     cn_tight = tight(structure)
@@ -115,7 +117,7 @@ def test_padding_rcov_jacobian_is_finite_with_element_one() -> None:
     structure = Structure(numbers=numbers, positions=positions)
 
     def cn_sum(table: torch.Tensor) -> torch.Tensor:
-        model = CNModel(count=erf_count, cutoff=25.0, rcov=table)
+        model = CNModel(count=ErfCount(), cutoff=25.0, rcov=table)
         return model(structure).sum()
 
     table = radii.COV_D3(dtype=torch.double)

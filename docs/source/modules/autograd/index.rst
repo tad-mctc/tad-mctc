@@ -8,5 +8,4 @@
    checks
    gradcheck
    nested
-   nonfunctorch
    unwrap

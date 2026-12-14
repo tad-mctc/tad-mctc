@@ -351,26 +351,29 @@ def _is_forward(shifts: Tensor) -> Tensor:
     return forward_x | forward_y | forward_z_or_zero
 
 
-def _integer_box(half_widths: Tensor) -> Tensor:
+def _integer_box(
+    half_widths: tuple[int, int, int],
+    *,
+    device: torch.device | None = None,
+) -> Tensor:
     """
     Every integer offset from ``-half_widths`` to ``half_widths`` per axis,
     in row-major order (the first axis varies slowest).
 
     Parameters
     ----------
-    half_widths : Tensor
-        ``(3,)``, non-negative integers.
+    half_widths : tuple[int, int, int]
+        Three non-negative integers.
+    device : torch.device | None, optional
+        Device of the output. Defaults to ``None``.
 
     Returns
     -------
     Tensor
         Offsets, shape ``(prod(2 * half_widths + 1), 3)``.
     """
-    # `int()` per element, not `tolist()`: the widths can be a tensor
-    # wrapped by `torch.func`, whose `tolist()` fails.
     axis_ranges = [
-        torch.arange(-int(width), int(width) + 1, device=half_widths.device)
-        for width in half_widths
+        torch.arange(-width, width + 1, device=device) for width in half_widths
     ]
     return torch.cartesian_prod(*axis_ranges)
 
@@ -440,7 +443,10 @@ def tile_pairs(
     # Cartesian (non-modular) binning they are simply empty, so this clamp
     # only avoids wasted stencil steps, it is not needed for correctness.
     span = torch.clamp(tiles.n_axis - 1, max=raw_span)
-    offsets = _integer_box(span)
+    # `int()` per element, not `tolist()`: `span` can come from a
+    # transform-wrapped tensor whose `tolist()` fails.
+    s0, s1, s2 = (int(width) for width in span)
+    offsets = _integer_box((s0, s1, s2), device=span.device)
     if anchors is None:
         # Tile ids grow with the row-major bin id, so the tiles of a bin at a
         # forward offset (see `_is_forward`) all have larger ids than those

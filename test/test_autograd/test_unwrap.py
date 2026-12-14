@@ -25,7 +25,7 @@ import torch
 from torch.func import jacfwd, jacrev, vmap
 
 import tad_mctc.autograd.unwrap as unwrap
-from tad_mctc.autograd import unwrap_gradtracking, unwrap_primal
+from tad_mctc.autograd import unwrap_all, unwrap_primal, without_transforms
 from tad_mctc.tools.testing import requires_compile
 
 from ..utils import compile_fullgraph
@@ -34,19 +34,23 @@ ft = getattr(torch._C, "_functorch")  # pylint: disable=protected-access
 
 
 def test_plain_tensor_unchanged() -> None:
+    """Plain tensors without gradients pass through `unwrap_primal` as-is."""
     x = torch.arange(3.0)
-    assert unwrap_gradtracking(x) is x
+    assert unwrap_primal(x) is x
+    assert unwrap_all(x) is x
 
 
 def test_constant_inside_jacrev() -> None:
-    """A constant built inside `jacrev(jacrev(...))` is wrapped twice; both
-    grad-tracking layers are removed."""
+    """
+    A constant built inside `jacrev(jacrev(...))` is wrapped twice; both
+    grad-tracking layers are removed by `unwrap_primal`.
+    """
     seen: list[torch.Tensor] = []
 
     def f(x: torch.Tensor) -> torch.Tensor:
         const = torch.full_like(x, 2.0)
         assert ft.is_gradtrackingtensor(const)
-        seen.append(unwrap_gradtracking(const))
+        seen.append(unwrap_primal(const))
         return (const * x**3).sum()
 
     jacrev(jacrev(f))(torch.arange(3.0))
@@ -55,30 +59,35 @@ def test_constant_inside_jacrev() -> None:
     assert torch.equal(seen[0], torch.full((3,), 2.0))
 
 
-def test_stops_at_vmap() -> None:
-    """Under `jacrev(vmap(...))`, the argument's outer layer is the `vmap`
-    one, where the unwrapping stops."""
-    seen: list[torch.Tensor] = []
-
-    def f(x: torch.Tensor) -> torch.Tensor:
-        seen.append(unwrap_gradtracking(x))
-        return x.sin()
-
-    jacrev(lambda x: vmap(f)(x).sum())(torch.ones(2, 3))
-
-    assert not ft.is_gradtrackingtensor(seen[0])
-    assert ft.is_batchedtensor(seen[0])
-
-
 def test_unchanged_while_compiling(monkeypatch: pytest.MonkeyPatch) -> None:
-    """While tracing, grad-tracking returns `x` and `unwrap_primal` detaches."""
+    """While tracing, `unwrap_all` returns `x` and `unwrap_primal` detaches."""
     monkeypatch.setattr(unwrap, "is_compiling", lambda: True)
 
     x = torch.ones(3, requires_grad=True)
-    assert unwrap_gradtracking(x) is x
+    assert unwrap_all(x) is x
+
     u = unwrap_primal(x)
     assert not u.requires_grad
     assert torch.equal(u, x.detach())
+
+
+def test_unwrap_all_strips_vmap_and_grad() -> None:
+    """`unwrap_all` removes both `vmap` and grad-tracking wrappers."""
+    seen: list[bool] = []
+
+    def inner(x: torch.Tensor) -> torch.Tensor:
+        with without_transforms():
+            raw = unwrap_all(x)
+            assert not ft.is_functorch_wrapped_tensor(raw)
+            seen.append(bool((raw > 0).all()))
+
+        return x.sin()
+
+    def mapped(x: torch.Tensor) -> torch.Tensor:
+        return vmap(inner)(x).sum()
+
+    jacrev(mapped)(torch.ones(2, 3, dtype=torch.double))
+    assert seen == [True]
 
 
 def test_unwrap_primal_plain_and_dual() -> None:

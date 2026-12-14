@@ -19,8 +19,8 @@ Autograd Utility: Checks
 ========================
 
 Utility functions for checking properties of tensors in the context of
-automatic differentiation, such as whether a tensor is a grad tracking tensor,
-is ``vmap``-batched, or either of both (i.e., a "functorch" tensor).
+automatic differentiation, such as whether a tensor is ``vmap``-batched,
+carries any functorch wrapper, or participates in an active transform.
 
 :func:`is_functorch_tensor` reports any functorch wrapper, including inactive
 grad-tracking wrappers on non-differentiated inputs.
@@ -43,38 +43,12 @@ import torch
 
 from ..tools.compile import is_compiling
 from ..typing import Tensor
-from .unwrap import _pop_transform_layers
 
 __all__ = [
     "is_active_transform",
     "is_functorch_tensor",
-    "is_gradtracking",
     "is_vmapped",
 ]
-
-
-def is_gradtracking(x: Tensor) -> bool:
-    """
-    Check if the input tensor is a grad tracking tensor.
-
-    Note
-    ----
-    Always ``True`` while ``torch.compile`` is tracing (see module docstring).
-
-    Parameters
-    ----------
-    x : Tensor
-        The tensor to check.
-
-    Returns
-    -------
-    bool
-        ``True`` if the tensor is a grad tracking tensor, ``False`` otherwise.
-    """
-    if is_compiling():
-        return True
-    ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
-    return ft.is_gradtrackingtensor(x)
 
 
 def is_vmapped(x: Tensor) -> bool:
@@ -114,13 +88,15 @@ def is_vmapped(x: Tensor) -> bool:
     while ft.is_functorch_wrapped_tensor(x):
         if ft.is_batchedtensor(x):
             return True
+
         x = ft.get_unwrapped(x)
+
     return False
 
 
 def is_functorch_tensor(x: Tensor) -> bool:
     """
-    Check if the input tensor is a functorch tensor.
+    Check if the input tensor carries any ``torch.func`` wrapper.
 
     Note
     ----
@@ -138,7 +114,9 @@ def is_functorch_tensor(x: Tensor) -> bool:
     """
     if is_compiling():
         return True
-    return is_gradtracking(x) or is_vmapped(x)
+
+    ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
+    return ft.is_functorch_wrapped_tensor(x)
 
 
 def is_active_transform(x: Tensor) -> bool:
@@ -213,10 +191,10 @@ def is_active_transform(x: Tensor) -> bool:
 
         # Pop remaining functorch layers so eager forward-mode duals are read
         # cleanly without dispatching `aten::_unpack_dual` through `vmap`.
-        with _pop_transform_layers():
-            return (
-                torch.autograd.forward_ad.unpack_dual(cur).tangent is not None
-            )
+        while ft.peek_interpreter_stack() is not None:
+            popped.append(ft.pop_dynamic_layer_stack())
+
+        return torch.autograd.forward_ad.unpack_dual(cur).tangent is not None
     finally:
         for layer in reversed(popped):
             ft.push_dynamic_layer_stack(layer)

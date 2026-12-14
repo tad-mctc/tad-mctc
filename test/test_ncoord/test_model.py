@@ -39,9 +39,9 @@ from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure
 from tad_mctc.ncoord import defaults
 from tad_mctc.ncoord.common import CNModel, cut_coordination_number
-from tad_mctc.ncoord.count import erf_count
+from tad_mctc.ncoord.count import ErfCount
 from tad_mctc.ncoord.d3 import cn_d3
-from tad_mctc.ncoord.d4 import cn_d4, d4_en_weight
+from tad_mctc.ncoord.d4 import D4ENWeight, cn_d4
 from tad_mctc.ncoord.eeq import cn_eeq, cn_eeq_en, en_difference
 from tad_mctc.ncoord.eeqbc import (
     cn_eeqbc2025,
@@ -72,7 +72,7 @@ def test_non_scalar_cn_max_raises() -> None:
     """A per-atom cap is rejected when the model is built, not on each
     call, and also for a variant made with `replace`."""
     with pytest.raises(ValueError, match="cn_max"):
-        CNModel(count=erf_count, cutoff=5.0, cn_max=torch.tensor([1.0, 2.0]))
+        CNModel(count=ErfCount(), cutoff=5.0, cn_max=torch.tensor([1.0, 2.0]))
 
     with pytest.raises(ValueError, match="cn_max"):
         cn_eeq.replace(cn_max=torch.tensor([1.0, 2.0]))
@@ -103,7 +103,7 @@ def test_cn_cap_large_float_is_noop() -> None:
 def test_cn_cap_checks_is_not_none_not_truthiness() -> None:
     """A `cn_max` of exactly `0` is a valid (if degenerate) cap, not a
     falsy sentinel meaning "no cap" -- `CNModel` must test `is not None`."""
-    model_zero_cap = CNModel(count=erf_count, cutoff=25.0, cn_max=0.0)
+    model_zero_cap = CNModel(count=ErfCount(), cutoff=25.0, cn_max=0.0)
     numbers = torch.tensor([6, 1, 1, 1, 1])
     positions = torch.tensor(
         [
@@ -149,7 +149,7 @@ def test_dispatch_without_pair_weight_skips_en() -> None:
         [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=torch.double
     )
     structure = Structure(numbers=numbers, positions=positions)
-    model = CNModel(count=erf_count, cutoff=5.0, en=en_table)
+    model = CNModel(count=ErfCount(), cutoff=5.0, en=en_table)
 
     model(structure)
 
@@ -175,7 +175,7 @@ def test_dispatch_with_pair_weight_resolves_en_like_rcov() -> None:
     )
     structure = Structure(numbers=numbers, positions=positions)
     model = CNModel(
-        count=erf_count,
+        count=ErfCount(),
         cutoff=5.0,
         en=en_table,
         pair_weight=lambda en_i, en_j: en_i - en_j,
@@ -200,7 +200,7 @@ def test_table_cache_is_shared_across_replace() -> None:
         calls.append((device, dtype))
         return radii.COV_D3(device=device, dtype=dtype)
 
-    model = CNModel(count=erf_count, cutoff=25.0, rcov=spy_table)
+    model = CNModel(count=ErfCount(), cutoff=25.0, rcov=spy_table)
     other = model.replace(cutoff=40.0)
 
     numbers = torch.tensor([6, 1, 1, 1, 1])
@@ -364,9 +364,9 @@ def test_tensor_table_matches_table_function() -> None:
     positions = sample.positions.double()
     structure = Structure(numbers=numbers, positions=positions)
 
-    as_function = CNModel(count=erf_count, cutoff=25.0, rcov=radii.COV_D3)
+    as_function = CNModel(count=ErfCount(), cutoff=25.0, rcov=radii.COV_D3)
     as_tensor = CNModel(
-        count=erf_count, cutoff=25.0, rcov=radii.COV_D3(dtype=torch.double)
+        count=ErfCount(), cutoff=25.0, rcov=radii.COV_D3(dtype=torch.double)
     )
 
     assert torch.allclose(as_function(structure), as_tensor(structure))
@@ -374,7 +374,7 @@ def test_tensor_table_matches_table_function() -> None:
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_model_follows_input_dtype(dtype: torch.dtype) -> None:
-    model = CNModel(count=erf_count, cutoff=25.0)
+    model = CNModel(count=ErfCount(), cutoff=25.0)
     numbers = torch.tensor([6, 1, 1, 1, 1])
     positions = torch.tensor(
         [
@@ -451,10 +451,7 @@ def test_cn_d4_jacrev_wrt_k5_matches_finite_differences() -> None:
     structure = Structure(numbers=numbers, positions=positions)
 
     def f(k5: torch.Tensor) -> torch.Tensor:
-        from functools import partial
-
-        weight = partial(d4_en_weight, k5=k5)
-        return cn_d4.replace(pair_weight=weight)(structure).sum()
+        return cn_d4.replace(pair_weight=D4ENWeight(k5=k5))(structure).sum()
 
     k5 = torch.tensor(defaults.D4_K5, dtype=torch.double)
     assert jacrev_matches_finite_diff(f, k5)

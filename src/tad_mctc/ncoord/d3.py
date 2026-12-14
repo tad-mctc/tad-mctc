@@ -23,18 +23,14 @@ Calculation of coordination number for DFT-D3.
 
 from __future__ import annotations
 
-from functools import partial
-
 from . import defaults
 from .common import CNModel
-from .count import exp_count
+from .count import ExpCount
 
 __all__ = ["cn_d3"]
 
 
-cn_d3 = CNModel(
-    count=partial(exp_count, kcn=defaults.KCN_D3), cutoff=defaults.CUTOFF_D3
-)
+cn_d3 = CNModel(count=ExpCount(kcn=defaults.KCN_D3), cutoff=defaults.CUTOFF_D3)
 """
 The D3 fractional coordination number: the exponential counting function
 with DFT-D3's steepness and cutoff (:mod:`tad_mctc.ncoord.defaults`).

@@ -35,15 +35,10 @@ import torch
 
 from ..tools.compile import is_compiling, reject_forward_mode
 from ..typing import Tensor
+from ._function import vmap_to_front
 from .nested import nested_jvp
 
 __all__ = ["attach_gradient"]
-
-
-def _front(tensor: Tensor, dim: int | None, size: int) -> Tensor:
-    if dim is None:
-        return tensor.expand(size, *tensor.shape)
-    return tensor.movedim(dim, 0)
 
 
 class _AttachGradientReverse(torch.autograd.Function):
@@ -80,8 +75,8 @@ class _AttachGradientReverse(torch.autograd.Function):
         return (
             attach_gradient(
                 function,
-                _front(x, in_dims[0], size),
-                _front(gradient, in_dims[1], size),
+                vmap_to_front(x, in_dims[0], size),
+                vmap_to_front(gradient, in_dims[1], size),
             ),
             0,
         )

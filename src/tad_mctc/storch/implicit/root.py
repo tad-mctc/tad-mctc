@@ -61,10 +61,15 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
-from torch._C._functorch import (  # pylint: disable=no-name-in-module
-    peek_interpreter_stack,
-)
 
+from ...autograd._function import (
+    is_differentiable,
+    jvp_tangent,
+    replace_at,
+    save_function_params,
+    unpack_function_params,
+    vmap_to_front,
+)
 from ...autograd.nested import nested_jvp
 from ...tools.compile import is_compiling, reject_forward_mode
 from ...typing import Tensor
@@ -82,38 +87,6 @@ __all__ = ["implicit_root", "implicit_fixed_point", "implicit_argmin"]
 
 Residual = Callable[..., Tensor]
 """Residual ``F(z, *params)`` with the shape of ``z``."""
-
-
-def _is_differentiable(value: Any) -> bool:
-    return isinstance(value, Tensor) and (
-        value.is_floating_point() or value.is_complex()
-    )
-
-
-def _with_values(
-    params: tuple[Any, ...], index: list[int], values: tuple[Tensor, ...]
-) -> tuple[Any, ...]:
-    full = list(params)
-    for i, value in zip(index, values):
-        full[i] = value
-    return tuple(full)
-
-
-def _jvp(
-    fn: Callable[..., Tensor],
-    primals: tuple[Tensor, ...],
-    tangents: tuple[Tensor, ...],
-) -> Tensor:
-    """JVP of ``fn``, also inside ``torch.autograd.forward_ad``."""
-    if peek_interpreter_stack() is not None:
-        return torch.func.jvp(fn, primals, tangents)[1]
-
-    # `torch.func.jvp` would be nested forward-mode AD. The pullback is
-    # linear in the cotangent; the pullback of the pullback is the JVP.
-    recorded = torch.func.vjp(fn, *primals)
-    out, pullback = recorded[0], recorded[1]
-    double = torch.func.vjp(pullback, torch.zeros_like(out))[1]
-    return double(tangents)[0]
 
 
 @dataclass(frozen=True)
@@ -152,7 +125,7 @@ class _Root:
 
     def tangent(self, v: Tensor, z: Tensor, *params: Any) -> Tensor:
         """``F_z v``."""
-        return _jvp(self._f(params), (z,), (v,))
+        return jvp_tangent(self._f(params), (z,), (v,))
 
     def adjoint(self, v: Tensor, z: Tensor, *params: Any) -> Tensor:
         """``F_z^T v``."""
@@ -229,14 +202,6 @@ class _Root:
         return _ImplicitRoot.apply(root, self, *params)
 
 
-def _unpack(ctx: Any) -> tuple[Tensor, tuple[Any, ...]]:
-    root, *tensors = ctx.saved_tensors
-    params = list(ctx.static_params)
-    for i, tensor in zip(ctx.tensor_index, tensors):
-        params[i] = tensor
-    return root, tuple(params)
-
-
 class _ImplicitRootReverse(torch.autograd.Function):
     """
     Attach implicit reverse-mode derivatives to a (detached) root. The
@@ -253,30 +218,19 @@ class _ImplicitRootReverse(torch.autograd.Function):
     ) -> None:
         _, problem, *params = inputs
         ctx.problem = problem
-        ctx.tensor_index = [
-            i for i, p in enumerate(params) if isinstance(p, Tensor)
-        ]
-        ctx.static_params = [
-            None if isinstance(p, Tensor) else p for p in params
-        ]
-        tensors = [params[i] for i in ctx.tensor_index]
-
-        # The output (not the detached input) is saved, so that higher
-        # derivatives see the dependence of the root on the parameters.
-        ctx.save_for_backward(output, *tensors)
-        ctx.save_for_forward(output, *tensors)
+        save_function_params(ctx, output, params)
 
     @staticmethod
     def backward(  # pyright: ignore[reportIncompatibleMethodOverride]
         ctx: Any, grad: Tensor
     ) -> tuple[Any, ...]:
-        root, params = _unpack(ctx)
+        root, params = unpack_function_params(ctx)
         problem: _Root = ctx.problem
 
         index = [
             i
             for i, p in enumerate(params)
-            if _is_differentiable(p) and ctx.needs_input_grad[2 + i]
+            if is_differentiable(p) and ctx.needs_input_grad[2 + i]
         ]
         grads: list[Tensor | None] = [None] * len(params)
         if len(index) == 0:  # pragma: no cover - the root is detached
@@ -284,12 +238,16 @@ class _ImplicitRootReverse(torch.autograd.Function):
 
         # F_z^T lambda = grad, grad_p = -F_p^T lambda
         adjoint = problem.solve(grad, root, params, adjoint=True)
-        pullback = torch.func.vjp(
-            lambda *v: problem.residual(root, *_with_values(params, index, v)),
-            *(params[i] for i in index),
-        )[1]
+
+        def residual_params(*values: Tensor) -> Tensor:
+            return problem.residual(root, *replace_at(params, index, values))
+
+        pullback = torch.func.vjp(residual_params, *(params[i] for i in index))[
+            1
+        ]
         for i, g in zip(index, pullback(adjoint)):
             grads[i] = -g
+
         return (None, None, *grads)
 
     @staticmethod
@@ -302,10 +260,7 @@ class _ImplicitRootReverse(torch.autograd.Function):
     ) -> tuple[Tensor, int]:
         # The `vmap` dimension becomes a leading batch dimension of the root,
         # and the residual is `vmap`-ped over it.
-        if in_dims[0] is None:
-            root = root.expand(info.batch_size, *root.shape)
-        else:
-            root = root.movedim(in_dims[0], 0)
+        root = vmap_to_front(root, in_dims[0], info.batch_size)
 
         dims = tuple(in_dims[2:])
         params = tuple(
@@ -331,23 +286,26 @@ class _ImplicitRoot(_ImplicitRootReverse):
         # defined by the equation alone.
         del root_dot, problem_dot
 
-        root, params = _unpack(ctx)
+        root, params = unpack_function_params(ctx)
         problem: _Root = ctx.problem
 
-        index = [
-            i
+        active = [
+            (i, p, t)
             for i, (p, t) in enumerate(zip(params, params_dot))
-            if _is_differentiable(p) and t is not None
+            if is_differentiable(p) and t is not None
         ]
-        if len(index) == 0:  # pragma: no cover - the root is detached
+        if len(active) == 0:  # pragma: no cover - the root is detached
             return torch.zeros_like(root)
 
+        index = [i for i, _, _ in active]
+        primals = tuple(p for _, p, _ in active)
+        tangents = tuple(t for _, _, t in active)
+
+        def residual_params(*values: Tensor) -> Tensor:
+            return problem.residual(root, *replace_at(params, index, values))
+
         # F_z z_dot = -F_p p_dot
-        rhs = _jvp(
-            lambda *v: problem.residual(root, *_with_values(params, index, v)),
-            tuple(params[i] for i in index),
-            tuple(params_dot[i] for i in index),  # type: ignore[misc]
-        )
+        rhs = jvp_tangent(residual_params, primals, tangents)
         return problem.solve(-rhs, root, params, adjoint=False)
 
 
