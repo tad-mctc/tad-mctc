@@ -344,9 +344,6 @@ class PeriodicShifts(Node):
         if is_active_transform(periodic):
             return
 
-        lattice = structure.lattice
-        check_rings = not (is_active_transform(lattice) or lattice.numel() == 0)
-
         with without_transforms():
             periodic_val = unwrap_primal(periodic)
             table_axes = self.periodic_axes.to(periodic_val.device)
@@ -360,12 +357,16 @@ class PeriodicShifts(Node):
                     "Build the table with the structure's own `periodic` mask."
                 )
 
-            if not check_rings:
-                return
+        lattice = structure.lattice
+        if is_active_transform(lattice) or lattice.numel() == 0:
+            return
 
+        with without_transforms():
             # The table spans `-rings..rings` along each axis (see
             # `build_periodic_shifts`). Every cell of a batch must fit in it.
-            cell = _validate_active_cell(unwrap_primal(lattice), periodic_val)
+            cell = _validate_active_cell(
+                unwrap_primal(lattice), unwrap_primal(periodic)
+            )
             needed = cell.rings(cutoff).reshape(-1, 3).amax(0)
             table_rings = self._table_rings.to(needed.device)
             if bool((table_rings < needed).any()):

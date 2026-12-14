@@ -162,9 +162,10 @@ def assert_compiled_matches_eager(
     check_jacrev: bool = True,
 ) -> None:
     """Assert compiled forward, `.backward()`, and `jacrev` match eager."""
+    eager_args = tuple(t for t in args)
     torch.testing.assert_close(
-        compile_fullgraph(fn, backend=backend)(*args),
-        fn(*args),
+        compile_fullgraph(fn, backend=backend)(*eager_args),
+        fn(*eager_args),
         atol=tol,
         rtol=tol,
     )

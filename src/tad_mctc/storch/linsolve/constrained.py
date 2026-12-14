@@ -85,7 +85,7 @@ class _ProjectedCGSolver:
     preconditioner: Operator | None
     residual_scale: Operator | None
     m: int
-    align_c: Callable[[Tensor, Tensor], Tensor] = _align_constraint
+    align_c: Callable[[Tensor, Tensor], Tensor]
 
     def solve(
         self,
@@ -305,7 +305,9 @@ def constrained_solve(
         ax = matvec(x, *args) + torch.einsum("...kn,...k->...n", c, mu)
         return torch.cat((ax, torch.einsum("...kn,...n->...k", c, x)), -1)
 
-    solver = _ProjectedCGSolver(matvec, preconditioner, residual_scale, m)
+    solver = _ProjectedCGSolver(
+        matvec, preconditioner, residual_scale, m, _align_constraint
+    )
     system = _LinearSystem(
         matvec=kkt,
         rmatvec=kkt,

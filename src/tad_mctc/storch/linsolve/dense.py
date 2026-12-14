@@ -129,7 +129,9 @@ class _DenseSolveReverse(torch.autograd.Function):
         a = vmap_to_front(a, in_dims[0], size)
         b = vmap_to_front(b, in_dims[1], size)
         factor = vmap_to_front(factor, in_dims[2], size)
-        pivots = vmap_to_front(pivots, in_dims[3], size)
+        if pivots is not None:
+            pivots = vmap_to_front(pivots, in_dims[3], size)
+
         return _apply(a, b, factor, pivots, transpose), 0
 
 

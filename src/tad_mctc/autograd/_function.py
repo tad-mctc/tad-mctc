@@ -25,7 +25,7 @@ compose with ``vmap``, ``jacrev``, ``jacfwd``, and ``torch.autograd.forward_ad``
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, TypeGuard, overload
+from typing import Any, TypeGuard
 
 import torch
 from torch._C._functorch import (  # pylint: disable=no-name-in-module
@@ -44,26 +44,8 @@ __all__ = [
 ]
 
 
-@overload
-def vmap_to_front(tensor: Tensor, dim: int | None, size: int) -> Tensor: ...
-
-
-@overload
-def vmap_to_front(tensor: None, dim: int | None, size: int) -> None: ...
-
-
-def vmap_to_front(
-    tensor: Tensor | None, dim: int | None, size: int
-) -> Tensor | None:
-    """
-    Move a ``vmap`` batch dimension to axis 0, expanding unmapped tensors.
-
-    Passes ``None`` through unchanged so optional tensor inputs (such as LU
-    pivots) can share the same helper.
-    """
-    if tensor is None:
-        return None
-
+def vmap_to_front(tensor: Tensor, dim: int | None, size: int) -> Tensor:
+    """Move a ``vmap`` batch dimension to axis 0, expanding unmapped tensors."""
     if dim is None:
         return tensor.expand(size, *tensor.shape)
 
