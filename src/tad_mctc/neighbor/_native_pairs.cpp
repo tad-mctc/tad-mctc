@@ -662,11 +662,8 @@ int64_t capacity_for(
 // Both passes, templated on the positions' scalar type. A function of its
 // own because the `#pragma omp` lines of the passes may not appear inside
 // the macro call `AT_DISPATCH_FLOATING_TYPES(...)`.
-using SearchResult = std::tuple<
-  torch::Tensor,
-  torch::Tensor,
-  std::optional<torch::Tensor>,
-  int64_t>;
+using SearchResult = std::
+  tuple<torch::Tensor, torch::Tensor, std::optional<torch::Tensor>, int64_t>;
 
 template <typename scalar_t>
 std::vector<SearchResult> search_pairs(
