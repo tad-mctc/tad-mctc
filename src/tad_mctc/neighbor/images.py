@@ -159,10 +159,6 @@ class _ActiveCell(NamedTuple):
     """Interplanar spacing ``1 / sqrt(inv(G)[..., k, k])`` in ``float64``,
     ``(..., 3)``."""
 
-    ginv_diag: Tensor
-    """Active inverse-metric diagonal ``inv(G)[..., k, k]`` in ``float64``,
-    zero on non-periodic axes, ``(..., 3)``."""
-
     covolume: Tensor
     """Active-subspace covolume ``sqrt(det(G))`` in ``float64``,
     ``(...)``."""
@@ -181,7 +177,6 @@ class _ActiveCell(NamedTuple):
             self.a_act[start:stop],
             self.pinv[start:stop],
             self.spacing[start:stop],
-            self.ginv_diag[start:stop],
             self.covolume[start:stop],
             periodic,
         )
@@ -192,7 +187,6 @@ class _ActiveCell(NamedTuple):
             self.a_act.unsqueeze(0),
             self.pinv.unsqueeze(0),
             self.spacing.unsqueeze(0),
-            self.ginv_diag.unsqueeze(0),
             self.covolume.unsqueeze(0),
             self.periodic.unsqueeze(0),
         )
@@ -500,16 +494,14 @@ def wrap_to_central_cell(
 
 
 @torch.no_grad()
-def _validate_active_cell(lattice: Tensor, periodic: Tensor) -> _ActiveCell:
+def _validate_active_lattice(
+    lattice: Tensor, periodic: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
     """
-    Shape and active-subspace linear-independence checks shared by ring
-    counting and periodic neighbour-list builds.
+    Validate ``lattice``/``periodic`` shapes and active linear independence.
 
-    Expects plain (unwrapped) ``lattice`` and ``periodic`` tensors.
-    Left-handed cells and 0D/1D/2D cells with zero or placeholder inactive
-    rows are accepted as long as the active periodic rows are linearly
-    independent with non-degenerate covolume. Returns an :class:`_ActiveCell`
-    whose ``pinv`` and ``spacing`` share one Gram-metric inversion.
+    Returns ``(a_act64, metric, det_g)`` in ``float64`` without inverting
+    ``metric``, so callers like :func:`reduce_basis` avoid an unused inversion.
     """
     if lattice.shape[-2:] != (3, 3):
         raise RuntimeError(
@@ -535,29 +527,38 @@ def _validate_active_cell(lattice: Tensor, periodic: Tensor) -> _ActiveCell:
         & (det_g > _LINDEP_TOL_SQ * g_prod)
     )
     with without_transforms():
-        valid = bool(unwrap_all(ok).all())
-
-    if not valid:
-        with without_transforms():
+        if not bool(unwrap_all(ok).all()):
             det_val = unwrap_all(det_g)
+            raise RuntimeError(
+                "Active lattice vectors must be finite and linearly "
+                "independent with non-degenerate covolume, but active metric "
+                f"determinant(s) are '{det_val}'."
+            )
 
-        raise RuntimeError(
-            "Active lattice vectors must be finite and linearly "
-            "independent with non-degenerate covolume, but active metric "
-            f"determinant(s) are '{det_val}'."
-        )
+    return a_act64, metric, det_g
 
+
+@torch.no_grad()
+def _validate_active_cell(lattice: Tensor, periodic: Tensor) -> _ActiveCell:
+    """
+    Shape and active-subspace linear-independence checks shared by ring
+    counting and periodic neighbour-list builds.
+
+    Expects plain (unwrapped) ``lattice`` and ``periodic`` tensors.
+    Left-handed cells and 0D/1D/2D cells with zero or placeholder inactive
+    rows are accepted as long as the active periodic rows are linearly
+    independent with non-degenerate covolume. Returns an :class:`_ActiveCell`
+    whose ``pinv`` and ``spacing`` share one Gram-metric inversion.
+    """
+    a_act64, metric, det_g = _validate_active_lattice(lattice, periodic)
     inv_metric = torch.linalg.inv(metric)
     pinv = a_act64.mT @ inv_metric
-    inv_diag = inv_metric.diagonal(dim1=-2, dim2=-1)
-    ginv_diag = torch.where(periodic, inv_diag, 0.0)
-    spacing = torch.rsqrt(inv_diag)
+    spacing = torch.rsqrt(inv_metric.diagonal(dim1=-2, dim2=-1))
     covolume = det_g.sqrt()
     return _ActiveCell(
         a_act=a_act64.to(dtype=lattice.dtype),
         pinv=pinv,
         spacing=spacing,
-        ginv_diag=ginv_diag,
         covolume=covolume,
         periodic=periodic,
     )
@@ -570,46 +571,37 @@ def _reduce_basis_transform(a_act64: Tensor) -> Tensor:
     pairwise size reduction of active lattice rows ``a_act64`` in ``float64``.
     """
     eye = torch.eye(3, dtype=torch.long, device=a_act64.device)
-    rows = [a_act64[..., 0, :], a_act64[..., 1, :], a_act64[..., 2, :]]
+    rows = [a_act64[..., k, :] for k in range(3)]
+    norms2 = [(row * row).sum(-1) for row in rows]
     u_rows = [
         torch.zeros_like(rows[k], dtype=torch.long) + eye[k] for k in range(3)
     ]
 
     while True:
-        changed = False
-        for i in range(3):
-            for j in range(3):
-                if i == j:
-                    continue
+        changed = torch.zeros_like(norms2[0], dtype=torch.bool)
+        for i, j in itertools.permutations(range(3), 2):
+            norm2_j = norms2[j]
+            active_j = norm2_j > 0.0
+            safe_norm2_j = torch.where(active_j, norm2_j, 1.0)
 
-                ai = rows[i]
-                aj = rows[j]
-                norm2_i = (ai * ai).sum(-1)
-                norm2_j = (aj * aj).sum(-1)
-                active_j = norm2_j > 0.0
-                safe_norm2_j = torch.where(active_j, norm2_j, 1.0)
-                q_f = torch.where(
-                    active_j,
-                    torch.round((ai * aj).sum(-1) / safe_norm2_j),
-                    0.0,
-                )
-                cand = ai - q_f.unsqueeze(-1) * aj
-                cand_norm2 = (cand * cand).sum(-1)
-                accept = active_j & (cand_norm2 < (1.0 - _REDUCE_TOL) * norm2_i)
+            # `torch.round` rounds half-to-even whereas mctc-lib's `anint`
+            # rounds half away from zero; exact half-integer ties may pick
+            # another equally short basis of the same lattice.
+            q_f = torch.round((rows[i] * rows[j]).sum(-1) / safe_norm2_j)
+            cand = rows[i] - q_f.unsqueeze(-1) * rows[j]
+            cand_norm2 = (cand * cand).sum(-1)
+            accept = active_j & (cand_norm2 < (1.0 - _REDUCE_TOL) * norms2[i])
+            changed = changed | accept
 
-                with without_transforms():
-                    has_update = bool(unwrap_all(accept).any())
+            mask = accept.unsqueeze(-1)
+            rows[i] = torch.where(mask, cand, rows[i])
+            norms2[i] = torch.where(accept, cand_norm2, norms2[i])
+            q_i = torch.where(accept, q_f, 0.0).to(dtype=torch.long)
+            u_rows[i] = u_rows[i] - q_i.unsqueeze(-1) * u_rows[j]
 
-                if has_update:
-                    mask = accept.unsqueeze(-1)
-                    rows[i] = torch.where(mask, cand, ai)
-                    q_i = q_f.to(dtype=torch.long)
-                    u_cand = u_rows[i] - q_i.unsqueeze(-1) * u_rows[j]
-                    u_rows[i] = torch.where(mask, u_cand, u_rows[i])
-                    changed = True
-
-        if not changed:
-            break
+        with without_transforms():
+            if not bool(unwrap_all(changed).any()):
+                break
 
     return torch.stack(u_rows, dim=-2)
 
@@ -678,10 +670,10 @@ def reduce_basis(lattice: Tensor, periodic: Tensor) -> tuple[Tensor, Tensor]:
     """
     a_act = active_lattice(lattice, periodic)
     with torch.no_grad():
-        cell = _validate_active_cell(
+        a_act64, _, _ = _validate_active_lattice(
             unwrap_primal(lattice), unwrap_primal(periodic)
         )
-        transform = _reduce_basis_transform(cell.a_act.to(dtype=torch.float64))
+        transform = _reduce_basis_transform(a_act64)
 
     reduced = transform.to(lattice.dtype) @ a_act
     return reduced, transform
@@ -883,12 +875,12 @@ def lattice_shifts_mctclib(
             [ 0, -1, -1]])
     """
     _check_shift_count(rep)
-    shifts: list[tuple[int, ...]] = []
-    for n in itertools.product(*(range(r + 1) for r in rep)):
-        if not origin and not any(n):
-            continue
-
-        for signs in itertools.product(*((1, -1) if k else (1,) for k in n)):
-            shifts.append(tuple(k * sign for k, sign in zip(n, signs)))
-
-    return torch.tensor(shifts, dtype=torch.long, device=device).reshape(-1, 3)
+    axes = [torch.arange(r + 1, dtype=torch.long, device=device) for r in rep]
+    mag = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1).reshape(
+        -1, 3
+    )
+    sign_rows = list(itertools.product(*((1, -1) if r else (1,) for r in rep)))
+    signs = torch.tensor(sign_rows, dtype=torch.long, device=device)
+    keep = ((mag[:, None, :] != 0) | (signs[None, :, :] > 0)).all(-1)
+    shifts = (mag[:, None, :] * signs[None, :, :])[keep]
+    return shifts if origin else shifts[1:]

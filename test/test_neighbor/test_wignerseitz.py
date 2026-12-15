@@ -32,6 +32,7 @@ from torch.func import jacfwd, jacrev, vmap
 from tad_mctc.autograd import dgradcheck, dgradgradcheck, no_vmap_fallback
 from tad_mctc.data.structures import get_structure
 from tad_mctc.neighbor import (
+    WignerSeitzCell,
     active_lattice,
     lattice_shifts_mctclib,
     wignerseitz_cell,
@@ -130,7 +131,7 @@ def _fortran_cell(positions: Tensor, trans: Tensor) -> Tensor:
 
 def _verify_against_exhaustive(
     positions: Tensor, lattice: Tensor, periodic: Tensor, n_ref: int
-) -> None:
+) -> WignerSeitzCell:
     """Compare `wignerseitz_cell` against exhaustive search over ``±n_ref``."""
     wsc = wignerseitz_cell(positions, lattice, periodic)
     a_act = active_lattice(lattice, periodic)
@@ -164,17 +165,30 @@ def _verify_against_exhaustive(
         atol=1e-12,
         rtol=0,
     )
+    return wsc
 
 
-def _pair_weight_map(
-    shifts: Tensor, weights: Tensor, i: int, j: int
-) -> dict[tuple[int, int, int], float]:
-    """Map active original-basis shifts to weights for atom pair ``(i, j)``."""
-    w_ij = weights[i, j]
+def _system_weight_map(
+    shifts: Tensor, weights: Tensor
+) -> dict[tuple[int, int, tuple[int, int, int]], float]:
+    """Map active ``(i, j, shift)`` entries to weights in one host transfer."""
+    mask = weights > 0
+    shifts_list = [tuple(row) for row in shifts.tolist()]
+    indices = torch.nonzero(mask, as_tuple=False).tolist()
+    values = weights[mask].tolist()
     return {
-        tuple(int(c) for c in shifts[k].tolist()): float(w_ij[k])
-        for k in torch.where(w_ij > 0)[0].tolist()
+        (i, j, shifts_list[k]): val for (i, j, k), val in zip(indices, values)
     }
+
+
+def _weighted_image_vectors(
+    positions: Tensor, lattice: Tensor, wsc: WignerSeitzCell
+) -> Tensor:
+    """Weighted average pair image vectors ``sum_k w_ijk (x_j - x_i + t_k)``."""
+    trans = wsc.shifts.to(positions.dtype) @ lattice
+    vectors = positions[None, :, :] - positions[:, None, :]
+    images = vectors[..., None, :] + trans
+    return (wsc.weights[..., None] * images).sum(-2)
 
 
 def _near_tie() -> tuple[Tensor, Tensor]:
@@ -207,9 +221,7 @@ def test_matches_fortran(cell: tuple[str, str]) -> None:
     """Images match exhaustive search and weights match scalar mctc-lib."""
     structure = get_structure(*cell, **dd)
     assert structure.lattice is not None
-    wsc = wignerseitz_cell(structure.positions, structure.lattice, PERIODIC)
-
-    _verify_against_exhaustive(
+    wsc = _verify_against_exhaustive(
         structure.positions, structure.lattice, PERIODIC, n_ref=3
     )
     trans = wsc.shifts.to(structure.lattice.dtype) @ structure.lattice
@@ -272,15 +284,16 @@ def test_wrap_invariant() -> None:
     moved[0] += lattice[1]
     wrapped, _ = wrap_to_central_cell(moved, lattice, PERIODIC)
 
-    def image_vectors(positions: Tensor) -> Tensor:
-        wsc = wignerseitz_cell(positions, lattice, PERIODIC)
-        trans = wsc.shifts.to(positions.dtype) @ lattice
-        vectors = positions[None, :, :] - positions[:, None, :]
-        images = vectors[..., None, :] + trans
-        return (wsc.weights[..., None] * images).sum(-2)
-
     assert torch.allclose(
-        image_vectors(wrapped), image_vectors(structure.positions), atol=1e-12
+        _weighted_image_vectors(
+            wrapped, lattice, wignerseitz_cell(wrapped, lattice, PERIODIC)
+        ),
+        _weighted_image_vectors(
+            structure.positions,
+            lattice,
+            wignerseitz_cell(structure.positions, lattice, PERIODIC),
+        ),
+        atol=1e-12,
     )
 
 
@@ -298,15 +311,11 @@ def test_batch() -> None:
         assert single.lattice is not None
         n = single.positions.shape[0]
         expected = wignerseitz_cell(single.positions, single.lattice, PERIODIC)
-        for i in range(n):
-            for j in range(n):
-                got = _pair_weight_map(
-                    wsc.shifts[b], wsc.weights[b, :n, :n], i, j
-                )
-                ref = _pair_weight_map(expected.shifts, expected.weights, i, j)
-                assert got.keys() == ref.keys()
-                for key in ref:
-                    assert math.isclose(got[key], ref[key], abs_tol=1e-12)
+        got = _system_weight_map(wsc.shifts[b], wsc.weights[b, :n, :n])
+        ref = _system_weight_map(expected.shifts, expected.weights)
+        assert got.keys() == ref.keys()
+        for key in ref:
+            assert math.isclose(got[key], ref[key], abs_tol=1e-12)
 
     # Mixed 0D + sheared 3D batch with different periodicity masks.
     pos = torch.tensor(
@@ -365,19 +374,16 @@ def test_vmap() -> None:
         **dd,
     )
 
-    def wsc_both(p: Tensor, cell: Tensor) -> tuple[Tensor, Tensor]:
-        res = wignerseitz_cell(p, cell, PERIODIC)
-        return res.shifts, res.weights
+    def wsc_both(p: Tensor, cell: Tensor) -> WignerSeitzCell:
+        return wignerseitz_cell(p, cell, PERIODIC)
 
     def weights_both(p: Tensor, cell: Tensor) -> Tensor:
         return wignerseitz_cell(p, cell, PERIODIC).weights
 
     with no_vmap_fallback():
         shifts_v, weights_v = vmap(wsc_both)(pos_b, lat_b)
-        jr_p = vmap(jacrev(weights_both, argnums=0))(pos_b, lat_b)
-        jf_p = vmap(jacfwd(weights_both, argnums=0))(pos_b, lat_b)
-        jr_l = vmap(jacrev(weights_both, argnums=1))(pos_b, lat_b)
-        jf_l = vmap(jacfwd(weights_both, argnums=1))(pos_b, lat_b)
+        jr_p, jr_l = vmap(jacrev(weights_both, argnums=(0, 1)))(pos_b, lat_b)
+        jf_p, jf_l = vmap(jacfwd(weights_both, argnums=(0, 1)))(pos_b, lat_b)
 
     ref_b = wignerseitz_cell(pos_b, lat_b, PERIODIC)
     assert torch.equal(shifts_v, ref_b.shifts)
@@ -386,12 +392,48 @@ def test_vmap() -> None:
     assert torch.allclose(jr_l, jf_l, atol=1e-12, rtol=0)
 
 
+def test_batch_and_vmap_per_lane_boxes() -> None:
+    """
+    Orthogonal unwrapped lanes are sized and capped per lane, not by the
+    Cartesian product of cross-lane per-axis maxima.
+    """
+    lat = 10.0 * torch.eye(3, **dd)
+    # Four lanes: 50 cells unwrapped along x, y, z (909 shifts each) plus a
+    # wrapped cell (27 shifts). The cross-lane axis max `(50, 50, 50)` would
+    # exceed `max_wsc_trans = 100_000` (`101**3 = 1_030_301`).
+    pos_b = torch.tensor(
+        [
+            [[0.0, 0.0, 0.0], [501.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [0.0, 501.0, 0.0]],
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 501.0]],
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        ],
+        **dd,
+    )
+
+    def wsc_of_pos(p: Tensor) -> WignerSeitzCell:
+        return wignerseitz_cell(p, lat, PERIODIC)
+
+    wsc_b = wignerseitz_cell(pos_b, lat, PERIODIC)
+    with no_vmap_fallback():
+        wsc_v = vmap(wsc_of_pos)(pos_b)
+
+    assert wsc_b.shifts.shape == (4, 909, 3)
+    assert torch.equal(wsc_v.shifts, wsc_b.shifts)
+    assert torch.equal(wsc_v.weights, wsc_b.weights)
+
+    for b in range(4):
+        ref = wignerseitz_cell(pos_b[b], lat, PERIODIC)
+        n_b = ref.shifts.shape[0]
+        assert torch.equal(wsc_b.shifts[b, :n_b], ref.shifts)
+        assert torch.equal(wsc_b.weights[b, :, :, :n_b], ref.weights)
+        assert (wsc_b.weights[b, :, :, n_b:] == 0).all()
+
+
 def test_near_tie() -> None:
     """Competing images get smooth weights, as in mctc-lib."""
     positions, lattice = _near_tie()
-    wsc = wignerseitz_cell(positions, lattice, PERIODIC)
-
-    _verify_against_exhaustive(positions, lattice, PERIODIC, n_ref=2)
+    wsc = _verify_against_exhaustive(positions, lattice, PERIODIC, n_ref=2)
     ref = _fortran_cell(positions, wsc.shifts.to(lattice.dtype) @ lattice)
     assert torch.allclose(wsc.weights, ref, atol=1e-12, rtol=0)
 
@@ -572,16 +614,9 @@ def test_skewed_and_sheared_cells() -> None:
         (wsc_sh.weights > 0).sum(-1), (wsc_ref.weights > 0).sum(-1)
     )
 
-    def avg_images(
-        pos: Tensor, lat: Tensor, wsc: tuple[Tensor, Tensor]
-    ) -> Tensor:
-        trans = wsc[0].to(pos.dtype) @ lat
-        vecs = pos[None, :, :] - pos[:, None, :]
-        return (wsc[1][..., None] * (vecs[..., None, :] + trans)).sum(-2)
-
     assert torch.allclose(
-        avg_images(xyz_sh, lat_sh, wsc_sh),
-        avg_images(xyz_ref, lat_ref, wsc_ref),
+        _weighted_image_vectors(xyz_sh, lat_sh, wsc_sh),
+        _weighted_image_vectors(xyz_ref, lat_ref, wsc_ref),
         atol=1e-12,
         rtol=0,
     )
@@ -718,6 +753,10 @@ def test_rejects_degenerate_lattice_and_translation_limit() -> None:
     far_pos = torch.tensor([[0.0, 0.0, 0.0], [600_000.0, 0.0, 0.0]], **dd)
     with pytest.raises(ValueError, match="Too many candidate translations"):
         wignerseitz_cell(far_pos, lat_1d, per_1d)
+
+    # One overflowing lane inside an otherwise valid batch still fails.
+    with pytest.raises(ValueError, match="Too many candidate translations"):
+        wignerseitz_cell(torch.stack([pos, far_pos]), lat_1d, per_1d)
 
     nan_pos = torch.tensor([[0.0, 0.0, 0.0], [float("nan"), 0.0, 0.0]], **dd)
     with pytest.raises(ValueError, match="Too many candidate translations"):
