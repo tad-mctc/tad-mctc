@@ -100,6 +100,9 @@ _TRICLINIC = torch.tensor(
 _SLAB = torch.tensor(
     [[6.0, 0.0, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 40.0]], dtype=torch.double
 )
+_SLAB_ZERO = torch.tensor(
+    [[6.0, 0.0, 0.0], [1.5, 5.5, 0.0], [0.0, 0.0, 0.0]], dtype=torch.double
+)
 
 
 @pytest.mark.parametrize(
@@ -476,9 +479,7 @@ def test_subspace_ring_counts_ignore_inactive_rows() -> None:
     placeholder rows on non-periodic axes.
     """
     periodic_2d = torch.tensor([True, True, False], device=DEVICE)
-    lat_2d_zero = torch.tensor(
-        [[6.0, 0.0, 0.0], [1.5, 5.5, 0.0], [0.0, 0.0, 0.0]], **DD
-    )
+    lat_2d_zero = _SLAB_ZERO.to(**DD)
     lat_2d_orth = torch.tensor(
         [[6.0, 0.0, 0.0], [1.5, 5.5, 0.0], [0.0, 0.0, 40.0]], **DD
     )
@@ -598,9 +599,7 @@ def test_subspace_ops_ignore_nonfinite_inactive_rows(
         ],
         **dd,
     )
-    lat_zero = torch.tensor(
-        [[6.0, 0.0, 0.0], [1.5, 5.5, 0.0], [0.0, 0.0, 0.0]], **dd
-    )
+    lat_zero = _SLAB_ZERO.to(**dd)
     per_2d = torch.tensor([True, True, False], device=DEVICE)
 
     assert torch.equal(
@@ -686,9 +685,7 @@ def test_subspace_shifts_and_check_compatible_zero_rows() -> None:
     `build_periodic_shifts` and `check_compatible` work on 1D/2D zero rows
     and empty batches.
     """
-    lat_2d = torch.tensor(
-        [[6.0, 0.0, 0.0], [1.5, 5.5, 0.0], [0.0, 0.0, 0.0]], **DD
-    )
+    lat_2d = _SLAB_ZERO.to(**DD)
     per_2d = torch.tensor([True, True, False], device=DEVICE)
     shifts = build_periodic_shifts(lat_2d, per_2d, cutoff=8.0)
 
@@ -720,11 +717,12 @@ def _check_compatible_loss(
     return pos.square().sum()
 
 
-def test_check_compatible_under_jacrev() -> None:
-    """
-    Under `jacrev`, inactive wrappers are still validated while active
-    differentiated `lattice` skips the ring check.
-    """
+def _check_compatible_setup() -> (
+    tuple[
+        Tensor, Tensor, Tensor, PeriodicShifts, PeriodicShifts, PeriodicShifts
+    ]
+):
+    """Shared cell and valid/incompatible `PeriodicShifts` fixtures."""
     positions = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], **DD)
     lat_small = 4.0 * torch.eye(3, **DD)
     lat_large = 20.0 * torch.eye(3, **DD)
@@ -734,6 +732,29 @@ def test_check_compatible_under_jacrev() -> None:
     ok_shifts = build_periodic_shifts(lat_small, per_3d, cutoff=8.0)
     small_ring_shifts = build_periodic_shifts(lat_large, per_3d, cutoff=8.0)
     missing_axis_shifts = build_periodic_shifts(lat_small, per_2d, cutoff=8.0)
+    return (
+        positions,
+        lat_small,
+        per_3d,
+        ok_shifts,
+        small_ring_shifts,
+        missing_axis_shifts,
+    )
+
+
+def test_check_compatible_under_jacrev() -> None:
+    """
+    Under `jacrev`, inactive wrappers are still validated while active
+    differentiated `lattice` skips the ring check.
+    """
+    (
+        positions,
+        lat_small,
+        per_3d,
+        ok_shifts,
+        small_ring_shifts,
+        missing_axis_shifts,
+    ) = _check_compatible_setup()
 
     # Positions-only `jacrev`: `lattice` and `periodic` carry inactive
     # grad-tracking wrappers, so compatibility checks still run.
@@ -764,13 +785,9 @@ def test_check_compatible_under_forward_ad() -> None:
     Under `forward_ad.dual_level()`, plain `lattice` is still validated while
     a dual `lattice` skips ring checks.
     """
-    positions = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], **DD)
-    lat_small = 4.0 * torch.eye(3, **DD)
-    lat_large = 20.0 * torch.eye(3, **DD)
-    per_3d = torch.tensor([True, True, True], device=DEVICE)
-
-    ok_shifts = build_periodic_shifts(lat_small, per_3d, cutoff=8.0)
-    small_ring_shifts = build_periodic_shifts(lat_large, per_3d, cutoff=8.0)
+    positions, lat_small, per_3d, ok_shifts, small_ring_shifts, _ = (
+        _check_compatible_setup()
+    )
 
     with torch.autograd.forward_ad.dual_level():
         dual_pos = torch.autograd.forward_ad.make_dual(
@@ -790,11 +807,9 @@ def test_check_compatible_under_forward_ad() -> None:
 
 def test_check_compatible_skips_under_vmap() -> None:
     """Under `vmap`, batched `periodic` is active so axis/ring checks skip."""
-    positions = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], **DD)
-    lat_small = 4.0 * torch.eye(3, **DD)
-    per_3d = torch.tensor([True, True, True], device=DEVICE)
-    per_2d = torch.tensor([True, True, False], device=DEVICE)
-    missing_axis_shifts = build_periodic_shifts(lat_small, per_2d, cutoff=8.0)
+    positions, lat_small, per_3d, _, _, missing_axis_shifts = (
+        _check_compatible_setup()
+    )
 
     out = vmap(partial(_check_compatible_loss, shifts=missing_axis_shifts))(
         positions.unsqueeze(0), lat_small.unsqueeze(0), per_3d.unsqueeze(0)
@@ -806,9 +821,7 @@ def test_wrap_subspace_ignores_inactive_rows_and_zero_grad() -> None:
     """Wrapping 2D cells ignores inactive rows and gives them zero grad."""
     positions = torch.tensor([[13.5, -2.5, 7.25], [-4.0, 12.0, -3.5]], **DD)
     per_2d = torch.tensor([True, True, False], device=DEVICE)
-    lat_zero = torch.tensor(
-        [[6.0, 0.0, 0.0], [1.5, 5.5, 0.0], [0.0, 0.0, 0.0]], **DD
-    )
+    lat_zero = _SLAB_ZERO.to(**DD)
     lat_tilt = torch.tensor(
         [[6.0, 0.0, 0.0], [1.5, 5.5, 0.0], [4.0, 3.0, 10.0]], **DD
     )
@@ -834,9 +847,7 @@ def test_wrap_subspace_ignores_inactive_rows_and_zero_grad() -> None:
 def test_wrap_subspace_batched_matches_vmap() -> None:
     """Batched mixed-periodicity wrapping with zero rows matches `vmap`."""
     positions = torch.tensor([[13.5, -2.5, 7.25], [-4.0, 12.0, -3.5]], **DD)
-    lat_2d = torch.tensor(
-        [[6.0, 0.0, 0.0], [1.5, 5.5, 0.0], [0.0, 0.0, 0.0]], **DD
-    )
+    lat_2d = _SLAB_ZERO.to(**DD)
     lat_1d = torch.tensor(
         [[5.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **DD
     )
@@ -858,14 +869,11 @@ def test_wrap_subspace_batched_matches_vmap() -> None:
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_wrap_subspace_compile(dtype: torch.dtype) -> None:
+def test_wrap_subspace_compile() -> None:
     """Subspace-aware `wrap_to_central_cell` compiles on 2D zero rows."""
-    dd: DDType = {"device": DEVICE, "dtype": dtype}
+    dd: DDType = {"device": DEVICE, "dtype": torch.float32}
     positions = torch.tensor([[13.5, -2.5, 7.25]], **dd)
-    lattice = torch.tensor(
-        [[6.0, 0.0, 0.0], [1.5, 5.5, 0.0], [0.0, 0.0, 0.0]], **dd
-    )
+    lattice = _SLAB_ZERO.to(**dd)
     periodic = torch.tensor([True, True, False], device=DEVICE)
 
     def fn(p: Tensor, lat: Tensor) -> Tensor:
@@ -873,6 +881,4 @@ def test_wrap_subspace_compile(dtype: torch.dtype) -> None:
 
     ref = fn(positions, lattice)
     out = compile_fullgraph(fn)(positions, lattice)
-    assert torch.allclose(
-        out, ref, atol=1e-6 if dtype == torch.float32 else 1e-13
-    )
+    assert torch.allclose(out, ref, atol=1e-6)

@@ -409,6 +409,8 @@ def test_anchored_primary_split_tiles_match_dense(
     anchors = is_primary[tiles.index[:, 0]]
     matches_tile = is_primary[tiles.index] == anchors.unsqueeze(-1)
     assert bool((matches_tile | ~tiles.valid).all())
+    assert 0 < int(anchors.sum()) < tiles.ntile
+    assert int(tiles.valid[anchors].sum()) == int(is_primary.sum())
 
     cutoff = 6.0
     tile_a, tile_b = tile_pairs(tiles, cutoff, anchors=anchors)

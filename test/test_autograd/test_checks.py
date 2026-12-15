@@ -59,59 +59,6 @@ def test_in_transform_under_transforms_and_forward_ad() -> None:
     assert checks.in_transform() is False
 
 
-@requires_compile
-@pytest.mark.usefixtures("reset_dynamo")
-def test_in_transform_true_under_compile() -> None:
-    """`in_transform` traces cleanly under `torch.compile(fullgraph=True)`."""
-
-    def f(x: torch.Tensor) -> torch.Tensor:
-        return x + (1.0 if checks.in_transform() else 0.0)
-
-    x = torch.zeros(3)
-    assert torch.equal(compile_fullgraph(f)(x), torch.ones(3))
-    assert torch.equal(f(x), torch.zeros(3))
-
-
-def test_gradtracking_tensor_via_grad() -> None:
-    """`jacrev` produces a functorch tensor that is not `vmap`-batched."""
-
-    def f(x: torch.Tensor) -> torch.Tensor:
-        assert checks.is_vmapped(x) is False
-        assert checks.is_functorch_tensor(x) is True
-
-        return x * x
-
-    t = torch.tensor(4.0, requires_grad=True)
-    _ = torch.func.jacrev(f)(t)
-
-
-def test_batched_tensor_via_vmap() -> None:
-    """`vmap` produces a batched functorch tensor."""
-
-    def f(x: torch.Tensor) -> torch.Tensor:
-        assert checks.is_vmapped(x) is True
-        assert checks.is_functorch_tensor(x) is True
-
-        return x * x
-
-    t = torch.randn((2, 4), requires_grad=True)
-    _ = torch.func.vmap(f)(t)
-
-
-def test_grad_and_batched_tensor() -> None:
-    """Nested `vmap(grad(...))` is reported as both batched and functorch."""
-
-    def f(x: torch.Tensor) -> torch.Tensor:
-        assert checks.is_vmapped(x) is True
-        assert checks.is_functorch_tensor(x) is True
-
-        return x**3
-
-    t = torch.tensor([1.0, 2.0, 3.0], requires_grad=True)
-    grad_fn = torch.func.grad(f)
-    _ = torch.func.vmap(grad_fn)(t)
-
-
 @pytest.mark.parametrize(
     "transform, functorch, vmapped",
     [
@@ -128,13 +75,14 @@ def test_vmapped_vs_functorch_under_transforms(
 ) -> None:
     """
     `is_functorch_tensor` is true under any transform, `is_vmapped` only if a
-    `vmap` is active, even below grad-tracking layers. `jacrev` also wraps
-    the arguments it does not differentiate (here: `n`).
+    `vmap` is active, even below grad-tracking layers. Checks both
+    differentiated (`p`) and non-differentiated (`n`) arguments.
     """
     seen: list[tuple[bool, bool]] = []
 
     def f(n: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
         seen.append((checks.is_functorch_tensor(n), checks.is_vmapped(n)))
+        seen.append((checks.is_functorch_tensor(p), checks.is_vmapped(p)))
         return p.sum()
 
     numbers = torch.tensor([[1, 1], [6, 1]])
@@ -155,54 +103,45 @@ def test_vmapped_vs_functorch_under_transforms(
     else:
         vmap(jac(jac(f, argnums=1), argnums=1))(numbers, positions)
 
-    assert seen == [(functorch, vmapped)]
+    assert seen == [(functorch, vmapped)] * 2
 
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
-@pytest.mark.parametrize(
-    "check",
-    [
-        checks.is_vmapped,
-        checks.is_functorch_tensor,
-        checks.is_active_transform,
-    ],
-)
-def test_true_under_compile(check: Callable[[torch.Tensor], bool]) -> None:
+def test_true_under_compile() -> None:
     """
-    The checks trace under `torch.compile(fullgraph=True)` (the functorch
-    bindings they call cannot) and report the safe answer, `True`.
+    All four transform checks trace under `torch.compile(fullgraph=True)` and
+    report the safe answer, `True`.
 
     Calls the compiled function directly instead of `run_compiled_or_skip`,
-    so that a graph break fails the test instead of skipping it. Both
-    branches compute something: a frame whose graph would be empty (e.g.
-    just returning `x`) is run eagerly by older PyTorch even under
-    `fullgraph=True`, which would hide the traced result.
+    so that a graph break fails the test instead of skipping it. Distinct bit
+    weights identify which check fails and keep the FX graph non-empty.
     """
 
     def f(x: torch.Tensor) -> torch.Tensor:
-        return x + (1.0 if check(x) else 0.0)
+        mask = (
+            (1.0 if checks.in_transform() else 0.0)
+            + (2.0 if checks.is_vmapped(x) else 0.0)
+            + (4.0 if checks.is_functorch_tensor(x) else 0.0)
+            + (8.0 if checks.is_active_transform(x) else 0.0)
+        )
+        return x + mask
 
     x = torch.zeros(3)
-    assert torch.equal(compile_fullgraph(f)(x), torch.ones(3))
+    assert torch.equal(compile_fullgraph(f)(x), torch.full((3,), 15.0))
     assert torch.equal(f(x), torch.zeros(3))
 
 
-@pytest.mark.parametrize(
-    "check",
-    [
-        checks.is_vmapped,
-        checks.is_functorch_tensor,
-        checks.is_active_transform,
-    ],
-)
 def test_checks_true_while_compiling(
-    monkeypatch: pytest.MonkeyPatch, check: Callable[[torch.Tensor], bool]
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """While tracing, every check is `True` without touching functorch."""
     monkeypatch.setattr(checks, "is_compiling", lambda: True)
-    assert check(torch.zeros(3)) is True
+    x = torch.zeros(3)
     assert checks.in_transform() is True
+    assert checks.is_vmapped(x) is True
+    assert checks.is_functorch_tensor(x) is True
+    assert checks.is_active_transform(x) is True
 
 
 def test_is_active_transform_plain_and_forward_ad() -> None:

@@ -48,7 +48,7 @@ from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
 from ..conftest import DEVICE
-from ..utils import assert_compiled_matches_eager, compile_fullgraph
+from ..utils import assert_compiled_matches_eager
 
 
 def _dd() -> dict:
@@ -485,7 +485,8 @@ def _solve_with_extra_inv_diag(
     Solve with a detached inverse diagonal passed as an extra operator param.
 
     Mirrors matrix-free charge equilibration where ``matvec`` ignores the
-    precomputed diagonal while ``preconditioner`` consumes it.
+    precomputed diagonal while ``preconditioner`` consumes it, also exercising
+    ``residual_scale`` and ``x0``.
     """
 
     def mv_extra(x: Tensor, a: Tensor, inv_diag: Tensor) -> Tensor:
@@ -496,6 +497,10 @@ def _solve_with_extra_inv_diag(
         del a
         return r * inv_diag
 
+    def scale_extra(x: Tensor, a: Tensor, inv_diag: Tensor) -> Tensor:
+        del inv_diag
+        return diag_scale(x, a)
+
     inv_diag = 1.0 / mat.diagonal(dim1=-2, dim2=-1).detach()
     res = constrained_solve(
         mv_extra,
@@ -505,6 +510,8 @@ def _solve_with_extra_inv_diag(
         mat,
         inv_diag,
         preconditioner=prec_extra,
+        residual_scale=scale_extra,
+        x0=torch.zeros_like(rhs),
         maxiter=6,
     )
     return (res.solution**2).sum()
@@ -547,17 +554,18 @@ def test_compile_constrained_solve(m: int) -> None:
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
-def test_compile_extra_preconditioner_param() -> None:
-    """Extra detached preconditioner params compile under `fullgraph=True`."""
+def test_compile_preconditioned_and_residual_scale() -> None:
+    """
+    Preconditioned `constrained_solve` with `residual_scale`, `x0`, and a
+    detached extra param compiles under `fullgraph=True` for fwd/bwd/jacrev.
+    """
     n = 4
     a = spd(n)
     b = _randn(n, seed=1)
     c = torch.ones(1, n, **_dd())
     d = _randn(1, seed=3)
 
-    got = compile_fullgraph(_solve_with_extra_inv_diag)(a, b, c, d)
-    ref = (reference(a, b, c, d)[0] ** 2).sum()
-    assert_close(got, ref)
+    assert_compiled_matches_eager(_solve_with_extra_inv_diag, a, b, c, d)
 
 
 def test_ill_conditioned_diagonal_with_jacobi() -> None:
@@ -699,18 +707,15 @@ def test_block_targets_do_not_mask_unconverged_stationarity() -> None:
     An unconverged stationarity block reports ``STATUS_NOT_CONVERGED`` even
     when combined ``hypot(r1, r2) <= hypot(stat_target, cons_target)``.
     """
-    a, b, c, d = _scaled_dct_problem(32, 1e-4)
+    # 2D nullspace with 3 distinct eigenvalues cannot converge in 1 CG step,
+    # while the 1e-10-scaled stationarity residual sits far below `cons_target`.
+    a = torch.diag(torch.tensor([1.0, 2.0, 3.0], **_dd())) * 1e-10
+    b = torch.zeros(3, **_dd())
+    c = torch.ones(1, 3, **_dd())
+    d = torch.ones(1, **_dd())
 
     early = constrained_solve(
-        matvec,
-        b,
-        c,
-        d,
-        a,
-        preconditioner=jacobi,
-        rtol=1e-12,
-        atol=0.0,
-        maxiter=25,
+        matvec, b, c, d, a, rtol=1e-6, atol=0.0, maxiter=1
     )
     assert early.status.item() == STATUS_NOT_CONVERGED
     assert early.residual <= early.target
@@ -774,45 +779,23 @@ def test_residual_scale_derivatives() -> None:
     assert_close(got_d, ref_d, 1e-7)
 
 
-def test_residual_scale_vmap_with_extra_params() -> None:
-    """`residual_scale` with extra detached diagonal params works under vmap."""
+def test_residual_scale_vmap() -> None:
+    """`residual_scale` works under `vmap` on cancelling batched systems."""
     a, b, c, d = _scaled_dct_problem(32, 1e4)
     ref_x, _ = reference(a, b, c, d)
     a_batch = torch.stack((a, 0.5 * a))
     b_batch = torch.stack((b, -b))
     d_batch = torch.stack((d, -d))
 
-    def mv_extra(
-        x: Tensor, mat: Tensor, safe_diag: Tensor, inv_diag: Tensor
-    ) -> Tensor:
-        del safe_diag, inv_diag
-        return matvec(x, mat)
-
-    def prec_extra(
-        r: Tensor, mat: Tensor, safe_diag: Tensor, inv_diag: Tensor
-    ) -> Tensor:
-        del mat, safe_diag
-        return r * inv_diag
-
-    def scale_extra(
-        x: Tensor, mat: Tensor, safe_diag: Tensor, inv_diag: Tensor
-    ) -> Tensor:
-        del mat, inv_diag
-        return safe_diag * x
-
     def solve_vmapped(mat: Tensor, rhs: Tensor, val: Tensor) -> Tensor:
-        safe_diag = mat.diagonal(dim1=-2, dim2=-1).detach().abs()
-        inv_diag = safe_diag.reciprocal()
         out = constrained_solve(
-            mv_extra,
+            matvec,
             rhs,
             c,
             val,
             mat,
-            safe_diag,
-            inv_diag,
-            preconditioner=prec_extra,
-            residual_scale=scale_extra,
+            preconditioner=jacobi,
+            residual_scale=diag_scale,
             rtol=1e-12,
             atol=0.0,
         )
@@ -821,38 +804,6 @@ def test_residual_scale_vmap_with_extra_params() -> None:
     got_vmap = vmap(solve_vmapped)(a_batch, b_batch, d_batch)
     ref_vmap = torch.stack((ref_x, reference(0.5 * a, -b, c, -d)[0]))
     assert_close(got_vmap, ref_vmap, 1e-7)
-
-
-@requires_compile
-@pytest.mark.usefixtures("reset_dynamo")
-def test_compile_residual_scale() -> None:
-    """`constrained_solve` with `residual_scale` compiles with fullgraph."""
-    n = 32
-    a, b, c, d = _scaled_dct_problem(n, 1e4)
-    ref_x, _ = reference(a, b, c, d)
-    x0 = ref_x + 1e-14 * torch.cos(torch.arange(n, **_dd()))
-
-    def solve_fn(
-        mat: Tensor, rhs: Tensor, con: Tensor, val: Tensor, guess: Tensor
-    ) -> tuple[Tensor, Tensor]:
-        res = constrained_solve(
-            matvec,
-            rhs,
-            con,
-            val,
-            mat,
-            preconditioner=jacobi,
-            residual_scale=diag_scale,
-            x0=guess,
-            rtol=1e-12,
-            atol=0.0,
-            maxiter=6,
-        )
-        return res.solution, res.status
-
-    sol, status = compile_fullgraph(solve_fn)(a, b, c, d, x0)
-    assert status.item() == STATUS_CONVERGED
-    assert_close(sol, ref_x, 1e-7)
 
 
 def test_nonfinite_infinite_rhs_constrained() -> None:

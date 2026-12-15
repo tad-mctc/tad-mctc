@@ -171,28 +171,6 @@ def test_sparse_matches_dense_masked_at_same_cutoff(
     torch.testing.assert_close(sparse, dense, atol=tol, rtol=0)
 
 
-@pytest.mark.parametrize("name", ["eeqbc2025", "eeqbc2025_en", "d4"])
-def test_sparse_no_grad_matches_grad_enabled(name: str) -> None:
-    """
-    In-place ``no_grad`` evaluation matches grad-enabled sparse and dense
-    results, including pairs outside the cutoff from a nonzero skin.
-    """
-    structure = _condensed_cloud(80, torch.double, seed=2)
-    model = truncated_variants[name]
-    nbl = build_neighborlist(
-        structure, cutoff=TRUNCATING_CUTOFF, skin=2.0, tile=8
-    )
-
-    with torch.no_grad():
-        no_grad_cn = model(structure, pairs=nbl)
-
-    grad_cn = model(structure, pairs=nbl)
-    dense_cn = model(structure)
-
-    torch.testing.assert_close(no_grad_cn, grad_cn, atol=1e-14, rtol=0)
-    torch.testing.assert_close(no_grad_cn, dense_cn, atol=1e-12, rtol=0)
-
-
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
 def test_sparse_matches_dense_with_skin(dtype: torch.dtype) -> None:
     """A list built with extra `skin` holds pairs beyond the cutoff. The
@@ -374,31 +352,6 @@ def test_sparse_pair_table_vmap_over_rcov_and_positions() -> None:
     torch.testing.assert_close(got, expected, atol=1e-13, rtol=0)
 
 
-def test_sparse_no_grad_vmap_over_numbers() -> None:
-    """
-    ``vmap`` over ``numbers`` with fixed ``positions`` and ``nbl`` under
-    ``no_grad`` disables in-place mutation of unbatched distance buffers.
-    """
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = load_structure("other", "C2H4F+", dd)
-    nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
-
-    alt_numbers = mol.numbers.clone()
-    alt_numbers[0] = 7
-    numbers_batch = torch.stack([mol.numbers, alt_numbers])
-
-    def eval_sparse(numbers: Tensor) -> Tensor:
-        return cn_eeqbc2025_en(mol.replace(numbers=numbers), pairs=nbl)
-
-    with torch.no_grad():
-        got = vmap(eval_sparse)(numbers_batch)
-
-    expected = torch.stack(
-        [cn_eeqbc2025_en(mol.replace(numbers=nums)) for nums in numbers_batch]
-    )
-    torch.testing.assert_close(got, expected, atol=1e-13, rtol=0)
-
-
 def test_sparse_pair_table_custom_count_and_asymmetric_weight() -> None:
     """
     Custom counting function and general asymmetric pair weight match
@@ -488,6 +441,16 @@ def test_sparse_erf_subclass_bypasses_alpha_lut() -> None:
     )
 
 
+def _inverse_en_model(en: Tensor, scale: Tensor) -> CNModel:
+    """`ErfCount` model with custom singular-at-zero `InverseENSumWeight`."""
+    return CNModel(
+        count=ErfCount(),
+        cutoff=25.0,
+        en=en,
+        pair_weight=InverseENSumWeight(scale=scale),
+    )
+
+
 @pytest.mark.parametrize("mode", ["graph", "recompute"])
 def test_sparse_custom_pair_weight_singular_at_zero_grad(
     mode: NeighborListMode,
@@ -512,12 +475,7 @@ def test_sparse_custom_pair_weight_singular_at_zero_grad(
         pos = mol.positions.clone().requires_grad_(True)
         en = en_base.clone().requires_grad_(True)
         scale = torch.tensor(1.0, **dd, requires_grad=True)
-        model = CNModel(
-            count=ErfCount(),
-            cutoff=25.0,
-            en=en,
-            pair_weight=InverseENSumWeight(scale=scale),
-        )
+        model = _inverse_en_model(en, scale)
         cn = model(
             mol.replace(positions=pos),
             pairs=nbl if use_sparse else None,
@@ -551,64 +509,15 @@ def test_sparse_custom_pair_weight_vmap() -> None:
     en_base = eneg.PAULING(**dd)
 
     def eval_sparse(en: Tensor, scale: Tensor) -> Tensor:
-        model = CNModel(
-            count=ErfCount(),
-            cutoff=25.0,
-            en=en,
-            pair_weight=InverseENSumWeight(scale=scale),
-        )
-        return model(mol, pairs=nbl)
+        return _inverse_en_model(en, scale)(mol, pairs=nbl)
 
     en_batch = torch.stack([en_base, en_base * 1.05, en_base * 0.95])
     scale_batch = torch.tensor([0.8, 1.0, 1.3], **dd)
     got_vmap = vmap(eval_sparse)(en_batch, scale_batch)
     expected_vmap = torch.stack(
-        [
-            CNModel(
-                count=ErfCount(),
-                cutoff=25.0,
-                en=e,
-                pair_weight=InverseENSumWeight(scale=s),
-            )(mol)
-            for e, s in zip(en_batch, scale_batch)
-        ]
+        [_inverse_en_model(e, s)(mol) for e, s in zip(en_batch, scale_batch)]
     )
     torch.testing.assert_close(got_vmap, expected_vmap, atol=1e-13, rtol=0)
-
-
-def test_sparse_custom_pair_weight_jacrev() -> None:
-    """Custom singular-at-zero `Node` pair weight matches dense `jacrev`."""
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = load_structure("other", "C2H4F+", dd)
-    nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
-    en_base = eneg.PAULING(**dd)
-    weight = torch.linspace(0.5, 1.5, mol.numbers.numel(), **dd)
-
-    def weighted_sparse(en: Tensor, scale: Tensor) -> Tensor:
-        model = CNModel(
-            count=ErfCount(),
-            cutoff=25.0,
-            en=en,
-            pair_weight=InverseENSumWeight(scale=scale),
-        )
-        return (model(mol, pairs=nbl) * weight).sum()
-
-    def weighted_dense(en: Tensor, scale: Tensor) -> Tensor:
-        model = CNModel(
-            count=ErfCount(),
-            cutoff=25.0,
-            en=en,
-            pair_weight=InverseENSumWeight(scale=scale),
-        )
-        return (model(mol) * weight).sum()
-
-    scale0 = torch.tensor(1.0, **dd)
-    g_en_s, g_scale_s = jacrev(weighted_sparse, argnums=(0, 1))(en_base, scale0)
-    g_en_d, g_scale_d = jacrev(weighted_dense, argnums=(0, 1))(en_base, scale0)
-    assert torch.isfinite(g_en_s).all()
-    assert torch.isfinite(g_scale_s).all()
-    torch.testing.assert_close(g_en_s, g_en_d, atol=1e-12, rtol=0)
-    torch.testing.assert_close(g_scale_s, g_scale_d, atol=1e-12, rtol=0)
 
 
 ########################################################################

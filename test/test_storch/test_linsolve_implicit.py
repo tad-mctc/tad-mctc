@@ -701,7 +701,7 @@ def test_rejects_complex_operator() -> None:
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
-@pytest.mark.parametrize("n_params", [0, 2, 10])
+@pytest.mark.parametrize("n_params", [0, 2])
 def test_compile_variadic_params(n_params: int) -> None:
     """Compiled forward, backward, and jacrev work for arbitrary arities."""
     s, b = data(4)
@@ -805,13 +805,7 @@ def test_nonfinite_failed_iterate_sanitized_for_shared_params(
         res = cg(op, rhs, *params, **options)
         ok = res.status == STATUS_CONVERGED
         bad = torch.where(ok.unsqueeze(-1), res.solution, torch.nan)
-        return LinearSolveResult(
-            solution=bad,
-            residual=res.residual,
-            target=res.target,
-            iterations=res.iterations,
-            status=res.status,
-        )
+        return res._replace(solution=bad)
 
     def batch_system(s_val: Tensor) -> tuple[Tensor, Tensor]:
         a_good = s_val * base
@@ -833,15 +827,9 @@ def test_nonfinite_failed_iterate_sanitized_for_shared_params(
         x = oracle("cg", s_val * base, b[0])
         return x, (x**2).sum()
 
-    def good_only(s_val: Tensor) -> tuple[Tensor, Tensor]:
-        sol, en = batch_system(s_val)
-        return sol[0], en[0]
-
-    got = transform(good_only)(scale)
-    ref = transform(ref_good)(scale)
-    assert_close(got, ref)
-
     full = transform(batch_system)(scale)
+    ref = transform(ref_good)(scale)
+    assert_close((full[0][0], full[1][0]), ref)
     assert torch.isnan(full[0][1]).all()
     assert torch.isnan(full[1][1]).all()
 

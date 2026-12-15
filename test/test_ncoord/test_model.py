@@ -651,23 +651,18 @@ def test_cnmodel_node_callables_cross_dtype(use_sparse: bool) -> None:
     assert out_upcast.dtype == torch.float64
 
 
-@pytest.mark.parametrize("use_sparse", [False, True], ids=["dense", "sparse"])
 @pytest.mark.parametrize("model_kind", ["d4", "d3", "gfn2"])
 def test_cnmodel_node_callables_jacrev(
-    use_sparse: bool, model_kind: Literal["d4", "d3", "gfn2"]
+    model_kind: Literal["d4", "d3", "gfn2"],
 ) -> None:
     """
     `jacrev` directly over a `CNModel` differentiates tensor parameters inside
-    `ErfCount`, `ExpCount`, `GFN2Count`, and `D4ENWeight` in dense and sparse
-    paths.
+    `ErfCount`, `ExpCount`, `GFN2Count`, and `D4ENWeight`, matching dense and
+    sparse paths.
     """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     mol = load_structure("other", "C2H4F+", dd)
-    pairs = (
-        build_neighborlist(mol, cutoff=cn_d4.cutoff, tile=4, capacity=64)
-        if use_sparse
-        else None
-    )
+    pairs = build_neighborlist(mol, cutoff=cn_d4.cutoff, tile=4, capacity=64)
     weight = torch.linspace(0.5, 1.5, mol.numbers.numel(), **dd)
 
     if model_kind == "d4":
@@ -683,22 +678,19 @@ def test_cnmodel_node_callables_jacrev(
             )
         )
 
-    def weighted_cn(m: CNModel) -> Tensor:
+    def weighted_sparse(m: CNModel) -> Tensor:
         return (m(mol, pairs=pairs) * weight).sum()
 
-    def dense_weighted(m: CNModel) -> Tensor:
+    def weighted_dense(m: CNModel) -> Tensor:
         return (m(mol) * weight).sum()
 
-    grad_leaves = pytree.tree_leaves(jacrev(weighted_cn)(model))
+    grad_leaves = pytree.tree_leaves(jacrev(weighted_sparse)(model))
+    ref_leaves = pytree.tree_leaves(jacrev(weighted_dense)(model))
     assert grad_leaves
-    for grad in grad_leaves:
+    for grad, want in zip(grad_leaves, ref_leaves):
         assert torch.isfinite(grad).all()
         assert grad.abs().max().item() > 0.0
-
-    if use_sparse:
-        ref_leaves = pytree.tree_leaves(jacrev(dense_weighted)(model))
-        for grad, want in zip(grad_leaves, ref_leaves):
-            torch.testing.assert_close(grad, want, atol=1e-12, rtol=0)
+        torch.testing.assert_close(grad, want, atol=1e-12, rtol=0)
 
 
 @pytest.mark.parametrize("use_sparse", [False, True], ids=["dense", "sparse"])

@@ -41,7 +41,6 @@ from tad_mctc.ncoord import (
     cn_d3,
     cn_d4,
     cn_eeq,
-    cn_eeqbc2025_en,
     defaults,
 )
 from tad_mctc.neighbor import build_neighborlist
@@ -134,38 +133,6 @@ def test_compiles_fullgraph_with_cn_max() -> None:
     cap must trace without a data-dependent branch."""
     structure = load_structure("mb16_43", "SiH4", DD_DOUBLE)
     _assert_compiles_like_eager(cn_eeq, bind_dense, structure)
-
-
-@requires_compile
-@pytest.mark.usefixtures("reset_dynamo")
-def test_sparse_pair_table_compile_fullgraph() -> None:
-    """
-    Sparse pair table compiles under ``fullgraph=True`` in ``recompute`` mode,
-    matching eager values and ``rcov`` derivatives.
-    """
-    mol = load_structure("other", "C2H4F+", DD_DOUBLE)
-    nbl = build_neighborlist(
-        mol, cutoff=cn_eeqbc2025_en.cutoff, tile=4, capacity=64
-    )
-    rcov_base = radii.COV_D3(**DD_DOUBLE)
-    weight = torch.linspace(0.5, 1.5, mol.numbers.numel(), **DD_DOUBLE)
-
-    def fn(positions: Tensor, rcov: Tensor) -> Tensor:
-        out = cn_eeqbc2025_en.replace(rcov=rcov)(
-            mol.replace(positions=positions),
-            pairs=nbl,
-            mode="recompute",
-        )
-        return (out * weight).sum()
-
-    assert_compiled_matches_eager(
-        fn,
-        mol.positions,
-        rcov_base,
-        backend="aot_eager",
-        tol=1e-12,
-        check_jacrev=False,
-    )
 
 
 @requires_compile

@@ -108,45 +108,33 @@ def test_unwrap_primal_plain_and_dual() -> None:
         assert torch.equal(primal, x.detach())
 
 
-def test_unwrap_primal_inside_jacrev() -> None:
-    """Strip grad-tracking wrappers across float, bool, and int tensors."""
+@pytest.mark.parametrize(
+    "transform",
+    [pytest.param(jacrev, id="jacrev"), pytest.param(jacfwd, id="jacfwd")],
+)
+def test_unwrap_primal_inside_jac(transform: Callable[..., Any]) -> None:
+    """Strip AD wrappers across float, bool, and int tensors in jacrev/fwd."""
     x = torch.tensor([1.0, 2.0], dtype=torch.double)
     c = torch.tensor([3.0, 4.0], dtype=torch.double)
     mask = torch.tensor([True, False])
     idx = torch.tensor([1, 2])
+    expected = (x, c, mask, idx)
     collected: list[torch.Tensor] = []
 
-    def fn_rev(
+    def fn(
         a: torch.Tensor, b: torch.Tensor, m: torch.Tensor, i: torch.Tensor
     ) -> torch.Tensor:
-        for t in (a, b, m, i):
+        for t, orig in zip((a, b, m, i), expected):
             u = unwrap_primal(t)
             assert not ft.is_functorch_wrapped_tensor(u)
             assert not u.requires_grad
-            _ = u.to(device="cpu").reshape(-1)[0].item()
+            assert u[0].item() == orig[0].item()
             collected.append(u)
 
         return (a * b).sum()
 
-    jacrev(fn_rev, argnums=0)(x, c, mask, idx)
+    transform(fn, argnums=0)(x, c, mask, idx)
     assert len(collected) == 4
-
-
-def test_unwrap_primal_inside_jacfwd() -> None:
-    """Strip forward-AD dual wrappers inside `jacfwd`."""
-    x = torch.tensor([1.0, 2.0], dtype=torch.double)
-    c = torch.tensor([3.0, 4.0], dtype=torch.double)
-
-    def fn_fwd(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        ua = unwrap_primal(a)
-        ub = unwrap_primal(b)
-        assert not ft.is_functorch_wrapped_tensor(ua)
-        assert not ft.is_functorch_wrapped_tensor(ub)
-        assert float(ua[0].item()) == 1.0
-        assert float(ub[0].item()) == 3.0
-        return (a * b).sum()
-
-    jacfwd(fn_fwd, argnums=0)(x, c)
 
 
 @pytest.mark.parametrize(
