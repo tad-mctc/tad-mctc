@@ -24,56 +24,69 @@ dependent term.
 
 from __future__ import annotations
 
-from functools import partial
+from typing import ClassVar, Literal
 
 import torch
 
+from ..tree import Node, child
 from ..typing import Tensor
 from . import defaults
 from .common import CNModel
-from .count import erf_count
+from .count import ErfCount
 
-__all__ = ["cn_d4", "d4_en_weight"]
+__all__ = ["D4ENWeight", "cn_d4"]
 
 
-def d4_en_weight(
-    en_i: Tensor,
-    en_j: Tensor,
-    k4: Tensor | float | int = defaults.D4_K4,
-    k5: Tensor | float | int = defaults.D4_K5,
-    k6: Tensor | float | int = defaults.D4_K6,
-) -> Tensor:
+class D4ENWeight(Node):
     """
     Electronegativity pair weight used by the DFT-D4 coordination number.
 
+    Frozen :class:`~tad_mctc.tree.Node` so tensor ``k4``, ``k5`` or ``k6``
+    parameters are pytree leaves: they move with
+    :meth:`~tad_mctc.tree.Node.to` and participate in ``torch.func``
+    transforms on :class:`~tad_mctc.ncoord.common.CNModel`.
+
     Parameters
     ----------
-    en_i, en_j : Tensor
-        Pauling electronegativities of the two atoms in a pair.
     k4, k5, k6 : Tensor | float | int, optional
         Parameters of the electronegativity scaling. Default to
         :data:`tad_mctc.ncoord.defaults.D4_K4`,
         :data:`tad_mctc.ncoord.defaults.D4_K5` and
         :data:`tad_mctc.ncoord.defaults.D4_K6`.
-
-    Returns
-    -------
-    Tensor
-        Elementwise pair weight, broadcastable over pairs.
     """
-    en_diff = torch.abs(en_i - en_j)
-    return k4 * torch.exp(-((en_diff + k5) ** 2) / k6)
+
+    _lut_symmetry: ClassVar[Literal["symmetric", "antisymmetric"]] = "symmetric"
+    k4: Tensor | float | int = child(default=defaults.D4_K4)
+    k5: Tensor | float | int = child(default=defaults.D4_K5)
+    k6: Tensor | float | int = child(default=defaults.D4_K6)
+
+    def __call__(self, en_i: Tensor, en_j: Tensor) -> Tensor:
+        """
+        Evaluate the DFT-D4 electronegativity pair weight.
+
+        Parameters
+        ----------
+        en_i, en_j : Tensor
+            Pauling electronegativities of the two atoms in a pair.
+
+        Returns
+        -------
+        Tensor
+            Elementwise pair weight, broadcastable over pairs.
+        """
+        en_diff = torch.abs(en_i - en_j)
+        return self.k4 * torch.exp(-((en_diff + self.k5) ** 2) / self.k6)
 
 
 cn_d4 = CNModel(
-    count=partial(erf_count, kcn=defaults.KCN_D4),
+    count=ErfCount(kcn=defaults.KCN_D4),
     cutoff=defaults.CUTOFF_D4,
-    pair_weight=d4_en_weight,
+    pair_weight=D4ENWeight(),
 )
 """
 The D4 fractional coordination number: the error-function counting
 function, DFT-D4's steepness and cutoff, and the electronegativity pair
-weight :func:`d4_en_weight` (:mod:`tad_mctc.ncoord.defaults`). Callable as
+weight :class:`D4ENWeight` (:mod:`tad_mctc.ncoord.defaults`). Callable as
 ``cn_d4(structure)`` for a molecule or a cell.
 See :meth:`.CNModel.__call__` for how pairs are enumerated.
 """

@@ -91,6 +91,7 @@ def _mapped_cn(
     nbls = _lists(model, systems)
     for nbl, s in zip(nbls, systems):
         nbl.check_compatible(s, model.cutoff)
+
     assert len({nbl.idx_i.shape for nbl in nbls}) == 1  # shared capacity
 
     ref = nbls[0]
@@ -113,6 +114,7 @@ def _mapped_cn(
             shift,
             mask,
             build_positions=positions,
+            build_real_mask=numbers != 0,
             cutoff=ref.cutoff,
             skin=ref.skin,
             overflow=False,
@@ -231,6 +233,7 @@ def _mapped_cell_cn(
     nbls = _lists(model, cells)
     for nbl, c in zip(nbls, cells):
         nbl.check_compatible(c, model.cutoff)
+
     ref = nbls[0]
     stacked = tuple(
         torch.stack([getattr(nbl, name) for nbl in nbls])
@@ -253,6 +256,7 @@ def _mapped_cell_cn(
             shift,
             mask,
             build_positions=positions,
+            build_real_mask=numbers != 0,
             cutoff=ref.cutoff,
             skin=ref.skin,
             overflow=False,

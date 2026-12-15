@@ -24,6 +24,7 @@ import pytest
 import torch
 
 from tad_mctc.batch import pack
+from tad_mctc.ncoord import ErfCount
 from tad_mctc.properties import bond
 from tad_mctc.typing import DD
 
@@ -42,7 +43,9 @@ def test_single(dtype: torch.dtype, name: str) -> None:
     cn = sample["cn"].to(**dd)
     ref = sample["bo"].to(**dd)
 
-    bond_order = bond.guess_bond_order(numbers, positions, cn, kcn=7.5)
+    bond_order = bond.guess_bond_order(
+        numbers, positions, cn, counting_function=ErfCount(kcn=7.5)
+    )
     assert bond_order.dtype == dtype
 
     mask = bond_order[bond_order > 0.3]

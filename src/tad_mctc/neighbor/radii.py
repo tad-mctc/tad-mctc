@@ -63,7 +63,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ..autograd.unwrap import unwrap_gradtracking
+from ..autograd.unwrap import unwrap_primal
 from ..typing import Tensor
 from ._distance_kernels import pair_distance_squared, split_lattice
 from .list import SearchKernelName, _outside_transforms, build_neighborlist
@@ -219,7 +219,7 @@ def _pairs_within_radii(
             f"{tuple(structure.numbers.shape)}, got {tuple(radii.shape)}."
         )
 
-    radii = unwrap_gradtracking(radii)
+    radii = unwrap_primal(radii)
     real_radii = radii[structure.numbers != 0]
     if not torch.all(torch.isfinite(real_radii) & (real_radii >= 0)):
         raise ValueError("Radii must be finite and non-negative.")
@@ -241,7 +241,9 @@ def _pairs_within_radii(
         )
         i, j, shift = (idx.long() for idx in neighbors.real_entries())
 
-        shared_lattice, system_lattices = split_lattice(plain.lattice)
+        shared_lattice, system_lattices = split_lattice(
+            plain.lattice, plain.periodic
+        )
         distance2 = pair_distance_squared(
             i,
             j,

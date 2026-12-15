@@ -20,7 +20,6 @@ Autograd Utility
 
 This module contains utility functions for automatic differentiation, which
 includes:
-- Jacobians without function transforms (row by row)
 - gradient checks and checks for function-transformed tensors
 - unwrapping of function-transformed tensors
 - functions with a known, differentiable gradient (``attach_gradient``)
@@ -36,5 +35,4 @@ from .attach import *
 from .checks import *
 from .gradcheck import *
 from .nested import *
-from .nonfunctorch import *
 from .unwrap import *

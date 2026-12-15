@@ -65,13 +65,11 @@ tensor([[False, False,  True,  True,  True, False, False, False],
 
 from __future__ import annotations
 
-from typing import Any
-
 import torch
 
 from .. import storch
 from ..batch import real_pairs
-from ..ncoord import defaults, erf_count
+from ..ncoord import ErfCount, defaults
 from ..typing import DD, CountingFunction, Tensor
 
 __all__ = ["guess_bond_length", "guess_bond_order"]
@@ -228,7 +226,7 @@ def guess_bond_length(numbers: Tensor, cn: Tensor) -> Tensor:
     ratom = r0 + cf * cn
     ediff = torch.abs(en.unsqueeze(-1) - en.unsqueeze(-2))
     scale = (
-        torch.ones(ediff.shape, **dd)
+        1.0
         - (p1.unsqueeze(-1) + p1.unsqueeze(-2)) / 2 * ediff
         - (p2.unsqueeze(-1) + p2.unsqueeze(-2)) / 2 * ediff**2
     )
@@ -240,8 +238,7 @@ def guess_bond_order(
     numbers: Tensor,
     positions: Tensor,
     cn: Tensor,
-    counting_function: CountingFunction = erf_count,
-    **kwargs: Any,
+    counting_function: CountingFunction = ErfCount(kcn=defaults.KCN_EEQ),
 ) -> Tensor:
     """
     Try to guess whether an atom pair is bonded using a geometric criterium.
@@ -256,11 +253,9 @@ def guess_bond_order(
         Cartesian coordinates of all atoms (shape: ``(..., nat, 3)``).
     cn : Tensor
         Coordination numbers for all atoms (shape: ``(..., nat)``).
-    counting_function : CountingFunction
-        Function to determine whether two atoms are bonded,
-        additional arguments are passed to the counting function.
-    kcn : float, optional
-        Steepness of the counting function.
+    counting_function : CountingFunction, optional
+        Callable ``(r, r0) -> Tensor`` determining whether two atoms are
+        bonded. Defaults to ``ErfCount(kcn=defaults.KCN_EEQ)``.
 
     Returns
     -------
@@ -309,21 +304,12 @@ def guess_bond_order(
             [0.3262, 0.0000, 0.0000, 0.0000, 0.0000],
             [0.0000, 0.3347, 0.0000, 0.0000, 0.0000]])
     """
-    dd: DD = {"device": positions.device, "dtype": positions.dtype}
-
     mask = real_pairs(numbers, True)
     distances = torch.where(
         mask,
         storch.cdist(positions, positions, p=2),
-        torch.tensor(torch.finfo(positions.dtype).eps, **dd),
+        torch.finfo(positions.dtype).eps,
     )
-
-    if "kcn" not in kwargs:
-        kwargs["kcn"] = defaults.KCN_EEQ
 
     bond_length = guess_bond_length(numbers, cn)
-    return torch.where(
-        mask,
-        counting_function(distances, bond_length, **kwargs),
-        torch.tensor(0.0, **dd),
-    )
+    return torch.where(mask, counting_function(distances, bond_length), 0.0)

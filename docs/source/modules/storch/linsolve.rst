@@ -18,12 +18,6 @@ Equality constraints
 .. automodule:: tad_mctc.storch.linsolve.constrained
    :members:
 
-Preconditioners
----------------
-
-.. automodule:: tad_mctc.storch.linsolve.preconditioners
-   :members:
-
 Dense solve
 -----------
 
@@ -37,7 +31,7 @@ Results and status
    :members:
 
 Application convergence masks
-----------------------------
+-----------------------------
 
 Applications with their own physical residual checks can use the public
 mask below without constructing a linear-solver result. The caller chooses

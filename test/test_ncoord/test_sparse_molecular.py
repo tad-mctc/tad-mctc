@@ -28,15 +28,21 @@ the checks shared with periodic lists live in `test_sparse.py`.
 
 from __future__ import annotations
 
+from typing import Literal
+
 import pytest
 import torch
 from torch.func import vmap
 
 from tad_mctc.autograd import dgradcheck, dgradgradcheck
+from tad_mctc.data import en as eneg
+from tad_mctc.data import radii
 from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure
 from tad_mctc.ncoord import (
     CNModel,
+    D4ENWeight,
+    ENDifference,
     cn_d3,
     cn_d4,
     cn_eeq,
@@ -46,15 +52,21 @@ from tad_mctc.ncoord import (
     cn_eeqbc_gxtb,
     cn_eeqbc_gxtb_en,
     cn_gfn2,
+    defaults,
 )
-from tad_mctc.ncoord import common as common_module
-from tad_mctc.ncoord.common import NeighborListMode
-from tad_mctc.ncoord.count import erf_count, exp_count
+from tad_mctc.ncoord.common import (
+    NeighborListMode,
+    _build_pair_table,
+    _DirectPairWeight,
+    _PairWeightLUT,
+)
+from tad_mctc.ncoord.count import ErfCount, ExpCount
 from tad_mctc.neighbor.list import build_neighborlist
-from tad_mctc.typing import DD, Callable, Tensor
+from tad_mctc.typing import DD, Callable, PairWeightFunction, Tensor
 
 from ..conftest import DEVICE
-from ..utils import hydrogens, jacrev
+from ..utils import hydrogens, jacrev, load_structure, set_chunk_size
+from .samples import InverseENSumWeight
 
 ########################################################################
 # A cutoff that truncates
@@ -125,8 +137,8 @@ def test_truncation_bites_at_condensed_density(dtype: torch.dtype) -> None:
     mask."""
     structure = _condensed_cloud(500, dtype, seed=1)
 
-    truncated = CNModel(count=exp_count, cutoff=TRUNCATING_CUTOFF)
-    untruncated = CNModel(count=exp_count, cutoff=1.0e6)
+    truncated = CNModel(count=ExpCount(), cutoff=TRUNCATING_CUTOFF)
+    untruncated = CNModel(count=ExpCount(), cutoff=1.0e6)
 
     diff = (truncated(structure) - untruncated(structure)).abs()
     assert diff.max() > 0.1
@@ -166,7 +178,7 @@ def test_sparse_matches_dense_with_skin(dtype: torch.dtype) -> None:
     the dense one masked at the model's own cutoff, not the list's larger
     search radius."""
     structure = _condensed_cloud(300, dtype, seed=0)
-    model = CNModel(count=exp_count, cutoff=TRUNCATING_CUTOFF)
+    model = CNModel(count=ExpCount(), cutoff=TRUNCATING_CUTOFF)
 
     dense = model(structure)
 
@@ -186,25 +198,326 @@ def test_sparse_matches_dense_with_skin(dtype: torch.dtype) -> None:
 
 
 ########################################################################
-# Pair weights
+# Species-pair lookup table and pair weights
 
 
-def test_matches_dense_for_arbitrary_pair_weight() -> None:
-    """Both orientations of every pair are evaluated, so any elementwise
-    `pair_weight`, symmetric or not, matches the dense path exactly -- not
-    only the antisymmetric weights the presets use."""
+class _D4SubclassSingularWeight(D4ENWeight):
+    """Subclass overriding ``__call__`` so LUT opt-in is not inherited."""
+
+    def __call__(self, en_i: Tensor, en_j: Tensor) -> Tensor:
+        return self.k4 / (en_i + en_j)
+
+
+class _ErfSubclassCount(ErfCount):
+    """Subclass overriding ``__call__`` so `ErfCount` LUT is not inherited."""
+
+    def __call__(self, r: Tensor, r0: Tensor) -> Tensor:
+        return 0.5 * super().__call__(r, r0)
+
+
+def _plain_inv_en_weight(en_i: Tensor, en_j: Tensor) -> Tensor:
+    """Plain callable pair weight singular at ``en_i + en_j == 0``."""
+    return 1.0 / (en_i + en_j)
+
+
+@pytest.mark.parametrize("weight_kind", ["en_diff", "d4"])
+def test_sparse_pair_table_parameter_derivatives_first_and_second_order(
+    weight_kind: Literal["en_diff", "d4"],
+) -> None:
+    """
+    Sparse pair-table LUT matches dense for 1st and 2nd derivatives w.r.t.
+    positions, ``rcov``, ``en``, ``kcn``, ``norm_exp``, and D4 weight
+    parameters, keeping zero dummy and absent table entries finite and zero.
+    """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
+    mol = load_structure("other", "C2H4F+", dd)
+    nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
 
-    def arbitrary_weight(en_i: Tensor, en_j: Tensor) -> Tensor:
-        return 1.0 + 0.1 * en_i - 0.3 * en_j
+    rcov_base = radii.COV_D3(**dd).clone()
+    en_base = eneg.PAULING(**dd).clone()
+    en_base[2] = 0.0  # absent He
+    assert rcov_base[0].item() == 0.0
+    assert en_base[0].item() == 0.0
 
-    model = CNModel(count=erf_count, cutoff=25.0, pair_weight=arbitrary_weight)
-    structure = get_structure("mb16_43", "01", **dd)
+    w1 = torch.linspace(0.5, 1.5, mol.numbers.numel(), **dd)
+    w2 = torch.linspace(1.2, 0.7, mol.numbers.numel(), **dd)
 
-    nbl = build_neighborlist(structure, model.cutoff, tile=4)
-    sparse = model(structure, pairs=nbl)
+    def eval_with_grads(
+        *, use_sparse: bool
+    ) -> tuple[Tensor, tuple[Tensor, ...], tuple[Tensor, ...]]:
+        pos = mol.positions.clone().requires_grad_(True)
+        rcov = rcov_base.clone().requires_grad_(True)
+        en = en_base.clone().requires_grad_(True)
+        kcn = torch.tensor(2.0, **dd, requires_grad=True)
+        norm_exp = torch.tensor(0.75, **dd, requires_grad=True)
 
-    assert torch.allclose(model(structure), sparse, atol=1e-12, rtol=0)
+        pair_weight: PairWeightFunction
+        params: tuple[Tensor, ...]
+        if weight_kind == "en_diff":
+            pair_weight = ENDifference()
+            params = (pos, rcov, en, kcn, norm_exp)
+        else:
+            k4 = torch.tensor(defaults.D4_K4, **dd, requires_grad=True)
+            k5 = torch.tensor(defaults.D4_K5, **dd, requires_grad=True)
+            k6 = torch.tensor(defaults.D4_K6, **dd, requires_grad=True)
+            pair_weight = D4ENWeight(k4=k4, k5=k5, k6=k6)
+            params = (pos, rcov, en, kcn, norm_exp, k4, k5, k6)
+
+        model = CNModel(
+            count=ErfCount(kcn=kcn, norm_exp=norm_exp),
+            cutoff=25.0,
+            rcov=rcov,
+            en=en,
+            pair_weight=pair_weight,
+        )
+        cn = model(
+            mol.replace(positions=pos), pairs=nbl if use_sparse else None
+        )
+        d1 = torch.autograd.grad((cn * w1).sum(), params, create_graph=True)
+
+        # Contract first-order grads for second derivatives across all inputs.
+        d2_scalar = (d1[0] * w2[:, None]).sum()
+        if weight_kind == "d4":
+            d2_scalar = d2_scalar + d1[5] + d1[6] + d1[7]
+
+        d2 = torch.autograd.grad(d2_scalar, params)
+        return cn, d1, d2
+
+    cn_s, d1_s, d2_s = eval_with_grads(use_sparse=True)
+    cn_d, d1_d, d2_d = eval_with_grads(use_sparse=False)
+
+    torch.testing.assert_close(cn_s, cn_d, atol=1e-14, rtol=0)
+    for g_s, g_d in zip(d1_s, d1_d):
+        assert torch.isfinite(g_s).all()
+        torch.testing.assert_close(g_s, g_d, atol=1e-12, rtol=0)
+
+    for h_s, h_d in zip(d2_s, d2_d):
+        assert torch.isfinite(h_s).all()
+        torch.testing.assert_close(h_s, h_d, atol=1e-11, rtol=0)
+
+    # Dummy Z=0 and absent He stay exactly zero in 1st and 2nd derivatives.
+    assert d1_s[1][0].item() == 0.0
+    assert d2_s[1][0].item() == 0.0
+    assert d1_s[2][0].item() == 0.0
+    assert d2_s[2][0].item() == 0.0
+    assert d1_s[2][2].item() == 0.0
+    assert d2_s[2][2].item() == 0.0
+
+
+@pytest.mark.parametrize(
+    "rcov_len,en_len",
+    [(40, 20), (20, 40)],
+    ids=["rcov_longer", "en_longer"],
+)
+def test_sparse_pair_table_mismatched_table_lengths(
+    rcov_len: int, en_len: int
+) -> None:
+    """Mismatched ``rcov`` and ``en`` table lengths use ``min`` cleanly."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    mol = load_structure("other", "C2H4F+", dd)
+    nbl = build_neighborlist(mol, cutoff=25.0, tile=4)
+
+    model = cn_eeqbc2025_en.replace(
+        rcov=radii.COV_D3(**dd)[:rcov_len],
+        en=eneg.PAULING(**dd)[:en_len],
+    )
+    sparse = model(mol, pairs=nbl)
+    dense = model(mol)
+    torch.testing.assert_close(sparse, dense, atol=1e-14, rtol=0)
+
+
+def test_sparse_pair_table_vmap_over_rcov_and_positions() -> None:
+    """Sparse pair table supports ``vmap`` over ``rcov`` and ``positions``."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    mol = load_structure("other", "C2H4F+", dd)
+    nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
+
+    rcov_base = radii.COV_D3(**dd)
+    rcov_batch = torch.stack([rcov_base, rcov_base * 1.05, rcov_base * 0.95])
+    pos_batch = torch.stack(
+        [mol.positions, mol.positions * 1.03, mol.positions * 0.97]
+    )
+
+    def eval_sparse(positions: Tensor, rcov: Tensor) -> Tensor:
+        model = cn_eeqbc2025_en.replace(rcov=rcov)
+        return model(mol.replace(positions=positions), pairs=nbl)
+
+    got = vmap(eval_sparse)(pos_batch, rcov_batch)
+    expected = torch.stack(
+        [
+            cn_eeqbc2025_en.replace(rcov=rc)(mol.replace(positions=p))
+            for p, rc in zip(pos_batch, rcov_batch)
+        ]
+    )
+    torch.testing.assert_close(got, expected, atol=1e-13, rtol=0)
+
+
+def test_sparse_pair_table_custom_count_and_asymmetric_weight() -> None:
+    """
+    Custom counting function and general asymmetric pair weight match
+    dense values and position gradients.
+    """
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    mol = load_structure("other", "C2H4F+", dd)
+    nbl = build_neighborlist(mol, cutoff=25.0, tile=4)
+
+    def custom_count(r: Tensor, r0: Tensor) -> Tensor:
+        return torch.exp(-r / r0)
+
+    def asymmetric_weight(en_i: Tensor, en_j: Tensor) -> Tensor:
+        return 1.0 + 0.3 * en_i + 0.7 * en_j
+
+    model = CNModel(
+        count=custom_count, cutoff=25.0, pair_weight=asymmetric_weight
+    )
+    w = torch.linspace(0.5, 1.5, mol.numbers.numel(), **dd)
+    pos_s = mol.positions.clone().requires_grad_(True)
+    pos_d = mol.positions.clone().requires_grad_(True)
+    sparse = model(mol.replace(positions=pos_s), pairs=nbl)
+    dense = model(mol.replace(positions=pos_d))
+    torch.testing.assert_close(sparse, dense, atol=1e-14, rtol=0)
+
+    (gs,) = torch.autograd.grad((sparse * w).sum(), (pos_s,))
+    (gd,) = torch.autograd.grad((dense * w).sum(), (pos_d,))
+    torch.testing.assert_close(gs, gd, atol=1e-13, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "pair_weight,expected_type",
+    [
+        pytest.param(D4ENWeight(), _PairWeightLUT, id="d4"),
+        pytest.param(ENDifference(), _PairWeightLUT, id="en_diff"),
+        pytest.param(_plain_inv_en_weight, _DirectPairWeight, id="plain_fn"),
+        pytest.param(InverseENSumWeight(), _DirectPairWeight, id="custom_node"),
+        pytest.param(
+            _D4SubclassSingularWeight(), _DirectPairWeight, id="d4_subclass"
+        ),
+    ],
+)
+def test_sparse_pair_weight_lut_dispatch(
+    pair_weight: PairWeightFunction, expected_type: type[object]
+) -> None:
+    """
+    Built-in weights dispatch to ``_PairWeightLUT`` while custom weights and
+    subclasses fall back to ``_DirectPairWeight``.
+    """
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    mol = load_structure("other", "C2H4F+", dd)
+    rcov = radii.COV_D3(**dd)
+    en = eneg.PAULING(**dd)
+
+    table = _build_pair_table(
+        mol.numbers,
+        rcov=rcov,
+        en=en,
+        count=ErfCount(),
+        pair_weight=pair_weight,
+    )
+    assert table.alpha_mat is not None
+    assert isinstance(table.weights, expected_type)
+
+
+def test_sparse_erf_subclass_bypasses_alpha_lut() -> None:
+    """An ``ErfCount`` subclass bypasses ``alpha_mat`` and matches dense."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    mol = load_structure("other", "C2H4F+", dd)
+    rcov = radii.COV_D3(**dd)
+    en = eneg.PAULING(**dd)
+
+    sub_count = _ErfSubclassCount()
+    sub_table = _build_pair_table(
+        mol.numbers,
+        rcov=rcov,
+        en=en,
+        count=sub_count,
+        pair_weight=None,
+    )
+    assert sub_table.alpha_mat is None
+
+    sub_model = CNModel(count=sub_count, cutoff=25.0)
+    nbl = build_neighborlist(mol, cutoff=25.0, tile=4)
+    torch.testing.assert_close(
+        sub_model(mol, pairs=nbl), sub_model(mol), atol=1e-14, rtol=0
+    )
+
+
+def _inverse_en_model(en: Tensor, scale: Tensor) -> CNModel:
+    """`ErfCount` model with custom singular-at-zero `InverseENSumWeight`."""
+    return CNModel(
+        count=ErfCount(),
+        cutoff=25.0,
+        en=en,
+        pair_weight=InverseENSumWeight(scale=scale),
+    )
+
+
+@pytest.mark.parametrize("mode", ["graph", "recompute"])
+def test_sparse_custom_pair_weight_singular_at_zero_grad(
+    mode: NeighborListMode,
+) -> None:
+    """
+    Custom ``pair_weight`` singular at ``en == 0`` keeps 1st and 2nd
+    derivatives finite and matches dense in both ``graph`` and ``recompute``
+    modes.
+    """
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    mol = load_structure("other", "C2H4F+", dd)
+    nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
+    en_base = eneg.PAULING(**dd)
+    assert en_base[0].item() == 0.0
+
+    w1 = torch.linspace(0.5, 1.5, mol.numbers.numel(), **dd)
+    w2 = torch.linspace(1.2, 0.7, mol.numbers.numel(), **dd)
+
+    def eval_with_grads(
+        *, use_sparse: bool
+    ) -> tuple[Tensor, tuple[Tensor, ...], tuple[Tensor, ...]]:
+        pos = mol.positions.clone().requires_grad_(True)
+        en = en_base.clone().requires_grad_(True)
+        scale = torch.tensor(1.0, **dd, requires_grad=True)
+        model = _inverse_en_model(en, scale)
+        cn = model(
+            mol.replace(positions=pos),
+            pairs=nbl if use_sparse else None,
+            mode=mode if use_sparse else "graph",
+        )
+        params = (pos, en, scale)
+        d1 = torch.autograd.grad((cn * w1).sum(), params, create_graph=True)
+        d2 = torch.autograd.grad((d1[0] * w2[:, None]).sum(), params)
+        return cn, d1, d2
+
+    cn_s, d1_s, d2_s = eval_with_grads(use_sparse=True)
+    cn_d, d1_d, d2_d = eval_with_grads(use_sparse=False)
+    torch.testing.assert_close(cn_s, cn_d, atol=1e-14, rtol=0)
+    for g_s, g_d in zip(d1_s, d1_d):
+        assert torch.isfinite(g_s).all()
+        torch.testing.assert_close(g_s, g_d, atol=1e-12, rtol=0)
+
+    for h_s, h_d in zip(d2_s, d2_d):
+        assert torch.isfinite(h_s).all()
+        torch.testing.assert_close(h_s, h_d, atol=1e-11, rtol=0)
+
+    assert d1_s[1][0].item() == 0.0
+    assert d2_s[1][0].item() == 0.0
+
+
+def test_sparse_custom_pair_weight_vmap() -> None:
+    """Custom singular-at-zero `Node` pair weight supports `vmap`."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    mol = load_structure("other", "C2H4F+", dd)
+    nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
+    en_base = eneg.PAULING(**dd)
+
+    def eval_sparse(en: Tensor, scale: Tensor) -> Tensor:
+        return _inverse_en_model(en, scale)(mol, pairs=nbl)
+
+    en_batch = torch.stack([en_base, en_base * 1.05, en_base * 0.95])
+    scale_batch = torch.tensor([0.8, 1.0, 1.3], **dd)
+    got_vmap = vmap(eval_sparse)(en_batch, scale_batch)
+    expected_vmap = torch.stack(
+        [_inverse_en_model(e, s)(mol) for e, s in zip(en_batch, scale_batch)]
+    )
+    torch.testing.assert_close(got_vmap, expected_vmap, atol=1e-13, rtol=0)
 
 
 ########################################################################
@@ -223,7 +536,7 @@ NUMBERS = torch.randint(1, 18, (NAT,))
 POSITIONS = torch.rand(NAT, 3, dtype=torch.float64) * 9.0
 WEIGHT = torch.rand(NAT, dtype=torch.float64)
 STRUCTURE = Structure(numbers=NUMBERS, positions=POSITIONS)
-MODEL = CNModel(count=exp_count, cutoff=25.0)
+MODEL = CNModel(count=ExpCount(), cutoff=25.0)
 
 # An explicit, small capacity keeps the nested-derivative checks fast: the
 # default auto-bucketed capacity rounds up to 4096, and every consumption op
@@ -351,8 +664,7 @@ def test_gradcheck_recompute(monkeypatch: pytest.MonkeyPatch) -> None:
     multi-chunk `index_add` accumulation; patching them down forces
     several checkpointed chunks to accumulate into one gradient, which is
     the part actually worth distrusting."""
-    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU", 16)
-    monkeypatch.setattr(common_module, "_CHUNK_SIZE_GPU", 16)
+    set_chunk_size(monkeypatch, 16)
     p = POSITIONS.clone().requires_grad_(True)
 
     def func(pos: torch.Tensor) -> torch.Tensor:
@@ -369,8 +681,7 @@ def test_gradgradcheck_recompute(monkeypatch: pytest.MonkeyPatch) -> None:
     saving its activations, and that recomputation builds a graph when
     invoked under `create_graph=True`, which is what a second backward
     needs."""
-    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU", 16)
-    monkeypatch.setattr(common_module, "_CHUNK_SIZE_GPU", 16)
+    set_chunk_size(monkeypatch, 16)
     p = POSITIONS.clone().requires_grad_(True)
 
     def func(pos: torch.Tensor) -> torch.Tensor:
@@ -442,7 +753,7 @@ def test_list_without_pairs_has_zero_gradient(
 def test_cpu_built_list_moved_to_cuda_matches_cuda_built() -> None:
     """A `NeighborList` built on CPU and moved with `.to(cuda)` must give
     the same coordination number as one built on CUDA directly."""
-    model = CNModel(count=erf_count, cutoff=25.0)
+    model = CNModel(count=ErfCount(), cutoff=25.0)
 
     cpu = get_structure("mb16_43", "01", dtype=torch.double)
     cuda = cpu.to(torch.device("cuda"))

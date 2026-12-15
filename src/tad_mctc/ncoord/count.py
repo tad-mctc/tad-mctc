@@ -31,61 +31,67 @@ from __future__ import annotations
 import torch
 
 from .. import storch
+from ..tree import Node, child
 from ..typing import Tensor
 from . import defaults
 
 __all__ = [
-    "exp_count",
-    "erf_count",
-    "gfn2_count",
+    "ErfCount",
+    "ExpCount",
+    "GFN2Count",
 ]
 
 
-def exp_count(
-    r: Tensor, r0: Tensor, kcn: Tensor | float | int = defaults.KCN_D3
-) -> Tensor:
+class ExpCount(Node):
     """
     Exponential counting function for coordination number contributions.
 
+    Frozen :class:`~tad_mctc.tree.Node` so a tensor ``kcn`` is a pytree leaf:
+    it moves with :meth:`~tad_mctc.tree.Node.to` and participates in
+    ``torch.func`` transforms on :class:`~tad_mctc.ncoord.common.CNModel`.
+
     Parameters
     ----------
-    r : Tensor
-        Internuclear distances.
-    r0 : Tensor
-        Covalent atomic radii (R_AB = R_A + R_B).
     kcn : Tensor | float | int, optional
         Steepness of the counting function. Defaults to
         :data:`tad_mctc.ncoord.defaults.KCN_D3`.
-
-    Returns
-    -------
-    Tensor
-        Count of coordination number contribution.
     """
-    # The counting function `1 / (1 + exp(-x))`, `x = kcn * (r0/r - 1)`,
-    # is `sigmoid(x)`. `torch.sigmoid` computes it in one fused pass
-    # instead of three full-array passes (`exp`, `+ 1.0`, `1.0 /`), and its
-    # backward reuses the saved output (`grad * y * (1 - y)`). Measured
-    # ~34% faster in float32 and float64 on a 188M-element array (the pair
-    # count of a ~1.7M-atom system); the two forms differ only by rounding.
-    return torch.sigmoid(kcn * (storch.safe_divide(r0, r) - 1.0))
+
+    kcn: Tensor | float | int = child(default=defaults.KCN_D3)
+
+    def __call__(self, r: Tensor, r0: Tensor) -> Tensor:
+        """
+        Evaluate the exponential counting function.
+
+        Parameters
+        ----------
+        r : Tensor
+            Internuclear distances.
+        r0 : Tensor
+            Covalent atomic radii (``R_AB = R_A + R_B``).
+
+        Returns
+        -------
+        Tensor
+            Count of coordination number contribution.
+        """
+        # `1 / (1 + exp(-x))` with `x = kcn * (r0/r - 1)` is `sigmoid(x)`,
+        # evaluated in one fused pass (~34% faster than `exp`/`+ 1`/`1 /` on
+        # large pair arrays) whose backward reuses the saved output.
+        return torch.sigmoid(self.kcn * (storch.safe_divide(r0, r) - 1.0))
 
 
-def erf_count(
-    r: Tensor,
-    r0: Tensor,
-    kcn: Tensor | float | int = defaults.KCN_D4,
-    norm_exp: Tensor | float | int = 1.0,
-) -> Tensor:
+class ErfCount(Node):
     """
-    Error function counting function for coordination number contributions.
+    Error-function counting function for coordination number contributions.
+
+    Frozen :class:`~tad_mctc.tree.Node` so tensor ``kcn`` or ``norm_exp``
+    parameters are pytree leaves: they move with
+    :meth:`~tad_mctc.tree.Node.to` and participate in ``torch.func``
+    transforms on :class:`~tad_mctc.ncoord.common.CNModel`.
 
     Parameters
     ----------
-    r : Tensor
-        Internuclear distances.
-    r0 : Tensor
-        Covalent atomic radii (R_AB = R_A + R_B).
     kcn : Tensor | float | int, optional
         Steepness of the counting function. Defaults to
         :data:`tad_mctc.ncoord.defaults.KCN_D4`.
@@ -93,50 +99,63 @@ def erf_count(
         Exponent applied to ``r0`` in the normalization (``0.75`` in the
         EEQBC2025 model; ``1.0`` in DFT-D4, EEQ, and g-xTB EEQBC). Defaults to
         ``1.0``.
-
-    Returns
-    -------
-    Tensor
-        Count of coordination number contribution.
     """
-    # `norm_exp = 1.0` is the default (D4/EEQ/g-xTB EEQBC; EEQBC2025 overrides
-    # it to 0.75, see `tad_mctc.ncoord.eeqbc`) and `r0**1.0` is not a no-op
-    # PyTorch optimises away -- it is a full elementwise `pow` kernel over the
-    # whole pair array for a value that never changes, measured at
-    # ~0.38s/0.77s (float32/float64) wasted on a 188M-element array. The
-    # `isinstance` check (mirroring `storch.safe_divide`'s own) keeps this a
-    # static, non-data-dependent Python branch: a `Tensor`-valued `norm_exp`
-    # (e.g. a fitted parameter) always takes the general branch unchanged, so
-    # this never turns into a `.item()`-style sync under `vmap`/`torch.compile`.
-    #
-    # `torch.special.ndtr` would fold `0.5 * (1.0 + erf(...))` into one
-    # call, but its CPU kernel is slower than `erf` (2.07s vs 1.32s on a
-    # 188M-element float32 array), so `erf` stays.
-    rc = (
-        r0
-        if isinstance(norm_exp, (float, int)) and norm_exp == 1.0
-        else r0**norm_exp
-    )
-    return 0.5 * (1.0 + torch.erf(-kcn * storch.safe_divide(r - r0, rc)))
+
+    kcn: Tensor | float | int = child(default=defaults.KCN_D4)
+    norm_exp: Tensor | float | int = child(default=1.0)
+
+    def _alpha(self, r0: Tensor) -> Tensor:
+        """
+        Precompute ``-kcn * r0**(-norm_exp)`` at ``r0``'s shape.
+
+        Non-positive entries (such as dummy element 0) are masked before
+        taking ``pow`` so gradients with respect to ``r0``, ``kcn``, and
+        ``norm_exp`` remain finite.
+        """
+        valid = r0 > 0
+        safe_r0 = torch.where(valid, r0, 1.0)
+        if isinstance(self.norm_exp, (float, int)) and self.norm_exp == 1.0:
+            alpha = -self.kcn / safe_r0
+        else:
+            alpha = -self.kcn * safe_r0.pow(-self.norm_exp)
+
+        return torch.where(valid, alpha, 0.0)
+
+    def __call__(self, r: Tensor, r0: Tensor) -> Tensor:
+        """
+        Evaluate the error-function counting function.
+
+        Parameters
+        ----------
+        r : Tensor
+            Internuclear distances.
+        r0 : Tensor
+            Covalent atomic radii (``R_AB = R_A + R_B``).
+
+        Returns
+        -------
+        Tensor
+            Count of coordination number contribution.
+        """
+        alpha = self._alpha(r0)
+
+        # `torch.special.ndtr` would fold `0.5 * (1 + erf(...))` into one
+        # call, but its CPU kernel is slower than `erf` (2.07s vs 1.32s on a
+        # 188M-element float32 array), so `erf` stays.
+        return 0.5 * (1.0 + torch.erf(alpha * (r - r0)))
 
 
-def gfn2_count(
-    r: Tensor,
-    r0: Tensor,
-    ka: Tensor | float | int = defaults.KA,
-    kb: Tensor | float | int = defaults.KB,
-    r_shift: Tensor | float | int = defaults.R_SHIFT,
-) -> Tensor:
+class GFN2Count(Node):
     """
-    Exponential counting function for coordination number contributions as used
-    in GFN2-xTB.
+    Double-exponential counting function as used in GFN2-xTB.
+
+    Frozen :class:`~tad_mctc.tree.Node` so tensor ``ka``, ``kb`` or
+    ``r_shift`` parameters are pytree leaves: they move with
+    :meth:`~tad_mctc.tree.Node.to` and participate in ``torch.func``
+    transforms on :class:`~tad_mctc.ncoord.common.CNModel`.
 
     Parameters
     ----------
-    r : Tensor
-        Internuclear distances.
-    r0 : Tensor
-        Covalent atomic radii (R_AB = R_A + R_B) or cutoff radius.
     ka : Tensor | float | int, optional
         Steepness of the first counting function. Defaults to
         :data:`tad_mctc.ncoord.defaults.KA`.
@@ -146,10 +165,29 @@ def gfn2_count(
     r_shift : Tensor | float | int, optional
         Offset of the second counting function. Defaults to
         :data:`tad_mctc.ncoord.defaults.R_SHIFT`.
-
-    Returns
-    -------
-    Tensor
-        Count of coordination number contribution.
     """
-    return exp_count(r, r0, ka) * exp_count(r, r0 + r_shift, kb)
+
+    ka: Tensor | float | int = child(default=defaults.KA)
+    kb: Tensor | float | int = child(default=defaults.KB)
+    r_shift: Tensor | float | int = child(default=defaults.R_SHIFT)
+
+    def __call__(self, r: Tensor, r0: Tensor) -> Tensor:
+        """
+        Evaluate the double-exponential counting function.
+
+        Parameters
+        ----------
+        r : Tensor
+            Internuclear distances.
+        r0 : Tensor
+            Covalent atomic radii (``R_AB = R_A + R_B``) or cutoff radius.
+
+        Returns
+        -------
+        Tensor
+            Count of coordination number contribution.
+        """
+        inv_r = storch.safe_reciprocal(r)
+        return torch.sigmoid(self.ka * (r0 * inv_r - 1.0)) * torch.sigmoid(
+            self.kb * ((r0 + self.r_shift) * inv_r - 1.0)
+        )

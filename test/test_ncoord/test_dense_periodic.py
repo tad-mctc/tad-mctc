@@ -39,7 +39,7 @@ from tad_mctc.batch import pack
 from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.ncoord import cn_d3, cn_d4, cn_eeq
 from tad_mctc.ncoord.common import CNModel
-from tad_mctc.ncoord.count import erf_count
+from tad_mctc.ncoord.count import ErfCount
 from tad_mctc.neighbor.images import (
     build_periodic_shifts,
 )
@@ -125,7 +125,7 @@ def test_shifts_without_lattice_raise() -> None:
     """A `Structure` with no `lattice` has nothing periodic to evaluate,
     even when the caller already has a precomputed shift table -- the
     translation math still needs `structure.lattice`."""
-    model = CNModel(count=erf_count, cutoff=5.0)
+    model = CNModel(count=ErfCount(), cutoff=5.0)
     numbers = torch.tensor([1, 1])
     positions = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
     structure = Structure(numbers=numbers, positions=positions)
@@ -222,7 +222,7 @@ def test_call_batched_numbers_matches_single_system_loop() -> None:
     """A leading batch dimension on `structure.numbers`/`structure.
     positions` routes to the batched dense periodic path and matches
     calling `__call__` once per system in a Python loop."""
-    model = CNModel(count=erf_count, cutoff=5.0)
+    model = CNModel(count=ErfCount(), cutoff=5.0)
     numbers = torch.tensor([[1, 1], [1, 1]])
     positions = torch.tensor(
         [
@@ -248,7 +248,7 @@ def test_call_batched_numbers_matches_single_system_loop() -> None:
 @pytest.mark.parametrize(
     "model",
     [
-        CNModel(count=erf_count, cutoff=9.0),
+        CNModel(count=ErfCount(), cutoff=9.0),
         # exercises the batched `pair_weight` branch
         cn_d4.replace(cutoff=9.0),
         # exercises batched `cut_coordination_number`
@@ -299,7 +299,7 @@ def test_call_batched_jacrev_wrt_positions_matches_finite_differences() -> None:
     system lands at `[0, 0, 0]` -- `pack`'s zero padding -- which
     coincides exactly with that system's own atom 0, the same
     zero-distance situation the single-system comment warns about."""
-    model = CNModel(count=erf_count, cutoff=9.0)
+    model = CNModel(count=ErfCount(), cutoff=9.0)
 
     small, large = _silicon_small_and_large()
     assert small.lattice is not None and large.lattice is not None

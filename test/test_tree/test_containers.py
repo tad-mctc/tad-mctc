@@ -28,12 +28,19 @@ from torch.utils import _pytree as pytree
 from tad_mctc.autograd import jacrev_matches_finite_diff
 from tad_mctc.data import radii
 from tad_mctc.io.structure import Structure
-from tad_mctc.ncoord import cn_d3, cn_d4, cn_gfn2
+from tad_mctc.ncoord import (
+    D4ENWeight,
+    ErfCount,
+    cn_d3,
+    cn_d4,
+    cn_eeqbc2025,
+    cn_gfn2,
+)
 from tad_mctc.ncoord.common import CNModel
 from tad_mctc.neighbor.images import PeriodicShifts
 from tad_mctc.neighbor.list import NeighborList, build_neighborlist
 from tad_mctc.tools.testing import requires_compile
-from tad_mctc.tree import combine, leaf_paths
+from tad_mctc.tree import combine, leaf_paths, stack
 
 from ..utils import compile_fullgraph
 
@@ -219,6 +226,49 @@ def test_cnmodel_replace_same_structure() -> None:
     assert pytree.tree_structure(first) == pytree.tree_structure(second)
 
 
+def test_cnmodel_node_callable_leaf_paths_and_stack() -> None:
+    """`Node` callables expose nested leaf paths and stack cleanly."""
+    structure = _water_structure()
+    for preset in (cn_d3, cn_d4, cn_eeqbc2025, cn_gfn2):
+        assert leaf_paths(preset) == []
+
+    # Independently constructed `ErfCount` nodes share one pytree structure.
+    m1 = CNModel(count=ErfCount(kcn=2.0, norm_exp=0.75), cutoff=25.0)
+    m2 = CNModel(count=ErfCount(kcn=2.0, norm_exp=0.75), cutoff=25.0)
+    assert pytree.tree_structure(m1) == pytree.tree_structure(m2)
+
+    kcn = torch.tensor(2.0, dtype=torch.float64)
+    norm_exp = torch.tensor(0.75, dtype=torch.float64)
+    k5 = torch.tensor(19.0, dtype=torch.float64)
+    model = cn_d4.replace(
+        count=ErfCount(kcn=kcn, norm_exp=norm_exp),
+        pair_weight=D4ENWeight(k5=k5),
+    )
+    assert leaf_paths(model) == [
+        ".count.kcn",
+        ".count.norm_exp",
+        ".pair_weight.k5",
+    ]
+
+    def cn_of_kcn(val: torch.Tensor) -> torch.Tensor:
+        return combine({".count.kcn": val}, model)(structure)
+
+    assert jacrev_matches_finite_diff(cn_of_kcn, kcn, eps=1e-5, atol=1e-6)
+
+    stacked = stack(
+        [
+            model,
+            cn_d4.replace(
+                count=ErfCount(kcn=kcn + 0.5, norm_exp=norm_exp),
+                pair_weight=D4ENWeight(k5=k5 + 1.0),
+            ),
+        ]
+    )
+    assert isinstance(stacked.count, ErfCount)
+    assert isinstance(stacked.count.kcn, torch.Tensor)
+    assert stacked.count.kcn.shape == (2,)
+
+
 # -- NeighborList ---------------------------------------------------------
 
 
@@ -282,8 +332,6 @@ def test_cnmodel_replace_inside_compile() -> None:
 
 
 def test_stacked_molecular_list_to_meta_keeps_batch_shape() -> None:
-    from tad_mctc.tree import stack
-
     nbl = _molecular_list()
     new = stack([nbl, nbl]).to(device="meta")
 

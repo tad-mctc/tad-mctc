@@ -23,37 +23,37 @@ Calculation of coordination number for the EEQ model.
 
 from __future__ import annotations
 
-from functools import partial
+from typing import ClassVar, Literal
 
+from ..tree import Node
 from ..typing import Tensor
 from . import defaults
-from .common import CNModel, cut_coordination_number
-from .count import erf_count
+from .common import CNModel
+from .count import ErfCount
 
-__all__ = ["cn_eeq", "cn_eeq_en", "cut_coordination_number", "en_difference"]
+__all__ = ["ENDifference", "cn_eeq", "cn_eeq_en"]
 
 
-def en_difference(en_i: Tensor, en_j: Tensor) -> Tensor:
+class ENDifference(Node):
     """
-    Antisymmetric electronegativity pair weight used by the EN-weighted EEQ
-    and EEQBC coordination numbers.
-
-    Parameters
-    ----------
-    en_i, en_j : Tensor
-        Pauling electronegativities of the two atoms in a pair.
-
-    Returns
-    -------
-    Tensor
-        ``en_j - en_i``: the weight on atom ``j``'s count as it is added to
-        ``cn[i]``.
+    Antisymmetric electronegativity pair weight ``en_j - en_i`` used by the
+    EN-weighted EEQ and EEQBC coordination numbers.
     """
-    return en_j - en_i
+
+    _lut_symmetry: ClassVar[Literal["symmetric", "antisymmetric"]] = (
+        "antisymmetric"
+    )
+
+    def __call__(self, en_i: Tensor, en_j: Tensor) -> Tensor:
+        """
+        Evaluate ``en_j - en_i``: the weight on atom ``j``'s count as it is
+        added to ``cn[i]``.
+        """
+        return en_j - en_i
 
 
 cn_eeq = CNModel(
-    count=partial(erf_count, kcn=defaults.KCN_EEQ),
+    count=ErfCount(kcn=defaults.KCN_EEQ),
     cutoff=defaults.CUTOFF_EEQ,
     cn_max=defaults.CUTOFF_EEQ_MAX,
 )
@@ -65,12 +65,12 @@ See :meth:`.CNModel.__call__` for how pairs are enumerated.
 """
 
 cn_eeq_en = CNModel(
-    count=partial(erf_count, kcn=defaults.KCN_EEQ_EN),
+    count=ErfCount(kcn=defaults.KCN_EEQ_EN),
     cutoff=defaults.CUTOFF_EEQ,
-    pair_weight=en_difference,
+    pair_weight=ENDifference(),
 )
 """
 The electronegativity-weighted EEQ coordination number: same steepness
 family as :data:`cn_eeq` but with :data:`defaults.KCN_EEQ_EN`, no CN cap,
-and the antisymmetric electronegativity pair weight :func:`en_difference`.
+and the antisymmetric electronegativity pair weight :class:`ENDifference`.
 """

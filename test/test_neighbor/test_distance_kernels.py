@@ -178,18 +178,38 @@ def test_build_neighborlist_distance_kernel_triton_off_cuda_raises() -> None:
 
 
 def test_split_lattice() -> None:
+    """`split_lattice` masks inactive rows and requires `periodic` for cells."""
     cell = torch.eye(3)
+    per_3d = torch.tensor([True, True, True])
 
-    assert split_lattice(None) == (None, None)
+    assert split_lattice(None, None) == (None, None)
+
+    with pytest.raises(ValueError, match="periodic"):
+        split_lattice(cell, None)
 
     for single in (cell, cell.unsqueeze(0)):
-        shared, per_system = split_lattice(single)
+        shared, per_system = split_lattice(single, per_3d)
         assert per_system is None
         assert shared is not None and shared.shape == (3, 3)
 
-    shared, per_system = split_lattice(cell.expand(4, 3, 3))
+    shared, per_system = split_lattice(cell.expand(4, 3, 3), per_3d)
     assert shared is None
     assert per_system is not None and per_system.shape == (4, 3, 3)
+
+    # Inactive rows (including NaN/Inf) are masked to zero.
+    lat_nan = torch.tensor(
+        [
+            [5.0, 0.0, 0.0],
+            [0.0, 5.0, 0.0],
+            [float("nan"), float("inf"), 1e10],
+        ],
+        dtype=torch.float64,
+    )
+    per = torch.tensor([True, True, False])
+    shared_masked, per_sys_masked = split_lattice(lat_nan, per)
+    assert shared_masked is not None and per_sys_masked is None
+    assert torch.isfinite(shared_masked).all()
+    assert torch.equal(shared_masked[2], torch.zeros(3, dtype=torch.float64))
 
 
 def test_baddbmm_matches_broadcast_at_large_coordinates() -> None:
@@ -504,16 +524,21 @@ def _row_formula(
 
 
 @pytest.mark.parametrize("case", ["molecule", "shared_cell", "cell_per_system"])
-def test_column_gathers_give_the_row_formula_bit_for_bit(case: str) -> None:
+def test_column_gathers_match_the_row_formula(case: str) -> None:
+    """
+    Column gathers match the row formula exactly for molecules and to
+    rounding for periodic cells (chained ``addcmul``).
+    """
     positions, idx_i, idx_j, shift, lattices = _three_cases()[case]
 
     result = pair_distance_squared(
         idx_i, idx_j, shift, positions, atoms_per_system=3, **lattices
     )
-
-    assert torch.equal(
-        result, _row_formula(positions, idx_i, idx_j, shift, lattices)
-    )
+    expected = _row_formula(positions, idx_i, idx_j, shift, lattices)
+    if case == "molecule":
+        assert torch.equal(result, expected)
+    else:
+        assert torch.allclose(result, expected, rtol=1e-14, atol=1e-14)
 
 
 @pytest.mark.parametrize("case", ["molecule", "shared_cell", "cell_per_system"])
@@ -656,8 +681,8 @@ def test_int32_distances_compiled_jacrev(case: str) -> None:
 
 @pytest.mark.parametrize("case", ["shared_cell", "cell_per_system"])
 def test_lattice_gradient_matches_the_row_formula(case: str) -> None:
-    """The translation is summed column by column: the values are the same
-    bits as the matrix product, the lattice gradient the same to rounding."""
+    """The translation is summed column by column via chained ``addcmul``:
+    values and lattice gradients match the matrix product to rounding."""
     positions, idx_i, idx_j, shift, lattices = _three_cases()[case]
     key = "shared_lattice" if case == "shared_cell" else "system_lattices"
     lattice = lattices[key].clone().requires_grad_(True)
@@ -672,7 +697,7 @@ def test_lattice_gradient_matches_the_row_formula(case: str) -> None:
         **lattices,
     )
     old = _row_formula(positions, idx_i, idx_j, shift, lattices)
-    assert torch.equal(new, old)
+    assert torch.allclose(new, old, rtol=1e-14, atol=1e-14)
 
     (g_new,) = torch.autograd.grad(new.sum(), lattice)
     (g_old,) = torch.autograd.grad(old.sum(), lattice)

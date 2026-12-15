@@ -29,7 +29,7 @@ import weakref
 
 import torch
 
-from ..autograd.unwrap import unwrap_gradtracking
+from ..autograd.unwrap import unwrap_primal
 from ..tools import is_compiling
 from ..typing import TableFunction, Tensor
 
@@ -102,10 +102,8 @@ def resolve_table(table: Tensor | TableFunction, like: Tensor) -> Tensor:
     key = (like.device, like.dtype)
     cached = per_table.get(key)
     if cached is None:
-        # A table built inside a `jacrev` is wrapped at that level, and would
-        # escape it from the cache (see `unwrap_gradtracking`).
-        cached = unwrap_gradtracking(
-            table(device=like.device, dtype=like.dtype)
-        )
+        # A table built inside a `jacrev`/`jacfwd` is wrapped at that level,
+        # and would escape it from the cache (see `unwrap_primal`).
+        cached = unwrap_primal(table(device=like.device, dtype=like.dtype))
         per_table[key] = cached
     return cached

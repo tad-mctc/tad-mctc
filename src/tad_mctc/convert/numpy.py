@@ -29,6 +29,7 @@ import numpy as np
 import torch
 from numpy.typing import DTypeLike, NDArray
 
+from ..autograd.unwrap import unwrap_primal, without_transforms
 from ..typing import Tensor, get_default_dtype
 
 __all__ = ["numpy_to_tensor", "tensor_to_numpy"]
@@ -45,18 +46,6 @@ numpy_to_torch_dtype_dict = {
     np.dtype(np.uint8).type: torch.uint8,
 }
 """Dict of NumPy dtype -> torch dtype (when the correspondence exists)"""
-
-torch_to_numpy_dtype_dict: dict[torch.dtype, DTypeLike] = {
-    torch.float16: np.dtype(np.float16),
-    torch.float32: np.dtype(np.float32),
-    torch.float64: np.dtype(np.float64),
-    torch.int8: np.dtype(np.int8),
-    torch.int16: np.dtype(np.int16),
-    torch.int32: np.dtype(np.int32),
-    torch.int64: np.dtype(np.int64),
-    torch.uint8: np.dtype(np.uint8),
-}
-"""Dict of torch dtype -> NumPy dtype conversion"""
 
 
 def numpy_to_tensor(
@@ -92,37 +81,29 @@ def tensor_to_numpy(x: Tensor, dtype: DTypeLike | None = None) -> NDArray[Any]:
     """
     Convert a PyTorch tensor to a numpy array.
 
+    Works inside ``torch.func`` differentiation transforms (``jacrev``,
+    ``jacfwd``) and eager ``torch.autograd.forward_ad`` by unwrapping primal
+    values outside active transform layers. Always returns an independent
+    copy.
+
     Parameters
     ----------
     x : Tensor
         Tensor to convert.
-    dtype : np.dtype, optional
-        Data type of the array. Defaults to `np.dtype(np.float64)`.
+    dtype : DTypeLike | None, optional
+        Data type of the array. Defaults to the tensor's matching NumPy dtype.
 
     Returns
     -------
-    np.ndarray
+    NDArray[Any]
         Converted numpy array.
     """
+    with without_transforms():
+        primal = unwrap_primal(x)
+        on_cpu = primal.device.type == "cpu"
+        arr: NDArray[Any] = primal.cpu().numpy()
+
     if dtype is None:
-        dtype = torch_to_numpy_dtype_dict.get(x.dtype, np.dtype(np.float64))
+        return arr.copy() if on_cpu else arr
 
-    xdtype = torch_to_numpy_dtype_dict.get(x.dtype)
-    x = x.detach().cpu()
-
-    # pylint: disable=protected-access
-    # see: https://github.com/pytorch/pytorch/issues/91810
-    ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
-    if ft.is_gradtrackingtensor(x):
-        while ft.is_functorch_wrapped_tensor(x) is True:
-            x = ft.get_unwrapped(x)
-
-        storage_bytes = bytes(
-            x.untyped_storage()
-        )  # pyright: ignore[reportArgumentType]
-        interpreted = np.frombuffer(storage_bytes, dtype=xdtype).astype(dtype)
-
-        return interpreted.reshape(x.shape)
-
-    _x: NDArray[Any] = x.numpy()
-    return _x.astype(dtype)
+    return arr.astype(dtype, copy=on_cpu)

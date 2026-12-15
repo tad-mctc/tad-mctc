@@ -27,10 +27,12 @@ import numpy as np
 import pytest
 import torch
 
+from tad_mctc._version import __tversion__
 from tad_mctc.batch import pack
 from tad_mctc.convert import numpy_to_tensor, symmetrizef
 from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure, pack_structures
+from tad_mctc.ncoord import common as ncoord_common
 from tad_mctc.tools.compile import compile_fullgraph as _compile_fullgraph
 from tad_mctc.tools.compile import get_compile_backend, is_compile_supported
 from tad_mctc.tools.testing import COMPILE_UNSUPPORTED_REASON
@@ -40,6 +42,7 @@ __all__ = [
     "_rng",
     "_symrng",
     "COMPILE_BACKEND",
+    "assert_compiled_matches_eager",
     "compile_fullgraph",
     "hydrogens",
     "jacfwd",
@@ -49,6 +52,7 @@ __all__ = [
     "load_sample",
     "load_structure",
     "run_compiled_or_skip",
+    "set_chunk_size",
 ]
 
 
@@ -135,14 +139,51 @@ COMPILE_BACKEND = get_compile_backend()
 :func:`tad_mctc.tools.compile.get_compile_backend`)."""
 
 
-def compile_fullgraph(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """:func:`tad_mctc.tools.compile.compile_fullgraph` on
-    :data:`COMPILE_BACKEND`. Skips the test if ``torch.compile`` itself
-    refuses to construct."""
+def compile_fullgraph(
+    fn: Callable[..., Any], *, backend: str | None = None
+) -> Callable[..., Any]:
+    """
+    :func:`tad_mctc.tools.compile.compile_fullgraph` on ``backend`` (or
+    :data:`COMPILE_BACKEND`). Skips the test if ``torch.compile`` itself
+    refuses to construct.
+    """
     try:
-        return _compile_fullgraph(fn, backend=COMPILE_BACKEND)
+        return _compile_fullgraph(
+            fn, backend=COMPILE_BACKEND if backend is None else backend
+        )
     except Exception as exc:  # pylint: disable=broad-except
         return pytest.skip(f"torch.compile unsupported here: {exc}")
+
+
+def assert_compiled_matches_eager(
+    fn: Callable[..., Tensor],
+    *args: Tensor,
+    backend: str | None = None,
+    tol: float = 1e-8,
+    check_jacrev: bool = True,
+) -> None:
+    """Assert compiled forward, `.backward()`, and `jacrev` match eager."""
+    torch.testing.assert_close(
+        compile_fullgraph(fn, backend=backend)(*args),
+        fn(*args),
+        atol=tol,
+        rtol=tol,
+    )
+
+    rg_cmp = tuple(t.clone().requires_grad_(True) for t in args)
+    compile_fullgraph(fn, backend=backend)(*rg_cmp).backward()
+    rg_ref = tuple(t.clone().requires_grad_(True) for t in args)
+    fn(*rg_ref).backward()
+    for t_cmp, t_ref in zip(rg_cmp, rg_ref):
+        assert t_cmp.grad is not None and t_ref.grad is not None
+        torch.testing.assert_close(t_cmp.grad, t_ref.grad, atol=tol, rtol=tol)
+
+    if check_jacrev and __tversion__ >= (2, 11, 0):
+        grad_fn = jacrev(fn, argnums=tuple(range(len(args))))
+        got = compile_fullgraph(grad_fn, backend=backend)(*args)
+        ref = grad_fn(*args)
+        for g_cmp, g_ref in zip(got, ref):
+            torch.testing.assert_close(g_cmp, g_ref, atol=tol, rtol=tol)
 
 
 def run_compiled_or_skip(
@@ -163,3 +204,10 @@ def run_compiled_or_skip(
         fn, fullgraph=fullgraph, dynamic=dynamic, backend=COMPILE_BACKEND
     )
     return compiled(*args)
+
+
+def set_chunk_size(monkeypatch: pytest.MonkeyPatch, size: int) -> None:
+    """Patch all sparse CN chunk-size thresholds to ``size``."""
+    monkeypatch.setattr(ncoord_common, "_CHUNK_SIZE_CPU_PER_THREAD", size)
+    monkeypatch.setattr(ncoord_common, "_CHUNK_SIZE_CPU_MAX", size)
+    monkeypatch.setattr(ncoord_common, "_CHUNK_SIZE_GPU", size)

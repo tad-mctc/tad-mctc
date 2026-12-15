@@ -29,7 +29,7 @@ Every tensor-in/tensor-out function below is checked, in its own test, for
 Not covered because the *shape* of the output depends on input *values*, so
 neither ``vmap`` nor ``fullgraph`` can represent them. Use the alternative:
 
-- ``neighbor.images.count_image_rings_*``, ``build_periodic_shifts``:
+- ``neighbor.images.count_image_rings``, ``build_periodic_shifts``:
   build the table once, eagerly, with ``build_periodic_shifts`` and pass it
   to a ``CNModel`` as ``pairs``.
 - ``batch.pack``/``unpack``/``deflate``, ``properties.sum_formula``,
@@ -60,7 +60,7 @@ from tad_mctc.ncoord import (
     cn_gfn2,
     cut_coordination_number,
 )
-from tad_mctc.ncoord.count import erf_count, exp_count, gfn2_count
+from tad_mctc.ncoord.count import ErfCount, ExpCount, GFN2Count
 from tad_mctc.neighbor.images import (
     build_periodic_shifts,
     wrap_to_central_cell,
@@ -670,44 +670,50 @@ def test_get_vdw_pairwise_returns_a_copy() -> None:
 
 def test_exp_count_transforms() -> None:
     r, r0 = _positive(BATCH, NAT, NAT), _positive(BATCH, NAT, NAT)
-    _assert_vmap(exp_count, r, r0)
-    _assert_jac(exp_count, r[0], r0[0], argnums=0)
-    _assert_jac(exp_count, r[0], r0[0], argnums=1)
+    fn = ExpCount()
+    _assert_vmap(fn, r, r0)
+    _assert_jac(fn, r[0], r0[0], argnums=0)
+    _assert_jac(fn, r[0], r0[0], argnums=1)
 
 
 @requires_compile
 def test_exp_count_compile() -> None:
     r, r0 = _positive(BATCH, NAT, NAT)[0], _positive(BATCH, NAT, NAT)[0]
-    _assert_compile(exp_count, r, r0)
-    _assert_compile_jacrev(exp_count, r, r0)
+    fn = ExpCount()
+    _assert_compile(fn, r, r0)
+    _assert_compile_jacrev(fn, r, r0)
 
 
 def test_erf_count_transforms() -> None:
     r, r0 = _positive(BATCH, NAT, NAT), _positive(BATCH, NAT, NAT)
-    _assert_vmap(erf_count, r, r0)
-    _assert_jac(erf_count, r[0], r0[0], argnums=0)
-    _assert_jac(erf_count, r[0], r0[0], argnums=1)
+    fn = ErfCount()
+    _assert_vmap(fn, r, r0)
+    _assert_jac(fn, r[0], r0[0], argnums=0)
+    _assert_jac(fn, r[0], r0[0], argnums=1)
 
 
 @requires_compile
 def test_erf_count_compile() -> None:
     r, r0 = _positive(BATCH, NAT, NAT)[0], _positive(BATCH, NAT, NAT)[0]
-    _assert_compile(erf_count, r, r0)
-    _assert_compile_jacrev(erf_count, r, r0)
+    fn = ErfCount()
+    _assert_compile(fn, r, r0)
+    _assert_compile_jacrev(fn, r, r0)
 
 
 def test_gfn2_count_transforms() -> None:
     r, r0 = _positive(BATCH, NAT, NAT), _positive(BATCH, NAT, NAT)
-    _assert_vmap(gfn2_count, r, r0)
-    _assert_jac(gfn2_count, r[0], r0[0], argnums=0)
-    _assert_jac(gfn2_count, r[0], r0[0], argnums=1)
+    fn = GFN2Count()
+    _assert_vmap(fn, r, r0)
+    _assert_jac(fn, r[0], r0[0], argnums=0)
+    _assert_jac(fn, r[0], r0[0], argnums=1)
 
 
 @requires_compile
 def test_gfn2_count_compile() -> None:
     r, r0 = _positive(BATCH, NAT, NAT)[0], _positive(BATCH, NAT, NAT)[0]
-    _assert_compile(gfn2_count, r, r0)
-    _assert_compile_jacrev(gfn2_count, r, r0)
+    fn = GFN2Count()
+    _assert_compile(fn, r, r0)
+    _assert_compile_jacrev(fn, r, r0)
 
 
 def test_cut_coordination_number_transforms() -> None:

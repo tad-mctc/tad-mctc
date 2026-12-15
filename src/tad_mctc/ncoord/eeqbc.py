@@ -25,11 +25,11 @@ parametrization: *ChemRxiv* **2025**, DOI:
 `10.26434/chemrxiv-2025-bjxvt
 <https://doi.org/10.26434/chemrxiv-2025-bjxvt>`__).
 
-All presets use :func:`tad_mctc.ncoord.count.erf_count`, element-specific
+All presets use :class:`tad_mctc.ncoord.count.ErfCount`, element-specific
 covalent radii in Bohr covering ``Z = 1`` to ``103`` (H--Lr), and **no** CN
 cap (unlike :data:`tad_mctc.ncoord.eeq.cn_eeq`). Each parametrization provides
 an unweighted preset and an electronegativity-weighted preset using the
-antisymmetric pair weight :func:`tad_mctc.ncoord.eeq.en_difference`.
+antisymmetric pair weight :class:`tad_mctc.ncoord.eeq.ENDifference`.
 
 Parametrizations
 ----------------
@@ -62,13 +62,11 @@ Parametrizations
 
 from __future__ import annotations
 
-from functools import partial
-
 from ..data import en, radii
 from . import defaults
 from .common import CNModel
-from .count import erf_count
-from .eeq import en_difference
+from .count import ErfCount
+from .eeq import ENDifference
 
 __all__ = [
     "cn_eeqbc2025",
@@ -79,8 +77,7 @@ __all__ = [
 
 
 cn_eeqbc2025 = CNModel(
-    count=partial(
-        erf_count,
+    count=ErfCount(
         kcn=defaults.KCN_EEQBC2025,
         norm_exp=defaults.NORM_EXP_EEQBC2025,
     ),
@@ -98,18 +95,17 @@ Unweighted coordination number of the EEQBC2025 parametrization
 
 cn_eeqbc2025_en = cn_eeqbc2025.replace(
     en=en.EEQBC2025_EN,
-    pair_weight=en_difference,
+    pair_weight=ENDifference(),
 )
 """
 Electronegativity-weighted coordination number of the EEQBC2025
 parametrization: :data:`cn_eeqbc2025` weighted by
-:func:`~tad_mctc.ncoord.eeq.en_difference` with
+:class:`~tad_mctc.ncoord.eeq.ENDifference` with
 :func:`~tad_mctc.data.en.EEQBC2025_EN`. See :mod:`tad_mctc.ncoord.eeqbc`.
 """
 
 cn_eeqbc_gxtb = CNModel(
-    count=partial(
-        erf_count,
+    count=ErfCount(
         kcn=defaults.KCN_EEQBC_GXTB,
         norm_exp=defaults.NORM_EXP_EEQBC_GXTB,
     ),
@@ -127,11 +123,11 @@ Unweighted coordination number of the g-xTB EEQBC parametrization
 
 cn_eeqbc_gxtb_en = cn_eeqbc_gxtb.replace(
     en=en.EEQBC2025_EN,
-    pair_weight=en_difference,
+    pair_weight=ENDifference(),
 )
 """
 Electronegativity-weighted coordination number of the g-xTB EEQBC
 parametrization: :data:`cn_eeqbc_gxtb` weighted by
-:func:`~tad_mctc.ncoord.eeq.en_difference` with
+:class:`~tad_mctc.ncoord.eeq.ENDifference` with
 :func:`~tad_mctc.data.en.EEQBC2025_EN`. See :mod:`tad_mctc.ncoord.eeqbc`.
 """

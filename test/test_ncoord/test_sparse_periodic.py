@@ -34,7 +34,7 @@ import pytest
 import torch
 
 from tad_mctc.io.structure import pack_structures
-from tad_mctc.ncoord import erf_count
+from tad_mctc.ncoord import ErfCount
 from tad_mctc.ncoord.common import CNModel
 from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.typing import DD
@@ -70,7 +70,7 @@ def test_matches_dense_periodic(variant_name: str, source: Source) -> None:
 
 def test_batch_matches_dense() -> None:
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = CNModel(count=erf_count, cutoff=25.0)
+    model = CNModel(count=ErfCount(), cutoff=25.0)
     batch = bulk_and_slab(dd)
 
     nbl = build_neighborlist(batch, model.cutoff)
@@ -89,7 +89,7 @@ def test_batch_sharing_one_cell_matches_dense() -> None:
     shared = batch.replace(
         lattice=cell.lattice.unsqueeze(0), periodic=cell.periodic
     )
-    model = CNModel(count=erf_count, cutoff=25.0)
+    model = CNModel(count=ErfCount(), cutoff=25.0)
 
     nbl = build_neighborlist(shared, model.cutoff)
     sparse = model(shared, pairs=nbl)

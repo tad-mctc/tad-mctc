@@ -524,8 +524,11 @@ def atom_pairs_within_thresholds_native(
     anchor_atoms: Tensor | None = None,
     padding: tuple[int | None, int] | None = None,
     capacity_bucket: int = 1,
+    *,
+    owner: Tensor | None = None,
+    shift: Tensor | None = None,
     selected: bool = False,
-) -> list[tuple[Tensor, Tensor, int]] | None:
+) -> list[tuple[Tensor, Tensor, Tensor | None, int]] | None:
     """
     Native (OpenMP, CPU-only) equivalent of the exact-pair filter inside
     :func:`tad_mctc.neighbor.list._atom_pairs_within_thresholds`.
@@ -534,19 +537,23 @@ def atom_pairs_within_thresholds_native(
     ``tile_a``, ``tile_b``, ``reference_positions``, ``thresholds`` and
     ``anchor_atoms``. ``padding`` is ``(capacity, value)``, as in that
     function's ``_Padding``, and ``capacity_bucket`` is the multiple a
-    ``None`` capacity is rounded up to. ``selected`` requests the extension
-    for a caller that selects it explicitly (see :func:`_not_requested`).
+    ``None`` capacity is rounded up to. When ``owner`` and ``shift`` are
+    passed (without ``anchor_atoms``), ghost pairs are remapped directly
+    into atom indices and relative image shifts in the write pass, assuming
+    ``tile_a`` already holds the primary side. ``selected`` requests the
+    extension for a caller that selects it explicitly (see
+    :func:`_not_requested`).
 
     Returns
     -------
-    list[tuple[Tensor, Tensor, int]] | None
-        ``(idx_i, idx_j, n_found)`` per threshold, in the same order as
-        ``thresholds``: 1D ``torch.int32`` tensors (the stored index
-        dtype of :class:`.NeighborList`), padded to their capacity
-        when ``padding`` is given, and the number of pairs found -- or
-        ``None`` if the native extension is not requested or did not load
-        (see the module docstring); the caller then falls back to the
-        pure-Python path.
+    list[tuple[Tensor, Tensor, Tensor | None, int]] | None
+        ``(idx_i, idx_j, pair_shift, n_found)`` per threshold, in the same
+        order as ``thresholds``: 1D ``torch.int32`` index tensors (padded to
+        their capacity when ``padding`` is given), the ``(length, 3)`` shift
+        tensor (or ``None`` when ``owner``/``shift`` are omitted), and the
+        number of pairs found -- or ``None`` if the native extension is not
+        requested or did not load (see the module docstring); the caller then
+        falls back to the pure-Python path.
     """
     module = _load(selected)
     if module is None:
@@ -565,5 +572,7 @@ def atom_pairs_within_thresholds_native(
         pad_value=pad_value,
         capacity=capacity,
         capacity_bucket=capacity_bucket,
+        owner=owner,
+        shift=shift,
     )
     return list(result)

@@ -29,29 +29,35 @@ Fortran references lives in `test_reference.py` and `test_grad/`.
 
 from __future__ import annotations
 
+from typing import Literal
+
 import pytest
 import torch
 from torch.func import vmap
+from torch.utils import _pytree as pytree
 
 from tad_mctc.autograd import jacrev_matches_finite_diff
+from tad_mctc.data import en as eneg
 from tad_mctc.data import radii
 from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure
 from tad_mctc.ncoord import defaults
 from tad_mctc.ncoord.common import CNModel, cut_coordination_number
-from tad_mctc.ncoord.count import erf_count
+from tad_mctc.ncoord.count import ErfCount, ExpCount, GFN2Count
 from tad_mctc.ncoord.d3 import cn_d3
-from tad_mctc.ncoord.d4 import cn_d4, d4_en_weight
-from tad_mctc.ncoord.eeq import cn_eeq, cn_eeq_en, en_difference
+from tad_mctc.ncoord.d4 import D4ENWeight, cn_d4
+from tad_mctc.ncoord.eeq import ENDifference, cn_eeq, cn_eeq_en
 from tad_mctc.ncoord.eeqbc import (
     cn_eeqbc2025,
     cn_eeqbc2025_en,
     cn_eeqbc_gxtb,
     cn_eeqbc_gxtb_en,
 )
+from tad_mctc.ncoord.gfn2 import cn_gfn2
 from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.tools.testing import requires_compile
-from tad_mctc.typing import DD
+from tad_mctc.tree import stack
+from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
 from ..utils import (
@@ -72,7 +78,7 @@ def test_non_scalar_cn_max_raises() -> None:
     """A per-atom cap is rejected when the model is built, not on each
     call, and also for a variant made with `replace`."""
     with pytest.raises(ValueError, match="cn_max"):
-        CNModel(count=erf_count, cutoff=5.0, cn_max=torch.tensor([1.0, 2.0]))
+        CNModel(count=ErfCount(), cutoff=5.0, cn_max=torch.tensor([1.0, 2.0]))
 
     with pytest.raises(ValueError, match="cn_max"):
         cn_eeq.replace(cn_max=torch.tensor([1.0, 2.0]))
@@ -103,7 +109,7 @@ def test_cn_cap_large_float_is_noop() -> None:
 def test_cn_cap_checks_is_not_none_not_truthiness() -> None:
     """A `cn_max` of exactly `0` is a valid (if degenerate) cap, not a
     falsy sentinel meaning "no cap" -- `CNModel` must test `is not None`."""
-    model_zero_cap = CNModel(count=erf_count, cutoff=25.0, cn_max=0.0)
+    model_zero_cap = CNModel(count=ErfCount(), cutoff=25.0, cn_max=0.0)
     numbers = torch.tensor([6, 1, 1, 1, 1])
     positions = torch.tensor(
         [
@@ -118,6 +124,7 @@ def test_cn_cap_checks_is_not_none_not_truthiness() -> None:
     structure = Structure(numbers=numbers, positions=positions)
 
     cn = model_zero_cap(structure)
+
     # `cut_coordination_number(cn, 0.0)` is finite and strictly below the
     # uncapped value for any positive `cn`, unlike an accidentally skipped
     # cap (`if self.cn_max:` would treat `0.0` as "no cap" and return `cn`
@@ -149,7 +156,7 @@ def test_dispatch_without_pair_weight_skips_en() -> None:
         [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=torch.double
     )
     structure = Structure(numbers=numbers, positions=positions)
-    model = CNModel(count=erf_count, cutoff=5.0, en=en_table)
+    model = CNModel(count=ErfCount(), cutoff=5.0, en=en_table)
 
     model(structure)
 
@@ -175,7 +182,7 @@ def test_dispatch_with_pair_weight_resolves_en_like_rcov() -> None:
     )
     structure = Structure(numbers=numbers, positions=positions)
     model = CNModel(
-        count=erf_count,
+        count=ErfCount(),
         cutoff=5.0,
         en=en_table,
         pair_weight=lambda en_i, en_j: en_i - en_j,
@@ -200,7 +207,7 @@ def test_table_cache_is_shared_across_replace() -> None:
         calls.append((device, dtype))
         return radii.COV_D3(device=device, dtype=dtype)
 
-    model = CNModel(count=erf_count, cutoff=25.0, rcov=spy_table)
+    model = CNModel(count=ErfCount(), cutoff=25.0, rcov=spy_table)
     other = model.replace(cutoff=40.0)
 
     numbers = torch.tensor([6, 1, 1, 1, 1])
@@ -364,9 +371,9 @@ def test_tensor_table_matches_table_function() -> None:
     positions = sample.positions.double()
     structure = Structure(numbers=numbers, positions=positions)
 
-    as_function = CNModel(count=erf_count, cutoff=25.0, rcov=radii.COV_D3)
+    as_function = CNModel(count=ErfCount(), cutoff=25.0, rcov=radii.COV_D3)
     as_tensor = CNModel(
-        count=erf_count, cutoff=25.0, rcov=radii.COV_D3(dtype=torch.double)
+        count=ErfCount(), cutoff=25.0, rcov=radii.COV_D3(dtype=torch.double)
     )
 
     assert torch.allclose(as_function(structure), as_tensor(structure))
@@ -374,7 +381,7 @@ def test_tensor_table_matches_table_function() -> None:
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_model_follows_input_dtype(dtype: torch.dtype) -> None:
-    model = CNModel(count=erf_count, cutoff=25.0)
+    model = CNModel(count=ErfCount(), cutoff=25.0)
     numbers = torch.tensor([6, 1, 1, 1, 1])
     positions = torch.tensor(
         [
@@ -451,10 +458,7 @@ def test_cn_d4_jacrev_wrt_k5_matches_finite_differences() -> None:
     structure = Structure(numbers=numbers, positions=positions)
 
     def f(k5: torch.Tensor) -> torch.Tensor:
-        from functools import partial
-
-        weight = partial(d4_en_weight, k5=k5)
-        return cn_d4.replace(pair_weight=weight)(structure).sum()
+        return cn_d4.replace(pair_weight=D4ENWeight(k5=k5))(structure).sum()
 
     k5 = torch.tensor(defaults.D4_K5, dtype=torch.double)
     assert jacrev_matches_finite_diff(f, k5)
@@ -497,20 +501,21 @@ _EN_WEIGHTED_PRESETS: dict[str, CNModel] = {
 }
 
 
-def test_en_difference_antisymmetry() -> None:
-    """`en_difference` is antisymmetric and vanishes on equal inputs."""
+def test_endifference_antisymmetry() -> None:
+    """`ENDifference` is antisymmetric and vanishes on equal inputs."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     en_i = torch.tensor([0.80, 1.30, 2.55, 3.98], **dd)
     en_j = torch.tensor([3.98, 2.20, 1.30, 0.80], **dd)
+    weight = ENDifference()
 
     torch.testing.assert_close(
-        en_difference(en_i, en_j),
-        -en_difference(en_j, en_i),
+        weight(en_i, en_j),
+        -weight(en_j, en_i),
         atol=0.0,
         rtol=0.0,
     )
     torch.testing.assert_close(
-        en_difference(en_i, en_i), torch.zeros_like(en_i), atol=0.0, rtol=0.0
+        weight(en_i, en_i), torch.zeros_like(en_i), atol=0.0, rtol=0.0
     )
 
 
@@ -583,3 +588,138 @@ def test_eeqbc_heavy_elements_fr_to_lr(model: CNModel) -> None:
     assert dense.shape == (17,)
     assert bool(torch.isfinite(dense).all())
     torch.testing.assert_close(sparse, dense, atol=1e-12, rtol=0)
+
+
+# ---------------------------------------------------------------------------
+# Nested Node callables: `.to()`, cross-dtype calls, `jacrev`, and `vmap`
+
+
+def _tensor_d4_model(dd: DD) -> CNModel:
+    """`CNModel` with tensor leaves on `ErfCount`, `D4ENWeight`, and tables."""
+    return CNModel(
+        count=ErfCount(
+            kcn=torch.tensor(2.0, **dd),
+            norm_exp=torch.tensor(0.75, **dd),
+        ),
+        cutoff=25.0,
+        rcov=radii.COV_D3(**dd),
+        en=eneg.PAULING(**dd),
+        pair_weight=D4ENWeight(
+            k4=torch.tensor(defaults.D4_K4, **dd),
+            k5=torch.tensor(defaults.D4_K5, **dd),
+            k6=torch.tensor(defaults.D4_K6, **dd),
+        ),
+    )
+
+
+def test_cnmodel_node_callables_to() -> None:
+    """`CNModel.to()` converts tensor leaves in `count` and `pair_weight`."""
+    dd64: DD = {"device": DEVICE, "dtype": torch.double}
+    model64 = _tensor_d4_model(dd64)
+    model32 = model64.to(dtype=torch.float32)
+
+    assert model32.dtype == torch.float32
+    assert all(
+        leaf.dtype == torch.float32 for leaf in pytree.tree_leaves(model32)
+    )
+
+
+@pytest.mark.parametrize("use_sparse", [False, True], ids=["dense", "sparse"])
+def test_cnmodel_node_callables_cross_dtype(use_sparse: bool) -> None:
+    """Cross-dtype `CNModel` calls follow `structure.positions.dtype`."""
+    dd64: DD = {"device": DEVICE, "dtype": torch.double}
+    mol64 = load_structure("other", "C2H4F+", dd64)
+    mol32 = mol64.to(dtype=torch.float32)
+    pairs64 = (
+        build_neighborlist(mol64, cutoff=25.0, tile=4) if use_sparse else None
+    )
+    pairs32 = (
+        build_neighborlist(mol32, cutoff=25.0, tile=4) if use_sparse else None
+    )
+
+    model64 = _tensor_d4_model(dd64)
+    model32 = model64.to(dtype=torch.float32)
+
+    # Evaluating a float64 model on a float32 structure keeps float32.
+    out_from_64 = model64(mol32, pairs=pairs32)
+    out_from_32 = model32(mol32, pairs=pairs32)
+    assert out_from_64.dtype == torch.float32
+    torch.testing.assert_close(out_from_64, out_from_32, atol=1e-6, rtol=0)
+
+    # Evaluating a float32 model on a float64 structure upcasts to float64.
+    out_upcast = model32(mol64, pairs=pairs64)
+    assert out_upcast.dtype == torch.float64
+
+
+@pytest.mark.parametrize("model_kind", ["d4", "d3", "gfn2"])
+def test_cnmodel_node_callables_jacrev(
+    model_kind: Literal["d4", "d3", "gfn2"],
+) -> None:
+    """
+    `jacrev` directly over a `CNModel` differentiates tensor parameters inside
+    `ErfCount`, `ExpCount`, `GFN2Count`, and `D4ENWeight`, matching dense and
+    sparse paths.
+    """
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    mol = load_structure("other", "C2H4F+", dd)
+    pairs = build_neighborlist(mol, cutoff=cn_d4.cutoff, tile=4, capacity=64)
+    weight = torch.linspace(0.5, 1.5, mol.numbers.numel(), **dd)
+
+    if model_kind == "d4":
+        model = _tensor_d4_model(dd)
+    elif model_kind == "d3":
+        model = cn_d3.replace(count=ExpCount(kcn=torch.tensor(16.0, **dd)))
+    else:
+        model = cn_gfn2.replace(
+            count=GFN2Count(
+                ka=torch.tensor(10.0, **dd),
+                kb=torch.tensor(20.0, **dd),
+                r_shift=torch.tensor(2.0, **dd),
+            )
+        )
+
+    def weighted_sparse(m: CNModel) -> Tensor:
+        return (m(mol, pairs=pairs) * weight).sum()
+
+    def weighted_dense(m: CNModel) -> Tensor:
+        return (m(mol) * weight).sum()
+
+    grad_leaves = pytree.tree_leaves(jacrev(weighted_sparse)(model))
+    ref_leaves = pytree.tree_leaves(jacrev(weighted_dense)(model))
+    assert grad_leaves
+    for grad, want in zip(grad_leaves, ref_leaves):
+        assert torch.isfinite(grad).all()
+        assert grad.abs().max().item() > 0.0
+        torch.testing.assert_close(grad, want, atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("use_sparse", [False, True], ids=["dense", "sparse"])
+def test_cnmodel_node_callables_vmap(use_sparse: bool) -> None:
+    """
+    `vmap` directly over stacked `CNModel`s batches tensor parameters inside
+    `ErfCount` and `D4ENWeight` in both dense and sparse paths.
+    """
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    mol = load_structure("other", "C2H4F+", dd)
+    pairs = (
+        build_neighborlist(mol, cutoff=cn_d4.cutoff, tile=4, capacity=64)
+        if use_sparse
+        else None
+    )
+
+    def eval_cn(model: CNModel) -> Tensor:
+        return model(mol, pairs=pairs)
+
+    kcn_b = torch.tensor([1.5, 2.0, 2.5], **dd)
+    exp_b = torch.tensor([0.75, 0.85, 1.0], **dd)
+    k4_b = torch.tensor([3.5, 4.1, 4.7], **dd)
+    stacked_models = [
+        cn_d4.replace(
+            count=ErfCount(kcn=k, norm_exp=e),
+            pair_weight=D4ENWeight(k4=w),
+        )
+        for k, e, w in zip(kcn_b, exp_b, k4_b)
+    ]
+    got_vmap = vmap(eval_cn)(stack(stacked_models))
+    expected_vmap = torch.stack([m(mol) for m in stacked_models])
+    torch.testing.assert_close(got_vmap, expected_vmap, atol=1e-13, rtol=0)

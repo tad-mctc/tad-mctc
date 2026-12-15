@@ -29,27 +29,30 @@ One call, :meth:`.CNModel.__call__`, evaluates a molecule or a cell. Two
 kernels sit behind it, chosen by how pairs are enumerated: the dense sum
 over all pairs and their periodic images (:func:`_cn_dense`) and the sum
 over a padded, pre-built neighbour list (:func:`_cn_sparse`). Each computes
-its pair distances and sums the result; the per-pair count and its
-masking are shared (:func:`_masked_pair_counts`).
+its pair distances and sums the result; cutoff masking and safe distances
+are shared (:func:`_masked_distance`).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from functools import partial
-from typing import Literal, NamedTuple, Protocol
+from typing import Literal, NamedTuple
 
 import torch
 import torch.utils.checkpoint
 
-from ..autograd import is_functorch_tensor
+from ..autograd import in_transform
 from ..batch import real_pairs
 from ..data import en as eneg
 from ..data import radii
 from ..data.table import resolve_table
 from ..io.structure import Structure
 from ..neighbor import (
+    active_lattice,
     gather_index,
+    gather_index_dtype,
+    gather_rows,
     pair_distance_squared_from_columns,
     position_columns,
     split_lattice,
@@ -64,9 +67,9 @@ from ..tools import is_compiling
 from ..tree import Node, child, context
 from ..typing import CountingFunction, PairWeightFunction, TableFunction, Tensor
 from . import defaults
+from .count import ErfCount
 
 __all__ = [
-    "CNFunc",
     "CNModel",
     "NeighborListMode",
     "cut_coordination_number",
@@ -87,35 +90,53 @@ NeighborListMode = Literal["graph", "recompute"]
 # The devices need different sizes because a chunk costs them different
 # things. On a GPU every chunk pays a dozen kernel launches, and must be
 # large enough to fill the device: 131_072 pairs is about 2x slower there
-# than the optimum near 524_288. On CPU a chunk should stay in cache:
-# 1_048_576 is 1.2-2x slower than 131_072. No single size comes within
-# 1.3x of both optima; 262_144, the best compromise, is up to 1.15x off on
-# the GPU but up to 1.46x on eight CPU threads. On the GPU the curve is
-# flat towards larger chunks (1_048_576 is 1.07-1.2x off, a single chunk
-# 1.4x), so the GPU value errs on the large side, where a larger GPU, which
-# needs more work per launch to fill it, finds its optimum.
+# than the optimum near 524_288; the curve is flat towards larger chunks
+# (1_048_576 is 1.07-1.2x off), so the GPU value errs on the large side.
 #
-# Measured on a Ryzen 7 5700X and an RTX 4070 with `cn_eeq` at 25 Bohr,
-# forward and backward, on a sparse (glu_ala, 110 pairs/atom, 12M pairs)
-# and a dense (benchRIB cutout, 434 pairs/atom, 22M pairs) system, sweeping
-# 65_536 to 2_097_152 pairs. The figures above are float64. Density does
-# not move either optimum, and on CPU neither does the thread count (1 or
-# 8). float32 doubles both optima, as if they were fixed in bytes, but
-# these values stay within 1.2x of every optimum measured, in either
-# dtype. Re-measure on other hardware before changing them.
-_CHUNK_SIZE_CPU = 131_072
+# On CPU, 131_072 pairs is 1 MiB per float64 pair array, which stays
+# cache-resident for a single thread. With multiple OpenMP threads, a fixed
+# 131_072-pair chunk splits multi-million-pair lists into dozens of tiny
+# chunks and hundreds of OpenMP barriers, causing eager multi-threaded
+# execution to anti-scale. Scaling `_CHUNK_SIZE_CPU_PER_THREAD` by
+# `torch.get_num_threads()` keeps ~1 MiB per float64 array per thread while
+# cutting barrier overhead linearly with thread count. Capping at
+# `_CHUNK_SIZE_CPU_MAX` (2_097_152 pairs, 16 MiB per float64 array) keeps
+# every single pair temporary below glibc's 32 MiB mmap threshold and bounds
+# peak chunk memory to ~160 MiB (~10 live pair temporaries in float64) even
+# on high-core-count CPUs and in `mode="recompute"`.
+_CHUNK_SIZE_CPU_PER_THREAD = 131_072
+_CHUNK_SIZE_CPU_MAX = 2_097_152
 _CHUNK_SIZE_GPU = 1_048_576
 
 
-def _chunk_size(like: Tensor) -> int:
+def _chunk_size(
+    like: Tensor, *, capacity: int, mode: NeighborListMode = "graph"
+) -> int:
     """
-    Pair entries per chunk of the pair loop on ``like``'s device, see
-    ``_CHUNK_SIZE_CPU``. Read at call time, so tests can shrink the
-    constants to exercise several chunks on a small system.
+    Pair entries per chunk of the pair loop on ``like``'s device.
+
+    In ``"graph"`` mode under ``torch.compile``, returns ``max(capacity, 1)``
+    so the compiler fuses the pair kernel as a single chunk. Otherwise, on
+    CPU, scales ``_CHUNK_SIZE_CPU_PER_THREAD`` by
+    :func:`torch.get_num_threads`, capped at ``_CHUNK_SIZE_CPU_MAX`` (or
+    falls back to ``_CHUNK_SIZE_CPU_PER_THREAD`` while tracing
+    ``mode="recompute"``, since Dynamo does not trace ``get_num_threads``).
     """
-    if like.device.type == "cpu":
-        return _CHUNK_SIZE_CPU
-    return _CHUNK_SIZE_GPU
+    if mode == "graph" and is_compiling():
+        # The compiler fuses the pair kernel itself; a chunk loop would only
+        # be unrolled into a longer compile and a slower result.
+        return max(capacity, 1)
+
+    if like.device.type != "cpu":
+        return _CHUNK_SIZE_GPU
+
+    if is_compiling():
+        return _CHUNK_SIZE_CPU_PER_THREAD
+
+    return min(
+        _CHUNK_SIZE_CPU_PER_THREAD * torch.get_num_threads(),
+        _CHUNK_SIZE_CPU_MAX,
+    )
 
 
 def _species(numbers: Tensor) -> Tensor:
@@ -128,7 +149,7 @@ def _species(numbers: Tensor) -> Tensor:
     would turn non-finite even though the padded pairs are masked out by
     ``real_pairs`` regardless of which species they resolve to here.
     """
-    return torch.where(numbers == 0, torch.ones_like(numbers), numbers)
+    return torch.where(numbers == 0, 1, numbers)
 
 
 def _validate_mode(
@@ -147,30 +168,12 @@ def _validate_mode(
             "compatible with `vmap`, which raises `RuntimeError: You "
             "tried to vmap over _NoopSaveInputs`."
         )
+
     if mode == "recompute" and not isinstance(pairs, NeighborList):
         raise ValueError(
             "`mode='recompute'` chunks the pair loop of a neighbour list; "
             "pass a `NeighborList` as `pairs`."
         )
-
-
-class CNFunc(Protocol):
-    """
-    Type annotation for a coordination-number function: the call signature
-    every :class:`CNModel` preset (``cn_d3``, ``cn_d4``, ...) satisfies.
-    """
-
-    def __call__(
-        self,
-        structure: Structure,
-        pairs: PeriodicShifts | NeighborList | None = None,
-        *,
-        mode: NeighborListMode = "graph",
-    ) -> Tensor:
-        """
-        Calculate the coordination number of each atom in the system.
-        """
-        ...
 
 
 class CNModel(Node):
@@ -187,18 +190,23 @@ class CNModel(Node):
 
     A frozen :class:`~tad_mctc.tree.Node`: a model is a value, compared and
     hashed by identity, because comparing the tensor fields would raise. A
-    tensor in ``cn_max``, ``rcov`` or ``en`` is a pytree leaf, so it can be
-    differentiated or batched with ``torch.func``; a table function or a
-    number is static. ``count`` and ``pair_weight`` are static too, and
-    hashable by identity: two models only have the same tree structure if
-    they share the same function objects.
+    tensor in ``cn_max``, ``rcov`` or ``en``—or inside a
+    :class:`~tad_mctc.tree.Node` passed as ``count`` or ``pair_weight`` (such
+    as :class:`~tad_mctc.ncoord.count.ErfCount` or
+    :class:`~tad_mctc.ncoord.d4.D4ENWeight`)—is a pytree leaf, so it moves
+    with :meth:`to` and can be differentiated or batched with ``torch.func``.
+    A table function, plain callable or Python number is static; plain
+    callables are compared by identity in the pytree context.
 
     Parameters
     ----------
     count : CountingFunction
-        Pair counting function, ``(r, r0) -> Tensor``. Bind its
-        parameters with :func:`functools.partial`, e.g.
-        ``partial(erf_count, kcn=2.0, norm_exp=0.75)``.
+        Pair counting callable, ``(r, r0) -> Tensor``, such as
+        :class:`~tad_mctc.ncoord.count.ErfCount`,
+        :class:`~tad_mctc.ncoord.count.ExpCount`,
+        :class:`~tad_mctc.ncoord.count.GFN2Count`, or a custom function.
+        Parameters stored on a :class:`~tad_mctc.tree.Node` callable become
+        pytree leaves.
     cutoff : float, optional
         Real-space cutoff. A hard, Python-level mask, so it is never
         differentiated.
@@ -216,15 +224,18 @@ class CNModel(Node):
         when ``pair_weight`` is set.
     pair_weight : PairWeightFunction | None, optional
         ``(en_i, en_j) -> Tensor``, elementwise and broadcastable: the
-        weight on atom ``j``'s count as it is added to ``cn[i]``.
+        weight on atom ``j``'s count as it is added to ``cn[i]``. Accepts
+        either a :class:`~tad_mctc.tree.Node` callable (such as
+        :class:`~tad_mctc.ncoord.d4.D4ENWeight` or
+        :class:`~tad_mctc.ncoord.eeq.ENDifference`) or a plain function.
     """
 
-    count: CountingFunction = context()
+    count: CountingFunction = child()
     cutoff: float = context(default=25.0)
     cn_max: Tensor | float | int | None = child(default=None)
     rcov: Tensor | TableFunction = child(default=radii.COV_D3)
     en: Tensor | TableFunction = child(default=eneg.PAULING)
-    pair_weight: PairWeightFunction | None = context(default=None)
+    pair_weight: PairWeightFunction | None = child(default=None)
 
     def _validate(self) -> None:
         # Checked once when the model is built. `replace()` builds through
@@ -319,42 +330,61 @@ class CNModel(Node):
         if pairs is not None:
             pairs.check_compatible(structure, self.cutoff)
 
-        rcov = resolve_table(self.rcov, structure.positions)
+        pos = structure.positions
+        model = self.to(device=pos.device, dtype=pos.dtype)
+        rcov = resolve_table(model.rcov, pos)
         en = (
-            resolve_table(self.en, structure.positions)
-            if self.pair_weight is not None
+            resolve_table(model.en, pos)
+            if model.pair_weight is not None
             else None
         )
 
         if isinstance(pairs, NeighborList):
             cn = _cn_sparse(
                 structure.numbers,
-                structure.positions,
+                pos,
                 rcov=rcov,
                 en=en,
-                count=self.count,
-                pair_weight=self.pair_weight,
-                cutoff=self.cutoff,
+                count=model.count,
+                pair_weight=model.pair_weight,
+                cutoff=model.cutoff,
                 nbl=pairs,
                 lattice=structure.lattice,
+                periodic=structure.periodic,
                 mode=mode,
             )
         else:
-            images = _dense_images(structure, pairs, cutoff=self.cutoff)
+            images = _dense_images(structure, pairs, cutoff=model.cutoff)
             cn = _cn_dense(
                 structure.numbers,
                 images,
                 rcov=rcov,
                 en=en,
-                count=self.count,
-                pair_weight=self.pair_weight,
-                cutoff=self.cutoff,
+                count=model.count,
+                pair_weight=model.pair_weight,
+                cutoff=model.cutoff,
             )
 
-        if self.cn_max is None:
+        if model.cn_max is None:
             return cn
 
-        return cut_coordination_number(cn, self.cn_max)
+        return cut_coordination_number(cn, model.cn_max)
+
+
+def _masked_distance(
+    distance_squared: Tensor,
+    valid: Tensor,
+    cutoff: float,
+) -> tuple[Tensor, Tensor]:
+    """
+    Cutoff mask and safe Euclidean distances with finite ``sqrt`` derivatives.
+
+    Masking before ``sqrt`` avoids infinite derivatives at ``distance_squared
+    == 0`` (self-pairs and padding slots).
+    """
+    within_cutoff = valid & (distance_squared <= cutoff**2)
+    distance = torch.where(within_cutoff, distance_squared, 1.0).sqrt()
+    return within_cutoff, distance
 
 
 def _masked_pair_counts(
@@ -366,13 +396,11 @@ def _masked_pair_counts(
     cutoff: float,
 ) -> Tensor:
     """
-    The pair kernel every evaluation path shares: the unweighted count of
-    each pair, zero wherever the pair is not ``valid`` or lies beyond
-    ``cutoff``.
+    The dense pair kernel: the unweighted count of each pair, zero wherever
+    the pair is not ``valid`` or lies beyond ``cutoff``.
 
-    All arguments are elementwise and broadcast against each other, so the
-    dense paths pass ``(..., nat, nat[, n_shift])`` grids and the sparse
-    path passes flat ``(n_pairs,)`` lists.
+    All arguments are elementwise and broadcast against each other over the
+    ``(..., nat, nat, n_shift)`` pair grid evaluated by :func:`_cn_dense`.
 
     Parameters
     ----------
@@ -393,20 +421,8 @@ def _masked_pair_counts(
     Tensor
         Masked counts, broadcast shape of the arguments.
     """
-    within_cutoff = valid & (distance_squared <= cutoff**2)
-
-    # Mask before the square root, not after: an atom with itself (or a
-    # padding slot) has `distance_squared == 0`, where `sqrt` has an
-    # infinite derivative that would turn the masked gradient into `nan`.
-    # One expression, so the filled copy is freed right after the square
-    # root instead of staying alive through `count`.
-    #
-    # The fill values are plain Python scalars, which `torch.where`
-    # broadcasts without allocating a full replacement tensor.
-    distance = torch.where(within_cutoff, distance_squared, 1.0).sqrt()
-
-    counts = count(distance, rcov_pair_sum)
-    return torch.where(within_cutoff, counts, 0.0)
+    within_cutoff, distance = _masked_distance(distance_squared, valid, cutoff)
+    return torch.where(within_cutoff, count(distance, rcov_pair_sum), 0.0)
 
 
 class _Images(NamedTuple):
@@ -479,15 +495,16 @@ def _periodic_images(
     # lies inside that cell, the invariant mctc-lib's own
     # `wrap_to_central_cell` establishes. The wrapped positions are the
     # caller's `positions` plus whole-cell offsets, so they stay
-    # differentiable in `positions` and `lattice`. `periodic.unsqueeze(-2)`
-    # gives the mask an explicit atom axis, so a batched `(..., 3)` mask
-    # cannot align with the atom axis when a batch size equals `nat`.
+    # differentiable in `positions` and `lattice`.
     folded_positions, _ = wrap_to_central_cell(
-        positions, lattice, periodic.unsqueeze(-2)
+        positions, lattice, periodic
     )  # (..., nat, 3)
 
-    # (..., n_shift, 3): `shifts` broadcasts over the batch of `lattice`.
-    translations = shifts.to(positions.dtype) @ lattice
+    # (..., n_shift, 3): mask inactive lattice rows so open axes never enter
+    # translations or receive gradients in mixed-periodicity batches.
+    translations = shifts.to(positions.dtype) @ active_lattice(
+        lattice, periodic
+    )
 
     valid = _periodic_valid_pairs(numbers, shifts, periodic)
     return _Images(folded_positions, translations, valid)
@@ -585,6 +602,7 @@ def _cn_dense(
     else:
         translations = images.translations[..., None, None, :, :]
         difference = pair_vector[..., None, :] + translations
+
     distance_squared = (difference * difference).sum(-1)
     del pair_vector, difference
 
@@ -595,20 +613,25 @@ def _cn_dense(
         count=count,
         cutoff=cutoff,
     )
-    # Not needed any more; free it before the pair weight allocates its
-    # own `(..., nat, nat, n_shift)` tensors.
+
+    # Not needed any more; free it before reducing over periodic images.
     del distance_squared
 
+    # Sum over periodic images before applying the shift-independent pair
+    # weight so `pair_weight` operates on `(..., nat, nat)` instead of
+    # `(..., nat, nat, n_shift)`.
+    counts = counts.sum(dim=-1)
     if pair_weight is not None:
         assert en is not None
         en_species = en[species]  # (..., nat)
-        # Entry `(i, j, image)` is what atom `i` receives from that image of
-        # atom `j`.
-        en_i = en_species[..., :, None, None]
-        en_j = en_species[..., None, :, None]
+
+        # Entry `(i, j)` is what atom `i` receives from atom `j` across all
+        # periodic images.
+        en_i = en_species[..., :, None]
+        en_j = en_species[..., None, :]
         counts = pair_weight(en_i, en_j) * counts
 
-    return counts.sum(dim=(-2, -1))
+    return counts.sum(dim=-1)
 
 
 def _periodic_valid_pairs(
@@ -660,14 +683,163 @@ def _periodic_valid_pairs(
     return both_real & ~is_self_at_zero_shift & is_real_image
 
 
+def _materialize_lut(table: Tensor) -> Tensor:
+    """
+    Append one unused sentinel entry under ``torch.compile`` so
+    TorchInductor materializes the small ``(n_species**2,)`` lookup table as
+    a buffer instead of inlining its ``pow`` and pair-weight expressions
+    into every pair loop.
+    """
+    if not is_compiling():
+        return table
+
+    return torch.cat([table, table.new_zeros(1)])
+
+
+def _lut_symmetry(
+    pair_weight: PairWeightFunction | None,
+) -> Literal["symmetric", "antisymmetric"] | None:
+    """
+    Return the LUT symmetry tag for known-safe built-in pair weights, or
+    ``None`` for unweighted models and custom callables (including subclasses
+    that may override ``__call__``).
+    """
+    return type(pair_weight).__dict__.get("_lut_symmetry")
+
+
+class _PairWeightLUT(NamedTuple):
+    """
+    Precomputed flattened ``(n_species, n_species)`` pair-weight table for
+    LUT-safe built-in weighting functions.
+
+    Symmetric weights (``w_ji == w_ij``) use ``sign = +1`` and
+    antisymmetric weights (``w_ji == -w_ij``) use ``sign = -1``.
+    """
+
+    w_ij: Tensor
+    sign: Literal[1, -1] = 1
+
+
+class _DirectPairWeight(NamedTuple):
+    """
+    Per-atom electronegativities and callable for direct per-pair weight
+    evaluation of custom ``pair_weight`` functions.
+    """
+
+    en_atoms: Tensor
+    fn: PairWeightFunction
+
+
+class _PairTable(NamedTuple):
+    """
+    Precomputed flattened ``(n_species, n_species)`` element-pair tables
+    shared by all sparse coordination-number models.
+    """
+
+    species: Tensor
+    """Per-atom species indices, ``(total_atoms + 1,)``, in the index
+    dtype returned by :func:`gather_index_dtype`."""
+
+    n_species: int
+    """Side length of the flattened ``(n_species, n_species)`` pair tables."""
+
+    rc_mat: Tensor
+    """Flattened covalent radius sums ``R_A + R_B``."""
+
+    alpha_mat: Tensor | None
+    """Flattened :class:`ErfCount` ``alpha`` table, or ``None`` for other
+    counting functions."""
+
+    weights: _PairWeightLUT | _DirectPairWeight | None
+    """Pair-weight representation (precomputed LUT for built-ins, direct
+    evaluator for custom callables, or ``None`` for unweighted models)."""
+
+
+def _build_pair_table(
+    numbers: Tensor,
+    *,
+    rcov: Tensor,
+    en: Tensor | None,
+    count: CountingFunction,
+    pair_weight: PairWeightFunction | None,
+) -> _PairTable:
+    """
+    Precompute flattened ``(n_el, n_el)`` species-pair tables for sparse
+    evaluation so pair loops gather ``r0``, ``ErfCount`` ``alpha``, and
+    known-safe built-in pair weights by species pair rather than
+    recomputing them per pair.
+
+    Custom ``pair_weight`` callables are evaluated per pair on the resolved
+    per-atom electronegativities (with padding and the phantom atom mapped to
+    species ``1``) rather than on the full ``(n_el, n_el)`` grid, so dummy
+    ``Z = 0`` and other absent species cannot introduce non-finite
+    derivatives.
+    """
+    lut_symmetry = _lut_symmetry(pair_weight)
+    n_el = (
+        rcov.shape[0]
+        if lut_symmetry is None or en is None
+        else min(rcov.shape[0], en.shape[0])
+    )
+
+    # On CPU eager, trim the species-pair table to the largest atomic number
+    # present (at least 2 so dummy 0 and phantom H=1 exist). This shrinks the
+    # `pow` / weight LUT build by ~50-130x on light-element systems without
+    # adding a host sync on CUDA or data-dependent control flow under
+    # `torch.compile` / `torch.func`.
+    if (
+        numbers.device.type == "cpu"
+        and numbers.numel() > 0
+        and not in_transform()
+    ):
+        max_z = int(numbers.max())
+        n_el = min(n_el, max(max_z, 1) + 1)
+
+    rc = rcov[:n_el]
+    rc_sum = (rc[:, None] + rc[None, :]).reshape(-1)
+
+    # Exact type check: subclasses may override `__call__`.
+    alpha_mat = (
+        _materialize_lut(count._alpha(rc_sum))
+        if type(count) is ErfCount
+        else None
+    )
+    rc_mat = _materialize_lut(rc_sum)
+
+    # Append the phantom atom (species 1) at index `total_atoms`.
+    atom_species = _species(numbers.to(dtype=gather_index_dtype()))
+    species = torch.cat([atom_species, atom_species.new_ones(1)])
+
+    weights: _PairWeightLUT | _DirectPairWeight | None = None
+    if pair_weight is not None:
+        assert en is not None
+        if lut_symmetry is not None:
+            en_sub = en[:n_el]
+            en_i = en_sub[:, None]
+            en_j = en_sub[None, :]
+            w_ij = _materialize_lut(pair_weight(en_i, en_j).reshape(-1))
+            sign: Literal[1, -1] = -1 if lut_symmetry == "antisymmetric" else 1
+            weights = _PairWeightLUT(w_ij, sign=sign)
+        else:
+            weights = _DirectPairWeight(gather_rows(en, species), pair_weight)
+
+    return _PairTable(
+        species=species,
+        n_species=n_el,
+        rc_mat=rc_mat,
+        alpha_mat=alpha_mat,
+        weights=weights,
+    )
+
+
 class _PaddedAtoms(NamedTuple):
     """
-    Per-atom data of a (flattened) batch for the sparse path, with one
-    phantom atom appended at index ``total_atoms``, where padded list
-    slots point.
+    Per-atom geometry and species-pair tables of a (flattened) batch for the
+    sparse path, with one phantom atom appended at index ``total_atoms``,
+    where padded list slots point.
 
     The phantom's position is a constant with no gradient path back to
-    the real atoms, and its tables resolve element 1 (see
+    the real atoms, and its species resolves element 1 (see
     :func:`_species`), so a padded slot never contaminates a value or a
     derivative, even before its contribution is masked to zero.
     """
@@ -676,12 +848,8 @@ class _PaddedAtoms(NamedTuple):
     """Cartesian coordinates, split into the ``x``, ``y`` and ``z`` columns
     (``(total_atoms + 1,)`` each) that the pair distances gather from."""
 
-    rcov: Tensor
-    """Covalent radius of each atom, ``(total_atoms + 1,)``."""
-
-    en: Tensor | None
-    """Electronegativity of each atom, ``(total_atoms + 1,)``, or ``None``
-    for an unweighted model."""
+    pair_table: _PairTable
+    """Precomputed ``(n_species, n_species)`` species-pair tables."""
 
     shared_lattice: Tensor | None
     """One ``(3, 3)`` cell used by every pair, or ``None``."""
@@ -703,45 +871,34 @@ def _pad_atoms(
     rcov: Tensor,
     en: Tensor | None,
     lattice: Tensor | None,
+    periodic: Tensor | None,
     atoms_per_system: int,
+    count: CountingFunction,
+    pair_weight: PairWeightFunction | None,
 ) -> _PaddedAtoms:
     """
-    Look up each atom's table entries and append the phantom atom (and,
-    for per-system cells, a phantom cell).
-
-    Parameters
-    ----------
-    numbers : Tensor
-        Atomic numbers of the flattened batch, shape ``(total_atoms,)``.
-    positions : Tensor
-        Cartesian coordinates, shape ``(total_atoms, 3)``.
-    rcov, en : Tensor | None
-        Resolved per-element tables; ``en`` is ``None`` for an unweighted
-        model.
-    lattice : Tensor | None
-        ``None``, one cell (``(3, 3)`` or ``(1, 3, 3)``, shared by every
-        system), or ``(..., 3, 3)`` per system.
-    atoms_per_system : int
-        Atoms per system in the padded batch.
-
-    Returns
-    -------
-    _PaddedAtoms
-        The padded per-atom data.
+    Build padded atom coordinates, lattice splits, and species-pair tables
+    for the sparse path, appending one phantom atom (and phantom cell when
+    per-system lattices are present).
     """
-    species = torch.cat([numbers, numbers.new_ones(1)])
     padded_positions = torch.cat([positions, positions.new_zeros(1, 3)])
 
-    shared_lattice, system_lattices = split_lattice(lattice)
+    shared_lattice, system_lattices = split_lattice(lattice, periodic)
     if system_lattices is not None:
         system_lattices = torch.cat(
             [system_lattices, system_lattices.new_zeros(1, 3, 3)]
         )
 
+    pair_table = _build_pair_table(
+        numbers,
+        rcov=rcov,
+        en=en,
+        count=count,
+        pair_weight=pair_weight,
+    )
     return _PaddedAtoms(
         position_columns=position_columns(padded_positions),
-        rcov=rcov[species],
-        en=None if en is None else en[species],
+        pair_table=pair_table,
         shared_lattice=shared_lattice,
         system_lattices=system_lattices,
         atoms_per_system=atoms_per_system,
@@ -756,7 +913,6 @@ def _sparse_pair_contributions(
     atoms: _PaddedAtoms,
     *,
     count: CountingFunction,
-    pair_weight: PairWeightFunction | None,
     cutoff: float,
 ) -> tuple[Tensor, Tensor]:
     """
@@ -764,8 +920,14 @@ def _sparse_pair_contributions(
     atom ``idx_i`` and to atom ``idx_j``.
 
     One list entry stands for the pair in both directions. Without a pair
-    weight both atoms receive the same count, so the same tensor is
-    returned twice; with one, each orientation is weighted separately.
+    weight (or with a symmetric LUT weight), both atoms receive the same
+    amount; with an antisymmetric LUT weight, ``j`` receives ``-to_i``;
+    with a custom weight, each orientation is evaluated directly on the
+    pair's electronegativities.
+
+    For the ``ErfCount`` fast path (``atoms.pair_table.alpha_mat is not
+    None``), returns twice the contribution (``1 + erf(...)``);
+    :func:`_cn_sparse` applies the ``0.5`` factor once per atom.
     """
     distance_squared = pair_distance_squared_from_columns(
         idx_i,
@@ -776,24 +938,40 @@ def _sparse_pair_contributions(
         system_lattices=atoms.system_lattices,
         atoms_per_system=atoms.atoms_per_system,
     )
-    rcov = atoms.rcov
-    rcov_pair_sum = rcov.index_select(0, idx_i) + rcov.index_select(0, idx_j)
+    within_cutoff, distance = _masked_distance(distance_squared, mask, cutoff)
 
-    counts = _masked_pair_counts(
-        distance_squared, rcov_pair_sum, mask, count=count, cutoff=cutoff
-    )
+    # Flat `(n_species, n_species)` index: `sp_i * n_species + sp_j`.
+    table = atoms.pair_table
+    sp_j = gather_rows(table.species, idx_j)
+    sp_i = gather_rows(table.species, idx_i)
+    pair_key = torch.add(sp_j, sp_i, alpha=table.n_species)
 
-    if pair_weight is None:
+    r0 = gather_rows(table.rc_mat, pair_key)
+    if table.alpha_mat is not None:
+        alpha = gather_rows(table.alpha_mat, pair_key)
+        raw_counts = 1.0 + torch.erf(alpha * (distance - r0))
+    else:
+        raw_counts = count(distance, r0)
+
+    counts = torch.where(within_cutoff, raw_counts, 0.0)
+
+    weights = table.weights
+    if weights is None:
         return counts, counts
 
-    assert atoms.en is not None
-    en_i = atoms.en.index_select(0, idx_i)
-    en_j = atoms.en.index_select(0, idx_j)
     # A masked count is exactly zero, so it stays zero for any finite
-    # weight. The weight is taken as seen from the receiving atom, so an
-    # antisymmetric one gives the two atoms different amounts.
-    to_i = pair_weight(en_i, en_j) * counts
-    to_j = pair_weight(en_j, en_i) * counts
+    # weight. The weight is taken as seen from the receiving atom.
+    if isinstance(weights, _PairWeightLUT):
+        to_i = gather_rows(weights.w_ij, pair_key) * counts
+        if weights.sign < 0:
+            return to_i, -to_i
+
+        return to_i, to_i
+
+    en_i = gather_rows(weights.en_atoms, idx_i)
+    en_j = gather_rows(weights.en_atoms, idx_j)
+    to_i = weights.fn(en_i, en_j) * counts
+    to_j = weights.fn(en_j, en_i) * counts
     return to_i, to_j
 
 
@@ -859,11 +1037,7 @@ def sum_over_neighborlist(
     # `capacity` is a plain Python int (a tensor's shape is always static),
     # so the chunk loop has a fixed trip count under tracing.
     capacity = nbl.idx_i.shape[0]
-    chunk = _chunk_size(positions)
-    if mode == "graph" and is_compiling():
-        # The compiler fuses the pair kernel itself; a chunk loop would only
-        # be unrolled into a longer compile and a slower result.
-        chunk = max(capacity, 1)
+    chunk = _chunk_size(positions, capacity=capacity, mode=mode)
 
     # One extra slot for the phantom atom, dropped at the end.
     counts = positions.new_zeros(total_atoms + 1)
@@ -872,6 +1046,7 @@ def sum_over_neighborlist(
     # is still part of the graph of `positions` (with a zero gradient).
     for start in range(0, max(capacity, 1), chunk):
         stop = min(start + chunk, capacity)
+
         # The list stores `int32`. From PyTorch 2.8 the slices are used as
         # they are: views, so autograd keeps them for the backward pass at no
         # cost. Before 2.8 the backward pass needs `int64` indices, and
@@ -902,9 +1077,8 @@ def sum_over_neighborlist(
 
         # Out of place, `index_add` copies all of `counts` per call, which
         # for a large system costs more than the pair kernel itself. In
-        # place is not possible on a tensor inside `torch.func`.
-        operands = (counts, chunk_i, chunk_j, to_i, to_j)
-        if any(is_functorch_tensor(t) for t in operands):
+        # place is not possible inside `torch.func` or `torch.compile`.
+        if in_transform():
             counts = counts.index_add(0, chunk_i, to_i)
             counts = counts.index_add(0, chunk_j, to_j)
         else:
@@ -925,6 +1099,7 @@ def _cn_sparse(
     cutoff: float,
     nbl: NeighborList,
     lattice: Tensor | None,
+    periodic: Tensor | None,
     mode: NeighborListMode,
 ) -> Tensor:
     """
@@ -961,6 +1136,9 @@ def _cn_sparse(
     lattice : Tensor | None
         Lattice vectors as rows, shape ``(3, 3)`` or per system
         ``(..., 3, 3)``, forming the periodic image shift.
+    periodic : Tensor | None, optional
+        Boolean periodicity mask, shape ``(3,)`` or ``(..., 3)``, used to
+        zero inactive lattice rows. Defaults to ``None``.
     mode : NeighborListMode
         ``"graph"`` or ``"recompute"``, see :meth:`CNModel.__call__`.
 
@@ -982,19 +1160,27 @@ def _cn_sparse(
         rcov=rcov,
         en=en,
         lattice=lattice,
+        periodic=periodic,
         atoms_per_system=atoms_per_system,
+        count=count,
+        pair_weight=pair_weight,
     )
     pair_contributions = partial(
         _sparse_pair_contributions,
         atoms=atoms,
         count=count,
-        pair_weight=pair_weight,
         cutoff=cutoff,
     )
 
     counts = sum_over_neighborlist(
         nbl, pair_contributions, positions, mode=mode
     )
+
+    # The `ErfCount` LUT fast path returns `1 + erf(...)` per pair; apply
+    # its `0.5` factor once per atom after summing.
+    if atoms.pair_table.alpha_mat is not None:
+        counts = 0.5 * counts
+
     return counts.reshape(numbers_shape)
 
 

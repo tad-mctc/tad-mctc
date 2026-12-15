@@ -66,11 +66,89 @@ __all__ = ["Tiles", "tile_pairs"]
 
 # A planar or linear system has a bounding-box extent of exactly zero along
 # one or more axes. Clamping the extent before it enters the bin-volume
-# formula keeps the bin width finite; see step 1 of `Tiles.__init__`. The
-# floor only has to be positive, not physically meaningful: the pair set
+# formula keeps the bin width finite; see `_choose_n_axis` and
+# `Tiles.__init__`. The floor only has to be positive, not physically
 # returned by `tile_pairs` comes from an exact bounding-box test, so any
 # positive bin width yields the same pairs, only at a different cost.
 _MIN_EXTENT = 1e-6
+
+
+# Target fraction of each tile filled when choosing the bin grid. Sizing the
+# grid slightly above `nat / tile` keeps most bins within one tile (avoiding
+# split half-full tiles) while avoiding three-axis simultaneous `ceil`
+# overshoot.
+_TILE_TARGET_FILL = 0.9
+
+
+def _choose_n_axis(
+    extent: Tensor,
+    nat: int,
+    tile: int,
+    min_counts: list[int] | None = None,
+) -> list[int]:
+    """
+    Pick per-axis bin counts targeting one tile per bin while accounting for
+    thin (slab/rod) axes and avoiding simultaneous 3-axis ``ceil`` overshoot.
+    """
+    extents = extent.clamp_min(_MIN_EXTENT).tolist()
+    floor_counts = [1, 1, 1] if min_counts is None else min_counts
+    target_bins = max(1.0, nat / (tile * _TILE_TARGET_FILL))
+
+    # Axes narrower than the target bin width collapse to a single bin;
+    # recompute the width over the remaining axes so thin slabs and wires are
+    # not over-subdivided along their extended directions.
+    free = [True, True, True]
+    width = 1.0
+    for _ in range(3):
+        n_free = sum(free)
+        if n_free == 0:
+            break
+
+        active_vol = math.prod(extents[axis] for axis in range(3) if free[axis])
+        width = (active_vol / target_bins) ** (1.0 / n_free)
+        locked_any = False
+        for axis in range(3):
+            if free[axis] and extents[axis] <= width:
+                free[axis] = False
+                locked_any = True
+
+        if not locked_any:
+            break
+
+    ideal = [extents[axis] / width if free[axis] else 1.0 for axis in range(3)]
+    counts = [
+        (
+            max(floor_counts[axis], math.ceil(ideal[axis]))
+            if free[axis]
+            else floor_counts[axis]
+        )
+        for axis in range(3)
+    ]
+
+    # Trim the most overshot axis while staying at or above `target_bins`.
+    while True:
+        total_bins = counts[0] * counts[1] * counts[2]
+        best_axis = -1
+        best_overshoot = 0.0
+        for axis in range(3):
+            if counts[axis] <= floor_counts[axis]:
+                continue
+
+            reduced_bins = (total_bins // counts[axis]) * (counts[axis] - 1)
+            if reduced_bins < target_bins:
+                continue
+
+            overshoot = counts[axis] / ideal[axis]
+            if overshoot > best_overshoot:
+                best_overshoot = overshoot
+                best_axis = axis
+
+        if best_axis < 0:
+            break
+
+        counts[best_axis] -= 1
+
+    return counts
 
 
 class Tiles:
@@ -105,6 +183,8 @@ class Tiles:
         "lo",
         "hi",
         "tile_cc",
+        "bin_start",
+        "bin_stop",
     ]
 
     def __init__(
@@ -112,6 +192,8 @@ class Tiles:
         positions: Tensor,
         tile: int = 32,
         max_bin_width: Tensor | None = None,
+        *,
+        is_primary: Tensor | None = None,
     ) -> None:
         """
         Parameters
@@ -122,9 +204,9 @@ class Tiles:
             Maximum number of atoms per tile. Defaults to ``32``.
         max_bin_width : Tensor | None, optional
             ``(3,)``, an optional per-axis upper bound the coarsening loop
-            (Step 2 below) may never cross, even if honouring it means
-            exceeding the ``tile``-derived ``max_cells`` budget. ``None``
-            (default) applies no bound. A batched search
+            may never cross, even if honouring it means exceeding the
+            ``tile``-derived ``max_cells`` budget. ``None`` (default)
+            applies no bound. A batched search
             (:func:`tad_mctc.neighbor.list._tiles_of_separated_systems`)
             passes the guaranteed minimum gap between two adjacent systems
             (at least ``2 * search_cutoff``, see
@@ -132,6 +214,13 @@ class Tiles:
             axis the systems are shifted along, so that the coarsening loop
             can never widen a bin enough to merge atoms from two systems
             into it. An axis with no bound should carry ``float("inf")``.
+        is_primary : Tensor | None, optional
+            ``(nat,)`` boolean mask. When provided, each spatial bin is
+            split into pure-primary and pure-ghost tiles so no tile mixes
+            primary and ghost atoms. When ``max_bin_width`` is ``None`` and
+            more than one primary atom spans a non-degenerate box, the bin
+            width and origin also align with the primary bounding box so
+            periodic cell faces are not sliced across half-filled bins.
         """
         nat = positions.shape[0]
         self.tile = tile
@@ -140,120 +229,140 @@ class Tiles:
             self._build_empty(positions, tile)
             return
 
-        lo_box = positions.min(dim=0).values
-        hi_box = positions.max(dim=0).values
-        extent = hi_box - lo_box
+        # Anchor bin width and origin to the primary box when present and
+        # unbounded. A tiny upper slack keeps atoms on the upper face inside
+        # the last primary bin under `floor(...)`.
+        anchor_grid: tuple[Tensor, Tensor, int] | None = None
+        if is_primary is not None and max_bin_width is None:
+            n_primary = int(is_primary.sum())
+            if n_primary > 1:
+                if n_primary == nat:
+                    primary_pos = positions
+                elif bool(is_primary[:n_primary].all()):
+                    primary_pos = positions[:n_primary]
+                else:
+                    primary_pos = positions[is_primary]
 
-        # Step 1: bin width targeting one tile per bin. The extent feeding
-        # the volume is floored (see `_MIN_EXTENT`) so a planar or linear
-        # system does not collapse the box volume, and hence the bin
-        # width, to zero. This is only a *target* width used to pick
-        # `n_axis` below (Step 2); the bin width actually used to place
-        # atoms (Step 3) is the per-axis width recomputed from the final
-        # `n_axis`, not this scalar.
-        extent_for_volume = extent.clamp_min(_MIN_EXTENT)
-        volume = extent_for_volume.prod()
-        target_width = float((volume * tile / nat) ** (1.0 / 3.0))
+                primary_lo, primary_hi = torch.aminmax(primary_pos, dim=0)
+                face_slack = max(1e-6, 8.0 * torch.finfo(positions.dtype).eps)
+                extent_ref = (primary_hi - primary_lo) * (1.0 + face_slack)
+                if bool((extent_ref > _MIN_EXTENT).any()):
+                    anchor_grid = (primary_lo, extent_ref, n_primary)
 
-        # Step 2: bins per axis, bounded. `ceil(extent / target_width)`
-        # alone is not a defensive fallback, it is required: on a thin
-        # slab or a strongly elongated box it produces a finite but
-        # enormous grid, and on a perfectly planar or linear system
-        # (extent exactly zero along an axis) it produces zero bins along
-        # that axis. Clamping each axis to at least one bin handles both:
-        # a zero-extent axis collapses to a single bin, and the halving
-        # loop below bounds the total bin count on an elongated box.
-        n_axis = torch.ceil(extent / target_width).long().clamp_min(1)
-
-        # Per-axis floor on the number of bins, derived from
-        # `max_bin_width`: enough bins that `extent_for_volume / n_axis`
-        # (the per-axis width Step 3 below recomputes) stays strictly
-        # below the caller's bound, not just at or under it -- `floor(...)
-        # + 1` rather than `ceil(...)` so an exact division does not leave
-        # the width sitting exactly on the boundary. An unconstrained axis
-        # (`max_bin_width` entry `inf`, or `max_bin_width is None`) floors
-        # to `1`, i.e. no constraint at all, matching every caller that
-        # does not pass this argument.
-        min_axis = torch.ones_like(n_axis)
-        if max_bin_width is not None:
-            min_axis = torch.clamp(
-                torch.floor(extent_for_volume / max_bin_width).long() + 1,
-                min=1,
+        if anchor_grid is not None:
+            lo_ref, extent_ref, n_ref = anchor_grid
+            ref_counts = _choose_n_axis(extent_ref, n_ref, tile)
+            n_ref_axis = torch.tensor(
+                ref_counts, dtype=torch.long, device=positions.device
             )
-        n_axis = torch.maximum(n_axis, min_axis)
+            width = extent_ref.clamp_min(_MIN_EXTENT) / n_ref_axis
 
-        max_cells = 4 * math.ceil(nat / tile)
-        while int(n_axis.prod().item()) > max_cells:
-            coarsened = torch.clamp(n_axis // 2, min=min_axis)
-            if torch.equal(coarsened, n_axis):
-                # Every axis is already at its `min_axis` floor: further
-                # coarsening would violate `max_bin_width` on at least one
-                # axis, so the loop stops here even though `max_cells` is
-                # still exceeded, trading search cost for correctness.
-                # Without `max_bin_width`, `min_axis` is all ones and this
-                # only trips at a single bin, `n_axis == [1, 1, 1]`.
-                break
-            n_axis = coarsened
+            # A flat primary axis (e.g., an atomically thin 2D sheet) has
+            # zero primary extent; give it the full cloud extent so slight
+            # out-of-plane drift in ghosts never explodes its bin count.
+            flat_axis = extent_ref <= _MIN_EXTENT
+            if bool(flat_axis.any()):
+                lo_box, hi_box = torch.aminmax(positions, dim=0)
+                cloud_extent = (hi_box - lo_box).clamp_min(_MIN_EXTENT)
+                width = torch.where(flat_axis, cloud_extent, width)
+
+            raw_cc = torch.floor((positions - lo_ref) / width).long()
+            cc_min, cc_max = torch.aminmax(raw_cc, dim=0)
+            cc = raw_cc.sub_(cc_min)
+            counts = (cc_max - cc_min + 1).tolist()
+
+            # Coarsen by merging adjacent bin pairs so the anchored origin
+            # stays aligned; `ceil(count / 2)` keeps odd trailing bins in
+            # range.
+            max_cells = 4 * math.ceil(nat / tile)
+            shifts = [0, 0, 0]
+            while math.prod(counts) > max_cells:
+                for axis in range(3):
+                    if counts[axis] > 1:
+                        counts[axis] = (counts[axis] + 1) // 2
+                        shifts[axis] += 1
+
+            if any(shifts):
+                shift_t = torch.tensor(
+                    shifts, dtype=torch.long, device=positions.device
+                )
+                cc.bitwise_right_shift_(shift_t)
+                scale_t = torch.tensor(
+                    [float(1 << s) for s in shifts],
+                    dtype=width.dtype,
+                    device=positions.device,
+                )
+                width = width * scale_t
+
+            n_axis = torch.tensor(
+                counts, dtype=torch.long, device=positions.device
+            )
+        else:
+            lo_box, hi_box = torch.aminmax(positions, dim=0)
+            extent = hi_box - lo_box
+            extent_for_volume = extent.clamp_min(_MIN_EXTENT)
+
+            # Per-axis floor on bin count from `max_bin_width`: `floor(...) +
+            # 1` keeps the recomputed per-axis width strictly below the bound.
+            min_counts = (
+                [1, 1, 1]
+                if max_bin_width is None
+                else torch.clamp(
+                    torch.floor(extent_for_volume / max_bin_width).long() + 1,
+                    min=1,
+                ).tolist()
+            )
+            # `_choose_n_axis` already trims any axis above `min_counts`
+            # whenever `prod(counts) >= 2 * target_bins` (so always below
+            # `4 * ceil(nat / tile)` unless `min_counts` itself exceeds it).
+            counts = _choose_n_axis(extent, nat, tile, min_counts)
+
+            # Recompute per-axis bin width from the final `n_axis` so every
+            # tile stays bounded by one bin diagonal of the actual grid.
+            n_axis = torch.tensor(
+                counts, dtype=torch.long, device=positions.device
+            )
+            width = extent_for_volume / n_axis
+            raw_cc = torch.floor((positions - lo_box) / width).long()
+            cc = torch.clamp(
+                raw_cc, min=torch.zeros_like(n_axis), max=n_axis - 1
+            )
+
         self.n_axis = n_axis
-
-        # Per-axis bin width that exactly tiles `extent_for_volume` into
-        # `n_axis` bins, recomputed from the *final* `n_axis` rather than
-        # reused from Step 1's scalar target. `target_width` alone would
-        # under-cover the box whenever `n_axis` was halved by the loop
-        # above (the grid is coarser than one `target_width`-sized bin per
-        # axis), and even without any halving `ceil(extent / target_width)`
-        # can itself leave slack on the last bin along an axis. Either way
-        # the stale scalar width would let the Step 3 clamp below silently
-        # fold atoms that are many bins away into the last bin along an
-        # axis, not just genuine floating-point edge cases -- this
-        # per-axis recomputation is what keeps every tile's extent bounded
-        # by one (possibly anisotropic) bin diagonal of the grid that was
-        # actually built, matching the module docstring's cost-bound
-        # design for the coarsened grid too.
-        width = extent_for_volume / n_axis
         self.width = width
 
-        strides = torch.stack(
-            [
-                n_axis[1] * n_axis[2],
-                n_axis[2],
-                torch.ones_like(n_axis[2]),
-            ]
+        c0, c1, c2 = counts
+        s0, s1 = c1 * c2, c2
+        self.strides = torch.tensor(
+            [s0, s1, 1], dtype=torch.long, device=positions.device
         )
-        self.strides = strides
-        ncells = int(n_axis.prod().item())
+        ncells = c0 * c1 * c2
         self.ncells = ncells
 
-        # Step 3: assign atoms to bins. The raw cell coordinate is clamped
-        # into the grid; with `width` matching `n_axis` exactly (one
-        # bin width per axis over the whole extent), the clamp only ever
-        # catches genuine floating-point edge cases (a position exactly at
-        # `hi_box`), never atoms that are actually many bins away.
-        raw_cc = torch.floor((positions - lo_box) / width).long()
-        cc = torch.clamp(raw_cc, min=torch.zeros_like(n_axis), max=n_axis - 1)
-        cell_id = (cc * strides).sum(-1)
+        # Assign atoms to bins (and, when `is_primary` is set, sub-bucket each
+        # bin into primary=0 and ghost=1 so no tile mixes the two).
+        cell_id = (cc[:, 0] * s0).add_(cc[:, 1], alpha=s1).add_(cc[:, 2])
+        if is_primary is not None:
+            group_id = cell_id.mul_(2).add_(~is_primary)
+            ngroups = 2 * ncells
+        else:
+            group_id = cell_id
+            ngroups = ncells
 
-        order = torch.argsort(cell_id)
-        cell_id_sorted = cell_id[order]
-        counts = torch.bincount(cell_id_sorted, minlength=ncells)
-        cumulative_counts = torch.cumsum(counts, dim=0)
-        bin_start = torch.cat([counts.new_zeros(1), cumulative_counts])[:ncells]
+        group_id_sorted, order = torch.sort(group_id)
+        group_counts = torch.bincount(group_id_sorted, minlength=ngroups)
 
-        # Step 4: cut tiles within each bin, not across bin boundaries. A
-        # bin of `n` atoms gives `ceil(n / tile)` tiles.
-        rank_in_bin = (
-            torch.arange(nat, device=positions.device)
-            - bin_start[cell_id_sorted]
-        )
-        ntile_per_bin = (counts + tile - 1) // tile
+        # Cut tiles within each group, not across bin or primary boundaries.
+        rank_in_group = _rank(group_id_sorted, group_counts)
+        ntile_per_group = (group_counts + tile - 1) // tile
         tile_start = torch.cat(
-            [ntile_per_bin.new_zeros(1), torch.cumsum(ntile_per_bin, dim=0)]
+            [ntile_per_group.new_zeros(1), torch.cumsum(ntile_per_group, dim=0)]
         )
         ntile = int(tile_start[-1].item())
         self.ntile = ntile
 
-        tile_id = tile_start[cell_id_sorted] + rank_in_bin // tile
-        slot = rank_in_bin % tile
+        tile_id = tile_start[group_id_sorted] + rank_in_group // tile
+        slot = rank_in_group % tile
 
         index = torch.zeros(
             ntile, tile, dtype=torch.long, device=positions.device
@@ -264,28 +373,22 @@ class Tiles:
         index[tile_id, slot] = order
         valid[tile_id, slot] = True
 
-        # Padded slots repeat the tile's own first atom, a real index, so
-        # that indexing `positions` with `index` is always safe. This is
-        # unrelated to the phantom-row padding of the neighbour list
-        # (`tad_mctc.neighbor.list`): there, padding must point at a
-        # constant with no gradient path; here, it only has to be a
-        # harmless duplicate for a bounding-box computation that ignores
-        # it via `valid`.
+        # Padded slots repeat the tile's own first real atom, so indexing
+        # `positions` with `self.index` never reads out of bounds and
+        # `aminmax` over all slots gives the exact real-atom bounding box.
         first_atom_of_tile = index[:, :1].expand_as(index)
         self.index = torch.where(valid, index, first_atom_of_tile)
         self.valid = valid
+        self.lo, self.hi = torch.aminmax(positions[self.index], dim=1)
 
-        # Step 5: per-tile bounding boxes, ignoring padded slots.
-        tile_positions = positions[self.index]
-        sentinel = torch.finfo(positions.dtype).max
-        lo_masked = torch.where(valid.unsqueeze(-1), tile_positions, sentinel)
-        hi_masked = torch.where(valid.unsqueeze(-1), tile_positions, -sentinel)
-        self.lo = lo_masked.min(dim=1).values
-        self.hi = hi_masked.max(dim=1).values
-
-        # Bin coordinate shared by every atom in a tile (tiles never cross
-        # a bin boundary), needed to bucket tiles by bin in `tile_pairs`.
+        # Bin coordinate and contiguous tile range `[bin_start[c], bin_stop[c])`
+        # per spatial bin, already sorted by `cell_id`. When split, each
+        # spatial bin spans two groups (primary, then ghost), so every second
+        # `tile_start` entry marks a spatial bin boundary.
         self.tile_cc = cc[self.index[:, 0]]
+        bin_edges = tile_start[::2] if is_primary is not None else tile_start
+        self.bin_start = bin_edges[:-1]
+        self.bin_stop = bin_edges[1:]
 
     def _build_empty(self, positions: Tensor, tile: int) -> None:
         """Fill in a degenerate, atom-free Tiles instance."""
@@ -303,6 +406,8 @@ class Tiles:
         self.lo = positions.new_zeros((0, 3))
         self.hi = positions.new_zeros((0, 3))
         self.tile_cc = positions.new_zeros((0, 3), dtype=torch.long)
+        self.bin_start = positions.new_zeros((1,), dtype=torch.long)
+        self.bin_stop = positions.new_zeros((1,), dtype=torch.long)
 
 
 def _ragged_runs(lengths: Tensor) -> tuple[Tensor, Tensor]:
@@ -351,26 +456,29 @@ def _is_forward(shifts: Tensor) -> Tensor:
     return forward_x | forward_y | forward_z_or_zero
 
 
-def _integer_box(half_widths: Tensor) -> Tensor:
+def _integer_box(
+    half_widths: tuple[int, int, int],
+    *,
+    device: torch.device | None = None,
+) -> Tensor:
     """
     Every integer offset from ``-half_widths`` to ``half_widths`` per axis,
     in row-major order (the first axis varies slowest).
 
     Parameters
     ----------
-    half_widths : Tensor
-        ``(3,)``, non-negative integers.
+    half_widths : tuple[int, int, int]
+        Three non-negative integers.
+    device : torch.device | None, optional
+        Device of the output. Defaults to ``None``.
 
     Returns
     -------
     Tensor
         Offsets, shape ``(prod(2 * half_widths + 1), 3)``.
     """
-    # `int()` per element, not `tolist()`: the widths can be a tensor
-    # wrapped by `torch.func`, whose `tolist()` fails.
     axis_ranges = [
-        torch.arange(-int(width), int(width) + 1, device=half_widths.device)
-        for width in half_widths
+        torch.arange(-width, width + 1, device=device) for width in half_widths
     ]
     return torch.cartesian_prod(*axis_ranges)
 
@@ -404,8 +512,10 @@ def tile_pairs(
     Returns
     -------
     tuple[Tensor, Tensor]
-        Tile indices ``a``, ``b`` with ``a <= b`` whose bounding boxes are
-        within ``cutoff`` of each other.
+        Tile indices ``a``, ``b`` whose bounding boxes are within ``cutoff``
+        of each other, each unordered pair once. Without ``anchors``,
+        ``a <= b``; with ``anchors``, ``anchors[a]`` is always ``True`` and
+        ``a <= b`` whenever ``anchors[b]`` is also ``True``.
     """
     if tiles.ntile == 0:
         empty = torch.zeros(0, dtype=torch.long, device=tiles.lo.device)
@@ -440,7 +550,11 @@ def tile_pairs(
     # Cartesian (non-modular) binning they are simply empty, so this clamp
     # only avoids wasted stencil steps, it is not needed for correctness.
     span = torch.clamp(tiles.n_axis - 1, max=raw_span)
-    offsets = _integer_box(span)
+
+    # `int()` per element, not `tolist()`: `span` can come from a
+    # transform-wrapped tensor whose `tolist()` fails.
+    s0, s1, s2 = (int(width) for width in span)
+    offsets = _integer_box((s0, s1, s2), device=span.device)
     if anchors is None:
         # Tile ids grow with the row-major bin id, so the tiles of a bin at a
         # forward offset (see `_is_forward`) all have larger ids than those
@@ -462,22 +576,15 @@ def tile_pairs(
         tiles.tile_cc if first_tiles is None else tiles.tile_cc[first_tiles]
     )
 
-    # Bucket tiles by bin, so a bin-pair stencil expands straight to tile
-    # pairs without a second binning pass.
-    tile_cell_id = (tiles.tile_cc * strides).sum(-1)
-    order = torch.argsort(tile_cell_id)
-    tile_cell_id_sorted = tile_cell_id[order]
-    bin_ids = torch.arange(ncells, device=tile_cell_id.device)
-    bin_start = torch.searchsorted(tile_cell_id_sorted, bin_ids)
-    bin_stop = torch.searchsorted(tile_cell_id_sorted, bin_ids, right=True)
-
+    # Tiles are already ordered by spatial bin id (`Tiles.__init__`), so each
+    # bin `c` owns the contiguous tile slice `[bin_start[c], bin_stop[c])`.
     neighbor_cc = first_cc.unsqueeze(-2) + offsets
     inside_grid = ((neighbor_cc >= 0) & (neighbor_cc < n_axis)).all(-1)
     neighbor_id = (neighbor_cc.clamp_min(0) * strides).sum(-1)
     neighbor_id = neighbor_id.clamp(max=ncells - 1)
 
-    neighbor_start = bin_start[neighbor_id]
-    neighbor_stop = bin_stop[neighbor_id]
+    neighbor_start = tiles.bin_start[neighbor_id]
+    neighbor_stop = tiles.bin_stop[neighbor_id]
     neighbor_count = torch.where(
         inside_grid,
         neighbor_stop - neighbor_start,
@@ -489,19 +596,19 @@ def tile_pairs(
     a = owning_slot // offsets.shape[0]
     if first_tiles is not None:
         a = first_tiles[a]
+
     flat_neighbor_start = neighbor_start.reshape(-1)[owning_slot]
-    b = order[flat_neighbor_start + position_within_slot]
+    b = flat_neighbor_start + position_within_slot
 
     keep_upper_triangle = a <= b
     if anchors is not None:
-        # A pair of two anchor tiles is enumerated from both sides, and
-        # the `a <= b` copy is kept. A pair with a tile that is not an
-        # anchor is enumerated from its anchor only: keep it as well, and
-        # put it in `a <= b` order.
+        # A pair of two anchor tiles is enumerated from both sides, and the
+        # `a <= b` copy is kept. A pair with a non-anchor tile is enumerated
+        # from its anchor only; keeping `(a, b)` unswapped preserves
+        # `anchors[a] == True` for every returned pair.
         keep_upper_triangle |= ~anchors[b]
+
     a, b = a[keep_upper_triangle], b[keep_upper_triangle]
-    if anchors is not None:
-        a, b = torch.minimum(a, b), torch.maximum(a, b)
 
     # Exact bounding-box separation: the closest possible distance between
     # the two boxes along each axis, zero if they overlap on that axis.

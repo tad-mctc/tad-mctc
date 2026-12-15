@@ -24,7 +24,7 @@ import pytest
 import torch
 
 from tad_mctc.io.structure import Structure
-from tad_mctc.ncoord import CNModel, erf_count, exp_count, gfn2_count
+from tad_mctc.ncoord import CNModel, ErfCount, ExpCount, GFN2Count
 from tad_mctc.typing import DD, CountingFunction
 
 from ..conftest import DEVICE
@@ -51,7 +51,9 @@ def test_fail(variant_name: str, dtype: torch.dtype) -> None:
         function(Structure(numbers=wrong_numbers, positions=positions))
 
 
-@pytest.mark.parametrize("cfunc", [erf_count, exp_count, gfn2_count])
+@pytest.mark.parametrize(
+    "cfunc", [ErfCount(), ExpCount(), GFN2Count()], ids=["erf", "exp", "gfn2"]
+)
 def test_coordination_number_custom_counting(cfunc: CountingFunction) -> None:
     numbers = torch.tensor([6, 1], dtype=torch.long)
     positions = torch.tensor(

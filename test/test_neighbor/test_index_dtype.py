@@ -58,6 +58,7 @@ from ..utils import (
     jacrev,
     load_structure,
     run_compiled_or_skip,
+    set_chunk_size,
 )
 
 _INT32_MAX = 2**31 - 1
@@ -101,13 +102,15 @@ def _cn_from(nbl: object, structure: Structure, positions: Tensor) -> Tensor:
         rcov=resolve_table(cn_d3.rcov, positions),
         en=None,
         lattice=structure.lattice,
+        periodic=structure.periodic,
         atoms_per_system=structure.numbers.shape[-1],
+        count=cn_d3.count,
+        pair_weight=None,
     )
     contributions = partial(
         _sparse_pair_contributions,
         atoms=atoms,
         count=cn_d3.count,
-        pair_weight=None,
         cutoff=cn_d3.cutoff,
     )
     return sum_over_neighborlist(nbl, contributions, positions)  # type: ignore[arg-type]
@@ -228,7 +231,7 @@ def test_several_chunks_give_the_same_result(
     nbl = build_neighborlist(st, cutoff=cn_d3.cutoff)
     one_chunk = cn_d3(st, pairs=nbl)
 
-    monkeypatch.setattr("tad_mctc.ncoord.common._CHUNK_SIZE_CPU", 1000)
+    set_chunk_size(monkeypatch, 1000)
     assert nbl.idx_i.shape[0] > 3000
     many = cn_d3(st, pairs=nbl)
 
@@ -540,18 +543,21 @@ def test_the_native_kernel_writes_int32() -> None:
     tiles = Tiles(positions, tile=8)
     tile_a, tile_b = tile_pairs(tiles, 4.0)
 
-    ((idx_i, idx_j, n_found),) = _native.atom_pairs_within_thresholds_native(  # type: ignore[misc]
-        tiles.index,
-        tiles.valid,
-        tile_a,
-        tile_b,
-        positions,
-        (4.0,),
-        None,
-        (4096, 40),
-        4096,
+    ((idx_i, idx_j, pair_shift, n_found),) = (
+        _native.atom_pairs_within_thresholds_native(  # type: ignore[misc]
+            tiles.index,
+            tiles.valid,
+            tile_a,
+            tile_b,
+            positions,
+            (4.0,),
+            None,
+            (4096, 40),
+            4096,
+        )
     )
 
+    assert pair_shift is None
     assert idx_i.dtype == torch.int32 == idx_j.dtype
     assert n_found > 0
     assert bool((idx_i[n_found:] == 40).all())
@@ -569,6 +575,7 @@ def test_an_int64_list_is_loaded_as_int32() -> None:
         shift=built.shift,
         mask=built.mask,
         build_positions=built.build_positions,
+        build_real_mask=built.build_real_mask,
         cutoff=built.cutoff,
         skin=built.skin,
         overflow=False,
@@ -593,6 +600,7 @@ def test_an_int64_list_beyond_the_range_is_refused(
             shift=built.shift,
             mask=built.mask,
             build_positions=built.build_positions,
+            build_real_mask=built.build_real_mask,
             cutoff=built.cutoff,
             skin=built.skin,
             overflow=False,
@@ -609,6 +617,7 @@ def test_another_index_dtype_is_refused() -> None:
             shift=built.shift,
             mask=built.mask,
             build_positions=built.build_positions,
+            build_real_mask=built.build_real_mask,
             cutoff=built.cutoff,
             skin=built.skin,
             overflow=False,

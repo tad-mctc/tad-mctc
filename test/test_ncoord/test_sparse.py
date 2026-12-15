@@ -28,7 +28,7 @@ import pytest
 import torch
 
 from tad_mctc.io.structure import Structure
-from tad_mctc.ncoord import cn_d3, erf_count
+from tad_mctc.ncoord import ErfCount, cn_d3
 from tad_mctc.ncoord.common import CNModel
 from tad_mctc.neighbor.images import build_periodic_shifts
 from tad_mctc.neighbor.list import build_neighborlist
@@ -65,7 +65,7 @@ def _cloud(nat: int, dd: DD) -> Structure:
 
 def test_pairs_can_be_passed_positionally() -> None:
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = CNModel(count=erf_count, cutoff=5.0)
+    model = CNModel(count=ErfCount(), cutoff=5.0)
     structure = _dimer(dd)
     nbl = build_neighborlist(structure, model.cutoff)
 
@@ -74,7 +74,7 @@ def test_pairs_can_be_passed_positionally() -> None:
 
 def test_unknown_mode_raises() -> None:
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = CNModel(count=erf_count, cutoff=5.0)
+    model = CNModel(count=ErfCount(), cutoff=5.0)
     structure = _dimer(dd)
     nbl = build_neighborlist(structure, model.cutoff)
 
@@ -87,7 +87,7 @@ def test_recompute_without_list_raises(source: str) -> None:
     """`mode="recompute"` chunks a neighbour list's pair loop, so it has
     nothing to apply to for the all-pairs paths."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = CNModel(count=erf_count, cutoff=5.0)
+    model = CNModel(count=ErfCount(), cutoff=5.0)
     cell = load_structure("other", "periodic_cubic", dd)
     assert cell.lattice is not None and cell.periodic is not None
     pairs = (
@@ -106,7 +106,7 @@ def test_list_for_other_atoms_raises() -> None:
     """A list indexes the atoms of the structure it was built from; a
     single system's list must not serve a batch."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = CNModel(count=erf_count, cutoff=5.0)
+    model = CNModel(count=ErfCount(), cutoff=5.0)
     single = _dimer(dd)
     nbl = build_neighborlist(single, model.cutoff)
     batch = Structure(
@@ -120,7 +120,7 @@ def test_list_for_other_atoms_raises() -> None:
 
 def test_periodic_list_without_lattice_raises() -> None:
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = CNModel(count=erf_count, cutoff=5.0)
+    model = CNModel(count=ErfCount(), cutoff=5.0)
     periodic = load_structure("other", "periodic_cubic", dd)
     nbl = build_neighborlist(periodic, model.cutoff)
     molecule = periodic.replace(lattice=None, periodic=None)
@@ -131,7 +131,7 @@ def test_periodic_list_without_lattice_raises() -> None:
 
 def test_molecular_list_with_lattice_raises() -> None:
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = CNModel(count=erf_count, cutoff=5.0)
+    model = CNModel(count=ErfCount(), cutoff=5.0)
     periodic = load_structure("other", "periodic_cubic", dd)
     molecule = periodic.replace(lattice=None, periodic=None)
     molecular_nbl = build_neighborlist(molecule, model.cutoff)
@@ -144,7 +144,7 @@ def test_list_smaller_than_cutoff_raises() -> None:
     """A list built at a smaller cutoff is missing pairs; using it would
     silently under-count."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = CNModel(count=erf_count, cutoff=6.0)
+    model = CNModel(count=ErfCount(), cutoff=6.0)
     structure = _cloud(60, dd)
     small = build_neighborlist(structure, model.cutoff / 2)
 
@@ -157,7 +157,7 @@ def test_overflowed_list_raises() -> None:
     pair count sets `nbl.overflow`; summing its truncated list would
     silently give a wrong coordination number."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = CNModel(count=erf_count, cutoff=6.0)
+    model = CNModel(count=ErfCount(), cutoff=6.0)
     structure = _cloud(150, dd)
 
     full = build_neighborlist(structure, model.cutoff, tile=16)
@@ -175,7 +175,7 @@ def test_overflowed_list_raises() -> None:
 
 def test_list_with_spare_capacity_does_not_raise() -> None:
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = CNModel(count=erf_count, cutoff=6.0)
+    model = CNModel(count=ErfCount(), cutoff=6.0)
     structure = _cloud(150, dd)
 
     full = build_neighborlist(structure, model.cutoff, tile=16)

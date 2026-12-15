@@ -16,7 +16,7 @@
 # limitations under the License.
 """
 Transform conformance of `tad_mctc.ncoord`: all public `CNModel` presets,
-the counting functions (`exp_count`, `erf_count`, `gfn2_count`) and
+the counting nodes (`ExpCount`, `ErfCount`, `GFN2Count`) and
 `cut_coordination_number`.
 
 The presets run on a 3-atom molecule and on a padded batch of two molecules,
@@ -58,9 +58,9 @@ from tad_mctc.autograd import (
 )
 from tad_mctc.io.structure import Structure
 from tad_mctc.ncoord import (
-    erf_count,
-    exp_count,
-    gfn2_count,
+    ErfCount,
+    ExpCount,
+    GFN2Count,
 )
 from tad_mctc.ncoord.common import (
     CNModel,
@@ -265,15 +265,15 @@ def _r0() -> torch.Tensor:
 
 
 def _exp(r: torch.Tensor) -> torch.Tensor:
-    return exp_count(r, _r0())
+    return ExpCount()(r, _r0())
 
 
 def _erf(r: torch.Tensor) -> torch.Tensor:
-    return erf_count(r, _r0())
+    return ErfCount()(r, _r0())
 
 
 def _gfn2(r: torch.Tensor) -> torch.Tensor:
-    return gfn2_count(r, _r0())
+    return GFN2Count()(r, _r0())
 
 
 def _cut(cn: torch.Tensor) -> torch.Tensor:
@@ -281,9 +281,9 @@ def _cut(cn: torch.Tensor) -> torch.Tensor:
 
 
 COUNTING = [
-    pytest.param(_exp, id="exp_count"),
-    pytest.param(_erf, id="erf_count"),
-    pytest.param(_gfn2, id="gfn2_count"),
+    pytest.param(_exp, id="ExpCount"),
+    pytest.param(_erf, id="ErfCount"),
+    pytest.param(_gfn2, id="GFN2Count"),
     pytest.param(_cut, id="cut_coordination_number"),
 ]
 

@@ -324,3 +324,37 @@ def test_gradcheck(check: Callable[..., bool], wrt: str) -> None:
         return wignerseitz_cell(**{wrt: x}, **inputs, periodic=PERIODIC).weights
 
     assert check(func, value)
+
+
+def test_inactive_rows_nonfinite_ignored_and_zero_grad() -> None:
+    """
+    Non-finite or huge inactive rows do not affect Wigner-Seitz weights or
+    leak non-zero/NaN gradients in 2D or 0D periodicity.
+    """
+    positions = torch.tensor([[0.0, 0.0, 0.0], [1.9, 0.3, 0.5]], **dd)
+    cases = [
+        (
+            torch.tensor(
+                [[4.0, 0.0, 0.0], [0.5, 4.0, 0.0], [0.0, 0.0, 0.0]], **dd
+            ),
+            torch.tensor([True, True, False], device=DEVICE),
+            torch.tensor([float("nan"), float("inf"), 1e200], **dd),
+        ),
+        (
+            torch.zeros((3, 3), **dd),
+            torch.tensor([False, False, False], device=DEVICE),
+            torch.tensor([float("nan"), -float("inf"), 1e200], **dd),
+        ),
+    ]
+
+    for lat_zero, periodic, bad_row in cases:
+        ref = wignerseitz_cell(positions, lat_zero, periodic).weights
+        alt = lat_zero.clone()
+        alt[~periodic] = bad_row
+        lat = alt.clone().requires_grad_(True)
+        weights = wignerseitz_cell(positions, lat, periodic).weights
+        assert torch.allclose(weights, ref, atol=1e-12, rtol=0)
+
+        (grad,) = torch.autograd.grad(weights.square().sum(), lat)
+        assert torch.isfinite(grad).all()
+        assert torch.equal(grad[~periodic], torch.zeros_like(grad[~periodic]))

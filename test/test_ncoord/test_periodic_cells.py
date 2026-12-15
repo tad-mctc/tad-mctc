@@ -117,31 +117,6 @@ def test_translation_by_lattice_vector(
 
 @path_params
 @pytest.mark.parametrize(
-    "periodic,lengths", LOWER_DIMENSIONAL, ids=["slab", "wire"]
-)
-def test_open_axis_lattice_vector_is_ignored(
-    bind: Bind, periodic: list[bool], lengths: list[float]
-) -> None:
-    """A short placeholder vector on an open axis puts its images well
-    inside the cutoff. Those images must be masked out, so the result
-    matches the same system with a long vacuum vector."""
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-
-    placeholder_lengths = [
-        length if is_periodic else PLACEHOLDER
-        for length, is_periodic in zip(lengths, periodic)
-    ]
-    vacuum = _silicon_pair(dd, lengths, periodic)
-    placeholder = _silicon_pair(dd, placeholder_lengths, periodic)
-
-    vacuum_cn = bind(cn_d3, vacuum)(vacuum)
-    placeholder_cn = bind(cn_d3, placeholder)(placeholder)
-
-    assert torch.allclose(vacuum_cn, placeholder_cn, atol=1e-11, rtol=0)
-
-
-@path_params
-@pytest.mark.parametrize(
     "periodic",
     [
         [True, True, True],  # bulk
@@ -171,3 +146,63 @@ def test_left_handed_cell_matches_right_handed(
     expected = bind(cn_d3, right_handed)(right_handed)
     got = bind(cn_d3, left_handed)(left_handed)
     assert torch.allclose(got, expected, atol=1e-12, rtol=0)
+
+
+@path_params
+@pytest.mark.parametrize(
+    "periodic,lengths",
+    [
+        *LOWER_DIMENSIONAL,
+        ([False, False, False], [40.0, 40.0, 40.0]),
+    ],
+    ids=["slab", "wire", "0d"],
+)
+def test_open_axis_rows_ignored_and_zero_grad(
+    bind: Bind, periodic: list[bool], lengths: list[float]
+) -> None:
+    """
+    Short placeholder, zero, huge, or non-finite open-axis rows match vacuum
+    baselines and produce finite zero gradients across dense, precomputed, and
+    sparse paths.
+    """
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    per_mask = torch.tensor(periodic, device=DEVICE)
+    vacuum = _silicon_pair(dd, lengths, periodic)
+    assert vacuum.lattice is not None
+
+    vac_lat = vacuum.lattice.clone().requires_grad_(True)
+    vac_out = bind(cn_d3, vacuum)(vacuum.replace(lattice=vac_lat))
+    expected = vac_out.detach()
+    (expected_grad,) = torch.autograd.grad(vac_out.sum(), vac_lat)
+
+    placeholder_lat = torch.diag(
+        torch.tensor(
+            [
+                length if is_periodic else PLACEHOLDER
+                for length, is_periodic in zip(lengths, periodic)
+            ],
+            **dd,
+        )
+    )
+    alt_lattices = [placeholder_lat]
+    for bad_row in (
+        torch.zeros(3, **dd),
+        torch.tensor([1e10, -5e9, 2e10], **dd),
+        torch.tensor([float("nan"), float("inf"), -float("inf")], **dd),
+    ):
+        alt_lat = vacuum.lattice.clone()
+        alt_lat[~per_mask] = bad_row
+        alt_lattices.append(alt_lat)
+
+    for alt_lat in alt_lattices:
+        alt = vacuum.replace(lattice=alt_lat)
+        lat = alt_lat.clone().requires_grad_(True)
+        out = bind(cn_d3, alt)(alt.replace(lattice=lat))
+        assert torch.allclose(out, expected, atol=1e-12, rtol=0)
+
+        (grad,) = torch.autograd.grad(out.sum(), lat)
+        assert torch.isfinite(grad).all()
+        assert torch.allclose(
+            grad[per_mask], expected_grad[per_mask], atol=1e-12, rtol=0
+        )
+        assert torch.equal(grad[~per_mask], torch.zeros_like(grad[~per_mask]))

@@ -47,6 +47,7 @@ from typing import Any, Literal
 
 import torch
 
+from ...autograd._function import vmap_to_front
 from ...autograd.nested import nested_jvp
 from ...tools.compile import is_compiling, reject_forward_mode
 from ...typing import Tensor
@@ -57,14 +58,6 @@ __all__ = ["dense_solve"]
 
 Method = Literal["lu", "cholesky"]
 """Factorization used by :func:`dense_solve`."""
-
-
-def _front(tensor: Any, dim: int | None, size: int) -> Any:
-    if tensor is None:
-        return None
-    if dim is None:
-        return tensor.expand(size, *tensor.shape)
-    return tensor.movedim(dim, 0)
 
 
 def _solve(
@@ -133,10 +126,12 @@ class _DenseSolveReverse(torch.autograd.Function):
         transpose: bool,
     ) -> tuple[Tensor, int]:
         size = info.batch_size
-        a, b, factor = (
-            _front(t, d, size) for t, d in zip((a, b, factor), in_dims)
-        )
-        pivots = _front(pivots, in_dims[3], size)
+        a = vmap_to_front(a, in_dims[0], size)
+        b = vmap_to_front(b, in_dims[1], size)
+        factor = vmap_to_front(factor, in_dims[2], size)
+        if pivots is not None:
+            pivots = vmap_to_front(pivots, in_dims[3], size)
+
         return _apply(a, b, factor, pivots, transpose), 0
 
 

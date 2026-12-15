@@ -39,16 +39,16 @@ from tad_mctc.storch.linsolve import (
     STATUS_NOT_CONVERGED,
     STATUS_STAGNATED,
     LinearSolveResult,
-    bicgstab,
     cg,
     gmres,
     require_convergence,
 )
+from tad_mctc.storch.linsolve.result import finalize
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
 
-SOLVERS = {"cg": cg, "bicgstab": bicgstab, "gmres": gmres}
+SOLVERS = {"cg": cg, "gmres": gmres}
 
 Solver = Callable[..., LinearSolveResult]
 
@@ -296,8 +296,7 @@ def single_precision(
     return (0.5 * (a + a.mT)).to(DEVICE), b.to(DEVICE)
 
 
-@pytest.mark.parametrize("name", ["cg", "bicgstab"])
-def test_true_residual_check(name: str) -> None:
+def test_true_residual_check() -> None:
     """
     In single precision, the recursive residual drifts from the true one.
     A system whose recursive residual meets the target only stops if its
@@ -307,28 +306,26 @@ def test_true_residual_check(name: str) -> None:
     """
     a, b = single_precision(1e2, batch=(20,))
 
-    result = SOLVERS[name](matvec, b, a, rtol=0.0, atol=0.0, maxiter=400)
+    result = cg(matvec, b, a, rtol=0.0, atol=0.0, maxiter=400)
     check_result(result, a, b)
     status = result.status.tolist()
     assert set(status) <= {STATUS_CONVERGED, STATUS_STAGNATED}
     assert STATUS_CONVERGED in status
-    # stagnated just above the target, at the attainable accuracy
+
+    # Stagnated just above the target, at the attainable accuracy.
     assert (result.residual < 4 * result.target).all()
 
-    # the same without stopping early (as under `vmap`)
-    full = SOLVERS[name](
-        matvec, b, a, rtol=0.0, atol=0.0, maxiter=400, early_exit=False
-    )
+    # The same without stopping early (as under `vmap`).
+    full = cg(matvec, b, a, rtol=0.0, atol=0.0, maxiter=400, early_exit=False)
     assert full.status.tolist() == status
     assert (full.solution == result.solution).all()
 
 
-@pytest.mark.parametrize("name", ["cg", "bicgstab"])
-def test_stagnation(name: str) -> None:
+def test_stagnation() -> None:
     """An unattainable tolerance stops long before the iteration limit."""
     a, b = single_precision(1e4)
 
-    result = SOLVERS[name](matvec, b, a, rtol=0.0, atol=0.0, maxiter=4000)
+    result = cg(matvec, b, a, rtol=0.0, atol=0.0, maxiter=4000)
 
     assert result.status.item() == STATUS_STAGNATED
     assert result.iterations.item() < 1000
@@ -337,28 +334,25 @@ def test_stagnation(name: str) -> None:
         require_convergence(result)
 
 
-@pytest.mark.parametrize("name", ["cg", "bicgstab"])
-def test_operator_applications(name: str) -> None:
+def test_operator_applications() -> None:
     """
     The check of the true residual replaces its recomputation after the
-    loop: no extra product for CG, one for BiCGSTAB (whose check trip
-    applies the operator twice).
+    loop: no extra product for CG.
     """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    a, b = matrix(name, 20, dd), rhs((20,), dd)
+    a, b = matrix("cg", 20, dd), rhs((20,), dd)
     calls = []
 
     def counted(x: Tensor, a: Tensor) -> Tensor:
         calls.append(1)
         return matvec(x, a)
 
-    result = SOLVERS[name](counted, b, a)
+    result = cg(counted, b, a)
 
     assert result.converged.item()
-    # initial residual, iterations, and the check (the final product of
-    # BiCGSTAB's check trip is part of the trip)
-    per_iteration = 1 if name == "cg" else 2
-    expected = 1 + per_iteration * (result.iterations.item() + 1)
+
+    # Initial residual, iterations, and the true-residual check.
+    expected = 1 + (result.iterations.item() + 1)
     assert len(calls) == expected
 
 
@@ -417,22 +411,6 @@ def test_cg_bordered_eeq_like() -> None:
     check_result(result, kkt, b)
 
 
-def test_bicgstab_breakdown() -> None:
-    """
-    BiCGSTAB breaks down on a rotation: the shadow residual is orthogonal to
-    the image of the first direction.
-    """
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    a = torch.tensor([[0.0, 1.0], [-1.0, 0.0]], **dd)
-    b = torch.tensor([1.0, 0.0], **dd)
-
-    result = bicgstab(matvec, b, a)
-
-    assert result.status.item() == STATUS_BREAKDOWN
-    assert result.iterations.item() == 0
-    assert torch.isfinite(result.solution).all()
-
-
 @pytest.mark.parametrize("name", SOLVERS)
 def test_singular(name: str) -> None:
     """An inconsistent singular system never reports convergence."""
@@ -463,6 +441,50 @@ def test_nonfinite(name: str) -> None:
     assert result.status[1].item() == STATUS_CONVERGED
     ref = torch.linalg.solve(a[1], b[1])
     torch.testing.assert_close(result.solution[1], ref, atol=1e-10, rtol=0)
+
+
+@pytest.mark.parametrize("name", SOLVERS)
+def test_nonfinite_infinite_rhs_and_target(name: str) -> None:
+    """Infinite right-hand sides or tolerances report `STATUS_NONFINITE`."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+
+    def identity(x: Tensor) -> Tensor:
+        return x
+
+    # Single infinite rhs (`inf <= inf` must not mark convergence).
+    for sign in (1.0, -1.0):
+        res = SOLVERS[name](identity, torch.tensor([sign * math.inf], **dd))
+        assert res.status.item() == STATUS_NONFINITE
+        assert not res.converged.item()
+
+    # Batched finite + infinite rhs leaves the finite lane converged.
+    a, b = matrix(name, 4, dd, batch=(2,)), rhs((2, 4), dd)
+    b[0, 0] = math.inf
+    batched = SOLVERS[name](matvec, b, a)
+    assert batched.status.tolist() == [STATUS_NONFINITE, STATUS_CONVERGED]
+    ref = torch.linalg.solve(a[1], b[1])
+    torch.testing.assert_close(batched.solution[1], ref, atol=1e-10, rtol=0)
+
+    # Non-finite target tolerance with finite rhs also reports non-finite.
+    inf_tol = SOLVERS[name](identity, torch.tensor([1.0], **dd), atol=math.inf)
+    assert inf_tol.status.item() == STATUS_NONFINITE
+
+
+def test_finalize_nonfinite_beats_converged() -> None:
+    """`finalize` prioritizes `STATUS_NONFINITE` over `STATUS_CONVERGED`."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    res = finalize(
+        solution=torch.zeros(2, **dd),
+        residual=torch.tensor([math.inf], **dd),
+        target=torch.tensor([math.inf], **dd),
+        iterations=torch.zeros(1, dtype=torch.int64, device=DEVICE),
+        breakdown=torch.zeros(1, dtype=torch.bool, device=DEVICE),
+        vdims=1,
+        stagnation=torch.zeros(1, dtype=torch.bool, device=DEVICE),
+        converged=torch.ones(1, dtype=torch.bool, device=DEVICE),
+        finite=torch.zeros(1, dtype=torch.bool, device=DEVICE),
+    )
+    assert res.status.item() == STATUS_NONFINITE
 
 
 @pytest.mark.parametrize("name", SOLVERS)
@@ -545,7 +567,7 @@ def test_invalid_maxiter() -> None:
     a, b = spd(3, dd), rhs((3,), dd)
 
     with pytest.raises(ValueError, match="negative"):
-        bicgstab(matvec, b, a, maxiter=-1)
+        cg(matvec, b, a, maxiter=-1)
 
 
 def test_exports() -> None:

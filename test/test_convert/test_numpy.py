@@ -21,11 +21,13 @@ Test numpy and PyTorch interconversion.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
+from numpy.typing import DTypeLike
+from torch.autograd import forward_ad
+from torch.func import jacfwd, jacrev, vmap
 
 from tad_mctc import convert
 from tad_mctc._version import __tversion__
@@ -124,8 +126,6 @@ def test_torch_to_np_with_device(device_str: str) -> None:
 
 @pytest.mark.skipif(__tversion__ > (2, 7, 1), reason="Requires torch<=2.7.1")
 def test_torch_to_np_with_transforms_fail() -> None:
-    from torch.func import jacrev
-
     dd: DD = {"device": DEVICE, "dtype": torch.double}
 
     # Create a tensor with requires_grad=True
@@ -142,46 +142,69 @@ def test_torch_to_np_with_transforms_fail() -> None:
         jacobian_func(x, y)
 
 
-@pytest.mark.parametrize("dtype", [torch.float, torch.double, torch.int64])
-def test_torch_to_np_with_transforms(dtype: torch.dtype) -> None:
-    from torch.func import jacrev
-
+@pytest.mark.parametrize("npdtype", [np.float32, np.float64, np.int64])
+def test_torch_to_np_with_transforms(npdtype: DTypeLike) -> None:
+    """Convert contiguous, sliced, and transposed tensors under transforms."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
 
-    x = torch.tensor([3, 3], **dd, requires_grad=True)
-    y = torch.tensor([[3, 2], [1, 4]], **dd)
+    x = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], **dd)
+    y = torch.tensor([[3.0, 2.0], [1.0, 4.0]], **dd)
+    x_ref = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=npdtype)
+    y_ref = np.array([[3.0, 2.0], [1.0, 4.0]], dtype=npdtype)
 
-    npdtype = convert.numpy.torch_to_numpy_dtype_dict[dtype]
+    def convert_inside(a: Tensor, b: Tensor) -> Tensor:
+        a_np = convert.tensor_to_numpy(a, dtype=npdtype)
+        a_slice = convert.tensor_to_numpy(a[:, 1:], dtype=npdtype)
+        a_t = convert.tensor_to_numpy(a.T, dtype=npdtype)
+        b_np = convert.tensor_to_numpy(b, dtype=npdtype)
 
-    def simple_function(x: Tensor, y: Tensor) -> Tensor:
-        t = convert.tensor_to_numpy(y, dtype=npdtype)
-        assert t.dtype == npdtype
+        assert a_np.dtype == npdtype
+        assert b_np.dtype == npdtype
+        np.testing.assert_array_equal(a_np, x_ref)
+        np.testing.assert_array_equal(a_slice, x_ref[:, 1:])
+        np.testing.assert_array_equal(a_t, x_ref.T)
+        np.testing.assert_array_equal(b_np, y_ref)
 
-        for yi, ti in zip(y.flatten(), t.flatten()):
-            assert yi.item() == ti
+        return (a**2).sum()
 
-        return x**2
-
-    jacobian_func = jacrev(simple_function)
-    jacobian_func(x, y)
-
-    # requires multiple unwraps in tensor_to_numpy conversion
-    jacobian_func = jacrev(jacrev(simple_function))
-    jacobian_func(x.detach().clone().requires_grad_(), y)
+    jacrev(convert_inside)(x.clone().requires_grad_(), y)
+    jacrev(jacrev(convert_inside))(x.clone().requires_grad_(), y)
+    jacfwd(convert_inside)(x.clone(), y)
+    jacfwd(jacrev(convert_inside))(x.clone().requires_grad_(), y)
 
 
-def test_torch_to_np_checks_gradtracking() -> None:
-    with patch(
-        "torch._C._functorch.is_gradtrackingtensor", return_value=False
-    ) as mock_is_gradtrackingtensor:
-        tensor = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
-        result = convert.tensor_to_numpy(tensor)
+def test_torch_to_np_forward_ad_and_copy() -> None:
+    """Unpack eager forward-AD duals and return an independent copy."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], **dd)
 
-        assert isinstance(result, np.ndarray), "Result is not an ndarray"
+    with forward_ad.dual_level():
+        dual = forward_ad.make_dual(x, torch.ones_like(x))
+        arr = convert.tensor_to_numpy(dual)
 
-        # Check that `mock_is_gradtrackingtensor` was called once
-        assert mock_is_gradtrackingtensor.call_count == 1
+    np.testing.assert_array_equal(arr, [[1.0, 2.0], [3.0, 4.0]])
 
-        # Check that 1st call had correct args
-        called_tensor = mock_is_gradtrackingtensor.call_args[0][0]
-        assert torch.equal(called_tensor.cpu(), tensor.cpu())
+    arr[0, 0] = -99.0
+    assert x[0, 0].item() == 1.0
+
+
+def test_torch_to_np_vmap() -> None:
+    """Allow unbatched tensors inside vmap and reject batched tensors."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    batch = torch.tensor([[1.0, 2.0], [3.0, 4.0]], **dd)
+    const = torch.tensor([5.0, 6.0], **dd)
+
+    def read_unbatched(row: Tensor) -> Tensor:
+        np.testing.assert_array_equal(
+            convert.tensor_to_numpy(const), [5.0, 6.0]
+        )
+        return row * 2.0
+
+    def read_batched(row: Tensor) -> Tensor:
+        convert.tensor_to_numpy(row)
+        return row
+
+    vmap(read_unbatched)(batch)
+
+    with pytest.raises(RuntimeError):
+        vmap(read_batched)(batch)
