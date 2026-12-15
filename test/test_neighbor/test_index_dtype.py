@@ -58,6 +58,7 @@ from ..utils import (
     jacrev,
     load_structure,
     run_compiled_or_skip,
+    set_chunk_size,
 )
 
 _INT32_MAX = 2**31 - 1
@@ -230,10 +231,7 @@ def test_several_chunks_give_the_same_result(
     nbl = build_neighborlist(st, cutoff=cn_d3.cutoff)
     one_chunk = cn_d3(st, pairs=nbl)
 
-    monkeypatch.setattr(
-        "tad_mctc.ncoord.common._CHUNK_SIZE_CPU_PER_THREAD", 1000
-    )
-    monkeypatch.setattr("tad_mctc.ncoord.common._CHUNK_SIZE_CPU_MAX", 1000)
+    set_chunk_size(monkeypatch, 1000)
     assert nbl.idx_i.shape[0] > 3000
     many = cn_d3(st, pairs=nbl)
 

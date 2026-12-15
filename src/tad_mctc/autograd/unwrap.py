@@ -148,7 +148,26 @@ def unwrap_primal(x: Tensor) -> Tensor:
         cur = ft.get_unwrapped(cur)
 
     if ft.is_batchedtensor(cur):
-        return cur.detach()
+        # Pop transform layers above `cur`'s `vmap` level so `.detach()` runs
+        # at `cur`'s own `vmap` level instead of being re-wrapped by an inner
+        # `jacrev`/`jacfwd` layer.
+        lvl = ft.maybe_get_level(cur)
+        popped: list[Any] = []
+        while (top := ft.peek_interpreter_stack()) is not None and (
+            top.level() > lvl
+        ):
+            popped.append(ft.pop_dynamic_layer_stack())
+
+        try:
+            # If the stack is empty (e.g. inside `without_transforms`), a
+            # `BatchedTensor` cannot run ops; return it as-is.
+            if ft.peek_interpreter_stack() is None:
+                return cur
+
+            return cur.detach()
+        finally:
+            for layer in reversed(popped):
+                ft.push_dynamic_layer_stack(layer)
 
     # Non-differentiable dtypes cannot carry forward-AD duals or require grad;
     # return without `.detach()`, which would re-wrap inside active `jacrev`.

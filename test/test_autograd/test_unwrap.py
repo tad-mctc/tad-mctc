@@ -20,6 +20,9 @@ Test unwrapping of function-transformed tensors.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 import pytest
 import torch
 from torch.func import jacfwd, jacrev, vmap
@@ -105,8 +108,8 @@ def test_unwrap_primal_plain_and_dual() -> None:
         assert torch.equal(primal, x.detach())
 
 
-def test_unwrap_primal_inside_jacrev_and_jacfwd() -> None:
-    """Strip grad-tracking and dual wrappers inside jacrev/jacfwd."""
+def test_unwrap_primal_inside_jacrev() -> None:
+    """Strip grad-tracking wrappers across float, bool, and int tensors."""
     x = torch.tensor([1.0, 2.0], dtype=torch.double)
     c = torch.tensor([3.0, 4.0], dtype=torch.double)
     mask = torch.tensor([True, False])
@@ -128,6 +131,12 @@ def test_unwrap_primal_inside_jacrev_and_jacfwd() -> None:
     jacrev(fn_rev, argnums=0)(x, c, mask, idx)
     assert len(collected) == 4
 
+
+def test_unwrap_primal_inside_jacfwd() -> None:
+    """Strip forward-AD dual wrappers inside `jacfwd`."""
+    x = torch.tensor([1.0, 2.0], dtype=torch.double)
+    c = torch.tensor([3.0, 4.0], dtype=torch.double)
+
     def fn_fwd(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         ua = unwrap_primal(a)
         ub = unwrap_primal(b)
@@ -140,25 +149,43 @@ def test_unwrap_primal_inside_jacrev_and_jacfwd() -> None:
     jacfwd(fn_fwd, argnums=0)(x, c)
 
 
-def test_unwrap_primal_stops_at_vmap() -> None:
-    """Stop unwrapping at a vmap BatchedTensor layer under jacrev and jacfwd."""
+@pytest.mark.parametrize(
+    "transform",
+    [pytest.param(jacrev, id="jacrev"), pytest.param(jacfwd, id="jacfwd")],
+)
+@pytest.mark.parametrize("nesting", ["vmap_outer", "vmap_inner"])
+def test_unwrap_primal_stops_at_vmap(
+    transform: Callable[..., Any], nesting: str
+) -> None:
+    """
+    `unwrap_primal` strips outer AD wrappers and detaches without stripping a
+    `vmap` `BatchedTensor`, whether `vmap` is outside or inside AD transforms.
+    """
     seen: list[torch.Tensor] = []
 
     def inner(x: torch.Tensor) -> torch.Tensor:
-        seen.append(unwrap_primal(x))
-        return x.sin()
+        if nesting == "vmap_outer":
+            assert ft.is_gradtrackingtensor(x)
+        else:
+            assert ft.is_batchedtensor(x)
 
-    def mapped(x: torch.Tensor) -> torch.Tensor:
-        return vmap(inner)(x).sum()
+        u = unwrap_primal(x)
+        seen.append(u)
+        return (u * 2.0 + x * 3.0).sum()
+
+    def mapped(batch: torch.Tensor) -> torch.Tensor:
+        return vmap(inner)(batch).sum()
 
     x = torch.ones(2, 3, dtype=torch.double)
-    jacrev(mapped)(x)
-    jacfwd(mapped)(x)
+    if nesting == "vmap_outer":
+        grad = vmap(transform(inner))(x)
+    else:
+        grad = transform(mapped)(x)
 
-    assert len(seen) == 2
-    for item in seen:
-        assert not ft.is_gradtrackingtensor(item)
-        assert ft.is_batchedtensor(item)
+    assert len(seen) == 1
+    assert not ft.is_gradtrackingtensor(seen[0])
+    assert ft.is_batchedtensor(seen[0])
+    torch.testing.assert_close(grad, torch.full_like(x, 3.0))
 
 
 @requires_compile

@@ -948,36 +948,55 @@ def test_a_failed_build_with_added_flags_warns(
     assert info.origin == "unavailable"
 
 
+def _skewed_periodic_cell(dtype: torch.dtype) -> Any:
+    """40-atom skewed 3D periodic cell on CPU for native/Python parity tests."""
+    cpu = torch.device("cpu")
+    dd: DD = {"device": cpu, "dtype": dtype}
+    gen = torch.Generator(device="cpu").manual_seed(9)
+    lat = torch.tensor(
+        [[9.0, 0.0, 0.0], [1.5, 8.5, 0.0], [0.5, -1.0, 9.5]], **dd
+    )
+    per = torch.tensor([True, True, True], device=cpu)
+    pos = torch.rand((40, 3), generator=gen, **dd) @ lat
+    return hydrogens(pos, lattice=lat, periodic=per)
+
+
 @pytest.mark.native
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_periodic_neighborlist_native_matches_python_bit_for_bit(
     dtype: torch.dtype,
 ) -> None:
     """
-    End-to-end periodic `build_neighborlist` and `build_neighborlists` with
-    `distance_kernel="native"` match `distance_kernel="broadcast"` bit-for-bit
-    across wrapped, unwrapped, int64-shift, truncated-capacity, empty,
-    multi-threshold, and batched cells.
+    Periodic `build_neighborlist` with `distance_kernel="native"` matches
+    `distance_kernel="broadcast"` bit-for-bit across wrapped, unwrapped,
+    int64-shift, truncated-capacity, empty, and batched cells.
     """
     dd: DD = {"device": torch.device("cpu"), "dtype": dtype}
-    gen = torch.Generator().manual_seed(9)
-    lat = torch.tensor(
-        [[9.0, 0.0, 0.0], [1.5, 8.5, 0.0], [0.5, -1.0, 9.5]], **dd
-    )
-    per = torch.tensor([True, True, True])
-    pos = torch.rand((40, 3), generator=gen, dtype=dtype) @ lat
-    wrapped_cell = hydrogens(pos, lattice=lat, periodic=per)
+    wrapped_cell = _skewed_periodic_cell(dtype)
+    lat = wrapped_cell.lattice
+    per = wrapped_cell.periodic
+    assert lat is not None and per is not None
 
     # Unwrapped cell with moderate offsets (int16 shifts).
-    unwrapped_pos = pos.clone()
+    unwrapped_pos = wrapped_cell.positions.clone()
     unwrapped_pos[::2] += 12.0 * lat[0] - 7.0 * lat[1]
     unwrapped_cell = wrapped_cell.replace(positions=unwrapped_pos)
 
-    # Batched mixed periodicity with padding.
+    # Batched mixed periodicity with atom padding (6, 4, and 2 atoms).
+    cpu = torch.device("cpu")
     cubic = load_structure("other", "periodic_cubic", dd)
-    slab = cubic.replace(periodic=torch.tensor([True, True, False]))
-    wire = cubic.replace(periodic=torch.tensor([True, False, False]))
+    slab = cubic.replace(
+        numbers=cubic.numbers[:4],
+        positions=cubic.positions[:4],
+        periodic=torch.tensor([True, True, False], device=cpu),
+    )
+    wire = cubic.replace(
+        numbers=cubic.numbers[:2],
+        positions=cubic.positions[:2],
+        periodic=torch.tensor([True, False, False], device=cpu),
+    )
     mixed_batch = pack_structures([cubic, slab, wire])
+    assert bool((mixed_batch.numbers == 0).any())
 
     cases = [
         (wrapped_cell, 5.5, None),
@@ -996,7 +1015,7 @@ def test_periodic_neighborlist_native_matches_python_bit_for_bit(
     ]
     if dtype == torch.float64:
         # Huge unwrapped offset forces int64 shifts (> 16383 cells away).
-        far_pos = pos.clone()
+        far_pos = wrapped_cell.positions.clone()
         far_pos[0] += 20_000.0 * lat[0]
         cases.append((wrapped_cell.replace(positions=far_pos), 5.5, None))
 
@@ -1013,7 +1032,14 @@ def test_periodic_neighborlist_native_matches_python_bit_for_bit(
         assert torch.equal(nbl_nat.shift, nbl_py.shift)
         assert torch.equal(nbl_nat.mask, nbl_py.mask)
 
-    # Multi-threshold fused periodic search matches Python on every threshold.
+
+@pytest.mark.native
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_periodic_neighborlists_multi_threshold_native_matches_python(
+    dtype: torch.dtype,
+) -> None:
+    """Multi-threshold periodic `build_neighborlists` matches Python exactly."""
+    wrapped_cell = _skewed_periodic_cell(dtype)
     multi_nat = build_neighborlists(
         wrapped_cell, (3.5, 5.5), distance_kernel="native"
     )

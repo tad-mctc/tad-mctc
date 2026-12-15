@@ -60,7 +60,7 @@ from ._paths import (
     bind_precomputed,
     bind_sparse,
 )
-from .samples import InverseENSumWeight, bulk_and_slab, sample_molecule
+from .samples import InverseENSumWeight, bulk_and_slab
 
 DD_DOUBLE: DD = {"device": DEVICE, "dtype": torch.double}
 
@@ -143,7 +143,7 @@ def test_sparse_pair_table_compile_fullgraph() -> None:
     Sparse pair table compiles under ``fullgraph=True`` in ``recompute`` mode,
     matching eager values and ``rcov`` derivatives.
     """
-    mol = sample_molecule(DD_DOUBLE)
+    mol = load_structure("other", "C2H4F+", DD_DOUBLE)
     nbl = build_neighborlist(
         mol, cutoff=cn_eeqbc2025_en.cutoff, tile=4, capacity=64
     )
@@ -160,7 +160,8 @@ def test_sparse_pair_table_compile_fullgraph() -> None:
 
     assert_compiled_matches_eager(
         fn,
-        (mol.positions, rcov_base),
+        mol.positions,
+        rcov_base,
         backend="aot_eager",
         tol=1e-12,
         check_jacrev=False,
@@ -175,7 +176,7 @@ def test_cnmodel_node_callables_compile_fullgraph() -> None:
     `D4ENWeight` leaves compiles under ``fullgraph=True`` and matches eager
     values and `jacrev` gradients.
     """
-    mol = sample_molecule(DD_DOUBLE)
+    mol = load_structure("other", "C2H4F+", DD_DOUBLE)
     nbl = build_neighborlist(mol, cutoff=cn_d4.cutoff, tile=4, capacity=64)
     rcov_base = radii.COV_D3(**DD_DOUBLE)
     weight = torch.linspace(0.5, 1.5, mol.numbers.numel(), **DD_DOUBLE)
@@ -197,13 +198,11 @@ def test_cnmodel_node_callables_compile_fullgraph() -> None:
 
     assert_compiled_matches_eager(
         fn,
-        (
-            mol.positions,
-            rcov_base,
-            torch.tensor(2.0, **DD_DOUBLE),
-            torch.tensor(0.75, **DD_DOUBLE),
-            torch.tensor(defaults.D4_K4, **DD_DOUBLE),
-        ),
+        mol.positions,
+        rcov_base,
+        torch.tensor(2.0, **DD_DOUBLE),
+        torch.tensor(0.75, **DD_DOUBLE),
+        torch.tensor(defaults.D4_K4, **DD_DOUBLE),
         tol=1e-12,
     )
 
@@ -211,9 +210,11 @@ def test_cnmodel_node_callables_compile_fullgraph() -> None:
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
 def test_sparse_custom_pair_weight_compile_fullgraph() -> None:
-    """Custom singular-at-zero `pair_weight` compiles under ``fullgraph=True``
-    with matching `jacrev` gradients."""
-    mol = sample_molecule(DD_DOUBLE)
+    """
+    Custom singular-at-zero `pair_weight` compiles under ``fullgraph=True``
+    with matching `jacrev` gradients.
+    """
+    mol = load_structure("other", "C2H4F+", DD_DOUBLE)
     nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
     en_base = eneg.PAULING(**DD_DOUBLE)
     weight = torch.linspace(0.5, 1.5, mol.numbers.numel(), **DD_DOUBLE)
@@ -230,7 +231,9 @@ def test_sparse_custom_pair_weight_compile_fullgraph() -> None:
 
     assert_compiled_matches_eager(
         fn,
-        (mol.positions, en_base, torch.tensor(1.0, **DD_DOUBLE)),
+        mol.positions,
+        en_base,
+        torch.tensor(1.0, **DD_DOUBLE),
         backend="aot_eager",
         tol=1e-12,
         check_jacrev=True,

@@ -29,6 +29,8 @@ Fortran references lives in `test_reference.py` and `test_grad/`.
 
 from __future__ import annotations
 
+from typing import Literal
+
 import pytest
 import torch
 from torch.func import vmap
@@ -66,7 +68,7 @@ from ..utils import (
     run_compiled_or_skip,
 )
 from ._paths import bind_dense, bind_precomputed, bind_sparse
-from .samples import MOLECULE_PAIR, sample_molecule
+from .samples import MOLECULE_PAIR
 
 # ---------------------------------------------------------------------------
 # Call-time validation
@@ -610,17 +612,9 @@ def _tensor_d4_model(dd: DD) -> CNModel:
     )
 
 
-def test_cnmodel_node_callables_to_and_cross_dtype() -> None:
-    """
-    `CNModel.to()` converts tensor leaves inside `count` and `pair_weight`,
-    and cross-dtype calls follow `structure.positions.dtype`.
-    """
+def test_cnmodel_node_callables_to() -> None:
+    """`CNModel.to()` converts tensor leaves in `count` and `pair_weight`."""
     dd64: DD = {"device": DEVICE, "dtype": torch.double}
-    mol64 = sample_molecule(dd64)
-    mol32 = mol64.to(dtype=torch.float32)
-    nbl64 = build_neighborlist(mol64, cutoff=25.0, tile=4)
-    nbl32 = build_neighborlist(mol32, cutoff=25.0, tile=4)
-
     model64 = _tensor_d4_model(dd64)
     model32 = model64.to(dtype=torch.float32)
 
@@ -629,28 +623,46 @@ def test_cnmodel_node_callables_to_and_cross_dtype() -> None:
         leaf.dtype == torch.float32 for leaf in pytree.tree_leaves(model32)
     )
 
-    # Evaluating a float64 model on a float32 structure (and vice versa) keeps
-    # the structure's dtype in both dense and sparse paths.
-    for pairs in (None, nbl32):
-        out_from_64 = model64(mol32, pairs=pairs)
-        out_from_32 = model32(mol32, pairs=pairs)
-        assert out_from_64.dtype == torch.float32
-        torch.testing.assert_close(out_from_64, out_from_32, atol=1e-6, rtol=0)
 
-    for pairs in (None, nbl64):
-        out_upcast = model32(mol64, pairs=pairs)
-        assert out_upcast.dtype == torch.float64
+@pytest.mark.parametrize("use_sparse", [False, True], ids=["dense", "sparse"])
+def test_cnmodel_node_callables_cross_dtype(use_sparse: bool) -> None:
+    """Cross-dtype `CNModel` calls follow `structure.positions.dtype`."""
+    dd64: DD = {"device": DEVICE, "dtype": torch.double}
+    mol64 = load_structure("other", "C2H4F+", dd64)
+    mol32 = mol64.to(dtype=torch.float32)
+    pairs64 = (
+        build_neighborlist(mol64, cutoff=25.0, tile=4) if use_sparse else None
+    )
+    pairs32 = (
+        build_neighborlist(mol32, cutoff=25.0, tile=4) if use_sparse else None
+    )
+
+    model64 = _tensor_d4_model(dd64)
+    model32 = model64.to(dtype=torch.float32)
+
+    # Evaluating a float64 model on a float32 structure keeps float32.
+    out_from_64 = model64(mol32, pairs=pairs32)
+    out_from_32 = model32(mol32, pairs=pairs32)
+    assert out_from_64.dtype == torch.float32
+    torch.testing.assert_close(out_from_64, out_from_32, atol=1e-6, rtol=0)
+
+    # Evaluating a float32 model on a float64 structure upcasts to float64.
+    out_upcast = model32(mol64, pairs=pairs64)
+    assert out_upcast.dtype == torch.float64
 
 
 @pytest.mark.parametrize("use_sparse", [False, True], ids=["dense", "sparse"])
-def test_cnmodel_node_callables_jacrev_and_vmap(use_sparse: bool) -> None:
+@pytest.mark.parametrize("model_kind", ["d4", "d3", "gfn2"])
+def test_cnmodel_node_callables_jacrev(
+    use_sparse: bool, model_kind: Literal["d4", "d3", "gfn2"]
+) -> None:
     """
-    `jacrev` and `vmap` directly over a `CNModel` differentiate and batch
-    tensor parameters inside `ErfCount`, `ExpCount`, `GFN2Count`, and
-    `D4ENWeight` in both dense and sparse paths.
+    `jacrev` directly over a `CNModel` differentiates tensor parameters inside
+    `ErfCount`, `ExpCount`, `GFN2Count`, and `D4ENWeight` in dense and sparse
+    paths.
     """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = sample_molecule(dd)
+    mol = load_structure("other", "C2H4F+", dd)
     pairs = (
         build_neighborlist(mol, cutoff=cn_d4.cutoff, tile=4, capacity=64)
         if use_sparse
@@ -658,39 +670,54 @@ def test_cnmodel_node_callables_jacrev_and_vmap(use_sparse: bool) -> None:
     )
     weight = torch.linspace(0.5, 1.5, mol.numbers.numel(), **dd)
 
-    def weighted_cn(model: CNModel) -> Tensor:
-        return (model(mol, pairs=pairs) * weight).sum()
-
-    def dense_weighted(model: CNModel) -> Tensor:
-        return (model(mol) * weight).sum()
-
-    def eval_cn(model: CNModel) -> Tensor:
-        return model(mol, pairs=pairs)
-
-    models_to_diff = (
-        _tensor_d4_model(dd),
-        cn_d3.replace(count=ExpCount(kcn=torch.tensor(16.0, **dd))),
-        cn_gfn2.replace(
+    if model_kind == "d4":
+        model = _tensor_d4_model(dd)
+    elif model_kind == "d3":
+        model = cn_d3.replace(count=ExpCount(kcn=torch.tensor(16.0, **dd)))
+    else:
+        model = cn_gfn2.replace(
             count=GFN2Count(
                 ka=torch.tensor(10.0, **dd),
                 kb=torch.tensor(20.0, **dd),
                 r_shift=torch.tensor(2.0, **dd),
             )
-        ),
+        )
+
+    def weighted_cn(m: CNModel) -> Tensor:
+        return (m(mol, pairs=pairs) * weight).sum()
+
+    def dense_weighted(m: CNModel) -> Tensor:
+        return (m(mol) * weight).sum()
+
+    grad_leaves = pytree.tree_leaves(jacrev(weighted_cn)(model))
+    assert grad_leaves
+    for grad in grad_leaves:
+        assert torch.isfinite(grad).all()
+        assert grad.abs().max().item() > 0.0
+
+    if use_sparse:
+        ref_leaves = pytree.tree_leaves(jacrev(dense_weighted)(model))
+        for grad, want in zip(grad_leaves, ref_leaves):
+            torch.testing.assert_close(grad, want, atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("use_sparse", [False, True], ids=["dense", "sparse"])
+def test_cnmodel_node_callables_vmap(use_sparse: bool) -> None:
+    """
+    `vmap` directly over stacked `CNModel`s batches tensor parameters inside
+    `ErfCount` and `D4ENWeight` in both dense and sparse paths.
+    """
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    mol = load_structure("other", "C2H4F+", dd)
+    pairs = (
+        build_neighborlist(mol, cutoff=cn_d4.cutoff, tile=4, capacity=64)
+        if use_sparse
+        else None
     )
-    for model in models_to_diff:
-        grad_leaves = pytree.tree_leaves(jacrev(weighted_cn)(model))
-        assert grad_leaves
-        for grad in grad_leaves:
-            assert torch.isfinite(grad).all()
-            assert grad.abs().max().item() > 0.0
 
-        if use_sparse:
-            ref_leaves = pytree.tree_leaves(jacrev(dense_weighted)(model))
-            for grad, want in zip(grad_leaves, ref_leaves):
-                torch.testing.assert_close(grad, want, atol=1e-12, rtol=0)
+    def eval_cn(model: CNModel) -> Tensor:
+        return model(mol, pairs=pairs)
 
-    # `vmap` directly over stacked `CNModel`s with `ErfCount` and `D4ENWeight`.
     kcn_b = torch.tensor([1.5, 2.0, 2.5], **dd)
     exp_b = torch.tensor([0.75, 0.85, 1.0], **dd)
     k4_b = torch.tensor([3.5, 4.1, 4.7], **dd)

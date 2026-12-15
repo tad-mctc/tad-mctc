@@ -243,23 +243,6 @@ def carbon_pair(dd: DD, lattice: Tensor, periodic: list[bool]) -> Structure:
     )
 
 
-def sample_molecule(dd: DD) -> Structure:
-    """Small multi-element molecule (H, C, N, O) with padding-free indices."""
-    numbers = torch.tensor([6, 7, 8, 1, 1, 6], device=dd["device"])
-    positions = torch.tensor(
-        [
-            [0.0, 0.0, 0.0],
-            [2.4, 0.3, 0.1],
-            [-1.8, 1.5, -0.4],
-            [0.5, -1.9, 0.8],
-            [2.9, 1.8, -0.7],
-            [-0.9, -1.2, 2.2],
-        ],
-        **dd,
-    )
-    return Structure(numbers=numbers, positions=positions)
-
-
 class InverseENSumWeight(Node):
     """Custom pair weight singular at ``en_i + en_j == 0`` (e.g. ``Z = 0``)."""
 

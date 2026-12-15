@@ -32,6 +32,7 @@ from tad_mctc.batch import pack
 from tad_mctc.convert import numpy_to_tensor, symmetrizef
 from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure, pack_structures
+from tad_mctc.ncoord import common as ncoord_common
 from tad_mctc.tools.compile import compile_fullgraph as _compile_fullgraph
 from tad_mctc.tools.compile import get_compile_backend, is_compile_supported
 from tad_mctc.tools.testing import COMPILE_UNSUPPORTED_REASON
@@ -51,6 +52,7 @@ __all__ = [
     "load_sample",
     "load_structure",
     "run_compiled_or_skip",
+    "set_chunk_size",
 ]
 
 
@@ -155,8 +157,7 @@ def compile_fullgraph(
 
 def assert_compiled_matches_eager(
     fn: Callable[..., Tensor],
-    args: tuple[Tensor, ...],
-    *,
+    *args: Tensor,
     backend: str | None = None,
     tol: float = 1e-8,
     check_jacrev: bool = True,
@@ -203,3 +204,10 @@ def run_compiled_or_skip(
         fn, fullgraph=fullgraph, dynamic=dynamic, backend=COMPILE_BACKEND
     )
     return compiled(*args)
+
+
+def set_chunk_size(monkeypatch: pytest.MonkeyPatch, size: int) -> None:
+    """Patch all sparse CN chunk-size thresholds to ``size``."""
+    monkeypatch.setattr(ncoord_common, "_CHUNK_SIZE_CPU_PER_THREAD", size)
+    monkeypatch.setattr(ncoord_common, "_CHUNK_SIZE_CPU_MAX", size)
+    monkeypatch.setattr(ncoord_common, "_CHUNK_SIZE_GPU", size)

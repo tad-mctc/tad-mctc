@@ -1872,74 +1872,90 @@ def _brute_force_periodic_pairs(
     return pairs
 
 
-def test_ghost_pool_pruning_soundness_and_shrinkage() -> None:
-    """
-    Boundary-shell pruning shrinks large-cell ghost pools substantially
-    while preserving exact pair parity across triclinic 1D/2D/3D cells,
-    small multi-ring cells, boundary/unwrapped atoms, dtypes, and batches.
-    """
-    gen = torch.Generator().manual_seed(17)
+_TRICLINIC_PRUNING_CASES = [
+    pytest.param(
+        [[10.0, 0.0, 0.0], [9.0, 3.0, 0.0], [8.0, 2.0, 3.5]],
+        [True, True, True],
+        5.0,
+        id="3d-triclinic",
+    ),
+    pytest.param(
+        [[9.0, 0.0, 0.0], [7.5, 3.2, 0.0], [0.0, 0.0, 0.0]],
+        [True, True, False],
+        5.0,
+        id="2d-slab",
+    ),
+    pytest.param(
+        [[4.5, 1.5, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        [True, False, False],
+        5.5,
+        id="1d-wire",
+    ),
+    # Small cell (L < cutoff) requiring multi-ring shifts (|s| = 2, 3).
+    pytest.param(
+        [[3.0, 0.0, 0.0], [0.5, 3.0, 0.0], [0.0, 0.4, 3.1]],
+        [True, True, True],
+        8.5,
+        id="3d-multiring",
+    ),
+]
 
-    # 1. Large 3D cell (L >> cutoff): substantial ghost-pool shrinkage + parity.
-    lat_big = 60.0 * torch.eye(3, dtype=torch.double, device=DEVICE)
-    per_3d = torch.tensor([True, True, True], device=DEVICE)
-    pos_big = (
-        torch.rand((400, 3), generator=gen, dtype=torch.double).to(DEVICE)
+_BOUNDARY_FRAC = [
+    [1e-6, 1e-6, 1e-6],
+    [1.0 - 1e-6, 1.0 - 1e-6, 1.0 - 1e-6],
+    [1e-6, 1.0 - 1e-6, 0.5],
+    [0.37, 0.61, 0.19],
+    [0.82, 0.14, 0.93],
+]
+
+
+def test_ghost_pool_pruning_shrinks_large_cell() -> None:
+    """
+    Boundary-shell pruning shrinks a large-cell (``L >> cutoff``) ghost pool
+    far below the unpruned 14-image count while keeping exact pair parity.
+    """
+    gen = torch.Generator(device="cpu").manual_seed(17)
+    lat = 60.0 * torch.eye(3, dtype=torch.double, device=DEVICE)
+    per = torch.tensor([True, True, True], device=DEVICE)
+    pos = (
+        torch.rand(
+            (400, 3), generator=gen, device="cpu", dtype=torch.double
+        ).to(DEVICE)
         * 60.0
     )
-    cutoff_big = 6.0
+    cutoff = 6.0
+
     ghost_pos, _, _, _, _ = _ghost_pool(
         torch.ones((1, 400), dtype=torch.bool, device=DEVICE),
-        pos_big.unsqueeze(0),
-        _validate_active_cell(lat_big.unsqueeze(0), per_3d.unsqueeze(0)),
-        cutoff_big,
+        pos.unsqueeze(0),
+        _validate_active_cell(lat.unsqueeze(0), per.unsqueeze(0)),
+        cutoff,
     )
     assert ghost_pos.shape[0] < 3 * 400
 
-    nbl_big = build_neighborlist(
-        hydrogens(pos_big, lattice=lat_big, periodic=per_3d),
-        cutoff=cutoff_big,
+    nbl = build_neighborlist(
+        hydrogens(pos, lattice=lat, periodic=per), cutoff=cutoff
     )
-    ref_big = _brute_force_periodic_pairs(pos_big, lat_big, per_3d, cutoff_big)
-    assert periodic_neighborlist_pair_set(nbl_big) == ref_big
+    ref = _brute_force_periodic_pairs(pos, lat, per, cutoff)
+    assert periodic_neighborlist_pair_set(nbl) == ref
 
-    # 2. Skewed triclinic 1D, 2D, and 3D cells in float32 and float64.
-    triclinic_cases = [
-        (
-            [[10.0, 0.0, 0.0], [9.0, 3.0, 0.0], [8.0, 2.0, 3.5]],
-            [True, True, True],
-            5.0,
-        ),
-        (
-            [[9.0, 0.0, 0.0], [7.5, 3.2, 0.0], [0.0, 0.0, 0.0]],
-            [True, True, False],
-            5.0,
-        ),
-        (
-            [[4.5, 1.5, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-            [True, False, False],
-            5.5,
-        ),
-        # Small cell (L < cutoff) requiring multi-ring shifts (|s| = 2, 3).
-        (
-            [[3.0, 0.0, 0.0], [0.5, 3.0, 0.0], [0.0, 0.4, 3.1]],
-            [True, True, True],
-            8.5,
-        ),
-    ]
-    base_frac = torch.tensor(
-        [
-            [1e-6, 1e-6, 1e-6],
-            [1.0 - 1e-6, 1.0 - 1e-6, 1.0 - 1e-6],
-            [1e-6, 1.0 - 1e-6, 0.5],
-            [0.37, 0.61, 0.19],
-            [0.82, 0.14, 0.93],
-        ],
-        dtype=torch.double,
-    )
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("lat_raw,per_raw,rcut", _TRICLINIC_PRUNING_CASES)
+def test_ghost_pool_pruning_triclinic_and_multiring(
+    dtype: torch.dtype,
+    lat_raw: list[list[float]],
+    per_raw: list[bool],
+    rcut: float,
+) -> None:
+    """
+    Boundary-shell pruning preserves every cutoff pair on skewed 1D/2D/3D and
+    multi-ring cells with unwrapped boundary atoms in float32 and float64.
+    """
+    dd: DD = {"device": DEVICE, "dtype": dtype}
+    base_frac = torch.tensor(_BOUNDARY_FRAC, **dd)
     unwrapped_offsets = torch.tensor(
-        [[5, -3, 2], [-4, 5, -1], [0, 0, 0], [2, -2, 4], [-3, 1, -5]],
-        dtype=torch.double,
+        [[5, -3, 2], [-4, 5, -1], [0, 0, 0], [2, -2, 4], [-3, 1, -5]], **dd
     )
     open_offsets = torch.tensor(
         [
@@ -1949,47 +1965,51 @@ def test_ghost_pool_pruning_soundness_and_shrinkage() -> None:
             [0.0, 0.3, -0.5],
             [0.2, -0.4, 0.1],
         ],
-        dtype=torch.double,
+        **dd,
     )
 
-    for dtype in (torch.float32, torch.float64):
-        dd: DD = {"device": DEVICE, "dtype": dtype}
-        for lat_raw, per_raw, rcut in triclinic_cases:
-            lat = torch.tensor(lat_raw, **dd)
-            per = torch.tensor(per_raw, device=DEVICE)
-            a_act = torch.where(per.unsqueeze(-1), lat, 0.0)
-            pos = (
-                base_frac.to(**dd) + unwrapped_offsets.to(**dd)
-            ) @ a_act + open_offsets.to(**dd) * (~per).to(dtype)
+    lat = torch.tensor(lat_raw, **dd)
+    per = torch.tensor(per_raw, device=DEVICE)
+    a_act = torch.where(per.unsqueeze(-1), lat, 0.0)
+    pos = (base_frac + unwrapped_offsets) @ a_act + open_offsets * (~per).to(
+        dtype
+    )
 
-            nbl = build_neighborlist(
-                hydrogens(pos, lattice=lat, periodic=per), cutoff=rcut
-            )
-            got = periodic_neighborlist_pair_set(nbl)
-            ref = _brute_force_periodic_pairs(pos, lat, per, rcut)
-            assert got >= ref
-            if rcut == 8.5:
-                assert int(nbl.real_entries()[2].abs().max()) >= 2
+    nbl = build_neighborlist(
+        hydrogens(pos, lattice=lat, periodic=per), cutoff=rcut
+    )
+    got = periodic_neighborlist_pair_set(nbl)
+    ref = _brute_force_periodic_pairs(pos, lat, per, rcut)
+    assert got >= ref
+    if rcut == 8.5:
+        assert int(nbl.real_entries()[2].abs().max()) >= 2
 
-    # 3. Batched mixed periodicity (3D + 2D + 1D + 0D) with padding.
-    dd64: DD = {"device": DEVICE, "dtype": torch.double}
+
+def test_ghost_pool_pruning_mixed_periodicity_batch() -> None:
+    """
+    Pruned ghost pool on a padded batch mixing 3D, 2D, 1D, and 0D cells
+    matches building each cell individually.
+    """
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    base_frac = torch.tensor(_BOUNDARY_FRAC, **dd)
     mixed = [
         hydrogens(
-            base_frac[:n_atoms].to(**dd64) @ torch.tensor(lat_raw, **dd64),
-            lattice=torch.tensor(lat_raw, **dd64),
+            base_frac[:n_atoms] @ torch.tensor(lat_raw, **dd),
+            lattice=torch.tensor(lat_raw, **dd),
             periodic=torch.tensor(per_raw, device=DEVICE),
         )
         for (lat_raw, per_raw, _), n_atoms in zip(
-            triclinic_cases[:3], (4, 3, 2)
+            (p.values for p in _TRICLINIC_PRUNING_CASES[:3]), (4, 3, 2)
         )
     ]
     mixed.append(
         hydrogens(
-            torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], **dd64),
-            lattice=torch.zeros((3, 3), **dd64),
+            torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], **dd),
+            lattice=torch.zeros((3, 3), **dd),
             periodic=torch.tensor([False, False, False], device=DEVICE),
         )
     )
+
     batch = pack_structures(mixed)
     bnbl = build_neighborlist(batch, cutoff=5.0)
     nat_b = batch.numbers.shape[-1]
@@ -2138,9 +2158,16 @@ def test_subspace_zero_row_neighborlist_single_and_batched() -> None:
     assert bnbl_zero.mask.sum().item() == bnbl_vac.mask.sum().item()
 
 
-def test_inactive_lattice_rows_ignored_by_list_and_stale() -> None:
+@pytest.mark.parametrize(
+    "per_raw",
+    [[True, True, False], [True, False, False], [False, False, False]],
+    ids=["2d-slab", "1d-wire", "0d"],
+)
+def test_inactive_lattice_rows_ignored_by_list_and_stale(
+    per_raw: list[bool],
+) -> None:
     """
-    Huge or non-finite inactive rows do not affect `_ghost_pool`,
+    Huge or non-finite inactive lattice rows do not affect `_ghost_pool`,
     `build_neighborlist`, or `NeighborList.stale`.
     """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
@@ -2151,56 +2178,46 @@ def test_inactive_lattice_rows_ignored_by_list_and_stale() -> None:
         torch.tensor([float("nan"), float("inf"), -float("inf")], **dd),
     )
 
-    for per_raw in (
-        [True, True, False],
-        [True, False, False],
-        [False, False, False],
-    ):
-        per = torch.tensor(per_raw, device=DEVICE)
-        lat_zero = torch.where(per.unsqueeze(-1), 5.0 * torch.eye(3, **dd), 0.0)
-        ref_pool = _ghost_pool(
+    per = torch.tensor(per_raw, device=DEVICE)
+    lat_zero = torch.where(per.unsqueeze(-1), 5.0 * torch.eye(3, **dd), 0.0)
+    ref_pool = _ghost_pool(
+        is_real,
+        pos.unsqueeze(0),
+        _validate_active_cell(lat_zero.unsqueeze(0), per.unsqueeze(0)),
+        6.0,
+    )
+    base = hydrogens(pos, lattice=lat_zero, periodic=per)
+    ref_nbl = build_neighborlist(base, cutoff=6.0, skin=1.0)
+
+    nbl = ref_nbl
+    alt = lat_zero
+    for bad_row in bad_rows:
+        alt = lat_zero.clone()
+        alt[~per] = bad_row
+        pool = _ghost_pool(
             is_real,
             pos.unsqueeze(0),
-            _validate_active_cell(lat_zero.unsqueeze(0), per.unsqueeze(0)),
+            _validate_active_cell(alt.unsqueeze(0), per.unsqueeze(0)),
             6.0,
         )
-        base = hydrogens(pos, lattice=lat_zero, periodic=per)
-        ref_nbl = build_neighborlist(base, cutoff=6.0, skin=1.0)
+        assert torch.isfinite(pool[0]).all()
+        assert torch.equal(pool[0], ref_pool[0])
+        assert torch.equal(pool[2], ref_pool[2])
 
-        nbl = ref_nbl
-        alt = lat_zero
-        for bad_row in bad_rows:
-            alt = lat_zero.clone()
-            alt[~per] = bad_row
-            pool = _ghost_pool(
-                is_real,
-                pos.unsqueeze(0),
-                _validate_active_cell(alt.unsqueeze(0), per.unsqueeze(0)),
-                6.0,
-            )
-            assert torch.isfinite(pool[0]).all()
-            assert torch.equal(pool[0], ref_pool[0])
-            assert torch.equal(pool[2], ref_pool[2])
+        struct = hydrogens(pos, lattice=alt, periodic=per)
+        nbl = build_neighborlist(struct, cutoff=6.0, skin=1.0)
+        assert nbl.mask.sum().item() == ref_nbl.mask.sum().item()
+        assert not bool(nbl.stale(struct))
+        assert not bool(nbl.stale(base))
 
-            struct = hydrogens(pos, lattice=alt, periodic=per)
-            nbl = build_neighborlist(struct, cutoff=6.0, skin=1.0)
-            assert nbl.mask.sum().item() == ref_nbl.mask.sum().item()
-            assert not bool(nbl.stale(struct))
-            assert not bool(nbl.stale(base))
-
-        if bool(per.any()):
-            strained = alt.clone()
-            strained[0, 0] += 0.1
-            assert bool(
-                nbl.stale(hydrogens(pos, lattice=strained, periodic=per))
-            )
+    if bool(per.any()):
+        strained = alt.clone()
+        strained[0, 0] += 0.1
+        assert bool(nbl.stale(hydrogens(pos, lattice=strained, periodic=per)))
 
 
-def test_search_rejects_nonfinite_cutoffs_skin_and_shift_overflow() -> None:
-    """
-    `build_neighborlist` rejects non-finite/boolean cutoffs, skin, or tile,
-    as well as cells whose image ring count or shift table overflows int32.
-    """
+def test_search_rejects_invalid_cutoff_skin_and_tile() -> None:
+    """`build_neighborlist` rejects non-finite or boolean cutoff/skin/tile."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     mol = hydrogens(torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], **dd))
 
@@ -2213,6 +2230,11 @@ def test_search_rejects_nonfinite_cutoffs_skin_and_shift_overflow() -> None:
 
     with pytest.raises(ValueError, match="tile"):
         build_neighborlist(mol, cutoff=2.0, tile=True)
+
+
+def test_search_rejects_ring_and_shift_overflow() -> None:
+    """`build_neighborlist` rejects cells with ring or shift overflow."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
 
     # Per-axis ring overflow on a valid tiny 1D wire.
     wire = hydrogens(
@@ -2236,6 +2258,7 @@ def test_search_rejects_nonfinite_cutoffs_skin_and_shift_overflow() -> None:
 
 
 def test_batched_list_is_stale_only_for_the_batch_as_a_whole() -> None:
+    """Straining any member lattice marks a batched neighbor list stale."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     bulk = load_structure("other", "periodic_cubic", dd)
     slab = bulk.replace(
@@ -2252,11 +2275,8 @@ def test_batched_list_is_stale_only_for_the_batch_as_a_whole() -> None:
     assert bool(nbl.stale(batch.replace(lattice=strained_lattice)))
 
 
-def test_stale_detects_periodic_axis_changes_and_inplace_mutation() -> None:
-    """
-    `NeighborList.stale` flags activating, deactivating, mutating in place,
-    or batch-modifying `structure.periodic`, and works under `vmap`.
-    """
+def test_stale_detects_periodic_axis_toggle() -> None:
+    """Activating or deactivating any periodic axis invalidates the list."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     pos = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.5, 0.2]], **dd)
     slab_lat = torch.tensor(
@@ -2279,19 +2299,39 @@ def test_stale_detects_periodic_axis_changes_and_inplace_mutation() -> None:
     nbl_bulk = build_neighborlist(bulk, cutoff=4.0, skin=1.0)
     assert bool(nbl_bulk.stale(bulk.replace(periodic=slab_per)))
 
-    # In-place mutation of the caller's periodic mask cannot alias the list.
+
+def test_stale_detaches_build_periodic_axes() -> None:
+    """In-place mutation of caller `periodic` cannot alias `periodic_axes`."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    pos = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.5, 0.2]], **dd)
+    slab_lat = torch.tensor(
+        [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]], **dd
+    )
+    slab_per = torch.tensor([True, True, False], device=DEVICE)
+    slab = hydrogens(pos, lattice=slab_lat, periodic=slab_per)
+    nbl = build_neighborlist(slab, cutoff=4.0, skin=1.0)
+
     slab_per[2] = True
     assert nbl.periodic_axes is not None
     assert nbl.periodic_axes.tolist() == [True, True, False]
     assert bool(nbl.stale(slab))
 
-    # Batched list detects periodic-axis change on any member or broadcast.
-    slab_fresh = hydrogens(
-        pos,
-        lattice=slab_lat,
-        periodic=torch.tensor([True, True, False], device=DEVICE),
+
+def test_stale_detects_batched_and_vmapped_periodic_changes() -> None:
+    """`stale` catches batched periodic-axis changes and works under `vmap`."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    pos = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.5, 0.2]], **dd)
+    slab_lat = torch.tensor(
+        [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]], **dd
     )
-    batch = pack_structures([bulk, slab_fresh])
+    bulk_lat = slab_lat.clone()
+    bulk_lat[2, 2] = 10.0
+    bulk_per = torch.tensor([True, True, True], device=DEVICE)
+    slab_per = torch.tensor([True, True, False], device=DEVICE)
+    bulk = hydrogens(pos, lattice=bulk_lat, periodic=bulk_per)
+    slab = hydrogens(pos, lattice=slab_lat, periodic=slab_per)
+
+    batch = pack_structures([bulk, slab])
     bnbl = build_neighborlist(batch, cutoff=4.0, skin=1.0)
     assert not bool(bnbl.stale(batch))
 
@@ -2301,17 +2341,14 @@ def test_stale_detects_periodic_axis_changes_and_inplace_mutation() -> None:
     assert bool(bnbl.stale(batch.replace(periodic=changed_per)))
     assert bool(bnbl.stale(batch.replace(periodic=bulk_per)))
 
-    # Pure tensor comparison works inside `vmap` over per-lane masks.
-    def is_stale_for_mask(mask: Tensor) -> Tensor:
-        return nbl.stale(slab_fresh.replace(periodic=mask))
+    nbl = build_neighborlist(slab, cutoff=4.0, skin=1.0)
 
-    per_batch = torch.stack(
-        [
-            torch.tensor([True, True, False], device=DEVICE),
-            torch.tensor([True, True, True], device=DEVICE),
-        ]
+    def is_stale_for_mask(mask: Tensor) -> Tensor:
+        return nbl.stale(slab.replace(periodic=mask))
+
+    vmapped = torch.func.vmap(is_stale_for_mask)(
+        torch.stack([slab_per, bulk_per])
     )
-    vmapped = torch.func.vmap(is_stale_for_mask)(per_batch)
     assert vmapped.tolist() == [False, True]
 
 

@@ -34,7 +34,6 @@ import pytest
 import torch
 from torch.func import vmap
 
-import tad_mctc.ncoord.common as common_module
 from tad_mctc.autograd import dgradcheck, dgradgradcheck
 from tad_mctc.data import en as eneg
 from tad_mctc.data import radii
@@ -66,8 +65,8 @@ from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.typing import DD, Callable, PairWeightFunction, Tensor
 
 from ..conftest import DEVICE
-from ..utils import hydrogens, jacrev
-from .samples import InverseENSumWeight, sample_molecule
+from ..utils import hydrogens, jacrev, load_structure, set_chunk_size
+from .samples import InverseENSumWeight
 
 ########################################################################
 # A cutoff that truncates
@@ -238,6 +237,11 @@ class _ErfSubclassCount(ErfCount):
         return 0.5 * super().__call__(r, r0)
 
 
+def _plain_inv_en_weight(en_i: Tensor, en_j: Tensor) -> Tensor:
+    """Plain callable pair weight singular at ``en_i + en_j == 0``."""
+    return 1.0 / (en_i + en_j)
+
+
 @pytest.mark.parametrize("weight_kind", ["en_diff", "d4"])
 def test_sparse_pair_table_parameter_derivatives_first_and_second_order(
     weight_kind: Literal["en_diff", "d4"],
@@ -248,7 +252,7 @@ def test_sparse_pair_table_parameter_derivatives_first_and_second_order(
     parameters, keeping zero dummy and absent table entries finite and zero.
     """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = sample_molecule(dd)
+    mol = load_structure("other", "C2H4F+", dd)
     nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
 
     rcov_base = radii.COV_D3(**dd).clone()
@@ -332,7 +336,7 @@ def test_sparse_pair_table_mismatched_table_lengths(
 ) -> None:
     """Mismatched ``rcov`` and ``en`` table lengths use ``min`` cleanly."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = sample_molecule(dd)
+    mol = load_structure("other", "C2H4F+", dd)
     nbl = build_neighborlist(mol, cutoff=25.0, tile=4)
 
     model = cn_eeqbc2025_en.replace(
@@ -347,7 +351,7 @@ def test_sparse_pair_table_mismatched_table_lengths(
 def test_sparse_pair_table_vmap_over_rcov_and_positions() -> None:
     """Sparse pair table supports ``vmap`` over ``rcov`` and ``positions``."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = sample_molecule(dd)
+    mol = load_structure("other", "C2H4F+", dd)
     nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
 
     rcov_base = radii.COV_D3(**dd)
@@ -376,7 +380,7 @@ def test_sparse_no_grad_vmap_over_numbers() -> None:
     ``no_grad`` disables in-place mutation of unbatched distance buffers.
     """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = sample_molecule(dd)
+    mol = load_structure("other", "C2H4F+", dd)
     nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
 
     alt_numbers = mol.numbers.clone()
@@ -396,10 +400,12 @@ def test_sparse_no_grad_vmap_over_numbers() -> None:
 
 
 def test_sparse_pair_table_custom_count_and_asymmetric_weight() -> None:
-    """Custom counting function and general asymmetric pair weight match
-    dense values and position gradients."""
+    """
+    Custom counting function and general asymmetric pair weight match
+    dense values and position gradients.
+    """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = sample_molecule(dd)
+    mol = load_structure("other", "C2H4F+", dd)
     nbl = build_neighborlist(mol, cutoff=25.0, tile=4)
 
     def custom_count(r: Tensor, r0: Tensor) -> Tensor:
@@ -423,44 +429,47 @@ def test_sparse_pair_table_custom_count_and_asymmetric_weight() -> None:
     torch.testing.assert_close(gs, gd, atol=1e-13, rtol=0)
 
 
-def test_sparse_pair_table_lut_dispatch() -> None:
+@pytest.mark.parametrize(
+    "pair_weight,expected_type",
+    [
+        pytest.param(D4ENWeight(), _PairWeightLUT, id="d4"),
+        pytest.param(ENDifference(), _PairWeightLUT, id="en_diff"),
+        pytest.param(_plain_inv_en_weight, _DirectPairWeight, id="plain_fn"),
+        pytest.param(InverseENSumWeight(), _DirectPairWeight, id="custom_node"),
+        pytest.param(
+            _D4SubclassSingularWeight(), _DirectPairWeight, id="d4_subclass"
+        ),
+    ],
+)
+def test_sparse_pair_weight_lut_dispatch(
+    pair_weight: PairWeightFunction, expected_type: type[object]
+) -> None:
     """
-    Built-in weights use ``_PairWeightLUT``; custom weights and subclasses
-    fall back to ``_DirectPairWeight``, and ``ErfCount`` subclasses bypass
-    the ``alpha_mat`` LUT.
+    Built-in weights dispatch to ``_PairWeightLUT`` while custom weights and
+    subclasses fall back to ``_DirectPairWeight``.
     """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = sample_molecule(dd)
+    mol = load_structure("other", "C2H4F+", dd)
     rcov = radii.COV_D3(**dd)
     en = eneg.PAULING(**dd)
 
-    for builtin in (D4ENWeight(), ENDifference()):
-        table = _build_pair_table(
-            mol.numbers,
-            rcov=rcov,
-            en=en,
-            count=ErfCount(),
-            pair_weight=builtin,
-        )
-        assert table.alpha_mat is not None
-        assert isinstance(table.weights, _PairWeightLUT)
+    table = _build_pair_table(
+        mol.numbers,
+        rcov=rcov,
+        en=en,
+        count=ErfCount(),
+        pair_weight=pair_weight,
+    )
+    assert table.alpha_mat is not None
+    assert isinstance(table.weights, expected_type)
 
-    def plain_weight(en_i: Tensor, en_j: Tensor) -> Tensor:
-        return 1.0 / (en_i + en_j)
 
-    for custom in (
-        plain_weight,
-        InverseENSumWeight(),
-        _D4SubclassSingularWeight(),
-    ):
-        table = _build_pair_table(
-            mol.numbers,
-            rcov=rcov,
-            en=en,
-            count=ErfCount(),
-            pair_weight=custom,
-        )
-        assert isinstance(table.weights, _DirectPairWeight)
+def test_sparse_erf_subclass_bypasses_alpha_lut() -> None:
+    """An ``ErfCount`` subclass bypasses ``alpha_mat`` and matches dense."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    mol = load_structure("other", "C2H4F+", dd)
+    rcov = radii.COV_D3(**dd)
+    en = eneg.PAULING(**dd)
 
     sub_count = _ErfSubclassCount()
     sub_table = _build_pair_table(
@@ -483,11 +492,13 @@ def test_sparse_pair_table_lut_dispatch() -> None:
 def test_sparse_custom_pair_weight_singular_at_zero_grad(
     mode: NeighborListMode,
 ) -> None:
-    """Custom ``pair_weight`` singular at ``en == 0`` keeps 1st and 2nd
+    """
+    Custom ``pair_weight`` singular at ``en == 0`` keeps 1st and 2nd
     derivatives finite and matches dense in both ``graph`` and ``recompute``
-    modes."""
+    modes.
+    """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = sample_molecule(dd)
+    mol = load_structure("other", "C2H4F+", dd)
     nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
     en_base = eneg.PAULING(**dd)
     assert en_base[0].item() == 0.0
@@ -532,15 +543,12 @@ def test_sparse_custom_pair_weight_singular_at_zero_grad(
     assert d2_s[1][0].item() == 0.0
 
 
-def test_sparse_custom_pair_weight_vmap_and_jacrev() -> None:
-    """
-    Custom singular-at-zero `Node` pair weight supports `vmap` and `jacrev`.
-    """
+def test_sparse_custom_pair_weight_vmap() -> None:
+    """Custom singular-at-zero `Node` pair weight supports `vmap`."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    mol = sample_molecule(dd)
+    mol = load_structure("other", "C2H4F+", dd)
     nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
     en_base = eneg.PAULING(**dd)
-    weight = torch.linspace(0.5, 1.5, mol.numbers.numel(), **dd)
 
     def eval_sparse(en: Tensor, scale: Tensor) -> Tensor:
         model = CNModel(
@@ -550,18 +558,6 @@ def test_sparse_custom_pair_weight_vmap_and_jacrev() -> None:
             pair_weight=InverseENSumWeight(scale=scale),
         )
         return model(mol, pairs=nbl)
-
-    def weighted_sparse(en: Tensor, scale: Tensor) -> Tensor:
-        return (eval_sparse(en, scale) * weight).sum()
-
-    def weighted_dense(en: Tensor, scale: Tensor) -> Tensor:
-        model = CNModel(
-            count=ErfCount(),
-            cutoff=25.0,
-            en=en,
-            pair_weight=InverseENSumWeight(scale=scale),
-        )
-        return (model(mol) * weight).sum()
 
     en_batch = torch.stack([en_base, en_base * 1.05, en_base * 0.95])
     scale_batch = torch.tensor([0.8, 1.0, 1.3], **dd)
@@ -578,6 +574,33 @@ def test_sparse_custom_pair_weight_vmap_and_jacrev() -> None:
         ]
     )
     torch.testing.assert_close(got_vmap, expected_vmap, atol=1e-13, rtol=0)
+
+
+def test_sparse_custom_pair_weight_jacrev() -> None:
+    """Custom singular-at-zero `Node` pair weight matches dense `jacrev`."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    mol = load_structure("other", "C2H4F+", dd)
+    nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
+    en_base = eneg.PAULING(**dd)
+    weight = torch.linspace(0.5, 1.5, mol.numbers.numel(), **dd)
+
+    def weighted_sparse(en: Tensor, scale: Tensor) -> Tensor:
+        model = CNModel(
+            count=ErfCount(),
+            cutoff=25.0,
+            en=en,
+            pair_weight=InverseENSumWeight(scale=scale),
+        )
+        return (model(mol, pairs=nbl) * weight).sum()
+
+    def weighted_dense(en: Tensor, scale: Tensor) -> Tensor:
+        model = CNModel(
+            count=ErfCount(),
+            cutoff=25.0,
+            en=en,
+            pair_weight=InverseENSumWeight(scale=scale),
+        )
+        return (model(mol) * weight).sum()
 
     scale0 = torch.tensor(1.0, **dd)
     g_en_s, g_scale_s = jacrev(weighted_sparse, argnums=(0, 1))(en_base, scale0)
@@ -732,9 +755,7 @@ def test_gradcheck_recompute(monkeypatch: pytest.MonkeyPatch) -> None:
     multi-chunk `index_add` accumulation; patching them down forces
     several checkpointed chunks to accumulate into one gradient, which is
     the part actually worth distrusting."""
-    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU_PER_THREAD", 16)
-    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU_MAX", 16)
-    monkeypatch.setattr(common_module, "_CHUNK_SIZE_GPU", 16)
+    set_chunk_size(monkeypatch, 16)
     p = POSITIONS.clone().requires_grad_(True)
 
     def func(pos: torch.Tensor) -> torch.Tensor:
@@ -751,9 +772,7 @@ def test_gradgradcheck_recompute(monkeypatch: pytest.MonkeyPatch) -> None:
     saving its activations, and that recomputation builds a graph when
     invoked under `create_graph=True`, which is what a second backward
     needs."""
-    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU_PER_THREAD", 16)
-    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU_MAX", 16)
-    monkeypatch.setattr(common_module, "_CHUNK_SIZE_GPU", 16)
+    set_chunk_size(monkeypatch, 16)
     p = POSITIONS.clone().requires_grad_(True)
 
     def func(pos: torch.Tensor) -> torch.Tensor:

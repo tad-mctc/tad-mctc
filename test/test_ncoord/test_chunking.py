@@ -44,6 +44,7 @@ from ..utils import (
     compile_fullgraph,
     jacrev,
     load_structure,
+    set_chunk_size,
 )
 from .samples import bulk_and_slab
 
@@ -55,12 +56,6 @@ ONE_CHUNK = 2**40
 # No pair weight, a symmetric one (D4) and an antisymmetric one (EEQ-EN).
 MODELS = [cn_d3, cn_d4, cn_eeq_en]
 MODEL_IDS = ["d3", "d4", "eeq_en"]
-
-
-def _set_chunk_size(monkeypatch: pytest.MonkeyPatch, size: int) -> None:
-    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU_PER_THREAD", size)
-    monkeypatch.setattr(common_module, "_CHUNK_SIZE_CPU_MAX", size)
-    monkeypatch.setattr(common_module, "_CHUNK_SIZE_GPU", size)
 
 
 def _value_and_gradients(
@@ -92,10 +87,10 @@ def _assert_chunks_match_one_chunk(
     structure: Structure,
     pairs: NeighborList | None,
 ) -> None:
-    _set_chunk_size(monkeypatch, ONE_CHUNK)
+    set_chunk_size(monkeypatch, ONE_CHUNK)
     one_chunk = _value_and_gradients(model, structure, pairs)
 
-    _set_chunk_size(monkeypatch, SMALL_CHUNK)
+    set_chunk_size(monkeypatch, SMALL_CHUNK)
     chunked = _value_and_gradients(model, structure, pairs)
 
     for expected, actual in zip(one_chunk, chunked):
@@ -158,7 +153,7 @@ def test_sparse_per_system_cells(
 def test_sparse_vmap_jacrev_matches_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _set_chunk_size(monkeypatch, SMALL_CHUNK)
+    set_chunk_size(monkeypatch, SMALL_CHUNK)
     structure = load_structure("mb16_43", "01", DD_DOUBLE)
     nbl = build_neighborlist(structure, cutoff=cn_d4.cutoff, skin=1.0)
 
@@ -174,7 +169,7 @@ def test_sparse_vmap_jacrev_matches_loop(
 
 @pytest.mark.grad
 def test_sparse_gradcheck(monkeypatch: pytest.MonkeyPatch) -> None:
-    _set_chunk_size(monkeypatch, SMALL_CHUNK)
+    set_chunk_size(monkeypatch, SMALL_CHUNK)
     structure = load_structure("mb16_43", "SiH4", DD_DOUBLE)
     nbl = build_neighborlist(structure, cutoff=cn_eeq_en.cutoff, skin=1.0)
 
@@ -198,7 +193,7 @@ def test_sparse_gradcheck(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_sparse_compiles_as_one_chunk(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _set_chunk_size(monkeypatch, SMALL_CHUNK)
+    set_chunk_size(monkeypatch, SMALL_CHUNK)
     structure = load_structure("mb16_43", "01", DD_DOUBLE)
     nbl = build_neighborlist(structure, cutoff=cn_d3.cutoff)
 
@@ -249,7 +244,7 @@ def test_sum_over_neighborlist_is_reusable(
     )
 
     for size in (ONE_CHUNK, SMALL_CHUNK):
-        _set_chunk_size(monkeypatch, size)
+        set_chunk_size(monkeypatch, size)
         for mode in ("graph", "recompute"):
             total = sum_over_neighborlist(
                 nbl, one_per_pair, positions, mode=mode
@@ -310,10 +305,10 @@ def test_graph_mode_under_tracing_takes_one_chunk(
     structure = load_structure("mb16_43", "01", DD_DOUBLE)
     nbl = build_neighborlist(structure, cn_d3.cutoff)
 
-    _set_chunk_size(monkeypatch, ONE_CHUNK)
+    set_chunk_size(monkeypatch, ONE_CHUNK)
     one_chunk = _value_and_gradients(cn_d3, structure, nbl)
 
-    _set_chunk_size(monkeypatch, 1)
+    set_chunk_size(monkeypatch, 1)
     monkeypatch.setattr(common_module, "is_compiling", lambda: True)
     traced = _value_and_gradients(cn_d3, structure, nbl)
 

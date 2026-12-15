@@ -723,11 +723,12 @@ def test_compile_variadic_params(n_params: int) -> None:
         return (res.solution**2).sum()
 
     args = (b,) if n_params == 0 else (b, a, *shifts)
-    assert_compiled_matches_eager(fn, args, backend="aot_eager")
+    assert_compiled_matches_eager(fn, *args, backend="aot_eager")
 
 
-def test_derivative_tolerances_override_primal() -> None:
-    """`derivative_rtol`/`derivative_maxiter` apply to derivatives only."""
+@pytest.mark.parametrize("transform_kind", ["jacrev", "jacfwd", "hessian"])
+def test_derivative_rtol_overrides_primal(transform_kind: str) -> None:
+    """`derivative_rtol` overrides only derivative solves, not the primal."""
     s, b = data(6)
     a = build("cg", s)
     seen_rtols: list[float] = []
@@ -753,22 +754,26 @@ def test_derivative_tolerances_override_primal() -> None:
         )
         return (res.solution**2).sum()
 
-    jacrev(f_loss)(a)
-    assert seen_rtols[0] == 1e-13
-    assert seen_rtols[1:] == [1e-9]
+    if transform_kind == "jacrev":
+        jacrev(f_loss)(a)
+        assert seen_rtols == [1e-13, 1e-9]
+    elif transform_kind == "jacfwd":
+        jacfwd(f_loss)(a)
+        assert seen_rtols[0] == 1e-13
+        assert len(seen_rtols) > 1
+        assert all(r == 1e-9 for r in seen_rtols[1:])
+    else:
+        jacrev(jacrev(f_loss))(a)
+        assert seen_rtols[0] == 1e-13
+        assert len(seen_rtols) > 2
+        assert all(r == 1e-9 for r in seen_rtols[1:])
 
-    seen_rtols.clear()
-    jacfwd(f_loss)(a)
-    assert seen_rtols[0] == 1e-13
-    assert all(r == 1e-9 for r in seen_rtols[1:])
 
-    seen_rtols.clear()
-    jacrev(jacrev(f_loss))(a)
-    assert seen_rtols[0] == 1e-13
-    assert len(seen_rtols) > 2
-    assert all(r == 1e-9 for r in seen_rtols[1:])
+def test_derivative_maxiter_overrides_primal() -> None:
+    """`derivative_maxiter=0` fails derivative solves while primal converges."""
+    s, b = data(6)
+    a = build("cg", s)
 
-    # `derivative_maxiter=0` fails derivative solve while primal converges.
     def f_bad_deriv(rhs: Tensor) -> Tensor:
         res = implicit_solve(
             matvec, b + rhs, a, rtol=1e-12, derivative_maxiter=0
@@ -779,7 +784,13 @@ def test_derivative_tolerances_override_primal() -> None:
     assert torch.isnan(jacrev(f_bad_deriv)(torch.zeros_like(b))).all()
 
 
-def test_nonfinite_failed_iterate_sanitized_for_shared_params() -> None:
+@pytest.mark.parametrize(
+    "transform",
+    [pytest.param(jacrev, id="jacrev"), pytest.param(jacfwd, id="jacfwd")],
+)
+def test_nonfinite_failed_iterate_sanitized_for_shared_params(
+    transform: Callable[..., Any],
+) -> None:
     """A failed lane's NaN iterate cannot poison a valid lane's shared grad."""
     base = build("cg", _randn(4, 4, seed=11))
     b = _randn(2, 4, seed=12)
@@ -826,13 +837,13 @@ def test_nonfinite_failed_iterate_sanitized_for_shared_params() -> None:
         sol, en = batch_system(s_val)
         return sol[0], en[0]
 
-    for transform in (jacrev, jacfwd):
-        got = transform(good_only)(scale)
-        ref = transform(ref_good)(scale)
-        assert_close(got, ref)
-        full = transform(batch_system)(scale)
-        assert torch.isnan(full[0][1]).all()
-        assert torch.isnan(full[1][1]).all()
+    got = transform(good_only)(scale)
+    ref = transform(ref_good)(scale)
+    assert_close(got, ref)
+
+    full = transform(batch_system)(scale)
+    assert torch.isnan(full[0][1]).all()
+    assert torch.isnan(full[1][1]).all()
 
 
 def test_compiled_reverse_forward_clones() -> None:
