@@ -229,8 +229,6 @@ class Tiles:
             self._build_empty(positions, tile)
             return
 
-        max_cells = 4 * math.ceil(nat / tile)
-
         # Anchor bin width and origin to the primary box when present and
         # unbounded. A tiny upper slack keeps atoms on the upper face inside
         # the last primary bin under `floor(...)`.
@@ -276,6 +274,7 @@ class Tiles:
             # Coarsen by merging adjacent bin pairs so the anchored origin
             # stays aligned; `ceil(count / 2)` keeps odd trailing bins in
             # range.
+            max_cells = 4 * math.ceil(nat / tile)
             shifts = [0, 0, 0]
             while math.prod(counts) > max_cells:
                 for axis in range(3):
@@ -313,16 +312,10 @@ class Tiles:
                     min=1,
                 ).tolist()
             )
+            # `_choose_n_axis` already trims any axis above `min_counts`
+            # whenever `prod(counts) >= 2 * target_bins` (so always below
+            # `4 * ceil(nat / tile)` unless `min_counts` itself exceeds it).
             counts = _choose_n_axis(extent, nat, tile, min_counts)
-            while math.prod(counts) > max_cells:
-                coarsened = [
-                    max(min_counts[axis], counts[axis] // 2)
-                    for axis in range(3)
-                ]
-                if coarsened == counts:
-                    break
-
-                counts = coarsened
 
             # Recompute per-axis bin width from the final `n_axis` so every
             # tile stays bounded by one bin diagonal of the actual grid.

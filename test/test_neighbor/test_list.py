@@ -2401,24 +2401,57 @@ def test_ghost_pool_strongly_skewed_float32_boundary() -> None:
     )
     got = periodic_neighborlist_pair_set(nbl)
 
-    # Compare against an unpruned forward-shift `float32` scan.
-    all_shifts = _integer_box(rings)
+    # 1. Pruning soundness: every `(owner, shift)` ghost within `thresh_sq`
+    # under either non-FMA (`shift @ a_act`) or FMA/float64-rounded float32
+    # translations is retained by `_ghost_pool`. Checking both avoids relying
+    # on a platform's BLAS FMA policy (e.g. Apple Accelerate `sgemm` vs 1D
+    # `sgemv`) across `~10000 - 10000` float32 cancellation.
+    gpos, gowner, gshift, _, gis_prim = _ghost_pool(
+        torch.ones((1, pos.shape[0]), dtype=torch.bool, device=DEVICE),
+        wrapped.unsqueeze(0),
+        _validate_active_cell(lat.unsqueeze(0), per.unsqueeze(0)),
+        cutoff,
+    )
+    kept_ghosts = set(zip(gowner.tolist(), map(tuple, gshift.tolist())))
+
+    r0, r1, r2 = (int(r) for r in rings)
+    all_shifts = _integer_box((r0, r1, r2), device=DEVICE)
     all_shifts = all_shifts[_is_forward(all_shifts)]
     a_act = cell.a_act.to(torch.float32)
     thresh_sq = squared_threshold(cutoff, torch.float32)
-    ref: set[tuple[int, int, int, int, int]] = set()
-    for shift in all_shifts:
-        ghost_j = wrapped + (shift.to(torch.float32) @ a_act)
-        diff = ghost_j.unsqueeze(0) - wrapped.unsqueeze(1)
-        dist_sq = (diff * diff).sum(-1)
-        within = dist_sq <= thresh_sq
-        if not bool((shift != 0).any()):
-            within = torch.triu(within, diagonal=1)
+    trans_variants = (
+        torch.stack([s.to(torch.float32) @ a_act for s in all_shifts]),
+        (all_shifts.double() @ cell.a_act.double()).to(torch.float32),
+    )
+    for trans in trans_variants:
+        for shift, t_vec in zip(all_shifts, trans):
+            ghost_j = wrapped + t_vec
+            diff = ghost_j.unsqueeze(0) - wrapped.unsqueeze(1)
+            dist_sq = (diff * diff).sum(-1)
+            within = dist_sq <= thresh_sq
+            if not bool((shift != 0).any()):
+                within = torch.triu(within, diagonal=1)
 
-        ii, jj = within.nonzero(as_tuple=True)
-        for i, j in zip(ii.tolist(), jj.tolist()):
-            sv = (shift + cell_shift[j] - cell_shift[i]).tolist()
-            ref.add(_canonical_periodic_pair(i, j, sv))
+            _, jj = within.nonzero(as_tuple=True)
+            s_tuple = tuple(shift.tolist())
+            for j in jj.tolist():
+                assert (j, s_tuple) in kept_ghosts
+
+    # 2. End-to-end search soundness: `build_neighborlist` matches a direct
+    # distance scan over `_ghost_pool`'s float32 positions bit-for-bit.
+    diff_pool = gpos.unsqueeze(0) - wrapped.unsqueeze(1)
+    within_pool = (diff_pool * diff_pool).sum(-1) <= thresh_sq
+    n_prim = pos.shape[0]
+    prim_i = torch.arange(n_prim, device=DEVICE).unsqueeze(1)
+    ghost_idx = torch.arange(gpos.shape[0], device=DEVICE).unsqueeze(0)
+    within_pool &= (~gis_prim.unsqueeze(0)) | (prim_i < ghost_idx)
+
+    ref: set[tuple[int, int, int, int, int]] = set()
+    ii, gj = within_pool.nonzero(as_tuple=True)
+    for i, k in zip(ii.tolist(), gj.tolist()):
+        j = int(gowner[k])
+        sv = (gshift[k] + cell_shift[j] - cell_shift[i]).tolist()
+        ref.add(_canonical_periodic_pair(i, j, sv))
 
     assert got == ref
 

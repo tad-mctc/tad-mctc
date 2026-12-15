@@ -438,6 +438,36 @@ def test_max_bin_width_coarsens_unconstrained_axes() -> None:
     assert int(tiles.n_axis[1]) == 1 and int(tiles.n_axis[2]) == 1
 
 
+def test_is_primary_coincident_atoms_falls_back_cleanly() -> None:
+    """Coincident primary atoms fall back from anchored to full-cloud bins."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    positions = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 3.0, 0.0],
+        ],
+        **dd,
+    )
+    is_primary = torch.tensor([True, True, False, False], device=DEVICE)
+
+    tiles = Tiles(positions, tile=4, is_primary=is_primary)
+    anchors = is_primary[tiles.index[:, 0]]
+    matches_tile = is_primary[tiles.index] == anchors.unsqueeze(-1)
+    assert bool((matches_tile | ~tiles.valid).all())
+
+    cutoff = 2.5
+    tile_a, tile_b = tile_pairs(tiles, cutoff, anchors=anchors)
+    got = _expand_tile_pairs(positions, tiles, tile_a, tile_b, cutoff)
+    want = {
+        (i, j)
+        for i, j in dense_pair_set(positions, cutoff)
+        if bool(is_primary[i]) or bool(is_primary[j])
+    }
+    assert got == want
+
+
 @pytest.mark.cuda
 def test_tiles_and_tile_pairs_stay_on_input_device() -> None:
     """`Tiles` and `tile_pairs` must place every tensor they build on
