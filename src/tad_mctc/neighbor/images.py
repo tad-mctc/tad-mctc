@@ -33,6 +33,9 @@ periodicity at all.
 interplanar spacing ``1 / sqrt(inv(G)[k, k])`` of the active Gram metric
 ``G = A_act A_act^T + diag(~periodic)``, which stays exact for triclinic cells
 as well as 0D/1D/2D cells with zero or placeholder inactive rows.
+:func:`reduce_basis` ports mctc-lib's pairwise lattice basis reduction
+(``reduce_basis`` in ``src/mctc/cutoff.f90``), returning both the shorter
+reduced basis and the unimodular integer basis-change matrix.
 
 The ring-count and shift-table functions are data-dependent (a lattice
 determines how many images exist at all) and are meant to run under
@@ -64,7 +67,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 
 from ..autograd.checks import is_active_transform
-from ..autograd.unwrap import unwrap_primal, without_transforms
+from ..autograd.unwrap import unwrap_all, unwrap_primal, without_transforms
 from ..tree import Node, child, context
 from ..typing import Tensor
 from ._distance_kernels import active_lattice
@@ -78,6 +81,7 @@ __all__ = [
     "build_periodic_shifts",
     "count_image_rings",
     "lattice_shifts_mctclib",
+    "reduce_basis",
     "wrap_to_central_cell",
 ]
 
@@ -94,6 +98,10 @@ _LINDEP_TOL_SQ = 1e-24
 # Maximum per-axis ring count and total shift-table size, matching
 # mctc-lib's 32-bit default integer bound (`huge(k)` in `cutoff.f90`).
 _MAX_SHIFTS = torch.iinfo(torch.int32).max
+
+# Relative shrinkage threshold for pairwise lattice basis reduction
+# (`reduce_basis` in `cutoff.f90`); prevents cycling on equal-length ties.
+_REDUCE_TOL = 1e-12
 
 
 def _check_cutoff(cutoff: float, name: str = "cutoff") -> None:
@@ -151,6 +159,10 @@ class _ActiveCell(NamedTuple):
     """Interplanar spacing ``1 / sqrt(inv(G)[..., k, k])`` in ``float64``,
     ``(..., 3)``."""
 
+    ginv_diag: Tensor
+    """Active inverse-metric diagonal ``inv(G)[..., k, k]`` in ``float64``,
+    zero on non-periodic axes, ``(..., 3)``."""
+
     covolume: Tensor
     """Active-subspace covolume ``sqrt(det(G))`` in ``float64``,
     ``(...)``."""
@@ -169,6 +181,7 @@ class _ActiveCell(NamedTuple):
             self.a_act[start:stop],
             self.pinv[start:stop],
             self.spacing[start:stop],
+            self.ginv_diag[start:stop],
             self.covolume[start:stop],
             periodic,
         )
@@ -179,6 +192,7 @@ class _ActiveCell(NamedTuple):
             self.a_act.unsqueeze(0),
             self.pinv.unsqueeze(0),
             self.spacing.unsqueeze(0),
+            self.ginv_diag.unsqueeze(0),
             self.covolume.unsqueeze(0),
             self.periodic.unsqueeze(0),
         )
@@ -520,24 +534,157 @@ def _validate_active_cell(lattice: Tensor, periodic: Tensor) -> _ActiveCell:
         & torch.isfinite(g_prod)
         & (det_g > _LINDEP_TOL_SQ * g_prod)
     )
-    if not bool(ok.all()):
+    with without_transforms():
+        valid = bool(unwrap_all(ok).all())
+
+    if not valid:
+        with without_transforms():
+            det_val = unwrap_all(det_g)
+
         raise RuntimeError(
             "Active lattice vectors must be finite and linearly "
             "independent with non-degenerate covolume, but active metric "
-            f"determinant(s) are '{det_g}'."
+            f"determinant(s) are '{det_val}'."
         )
 
     inv_metric = torch.linalg.inv(metric)
     pinv = a_act64.mT @ inv_metric
-    spacing = torch.rsqrt(inv_metric.diagonal(dim1=-2, dim2=-1))
+    inv_diag = inv_metric.diagonal(dim1=-2, dim2=-1)
+    ginv_diag = torch.where(periodic, inv_diag, 0.0)
+    spacing = torch.rsqrt(inv_diag)
     covolume = det_g.sqrt()
     return _ActiveCell(
         a_act=a_act64.to(dtype=lattice.dtype),
         pinv=pinv,
         spacing=spacing,
+        ginv_diag=ginv_diag,
         covolume=covolume,
         periodic=periodic,
     )
+
+
+@torch.no_grad()
+def _reduce_basis_transform(a_act64: Tensor) -> Tensor:
+    """
+    Unimodular integer matrix ``U`` (``torch.long``, ``det(U) == 1``) for
+    pairwise size reduction of active lattice rows ``a_act64`` in ``float64``.
+    """
+    eye = torch.eye(3, dtype=torch.long, device=a_act64.device)
+    rows = [a_act64[..., 0, :], a_act64[..., 1, :], a_act64[..., 2, :]]
+    u_rows = [
+        torch.zeros_like(rows[k], dtype=torch.long) + eye[k] for k in range(3)
+    ]
+
+    while True:
+        changed = False
+        for i in range(3):
+            for j in range(3):
+                if i == j:
+                    continue
+
+                ai = rows[i]
+                aj = rows[j]
+                norm2_i = (ai * ai).sum(-1)
+                norm2_j = (aj * aj).sum(-1)
+                active_j = norm2_j > 0.0
+                safe_norm2_j = torch.where(active_j, norm2_j, 1.0)
+                q_f = torch.where(
+                    active_j,
+                    torch.round((ai * aj).sum(-1) / safe_norm2_j),
+                    0.0,
+                )
+                cand = ai - q_f.unsqueeze(-1) * aj
+                cand_norm2 = (cand * cand).sum(-1)
+                accept = active_j & (cand_norm2 < (1.0 - _REDUCE_TOL) * norm2_i)
+
+                with without_transforms():
+                    has_update = bool(unwrap_all(accept).any())
+
+                if has_update:
+                    mask = accept.unsqueeze(-1)
+                    rows[i] = torch.where(mask, cand, ai)
+                    q_i = q_f.to(dtype=torch.long)
+                    u_cand = u_rows[i] - q_i.unsqueeze(-1) * u_rows[j]
+                    u_rows[i] = torch.where(mask, u_cand, u_rows[i])
+                    changed = True
+
+        if not changed:
+            break
+
+    return torch.stack(u_rows, dim=-2)
+
+
+def reduce_basis(lattice: Tensor, periodic: Tensor) -> tuple[Tensor, Tensor]:
+    """
+    Pairwise size reduction of the active periodic lattice vectors.
+
+    Port of ``reduce_basis`` (``mctc-lib/src/mctc/cutoff.f90``): repeatedly
+    replaces an active lattice vector ``a_i`` with ``a_i - round(a_i . a_j /
+    |a_j|^2) * a_j`` whenever that strictly shortens ``a_i`` by more than
+    ``1e-12``, producing a shorter, more orthogonal basis of the same lattice.
+
+    Inactive (non-periodic) rows are zeroed in ``reduced`` and untouched by
+    ``transform`` (identity row and column on non-periodic axes). Because
+    ``reduced = transform.to(lattice.dtype) @ active_lattice(lattice,
+    periodic)``, ``reduced`` stays differentiable with respect to the active
+    rows of ``lattice`` and receives zero gradient on inactive rows.
+
+    Parameters
+    ----------
+    lattice : Tensor
+        Lattice vectors as rows, shape ``(..., 3, 3)``, in Bohr. Inactive
+        rows may be zero or arbitrary placeholders.
+    periodic : Tensor
+        Boolean mask, shape ``(3,)`` or ``(..., 3)``, which axes are
+        periodic.
+
+    Returns
+    -------
+    tuple[Tensor, Tensor]
+        ``reduced``, shape ``(..., 3, 3)``: reduced active lattice rows with
+        inactive rows zeroed, same dtype and device as ``lattice``.
+
+        ``transform``, shape ``(..., 3, 3)``, ``torch.long``: unimodular
+        integer basis-change matrix (``det(transform) == 1``) such that
+        ``reduced == transform.to(lattice.dtype) @ active_lattice(lattice,
+        periodic)``. A shift ``n_red`` in the reduced basis corresponds to
+        ``n_red @ transform`` in the original lattice basis.
+
+    Raises
+    ------
+    RuntimeError
+        ``lattice`` or ``periodic`` has an invalid shape, or active lattice
+        vectors are non-finite or linearly dependent.
+
+    Example
+    -------
+    >>> import torch
+    >>> from tad_mctc.neighbor.images import reduce_basis
+    >>>
+    >>> lattice = torch.tensor(
+    ...     [[5.0, 0.0, 0.0], [14.0, 1.0, 0.0], [0.0, 0.0, 0.0]],
+    ...     dtype=torch.double,
+    ... )
+    >>> periodic = torch.tensor([True, True, False])
+    >>> reduced, transform = reduce_basis(lattice, periodic)
+    >>> reduced
+    tensor([[ 3.,  2.,  0.],
+            [-1.,  1.,  0.],
+            [ 0.,  0.,  0.]], dtype=torch.float64)
+    >>> transform
+    tensor([[-5,  2,  0],
+            [-3,  1,  0],
+            [ 0,  0,  1]])
+    """
+    a_act = active_lattice(lattice, periodic)
+    with torch.no_grad():
+        cell = _validate_active_cell(
+            unwrap_primal(lattice), unwrap_primal(periodic)
+        )
+        transform = _reduce_basis_transform(cell.a_act.to(dtype=torch.float64))
+
+    reduced = transform.to(lattice.dtype) @ a_act
+    return reduced, transform
 
 
 def _unwrap_active_cell(lattice: Tensor, periodic: Tensor) -> _ActiveCell:
