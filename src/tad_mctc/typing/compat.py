@@ -95,7 +95,8 @@ class TableFunction(Protocol):
 
     def __call__(
         self, *, device: torch.device | None = None, dtype: torch.dtype
-    ) -> Tensor: ...
+    ) -> Tensor:
+        """Return the per-element table on ``device`` and ``dtype``."""
 
 
 PathLike = str | Path
