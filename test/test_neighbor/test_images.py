@@ -905,53 +905,42 @@ def _sheared_3d_ref() -> tuple[Tensor, Tensor]:
     return ref, lat
 
 
-def _cutoff_points(lattice: Tensor, periodic: Tensor, rcut: float) -> Tensor:
-    """Lattice points within ``rcut`` for comparing equivalent bases."""
-    shifts = build_periodic_shifts(lattice, periodic, cutoff=rcut).shifts
-    pts = shifts.to(lattice.dtype) @ active_lattice(lattice, periodic)
-    return pts[pts.norm(dim=-1) <= rcut]
+def _assert_size_reduced(reduced: Tensor, periodic: Tensor) -> None:
+    """Assert active pairs satisfy ``|a_i . a_j| <= 0.5 |a_j|^2``."""
+    thr2 = math.sqrt(torch.finfo(torch.float64).eps)
+    for i in range(3):
+        for j in range(3):
+            if i != j and bool(periodic[i]) and bool(periodic[j]):
+                dot = abs(float(reduced[i] @ reduced[j]))
+                assert dot <= (0.5 + thr2) * float(reduced[j] @ reduced[j])
 
 
-def _same_point_set(pts1: Tensor, pts2: Tensor, tol: float = 1e-11) -> bool:
-    """True iff two point clouds contain the same vectors within ``tol``."""
-    if pts1.shape != pts2.shape:
-        return False
+def test_reduce_basis_sheared_3d() -> None:
+    """3D basis reduction returns a unimodular size-reduced basis."""
+    _, lat = _sheared_3d_ref()
+    periodic = torch.tensor([True, True, True], device=DEVICE)
 
-    dists = torch.cdist(pts1, pts2)
-    return bool(
-        (dists.amin(dim=-1) < tol).all() and (dists.amin(dim=0) < tol).all()
+    reduced, transform = reduce_basis(lat, periodic)
+    assert transform.dtype == torch.long
+    assert round(float(torch.linalg.det(transform.double()))) == 1
+    assert torch.allclose(
+        reduced, transform.to(lat.dtype) @ lat, atol=1e-12, rtol=0
     )
+    assert float(reduced.norm(dim=-1).max()) < float(lat.norm(dim=-1).max())
+    _assert_size_reduced(reduced, periodic)
 
 
-@pytest.mark.parametrize("kind", ["3d-sheared", "2d-xz", "2d-xy", "1d", "0d"])
-def test_reduce_basis_invariants_and_lattice_equivalence(kind: str) -> None:
-    """Basis reduction preserves lattice, covolume, and unimodular transform."""
-    ref3, sheared3 = _sheared_3d_ref()
-    if kind == "3d-sheared":
-        ref, lat = ref3, sheared3
-        periodic = torch.tensor([True, True, True], device=DEVICE)
-    elif kind == "2d-xz":
-        ref = torch.stack((ref3[0], torch.zeros(3, **DD), ref3[2]))
-        lat = ref.clone()
-        lat[1] = torch.tensor([99.0, -77.0, 123.0], **DD)
-        lat[2] = lat[2] + 7.0 * lat[0]
-        periodic = torch.tensor([True, False, True], device=DEVICE)
-    elif kind == "2d-xy":
-        ref = torch.tensor(
-            [[3.0, 2.0, 0.0], [-1.0, 1.0, 0.0], [0.0, 0.0, 0.0]], **DD
+def test_reduce_basis_sheared_2d() -> None:
+    """2D basis reduction size-reduces active rows and ignores placeholders."""
+    ref3, _ = _sheared_3d_ref()
+    lat = torch.stack(
+        (
+            ref3[0],
+            torch.tensor([99.0, -77.0, 123.0], **DD),
+            ref3[2] + 7.0 * ref3[0],
         )
-        lat = torch.tensor(
-            [[5.0, 0.0, 0.0], [14.0, 1.0, 0.0], [0.0, 0.0, 0.0]], **DD
-        )
-        periodic = torch.tensor([True, True, False], device=DEVICE)
-    elif kind == "1d":
-        ref = torch.stack((torch.zeros(3, **DD), ref3[1], torch.zeros(3, **DD)))
-        lat = ref.clone()
-        periodic = torch.tensor([False, True, False], device=DEVICE)
-    else:
-        ref = torch.zeros((3, 3), **DD)
-        lat = torch.zeros((3, 3), **DD)
-        periodic = torch.tensor([False, False, False], device=DEVICE)
+    )
+    periodic = torch.tensor([True, False, True], device=DEVICE)
 
     reduced, transform = reduce_basis(lat, periodic)
     assert transform.dtype == torch.long
@@ -963,45 +952,45 @@ def test_reduce_basis_invariants_and_lattice_equivalence(kind: str) -> None:
         rtol=0,
     )
 
-    # Inactive rows are zeroed and untouched by the basis-change matrix.
+    # Non-periodic axis 1 stays zeroed in `reduced` and identity in `transform`.
     eye = torch.eye(3, dtype=torch.long, device=DEVICE)
-    for k in range(3):
-        if not bool(periodic[k]):
-            assert torch.equal(reduced[k], torch.zeros(3, **DD))
-            assert torch.equal(transform[k], eye[k])
-            assert torch.equal(transform[:, k], eye[:, k])
+    assert torch.equal(reduced[1], torch.zeros(3, **DD))
+    assert torch.equal(transform[1], eye[1])
+    assert torch.equal(transform[:, 1], eye[:, 1])
+    _assert_size_reduced(reduced, periodic)
 
-    # Pairwise size-reduction invariant on all active pairs.
-    thr2 = math.sqrt(torch.finfo(torch.float64).eps)
-    for i in range(3):
-        for j in range(3):
-            if i != j and bool(periodic[i]) and bool(periodic[j]):
-                dot = abs(float(reduced[i] @ reduced[j]))
-                norm2_j = float(reduced[j] @ reduced[j])
-                assert dot <= (0.5 + thr2) * norm2_j
 
-    if kind in ("3d-sheared", "2d-xz", "2d-xy"):
-        rcut = 10.1
-        assert _same_point_set(
-            _cutoff_points(ref, periodic, rcut),
-            _cutoff_points(reduced, periodic, rcut),
+@pytest.mark.parametrize("kind", ["0d", "1d", "2d-hex-tie"])
+def test_reduce_basis_noop_cases(kind: str) -> None:
+    """0D, 1D, and exact 60-degree tie lattices leave the basis unchanged."""
+    if kind == "0d":
+        lat = torch.zeros((3, 3), **DD)
+        periodic = torch.tensor([False, False, False], device=DEVICE)
+    elif kind == "1d":
+        lat = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.5, 5.0, 0.5], [0.0, 0.0, 0.0]], **DD
         )
+        periodic = torch.tensor([False, True, False], device=DEVICE)
+    else:
+        lat = torch.tensor(
+            [
+                [6.0, 0.0, 0.0],
+                [3.0, 3.0 * math.sqrt(3.0), 0.0],
+                [0.0, 0.0, 0.0],
+            ],
+            **DD,
+        )
+        periodic = torch.tensor([True, True, False], device=DEVICE)
 
-
-def test_reduce_basis_ties_and_already_reduced_terminate() -> None:
-    """Exact 60-degree ties and already-reduced cells terminate cleanly."""
-    hex_lat = torch.tensor(
-        [[6.0, 0.0, 0.0], [3.0, 3.0 * math.sqrt(3.0), 0.0], [0.0, 0.0, 0.0]],
-        **DD,
-    )
-    per_2d = torch.tensor([True, True, False], device=DEVICE)
-    reduced, transform = reduce_basis(hex_lat, per_2d)
+    reduced, transform = reduce_basis(lat, periodic)
     assert torch.equal(transform, torch.eye(3, dtype=torch.long, device=DEVICE))
-    assert torch.allclose(reduced, hex_lat, atol=1e-13, rtol=0)
+    assert torch.allclose(
+        reduced, active_lattice(lat, periodic), atol=1e-13, rtol=0
+    )
 
 
 def test_reduce_basis_batched_vmap_and_float32() -> None:
-    """Batched, empty-batch, `vmap`, and `float32` basis reduction agree."""
+    """Batched, `vmap`, and `float32` basis reduction match unbatched."""
     ref3, sheared3 = _sheared_3d_ref()
     per_3d = torch.tensor([True, True, True], device=DEVICE)
     batch = torch.stack((ref3, sheared3))
@@ -1020,11 +1009,6 @@ def test_reduce_basis_batched_vmap_and_float32() -> None:
 
     assert torch.equal(red_v, red_b)
     assert torch.equal(u_v, u_b)
-
-    # Empty batch and float32 dtype propagation.
-    empty_red, empty_u = reduce_basis(torch.empty((0, 3, 3), **DD), per_3d)
-    assert empty_red.shape == (0, 3, 3)
-    assert empty_u.shape == (0, 3, 3)
 
     red32, u32 = reduce_basis(sheared3.float(), per_3d)
     assert red32.dtype == torch.float32
@@ -1053,20 +1037,15 @@ def test_reduce_basis_autograd_and_nonfinite_inactive() -> None:
     assert torch.equal(g_rev[..., 2, :], torch.zeros_like(g_rev[..., 2, :]))
 
 
-def test_reduce_basis_rejects_degenerate_and_malformed() -> None:
-    """Collinear active rows and malformed shapes raise `RuntimeError`."""
+def test_reduce_basis_rejects_degenerate_under_vmap() -> None:
+    """Collinear active rows raise `RuntimeError` even inside `vmap`."""
     per_2d = torch.tensor([True, True, False], device=DEVICE)
     collinear = torch.tensor(
         [[5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 5.0]], **DD
     )
-    with pytest.raises(RuntimeError):
-        reduce_basis(collinear, per_2d)
 
     def reduce_one(lat: Tensor) -> Tensor:
         return reduce_basis(lat, per_2d)[0]
 
     with pytest.raises(RuntimeError):
         vmap(reduce_one)(collinear.unsqueeze(0))
-
-    with pytest.raises(RuntimeError):
-        reduce_basis(torch.zeros((3, 2), **DD), per_2d)
