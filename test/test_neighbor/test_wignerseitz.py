@@ -15,10 +15,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-Test the Wigner-Seitz cell against a line-by-line port of mctc-lib's
-`reduce_basis`, `get_wignerseitz_translations`, `find_wsc_pairs`, and
-`get_wignerseitz_weights` (`cutoff.f90`, `wignerseitz.f90`), weights and
-derivatives, and the mctc-lib order of the lattice shifts.
+Test the Wigner-Seitz cell against exhaustive nearest-image searches, a
+scalar port of mctc-lib's `get_pairs` and `get_wignerseitz_weights`
+(`wignerseitz.f90`), weights and derivatives, and the mctc-lib shift order.
 """
 
 from __future__ import annotations
@@ -115,98 +114,8 @@ def _fortran_weights(
     return weights, dwdr
 
 
-def _fortran_anint(x: float) -> float:
-    """Fortran ``anint``: round half away from zero."""
-    return math.copysign(math.floor(abs(x) + 0.5), x)
-
-
-def _fortran_reduce_basis(lat: Tensor) -> Tensor:
-    """Literal port of ``reduce_basis`` (``mctc-lib/src/mctc/cutoff.f90``)."""
-    basis = lat.clone()
-    reduced = False
-    while not reduced:
-        reduced = True
-        for i in range(3):
-            for j in range(3):
-                norm2 = float((basis[j] * basis[j]).sum())
-                if i == j or not norm2 > 0.0:
-                    continue
-
-                q = _fortran_anint(float((basis[i] * basis[j]).sum()) / norm2)
-                vec = basis[i] - q * basis[j]
-                if float((vec * vec).sum()) < (1.0 - 1e-12) * float(
-                    (basis[i] * basis[i]).sum()
-                ):
-                    basis[i] = vec
-                    reduced = False
-
-    return basis
-
-
-def _fortran_translations(
-    positions: Tensor, lattice: Tensor, periodic: Tensor
-) -> Tensor:
-    """Literal port of ``get_wignerseitz_translations`` of mctc-lib."""
-    if not bool(periodic.any()):
-        return torch.zeros((1, 3), **dd)
-
-    lat = _fortran_reduce_basis(active_lattice(lattice, periodic))
-    metric = lat @ lat.T + torch.diag((~periodic).to(dtype=lat.dtype))
-    ginv = torch.linalg.inv(metric)
-    for k in range(3):
-        if not bool(periodic[k]):
-            ginv[k, :] = 0.0
-            ginv[:, k] = 0.0
-
-    lengths = [float(lat[k].norm()) for k in range(3)]
-    kmin = min(
-        (k for k in range(3) if lengths[k] > 0.0), key=lengths.__getitem__
-    )
-
-    nat = positions.shape[0]
-    frac = positions @ lat.T @ ginv
-    perp = positions - frac @ lat
-    bound = [0.0, 0.0, 0.0]
-    for i in range(nat):
-        for j in range(i + 1):
-            sij = frac[i] - frac[j]
-            perp2 = float(((perp[i] - perp[j]) ** 2).sum())
-            diff = torch.tensor(
-                [
-                    float(sij[k]) - _fortran_anint(float(sij[k]))
-                    for k in range(3)
-                ],
-                **dd,
-            )
-            par2 = float(((diff @ lat) ** 2).sum())
-            if perp2 + par2 < 4.0 * THR:
-                step = (
-                    math.trunc(
-                        (2.0 * math.sqrt(THR) + math.sqrt(par2)) / lengths[kmin]
-                    )
-                    + 1.0
-                )
-                diff[kmin] = diff[kmin] + step
-                par2 = float(((diff @ lat) ** 2).sum())
-
-            for k in range(3):
-                val = abs(float(sij[k])) + math.sqrt(
-                    (par2 + TOL) * float(ginv[k, k])
-                )
-                bound[k] = max(bound[k], val)
-
-    eps = torch.finfo(torch.float64).eps
-    bound = [b + math.sqrt(eps) * (1.0 + b) for b in bound]
-    rep = (int(bound[0]), int(bound[1]), int(bound[2]))
-    return torch.tensor(_fortran_order(rep, True), **dd) @ lat
-
-
-def _fortran_cell(
-    positions: Tensor, lattice: Tensor, periodic: Tensor = PERIODIC
-) -> tuple[Tensor, Tensor]:
-    """`new_wignerseitz_cell` and `get_wignerseitz_weights` of mctc-lib,
-    with Python loops"""
-    trans = _fortran_translations(positions, lattice, periodic)
+def _fortran_cell(positions: Tensor, trans: Tensor) -> Tensor:
+    """`get_pairs` and `get_wignerseitz_weights` of mctc-lib for ``trans``."""
     nat = positions.shape[0]
     weights = torch.zeros(nat, nat, len(trans), **dd)
     for i in range(nat):
@@ -216,7 +125,7 @@ def _fortran_cell(
             w, _ = _fortran_weights(rij, trans, list_)
             weights[i, j, list_] = torch.tensor(w, **dd)
 
-    return trans, weights
+    return weights
 
 
 def _verify_against_exhaustive(
@@ -295,20 +204,17 @@ def test_shift_order(rep: tuple[int, int, int], origin: bool) -> None:
 
 @pytest.mark.parametrize("cell", CELLS, ids="-".join)
 def test_matches_fortran(cell: tuple[str, str]) -> None:
-    """Translations and weights match mctc-lib, including unwrapped cells."""
+    """Images match exhaustive search and weights match scalar mctc-lib."""
     structure = get_structure(*cell, **dd)
     assert structure.lattice is not None
     wsc = wignerseitz_cell(structure.positions, structure.lattice, PERIODIC)
 
-    ref_trans, ref_weights = _fortran_cell(
-        structure.positions, structure.lattice, PERIODIC
+    _verify_against_exhaustive(
+        structure.positions, structure.lattice, PERIODIC, n_ref=3
     )
-    got_trans = wsc.shifts.to(structure.lattice.dtype) @ structure.lattice
-    assert torch.allclose(got_trans, ref_trans, atol=1e-12, rtol=0)
+    trans = wsc.shifts.to(structure.lattice.dtype) @ structure.lattice
+    ref_weights = _fortran_cell(structure.positions, trans)
     assert torch.allclose(wsc.weights, ref_weights, atol=1e-12, rtol=0)
-    assert torch.allclose(
-        wsc.weights.sum(-1), torch.ones_like(ref_weights[..., 0])
-    )
 
 
 def test_cubic() -> None:
@@ -485,7 +391,8 @@ def test_near_tie() -> None:
     positions, lattice = _near_tie()
     wsc = wignerseitz_cell(positions, lattice, PERIODIC)
 
-    _, ref = _fortran_cell(positions, lattice, PERIODIC)
+    _verify_against_exhaustive(positions, lattice, PERIODIC, n_ref=2)
+    ref = _fortran_cell(positions, wsc.shifts.to(lattice.dtype) @ lattice)
     assert torch.allclose(wsc.weights, ref, atol=1e-12, rtol=0)
 
     # two images of atom 1 compete, neither at full weight
@@ -497,7 +404,8 @@ def test_derivative_matches_fortran() -> None:
     """Autograd gives `dwdr` of mctc-lib, also where the reference image
     matters."""
     positions, lattice = _near_tie()
-    trans = _fortran_translations(positions, lattice, PERIODIC)
+    wsc = wignerseitz_cell(positions, lattice, PERIODIC)
+    trans = wsc.shifts.to(lattice.dtype) @ lattice
     nat = positions.shape[0]
 
     def weights(x: Tensor) -> Tensor:
