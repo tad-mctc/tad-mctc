@@ -91,8 +91,8 @@ Whether the JIT build is reused is decided by ``ninja``, the first one on
 and 1.13, say) do not recognise each other's builds, which happens when a
 conda environment's activation hides the ``ninja`` of the base
 environment. So every build configuration -- the source file, the
-compiler, the flags and the ``ninja`` -- gets its own cache directory
-(see :func:`_jit_name`), and each compiles once. :func:`build_info`
+compiler, the flags, the ``ninja``, Python and PyTorch -- gets its own
+cache directory (see :func:`_jit_name`), and each compiles once. :func:`build_info`
 reports which way this process got the extension, whether it compiled it,
 and which compiler and ``ninja`` it used.
 
@@ -136,6 +136,23 @@ same output as GCC's, but three things differ:
 - ``icpx`` links Intel's OpenMP runtime next to PyTorch's own. Its threads
   would keep spinning after the search while PyTorch's threads run; the
   kernel turns that off for the duration of a search.
+
+Two failures of a JIT build
+-----------------------------
+PyTorch builds extensions with its own C++ standard, ``-std=c++20`` from
+PyTorch 2.13 on, which an older default compiler (``c++`` of GCC 7, say)
+rejects. The warning of such a build then says so, and names a newer
+versioned GCC on ``PATH`` to set as ``CXX`` if there is one.
+
+Before PyTorch 2.14, :func:`torch.utils.cpp_extension.load` takes the
+lock of the build directory by creating a file in it and waits, without a
+timeout, while the file exists. A build that was killed leaves it behind,
+and every later process would wait forever. A lock older than ten minutes
+is therefore taken to be such a leftover: the pure-Python path is used,
+with a warning that names the file to delete. It is never deleted here,
+since a build of another process might still hold it. From PyTorch 2.14
+on, the lock is an operating-system file lock, which ends with its
+process, so there is no such leftover.
 
 What the native op must match, exactly
 -----------------------------------------
@@ -219,8 +236,11 @@ import importlib
 import importlib.util
 import logging
 import os
+import re
+import shlex
 import shutil
 import subprocess
+import sys
 import time
 import warnings
 from collections.abc import Generator
@@ -308,11 +328,23 @@ def _jit_name(
     """
     Name of the JIT build of the source by ``compiler`` with ``cflags``,
     run by ``ninja`` (both with their versions, as in :class:`BuildInfo`),
-    which is also the name of its cache directory. Every configuration gets
-    its own, so that processes with different ones do not recompile over
-    each other.
+    for this Python and PyTorch, which is also the name of its cache
+    directory. Every configuration gets its own, so that processes with
+    different ones do not recompile over each other. Environments with
+    different PyTorch versions that share ``TORCH_EXTENSIONS_DIR`` neither
+    load each other's libraries nor wait for each other's locks (taken in
+    different ways from PyTorch 2.14 on).
     """
-    key = "\n".join((_SOURCE, compiler or "", ninja or "", *cflags))
+    key = "\n".join(
+        (
+            _SOURCE,
+            compiler or "",
+            ninja or "",
+            torch.__version__,
+            sys.implementation.cache_tag or "",
+            *cflags,
+        )
+    )
     digest = hashlib.sha256(key.encode()).hexdigest()[:8]
     return f"tad_mctc_native_pairs_{digest}"
 
@@ -420,17 +452,39 @@ def _load_with_info(jit: bool) -> tuple[Any | None, BuildInfo]:
     if not jit:
         return None, BuildInfo("unavailable", error=precompiled_error)
 
-    compiler = _with_version(_compiler() or shutil.which("c++"))
+    compiler_path = _compiler() or shutil.which("c++")
+    compiler = _with_version(compiler_path)
     ninja = _with_version(shutil.which("ninja"))
     extra = _native_flags.extra_cflags()
     cflags = _native_flags.cflags(extra)
+    name = _jit_name(compiler, ninja, cflags)
+
+    # PyTorch waits for the lock of a build directory without a timeout, so
+    # the lock of an interrupted build would block every later process.
+    lock = _stale_lock(name)
+    if lock is not None:
+        warnings.warn(
+            f"The lock file {lock} of a build of the native neighbour search "
+            f"is older than {_STALE_LOCK_SECONDS / 60:.0f} minutes, so the "
+            "pure-Python path is used instead of waiting for it. An "
+            "interrupted build leaves it behind: delete it if no other "
+            "process is compiling the extension.",
+            stacklevel=2,
+        )
+        return None, BuildInfo(
+            "unavailable",
+            cflags=cflags,
+            error=f"stale lock file: {lock}",
+            compiler=compiler,
+        )
+
     try:
         from torch.utils.cpp_extension import load
 
         started = time.time()
         with _without_wrong_compiler_warning():
             module = load(
-                name=_jit_name(compiler, ninja, cflags),
+                name=name,
                 sources=[_SOURCE],
                 extra_cflags=list(cflags),
                 extra_ldflags=["-fopenmp"],
@@ -439,6 +493,25 @@ def _load_with_info(jit: bool) -> tuple[Any | None, BuildInfo]:
     except Exception as error:
         # The build was asked for, so its failure is reported. With added
         # flags, it is most likely a flag the compiler rejects.
+        standard = _rejected_standard(compiler_path, str(error))
+        if standard is not None:
+            # The most common failure on an older system: PyTorch builds its
+            # extensions with a C++ standard the default compiler lacks.
+            summary = (
+                f"the C++ compiler {compiler} does not support {standard}, "
+                "which PyTorch builds its extensions with"
+            )
+            warnings.warn(
+                f"The native neighbour search did not build, since {summary}, "
+                "so the pure-Python path is used instead. Set CXX to a newer "
+                f"compiler{_compiler_suggestion(standard)}.\n"
+                f"{_error_summary(error)}",
+                stacklevel=2,
+            )
+            return None, BuildInfo(
+                "unavailable", cflags=cflags, error=summary, compiler=compiler
+            )
+
         flags = (
             f" with TAD_MCTC_NATIVE_CFLAGS={' '.join(extra)!r}" if extra else ""
         )
@@ -492,6 +565,93 @@ def _without_wrong_compiler_warning() -> Generator[None, None, None]:
             yield
     finally:
         logger.removeFilter(is_not_the_warning)
+
+
+_STALE_LOCK_SECONDS = 600.0
+"""Age of the lock file of a JIT build beyond which it is taken to be left
+behind by an interrupted build (a build takes well under a minute)."""
+
+
+def _stale_lock(name: str) -> str | None:
+    """
+    The lock file of the build directory of the JIT build ``name`` if it is
+    older than :data:`_STALE_LOCK_SECONDS`, else ``None``.
+
+    PyTorch before 2.14 takes the lock of the build directory by creating
+    the file (``FileBaton``) and waits, without a timeout, while it exists.
+    A build that is killed leaves it behind, and every later process would
+    then wait forever. Only reported, never deleted: a build of another
+    process might still hold it. From PyTorch 2.14 on, the lock is an OS
+    file lock (``FileLock``), released when its process ends, and the file
+    stays without holding anything, so there is nothing to detect.
+    """
+    from torch.utils import cpp_extension
+
+    if getattr(cpp_extension, "FileLock", None) is not None:
+        return None
+
+    try:
+        directory = cpp_extension._get_build_directory(name, verbose=False)
+        lock = os.path.join(directory, "lock")
+        age = time.time() - os.path.getmtime(lock)
+    except Exception:  # no lock, or another private API of PyTorch
+        return None
+    return lock if age > _STALE_LOCK_SECONDS else None
+
+
+def _rejected_standard(compiler: str | None, message: str) -> str | None:
+    """
+    The C++ standard flag (``-std=c++20``) of the failed build that
+    ``compiler`` rejects, or ``None`` if it accepts all of them (or that
+    cannot be told, e.g. without a compiler to ask). The flags are read from
+    the build's message, which holds its compile command, and probed with
+    the compiler itself, so that neither PyTorch's choice of standard nor
+    the language of the compiler's messages has to be known.
+    """
+    if compiler is None:
+        return None
+    for flag in dict.fromkeys(re.findall(r"-std=(?:c|gnu)\+\+\w+", message)):
+        if _accepts_flag(compiler, flag) is False:
+            return flag
+    return None
+
+
+def _accepts_flag(compiler: str, flag: str) -> bool | None:
+    """
+    Whether ``compiler`` (a command line, e.g. ``"ccache g++"``) compiles an
+    empty C++ file with ``flag``, or ``None`` if it could not be run.
+    """
+    try:
+        subprocess.run(
+            [
+                *shlex.split(compiler),
+                flag,
+                "-fsyntax-only",
+                "-x",
+                "c++",
+                os.devnull,
+            ],
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+    except subprocess.CalledProcessError:
+        return False
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return True
+
+
+def _compiler_suggestion(flag: str) -> str:
+    """
+    ``", e.g. CXX=g++-13"`` for the newest versioned GCC on ``PATH`` that
+    accepts ``flag``, or ``""`` if there is none.
+    """
+    for version in range(20, 8, -1):
+        candidate = shutil.which(f"g++-{version}")
+        if candidate is not None and _accepts_flag(candidate, flag):
+            return f", e.g. CXX=g++-{version}"
+    return ""
 
 
 def _error_summary(error: Exception) -> str:

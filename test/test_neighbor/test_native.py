@@ -31,6 +31,7 @@ import importlib
 import importlib.util
 import logging
 import os
+import sys
 import types
 import warnings
 from typing import Any
@@ -85,10 +86,13 @@ def test_added_flags_cannot_turn_fast_math_or_contraction_back_on() -> None:
     )
 
 
-def test_every_build_configuration_gets_its_own_jit_build() -> None:
+def test_every_build_configuration_gets_its_own_jit_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Separate cache directories, so that processes with a different
-    compiler, flags or `ninja` do not recompile over each other. Two
-    `ninja` versions do not recognise each other's builds."""
+    compiler, flags, `ninja`, Python or PyTorch do not recompile over each
+    other or share lock files. Two `ninja` versions do not recognise each
+    other's builds."""
     gcc = "/usr/bin/c++ (c++ 13.3.0)"
     icpx = "/opt/intel/bin/icpx (Intel(R) oneAPI DPC++/C++ Compiler)"
     ninja_1_11 = "/usr/bin/ninja (1.11.1)"
@@ -96,18 +100,27 @@ def test_every_build_configuration_gets_its_own_jit_build() -> None:
     default = _native_flags.cflags(())
     avx2 = _native_flags.cflags(("-mavx2",))
 
+    base = _native._jit_name(gcc, ninja_1_13, default)
     names = {
-        _native._jit_name(gcc, ninja_1_13, default),
+        base,
         _native._jit_name(gcc, ninja_1_11, default),
         _native._jit_name(gcc, ninja_1_13, avx2),
         _native._jit_name(icpx, ninja_1_13, default),
         _native._jit_name(None, None, default),
     }
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "__version__", f"{torch.__version__}.other")
+        names.add(_native._jit_name(gcc, ninja_1_13, default))
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            sys.implementation,
+            "cache_tag",
+            f"{sys.implementation.cache_tag}_other",
+        )
+        names.add(_native._jit_name(gcc, ninja_1_13, default))
 
-    assert len(names) == 5
-    assert _native._jit_name(gcc, ninja_1_13, default) == (
-        _native._jit_name(gcc, ninja_1_13, default)
-    )
+    assert len(names) == 7
+    assert _native._jit_name(gcc, ninja_1_13, default) == base
 
 
 def test_compiler_is_the_one_cxx_names(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -159,21 +172,133 @@ def _must_not_load(*args: Any, **kwargs: Any) -> Any:
     raise AssertionError("the native extension must not be loaded")
 
 
+def _no_precompiled_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hide any pre-built module, so that a JIT build is attempted."""
+    find_spec = importlib.util.find_spec
+
+    def find(name: str, *args: Any) -> Any:
+        if name == _native._PRECOMPILED:
+            return None
+        return find_spec(name, *args)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find)
+
+
+def _touch_lock(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    *,
+    stale: bool = False,
+) -> Any:
+    """Create a JIT lock file in `tmp_path`, optionally aged past the stale
+    threshold, and point `TORCH_EXTENSIONS_DIR` at it."""
+    lock = tmp_path / name / "lock"
+    lock.parent.mkdir(exist_ok=True)
+    lock.touch()
+    if stale:
+        old = lock.stat().st_mtime - 2.0 * _native._STALE_LOCK_SECONDS
+        os.utime(lock, (old, old))
+    monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path))
+    return lock
+
+
+def test_a_stale_lock_is_reported_instead_of_waited_for(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, fresh_load: None
+) -> None:
+    """The lock of an interrupted build is not waited for (PyTorch would wait
+    forever): the pure-Python path is used, and the warning names the file,
+    which is left in place. A fresh lock is a build in progress."""
+    name = "tad_mctc_native_pairs_test"
+    _touch_lock(tmp_path, monkeypatch, name)
+    monkeypatch.setattr(_native, "_jit_name", lambda *args: name)
+    # the lock by the existence of a file, as before PyTorch 2.14
+    monkeypatch.delattr(torch.utils.cpp_extension, "FileLock", raising=False)
+    assert _native._stale_lock(name) is None
+
+    lock = _touch_lock(tmp_path, monkeypatch, name, stale=True)
+    assert _native._stale_lock(name) == str(lock)
+
+    _no_precompiled_module(monkeypatch)
+    monkeypatch.setattr(torch.utils.cpp_extension, "load", _must_not_load)
+    with pytest.warns(UserWarning, match="delete it"):
+        module, info = _native._load_with_info(True)
+
+    assert module is None
+    assert info.origin == "unavailable"
+    assert info.error == f"stale lock file: {lock}"
+    assert lock.exists()
+
+
+def test_an_os_file_lock_is_never_stale(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """From PyTorch 2.14 on, the lock is an OS file lock, whose file stays
+    after every build: an old file is no leftover."""
+    name = "tad_mctc_native_pairs_test"
+    _touch_lock(tmp_path, monkeypatch, name, stale=True)
+    monkeypatch.setattr(
+        torch.utils.cpp_extension, "FileLock", object, raising=False
+    )
+    assert _native._stale_lock(name) is None
+
+
+def test_a_compiler_without_the_cxx_standard_is_named(
+    monkeypatch: pytest.MonkeyPatch, fresh_load: None
+) -> None:
+    """A build that fails since the compiler lacks PyTorch's C++ standard
+    says so, in any language of the compiler's messages, and names a newer
+    GCC on `PATH` that has it."""
+    which = _native.shutil.which
+
+    def find(program: str, *args: Any) -> str | None:
+        if program.startswith("g++-"):
+            return f"/usr/bin/{program}" if program == "g++-13" else None
+        return which(program, *args)
+
+    def fail_on_the_standard(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(
+            "Error building extension 'x': [1/2] /old/c++ -std=c++20 -c x.cpp\n"
+            "c++: Fehler: unbekannte Kommandozeilenoption »-std=c++20«\n"
+            "ninja: build stopped: subcommand failed."
+        )
+
+    monkeypatch.setenv("CXX", "/old/c++")
+    monkeypatch.setattr(_native.shutil, "which", find)
+    monkeypatch.setattr(
+        _native, "_accepts_flag", lambda compiler, flag: "g++-13" in compiler
+    )
+    monkeypatch.setattr(_native, "_stale_lock", lambda name: None)
+    monkeypatch.setattr(torch.utils.cpp_extension, "load", fail_on_the_standard)
+    _no_precompiled_module(monkeypatch)
+    with pytest.warns(UserWarning, match=r"e\.g\. CXX=g\+\+-13"):
+        module, info = _native._load_with_info(True)
+
+    assert module is None
+    assert info.origin == "unavailable"
+    assert info.error is not None
+    assert "does not support -std=c++20" in info.error
+
+
+def test_a_compiler_that_does_not_run_is_not_blamed_for_the_standard() -> None:
+    """A compiler that cannot be run tells nothing about the standard, so a
+    failed build is reported with its own error."""
+    assert _native._accepts_flag("/no/such/compiler", "-std=c++20") is None
+    assert _native._rejected_standard(None, "c++ -std=c++20") is None
+    assert (
+        _native._rejected_standard("/no/such/compiler", "c++ -std=c++20")
+        is None
+    )
+
+
 def test_the_extension_is_off_by_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Without `TAD_MCTC_NATIVE` and without a pre-built module, nothing is
     loaded or compiled, and the neighbour search runs in pure Python."""
-    find_spec = importlib.util.find_spec
-
-    def no_precompiled_module(name: str, *args: Any) -> Any:
-        if name == _native._PRECOMPILED:
-            return None
-        return find_spec(name, *args)
-
     monkeypatch.delenv("TAD_MCTC_NATIVE", raising=False)
     monkeypatch.delenv("TAD_MCTC_DISABLE_NATIVE", raising=False)
-    monkeypatch.setattr(importlib.util, "find_spec", no_precompiled_module)
+    _no_precompiled_module(monkeypatch)
     monkeypatch.setattr(_native, "_load_with_info", _must_not_load)
 
     assert _native.build_info() == _native.BuildInfo("off")
@@ -891,17 +1016,10 @@ def _fail_to_compile(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make the JIT build fail, as on a machine without a C++ toolchain."""
     from torch.utils import cpp_extension
 
-    find_spec = importlib.util.find_spec
-
-    def find_no_precompiled_module(name: str, *args: Any) -> Any:
-        if name == _native._PRECOMPILED:
-            return None
-        return find_spec(name, *args)
-
     def fail(*args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("c++: error: no such compiler")
 
-    monkeypatch.setattr(importlib.util, "find_spec", find_no_precompiled_module)
+    _no_precompiled_module(monkeypatch)
     monkeypatch.setattr(cpp_extension, "load", fail)
 
 

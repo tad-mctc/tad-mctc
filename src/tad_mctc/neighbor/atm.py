@@ -88,18 +88,19 @@ _CHUNK = 65_536
 """Candidates per chunk of the PyTorch sum, :func:`_atm_torch`."""
 
 
-def _load_native(triangles: Triangles, *tensors: Tensor) -> Any | None:
+def _load_native(triangles: Triangles | None, *tensors: Tensor) -> Any | None:
     """Return the loaded native module when ATM can run natively, else
-    ``None``."""
+    ``None``. Without `triangles`, for an index yet to be built."""
+    index = () if triangles is None else (triangles.first,)
     # Any active transform, also one that maps over something else than
     # the factors (e.g. `s9`): an `autograd.Function` would need a rule
     # for it (and has no `jvp` for forward-mode AD).
     if in_transform() or any(
-        is_functorch_tensor(t) for t in (triangles.first, *tensors)
+        is_functorch_tensor(t) for t in (*index, *tensors)
     ):
         return None
 
-    if any(t.device.type != "cpu" for t in (triangles.first, *tensors)):
+    if any(t.device.type != "cpu" for t in (*index, *tensors)):
         return None
 
     dtypes = {t.dtype for t in tensors}
@@ -109,17 +110,19 @@ def _load_native(triangles: Triangles, *tensors: Tensor) -> Any | None:
     return _native._load()
 
 
-def runs_natively(triangles: Triangles, *tensors: Tensor) -> bool:
+def runs_natively(triangles: Triangles | None, *tensors: Tensor) -> bool:
     """
     Whether :func:`atm_energy` sums the triangles of `triangles` by the
     extension, for factors `tensors`, or tensors of their dtype and device
     (e.g. the positions they are formed from): so that a consumer can form
-    the factors for the extension before it calls it.
+    the factors for the extension before it calls it, or (with ``triangles``
+    ``None``) decide to enumerate the triangles of a neighbour list instead
+    of evaluating all triples densely.
 
     Parameters
     ----------
-    triangles : Triangles
-        The index.
+    triangles : Triangles | None
+        The index, or ``None`` before an index is built.
     *tensors : Tensor
         The factors, or what they are formed from, of one floating dtype.
 

@@ -393,6 +393,7 @@ def test_none_without_the_extension(monkeypatch: pytest.MonkeyPatch) -> None:
     index = _index("molecule")
     u, g, z = _factors(index)
     assert not runs_natively(index, u, g, z)
+    assert not runs_natively(None, u, g, z)
     assert atm_energy(index, u, g, (z, 6.0)) is None
 
 
@@ -405,9 +406,9 @@ def test_none_under_transforms() -> None:
     results: list[tuple[Tensor | None, bool]] = []
 
     def eval_atm(x: Tensor) -> Tensor:
-        results.append(
-            (atm_energy(index, x, g, (z, 6.0)), runs_natively(index, x))
-        )
+        native = runs_natively(index, x)
+        assert runs_natively(None, x) == native
+        results.append((atm_energy(index, x, g, (z, 6.0)), native))
         return x.sum()
 
     torch.func.vmap(eval_atm)(u.unsqueeze(0).expand(2, -1))
@@ -424,6 +425,7 @@ def test_none_under_transforms() -> None:
 
     assert results == [(None, False)] * 3
     assert runs_natively(index, u, g, z)
+    assert runs_natively(None, u, g, z)
 
 
 @pytest.mark.native
@@ -435,6 +437,7 @@ def test_none_for_unsupported_dtypes() -> None:
 
     for uu, gg, zz in ((u.half(), g.half(), z.half()), (u.float(), g, z)):
         assert not runs_natively(index, uu, gg, zz)
+        assert not runs_natively(None, uu, gg, zz)
         assert atm_energy(index, uu, gg, (zz, 6.0)) is None
 
 
@@ -448,3 +451,4 @@ def test_none_for_non_cpu_device() -> None:
     assert not runs_natively(meta_index, u, g, z)
     assert atm_energy(meta_index, u, g, (z, 6.0)) is None
     assert not runs_natively(index, u.to("meta"), g.to("meta"), z.to("meta"))
+    assert not runs_natively(None, u.to("meta"), g.to("meta"), z.to("meta"))

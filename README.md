@@ -140,7 +140,9 @@ sum of the Axilrod-Teller-Muto term over them, with a damping
 (`tad_mctc.neighbor.atm.atm_energy`, forward and backward). It is
 opt-in; by default, all of them run in pure Python and nothing is
 compiled. Set `TAD_MCTC_NATIVE=1` to compile it just-in-time on first
-use (a C++ compiler with OpenMP is needed), or set
+use (a C++ compiler with OpenMP and the C++ standard of the installed
+torch is needed, C++20 from torch 2.13 on; name it with `CXX`, e.g.
+`CXX=g++-13`, if the default `c++` is older), or set
 `TAD_MCTC_BUILD_NATIVE=1` before `pip install .` to build it ahead of
 time instead, so no run pays that one-off compile cost; such an install
 uses the extension without `TAD_MCTC_NATIVE`. The extension is built
