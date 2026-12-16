@@ -226,39 +226,44 @@ def test_matches_fortran(cell: tuple[str, str]) -> None:
     assert torch.allclose(wsc.weights, ref_weights, atol=1e-12, rtol=0)
 
 
-def test_self_images_by_periodicity() -> None:
-    """3D cubic sees 6 self-images and 2 half-cell pair images; 2D open-axis
-    ignores a short placeholder vector (4 self-images); 0D molecule gives
-    zero self-weights, not `nan`."""
-    # 3D cubic
+def test_cubic() -> None:
+    """Two atoms half a cell apart see each other twice; every atom sees
+    six images of itself, none at the zero shift."""
     lat_3d = 4.0 * torch.eye(3, **dd)
     pos_3d = torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], **dd)
-    wsc_3d = wignerseitz_cell(pos_3d, lat_3d, PERIODIC)
-    assert sorted(wsc_3d.shifts[wsc_3d.weights[0, 1] > 0].tolist()) == [
+    wsc = wignerseitz_cell(pos_3d, lat_3d, PERIODIC)
+    assert sorted(wsc.shifts[wsc.weights[0, 1] > 0].tolist()) == [
         [-1, 0, 0],
         [0, 0, 0],
     ]
-    own = wsc_3d.shifts[wsc_3d.weights[0, 0] > 0]
+    own = wsc.shifts[wsc.weights[0, 0] > 0]
     assert len(own) == 6 and (own.abs().sum(-1) == 1).all()
     assert torch.allclose(
-        wsc_3d.weights[0, 0][wsc_3d.weights[0, 0] > 0],
+        wsc.weights[0, 0][wsc.weights[0, 0] > 0],
         torch.full((6,), 1 / 6, **dd),
     )
 
-    # 2D slab with short non-periodic placeholder vector
+
+def test_open_axis() -> None:
+    """A shift along an axis that is not periodic is never an image, even
+    with a short placeholder lattice vector."""
     lat_2d = torch.diag(torch.tensor([4.0, 4.0, 1.0], **dd))
     pos_2d = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 0.5]], **dd)
     per_2d = torch.tensor([True, True, False], device=DEVICE)
-    wsc_2d = wignerseitz_cell(pos_2d, lat_2d, per_2d)
-    assert not (wsc_2d.weights > 0)[..., wsc_2d.shifts[:, 2] != 0].any()
-    assert wsc_2d.shifts[wsc_2d.weights[0, 1] > 0].tolist() == [[0, 0, 0]]
-    assert len(wsc_2d.shifts[wsc_2d.weights[0, 0] > 0]) == 4
+    wsc = wignerseitz_cell(pos_2d, lat_2d, per_2d)
+    assert not (wsc.weights > 0)[..., wsc.shifts[:, 2] != 0].any()
+    assert wsc.shifts[wsc.weights[0, 1] > 0].tolist() == [[0, 0, 0]]
+    assert len(wsc.shifts[wsc.weights[0, 0] > 0]) == 4
 
-    # 0D molecule
+
+def test_molecule() -> None:
+    """Without periodic axes, an atom has no image of itself: zero
+    weights, not `nan`."""
+    pos = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], **dd)
     per_0d = torch.tensor([False, False, False], device=DEVICE)
-    wsc_0d = wignerseitz_cell(pos_3d, torch.eye(3, **dd), per_0d)
-    assert (wsc_0d.weights[0, 0] == 0).all()
-    assert wsc_0d.weights[0, 1].sum() == 1.0
+    wsc = wignerseitz_cell(pos, torch.eye(3, **dd), per_0d)
+    assert (wsc.weights[0, 0] == 0).all()
+    assert wsc.weights[0, 1].sum() == 1.0
 
 
 def test_wrap_invariant() -> None:
@@ -284,7 +289,7 @@ def test_wrap_invariant() -> None:
     )
 
 
-def test_batch() -> None:
+def test_batch_crystals() -> None:
     """Batched evaluation matches per-system active shifts and weights."""
     structure = load_batch(CELLS, dd)
     assert structure.lattice is not None
@@ -299,7 +304,9 @@ def test_batch() -> None:
         ref = wignerseitz_cell(single.positions, single.lattice, PERIODIC)
         _assert_lane_matches(wsc, b, ref, single.positions.shape[0])
 
-    # Mixed 0D + sheared 3D batch with different periodicity masks.
+
+def test_batch_mixed_periodicity() -> None:
+    """A mixed 0D and sheared 3D batch handles each lane's periodicity mask."""
     pos = torch.tensor(
         [
             [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]],
@@ -322,7 +329,17 @@ def test_batch() -> None:
     assert math.isclose(float(mixed.weights[0, 0, 1].sum()), 1.0, abs_tol=1e-12)
     assert int((mixed.weights[1, 0, 1] > 0).sum()) == 4
 
-    # Shared unbatched `(3, 3)` lattice broadcast against batched `periodic`.
+
+def test_batch_shared_lattice_with_batched_periodic() -> None:
+    """A shared unbatched `(3, 3)` lattice broadcasts against batched
+    `periodic` masks."""
+    pos = torch.tensor(
+        [
+            [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [2.5, 0.5, 0.0]],
+        ],
+        **dd,
+    )
     shared_lat = 5.0 * torch.eye(3, **dd)
     shared_per = torch.tensor(
         [[True, True, True], [True, True, False]], device=DEVICE
@@ -333,9 +350,8 @@ def test_batch() -> None:
         _assert_lane_matches(shared, b, ref, nat=2)
 
 
-def test_vmap() -> None:
-    """`vmap` works over positions and differently sheared lattices without
-    fallback, with matching `jacrev` and `jacfwd` derivatives."""
+def _sheared_batch() -> tuple[Tensor, Tensor]:
+    """Two differently sheared 3D cells for `vmap` tests."""
     pos_b = torch.tensor(
         [
             [[0.0, 0.0, 0.0], [3.01, 2.995, 3.0035]],
@@ -350,34 +366,46 @@ def test_vmap() -> None:
         ],
         **dd,
     )
+    return pos_b, lat_b
+
+
+def test_vmap_matches_batch() -> None:
+    """`vmap` over positions and differently sheared lattices runs without
+    fallback and matches batched evaluation."""
+    pos_b, lat_b = _sheared_batch()
 
     def wsc_both(p: Tensor, cell: Tensor) -> WignerSeitzCell:
         return wignerseitz_cell(p, cell, PERIODIC)
+
+    with no_vmap_fallback():
+        shifts_v, weights_v = vmap(wsc_both)(pos_b, lat_b)
+
+    ref_b = wignerseitz_cell(pos_b, lat_b, PERIODIC)
+    assert torch.equal(shifts_v, ref_b.shifts)
+    assert torch.equal(weights_v, ref_b.weights)
+
+
+def test_vmap_jacobians_agree() -> None:
+    """`vmap(jacrev)` and `vmap(jacfwd)` agree on positions and sheared
+    lattices without fallback."""
+    pos_b, lat_b = _sheared_batch()
 
     def weights_both(p: Tensor, cell: Tensor) -> Tensor:
         return wignerseitz_cell(p, cell, PERIODIC).weights
 
     with no_vmap_fallback():
-        shifts_v, weights_v = vmap(wsc_both)(pos_b, lat_b)
         jr_p, jr_l = vmap(jacrev(weights_both, argnums=(0, 1)))(pos_b, lat_b)
         jf_p, jf_l = vmap(jacfwd(weights_both, argnums=(0, 1)))(pos_b, lat_b)
 
-    ref_b = wignerseitz_cell(pos_b, lat_b, PERIODIC)
-    assert torch.equal(shifts_v, ref_b.shifts)
-    assert torch.equal(weights_v, ref_b.weights)
     assert torch.allclose(jr_p, jf_p, atol=1e-12, rtol=0)
     assert torch.allclose(jr_l, jf_l, atol=1e-12, rtol=0)
 
 
-def test_batch_and_vmap_per_lane_boxes() -> None:
-    """
-    Orthogonal unwrapped lanes are sized and capped per lane, not by the
-    Cartesian product of cross-lane per-axis maxima.
-    """
+def _orthogonal_unwrapped_batch() -> tuple[Tensor, Tensor]:
+    """Four lanes: 50 cells unwrapped along x, y, z (909 shifts each) plus a
+    wrapped cell (27 shifts); cross-lane max `(50, 50, 50)` would exceed
+    `max_wsc_trans = 100_000` (`101**3 = 1_030_301`)."""
     lat = 10.0 * torch.eye(3, **dd)
-    # Four lanes: 50 cells unwrapped along x, y, z (909 shifts each) plus a
-    # wrapped cell (27 shifts). The cross-lane axis max `(50, 50, 50)` would
-    # exceed `max_wsc_trans = 100_000` (`101**3 = 1_030_301`).
     pos_b = torch.tensor(
         [
             [[0.0, 0.0, 0.0], [501.0, 0.0, 0.0]],
@@ -387,26 +415,39 @@ def test_batch_and_vmap_per_lane_boxes() -> None:
         ],
         **dd,
     )
+    return pos_b, lat
 
-    def wsc_of_pos(p: Tensor) -> WignerSeitzCell:
-        return wignerseitz_cell(p, lat, PERIODIC)
 
+def test_batch_per_lane_boxes() -> None:
+    """Orthogonal unwrapped batch lanes are sized and capped per lane, not by
+    the Cartesian product of cross-lane per-axis maxima."""
+    pos_b, lat = _orthogonal_unwrapped_batch()
     wsc_b = wignerseitz_cell(pos_b, lat, PERIODIC)
-    with no_vmap_fallback():
-        wsc_v = vmap(wsc_of_pos)(pos_b)
-
     assert wsc_b.shifts.shape == (4, 909, 3)
-    assert torch.equal(wsc_v.shifts, wsc_b.shifts)
-    assert torch.equal(wsc_v.weights, wsc_b.weights)
 
     for b in range(4):
         ref = wignerseitz_cell(pos_b[b], lat, PERIODIC)
         _assert_lane_matches(wsc_b, b, ref, nat=2)
 
 
-def test_near_tie_weights_and_derivative_match_fortran() -> None:
-    """Competing images get smooth weights and autograd gives `dwdr` of
-    mctc-lib, also where the reference image matters."""
+def test_vmap_per_lane_boxes() -> None:
+    """`vmap` over orthogonal unwrapped lanes sizes boxes per lane without
+    fallback and matches batched evaluation."""
+    pos_b, lat = _orthogonal_unwrapped_batch()
+
+    def wsc_of_pos(p: Tensor) -> WignerSeitzCell:
+        return wignerseitz_cell(p, lat, PERIODIC)
+
+    with no_vmap_fallback():
+        wsc_v = vmap(wsc_of_pos)(pos_b)
+
+    wsc_b = wignerseitz_cell(pos_b, lat, PERIODIC)
+    assert torch.equal(wsc_v.shifts, wsc_b.shifts)
+    assert torch.equal(wsc_v.weights, wsc_b.weights)
+
+
+def test_near_tie() -> None:
+    """Competing images get smooth weights, as in mctc-lib."""
     positions, lattice = _near_tie()
     wsc = _verify_against_exhaustive(positions, lattice, PERIODIC, n_ref=2)
     trans = wsc.shifts.to(lattice.dtype) @ lattice
@@ -417,6 +458,14 @@ def test_near_tie_weights_and_derivative_match_fortran() -> None:
     # two images of atom 1 compete, neither at full weight
     pair = wsc.weights[0, 1][wsc.weights[0, 1] > 0]
     assert len(pair) == 2 and (pair < 1.0).all()
+
+
+def test_derivative_matches_fortran() -> None:
+    """Autograd gives `dwdr` of mctc-lib, also where the reference image
+    matters."""
+    positions, lattice = _near_tie()
+    wsc = wignerseitz_cell(positions, lattice, PERIODIC)
+    trans = wsc.shifts.to(lattice.dtype) @ lattice
 
     def weights(x: Tensor) -> Tensor:
         return wignerseitz_cell(x, lattice, PERIODIC).weights
@@ -498,13 +547,9 @@ def test_gradcheck_across_basis_reduction_flip() -> None:
     assert dgradgradcheck(pair_observable, lattice.clone().requires_grad_(True))
 
 
-def test_inactive_rows_nonfinite_ignored_and_zero_grad() -> None:
-    """
-    Non-finite or huge inactive rows do not affect Wigner-Seitz weights or
-    leak non-zero/NaN gradients in 2D or 0D periodicity.
-    """
-    positions = torch.tensor([[0.0, 0.0, 0.0], [1.9, 0.3, 0.5]], **dd)
-    cases = [
+def _inactive_row_cases() -> list[tuple[Tensor, Tensor, Tensor]]:
+    """2D and 0D lattices paired with non-finite/huge inactive row values."""
+    return [
         (
             torch.tensor(
                 [[4.0, 0.0, 0.0], [0.5, 4.0, 0.0], [0.0, 0.0, 0.0]], **dd
@@ -519,22 +564,34 @@ def test_inactive_rows_nonfinite_ignored_and_zero_grad() -> None:
         ),
     ]
 
-    for lat_zero, periodic, bad_row in cases:
+
+def test_inactive_rows_nonfinite_ignored() -> None:
+    """Non-finite or huge inactive rows do not affect Wigner-Seitz weights."""
+    positions = torch.tensor([[0.0, 0.0, 0.0], [1.9, 0.3, 0.5]], **dd)
+    for lat_zero, periodic, bad_row in _inactive_row_cases():
         ref = wignerseitz_cell(positions, lat_zero, periodic).weights
         alt = lat_zero.clone()
         alt[~periodic] = bad_row
-        lat = alt.clone().requires_grad_(True)
-        weights = wignerseitz_cell(positions, lat, periodic).weights
+        weights = wignerseitz_cell(positions, alt, periodic).weights
         assert torch.allclose(weights, ref, atol=1e-12, rtol=0)
 
+
+def test_inactive_rows_have_zero_grad() -> None:
+    """Non-finite or huge inactive rows receive zero, finite gradients."""
+    positions = torch.tensor([[0.0, 0.0, 0.0], [1.9, 0.3, 0.5]], **dd)
+    for lat_zero, periodic, bad_row in _inactive_row_cases():
+        alt = lat_zero.clone()
+        alt[~periodic] = bad_row
+        lat = alt.requires_grad_(True)
+        weights = wignerseitz_cell(positions, lat, periodic).weights
         (grad,) = torch.autograd.grad(weights.square().sum(), lat)
         assert torch.isfinite(grad).all()
         assert torch.equal(grad[~periodic], torch.zeros_like(grad[~periodic]))
 
 
-def test_skewed_and_sheared_cells() -> None:
-    """Skewed, sheared, and unwrapped 1D/2D/3D cells find nearest images."""
-    # Unwrapped 1D wire (`test_wsc_cell_1d` in mctc-lib).
+def test_unwrapped_1d_wire() -> None:
+    """Unwrapped 1D wire (`test_wsc_cell_1d` in mctc-lib) finds nearest
+    images."""
     lat_1d = torch.tensor(
         [[0.0, 0.0, 0.0], [3.0, 4.0, 0.0], [0.0, 0.0, 0.0]], **dd
     )
@@ -543,8 +600,9 @@ def test_skewed_and_sheared_cells() -> None:
         pos_1d, lat_1d, torch.tensor([False, True, False], device=DEVICE), 6
     )
 
-    # Skewed 2D cell where nearest vector `b - 3a = (-1, 1, 0)` lies outside
-    # the fixed `(-1..1)^3` shift box.
+
+def test_skewed_2d_cell() -> None:
+    """Skewed 2D cell finds nearest vector `b - 3a` outside `(-1..1)^3`."""
     lat_2d = torch.tensor(
         [[5.0, 0.0, 0.0], [14.0, 1.0, 0.0], [0.0, 0.0, 0.0]], **dd
     )
@@ -553,7 +611,10 @@ def test_skewed_and_sheared_cells() -> None:
     own_2d = sorted(wsc_2d.shifts[wsc_2d.weights[0, 0] > 0].tolist())
     assert own_2d == [[-3, 1, 0], [3, -1, 0]]
 
-    # Strongly sheared 3D cell with unwrapped atoms matches reduced reference.
+
+def test_sheared_unwrapped_3d_cell() -> None:
+    """Strongly sheared 3D cell with unwrapped atoms matches its reduced
+    reference."""
     a1 = torch.tensor([5.0, 0.3, 0.1], **dd)
     a2 = torch.tensor([0.4, 5.5, -0.2], **dd)
     a3 = torch.tensor([0.2, -0.3, 6.0], **dd)
@@ -582,18 +643,20 @@ def test_skewed_and_sheared_cells() -> None:
     )
 
 
-def test_high_symmetry_and_many_images() -> None:
-    """Small cubic (56 images > 27) and 3D FCC (12 tied images) cells work."""
+def test_small_cubic_exceeds_27_images() -> None:
+    """Small cubic cell (`a = 0.25`) finds all 56 competing self-images."""
     origin = torch.zeros((1, 3), **dd)
-
-    # Small cubic cell (`a = 0.25`): 56 images fall inside `tol = 0.3` (> 27).
     w_small = wignerseitz_cell(
         origin, 0.25 * torch.eye(3, **dd), PERIODIC
     ).weights[0, 0]
     assert int((w_small > 0).sum()) == 56
     assert torch.allclose(w_small.sum(), torch.tensor(1.0, **dd), atol=1e-12)
 
-    # 3D FCC primitive cell: 12 equidistant self-images.
+
+def test_fcc_twelve_tied_self_images() -> None:
+    """3D FCC primitive cell assigns equal weights to 12 equidistant
+    self-images."""
+    origin = torch.zeros((1, 3), **dd)
     lat_fcc = torch.tensor(
         [[0.0, 4.0, 4.0], [4.0, 0.0, 4.0], [4.0, 4.0, 0.0]], **dd
     )
@@ -630,19 +693,26 @@ def test_window_edge_unwrapped_atoms(ncell: int, eta: float) -> None:
     assert int((wsc.weights[0, 1] > 0).sum()) == nimg_ref
 
 
-def test_empty_atoms_empty_batch_and_float32() -> None:
-    """Empty atom lists, empty batches, and `float32` inputs are handled."""
+def test_empty_atoms() -> None:
+    """An empty atom list returns a zero-sized weight tensor."""
     lat = 4.0 * torch.eye(3, **dd)
-    wsc_empty = wignerseitz_cell(torch.empty((0, 3), **dd), lat, PERIODIC)
-    assert wsc_empty.shifts.shape == (1, 3)
-    assert wsc_empty.weights.shape == (0, 0, 1)
+    wsc = wignerseitz_cell(torch.empty((0, 3), **dd), lat, PERIODIC)
+    assert wsc.shifts.shape == (1, 3)
+    assert wsc.weights.shape == (0, 0, 1)
 
-    wsc_ebatch = wignerseitz_cell(
+
+def test_empty_batch() -> None:
+    """An empty batch returns zero-batch shift and weight tensors."""
+    wsc = wignerseitz_cell(
         torch.empty((0, 2, 3), **dd), torch.empty((0, 3, 3), **dd), PERIODIC
     )
-    assert wsc_ebatch.shifts.shape == (0, 1, 3)
-    assert wsc_ebatch.weights.shape == (0, 2, 2, 1)
+    assert wsc.shifts.shape == (0, 1, 3)
+    assert wsc.weights.shape == (0, 2, 2, 1)
 
+
+def test_float32_matches_float64() -> None:
+    """`float32` inputs preserve dtype and match `float64` shifts and
+    weights."""
     lat_sk = torch.tensor(
         [[6.0, 0.0, 0.0], [6.0, 6.0, 0.0], [-6.0, 6.0, 6.0]], **dd
     )
@@ -654,8 +724,8 @@ def test_empty_atoms_empty_batch_and_float32() -> None:
     assert torch.allclose(wsc32.weights.double(), wsc64.weights, atol=1e-5)
 
 
-def test_rejects_degenerate_lattice_and_translation_limit() -> None:
-    """Collinear lattices, huge candidate boxes, and NaN coordinates fail."""
+def test_rejects_degenerate_lattice() -> None:
+    """Collinear active lattice vectors raise `RuntimeError`."""
     pos = torch.tensor([[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]], **dd)
     collinear = torch.tensor(
         [[5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **dd
@@ -665,7 +735,11 @@ def test_rejects_degenerate_lattice_and_translation_limit() -> None:
             pos, collinear, torch.tensor([True, True, False], device=DEVICE)
         )
 
-    # Atoms 120,000 periods apart exceed `max_wsc_trans = 100_000`.
+
+def test_rejects_excessive_translations() -> None:
+    """Candidate boxes exceeding `max_wsc_trans` raise `ValueError`, both
+    unbatched and when one lane in a batch overflows."""
+    pos = torch.tensor([[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]], **dd)
     lat_1d = torch.tensor(
         [[5.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **dd
     )
@@ -678,6 +752,14 @@ def test_rejects_degenerate_lattice_and_translation_limit() -> None:
     with pytest.raises(ValueError, match="Too many candidate translations"):
         wignerseitz_cell(torch.stack([pos, far_pos]), lat_1d, per_1d)
 
+
+def test_rejects_nan_positions() -> None:
+    """Non-finite coordinates raise `ValueError` instead of wrapping to an
+    arbitrary integer translation count."""
+    lat_1d = torch.tensor(
+        [[5.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], **dd
+    )
+    per_1d = torch.tensor([True, False, False], device=DEVICE)
     nan_pos = torch.tensor([[0.0, 0.0, 0.0], [float("nan"), 0.0, 0.0]], **dd)
     with pytest.raises(ValueError, match="Too many candidate translations"):
         wignerseitz_cell(nan_pos, lat_1d, per_1d)

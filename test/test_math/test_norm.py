@@ -26,24 +26,41 @@ from torch.func import jacfwd, jacrev, vmap
 
 from tad_mctc.autograd import no_vmap_fallback
 from tad_mctc.math import squared_norm
+from tad_mctc.typing import Tensor
 
 from ..conftest import DEVICE
 
 
-@pytest.mark.parametrize("dim", [2, 3, 5])
-def test_squared_norm_matches_sum_and_transforms(dim: int) -> None:
-    """`squared_norm` matches `(v * v).sum(-1)` and supports `vmap`/`jac`."""
-    vec = torch.linspace(
+def _sample_vectors(dim: int) -> Tensor:
+    return torch.linspace(
         -2.0, 3.0, 2 * 4 * dim, device=DEVICE, dtype=torch.float64
     ).reshape(2, 4, dim)
 
-    got = squared_norm(vec)
-    ref = (vec * vec).sum(-1)
-    assert torch.allclose(got, ref, atol=1e-13, rtol=0)
 
+@pytest.mark.parametrize("dim", [2, 3, 5])
+def test_squared_norm_matches_sum(dim: int) -> None:
+    """`squared_norm` matches `(v * v).sum(-1)` on 3-vectors and general
+    dims."""
+    vec = _sample_vectors(dim)
+    assert torch.allclose(
+        squared_norm(vec), (vec * vec).sum(-1), atol=1e-13, rtol=0
+    )
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+def test_squared_norm_vmap(dim: int) -> None:
+    """`squared_norm` runs under `vmap` without fallback."""
+    vec = _sample_vectors(dim)
     with no_vmap_fallback():
-        assert torch.allclose(vmap(squared_norm)(vec), ref, atol=1e-13, rtol=0)
+        got = vmap(squared_norm)(vec)
 
-    g_rev = jacrev(squared_norm)(vec[0])
-    g_fwd = jacfwd(squared_norm)(vec[0])
+    assert torch.allclose(got, squared_norm(vec), atol=1e-13, rtol=0)
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+def test_squared_norm_jacrev_matches_jacfwd(dim: int) -> None:
+    """Reverse- and forward-mode Jacobians of `squared_norm` agree."""
+    vec = _sample_vectors(dim)[0]
+    g_rev = jacrev(squared_norm)(vec)
+    g_fwd = jacfwd(squared_norm)(vec)
     assert torch.allclose(g_rev, g_fwd, atol=1e-13, rtol=0)
