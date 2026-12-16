@@ -176,13 +176,31 @@ def test_count_image_rings_rejects_malformed_lattice_shape() -> None:
 
 
 def test_count_image_rings_rejects_malformed_periodic_shape() -> None:
-    """`periodic` must broadcast against the lattice batch, either as a
-    bare `(3,)` mask or one matching the batch shape exactly."""
+    """`periodic` must have trailing size 3 and broadcast against the lattice
+    batch."""
     lattice = _TRICLINIC.to(DEVICE)
     periodic = torch.tensor([True, True], device=DEVICE)
 
     with pytest.raises(RuntimeError):
         count_image_rings(lattice, periodic, cutoff=10.0)
+
+    # Incompatible batch dimensions `(2,)` vs `(3,)` are also rejected.
+    with pytest.raises(RuntimeError):
+        count_image_rings(
+            lattice.expand(2, 3, 3),
+            torch.ones((3, 3), dtype=torch.bool, device=DEVICE),
+            cutoff=10.0,
+        )
+
+    # Shared `(3, 3)` lattice broadcasts cleanly against a `(2, 3)` mask.
+    mixed = torch.tensor(
+        [[True, True, True], [True, False, False]], device=DEVICE
+    )
+    rings = count_image_rings(lattice, mixed, cutoff=10.0)
+    expected = torch.stack(
+        [count_image_rings(lattice, row, cutoff=10.0) for row in mixed]
+    )
+    assert torch.equal(rings, expected)
 
 
 def test_count_image_rings_left_handed_cell() -> None:

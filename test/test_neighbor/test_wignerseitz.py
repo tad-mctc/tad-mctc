@@ -340,6 +340,19 @@ def test_batch() -> None:
     assert math.isclose(float(mixed.weights[0, 0, 1].sum()), 1.0, abs_tol=1e-12)
     assert int((mixed.weights[1, 0, 1] > 0).sum()) == 4
 
+    # Shared unbatched `(3, 3)` lattice broadcast against batched `periodic`.
+    shared_lat = 5.0 * torch.eye(3, **dd)
+    shared_per = torch.tensor(
+        [[True, True, True], [True, True, False]], device=DEVICE
+    )
+    shared = wignerseitz_cell(pos, shared_lat, shared_per)
+    for b in range(2):
+        ref = wignerseitz_cell(pos[b], shared_lat, shared_per[b])
+        n_b = ref.shifts.shape[0]
+        assert torch.equal(shared.shifts[b, :n_b], ref.shifts)
+        assert torch.equal(shared.weights[b, :, :, :n_b], ref.weights)
+        assert (shared.weights[b, :, :, n_b:] == 0).all()
+
 
 def test_vmap() -> None:
     """`vmap` works over positions and sheared lattices without fallback."""

@@ -509,7 +509,14 @@ def _validate_active_lattice(
             f"'{tuple(lattice.shape)}'."
         )
 
-    if periodic.shape != (3,) and periodic.shape != lattice.shape[:-1]:
+    bad_periodic = periodic.ndim == 0 or periodic.shape[-1] != 3
+    if not bad_periodic:
+        try:
+            torch.broadcast_shapes(lattice.shape[:-2], periodic.shape[:-1])
+        except RuntimeError:
+            bad_periodic = True
+
+    if bad_periodic:
         raise RuntimeError(
             "Periodicity mask must be a '(3,)' or '(..., 3)' tensor "
             f"broadcasting against the lattice batch, but shape is "
