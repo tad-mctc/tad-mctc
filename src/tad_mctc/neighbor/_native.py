@@ -192,11 +192,9 @@ whenever the extension is requested and loads, for an index on the CPU.
 
 Without ``compact``, the same walk decodes all candidates of a chunk, the
 triangles and the others, value for value as the Python path does
-(:func:`triangle_candidates`): a fixed shape, so also under
-``torch.compile``, which keeps it in its graph as a custom operator. The
-compiled code cannot load the extension or read the environment, so it
-uses it if the eager code before did (:func:`loaded`), as the build of the
-neighbour list does.
+(:func:`triangle_candidates`): a fixed shape, so also under ``vmap`` and
+``torch.compile``, which keeps it in its graph as a custom operator when
+:func:`is_available` is true at trace time.
 
 Three-body sums
 ---------------
@@ -230,6 +228,8 @@ from typing import Any, Literal, NamedTuple
 
 import torch
 
+from ..autograd.checks import is_vmapped
+from ..autograd.unwrap import unwrap_primal, without_transforms
 from ..typing import Tensor
 from . import _native_flags
 from ._distance_kernels import squared_threshold
@@ -240,7 +240,6 @@ __all__ = [
     "atom_pairs_within_thresholds_native",
     "build_info",
     "is_available",
-    "loaded",
     "triangle_candidates",
     "triangles_native",
 ]
@@ -525,36 +524,21 @@ def _with_version(program: str | None) -> str | None:
     return f"{program} ({lines[0]})" if lines else program
 
 
-_loaded: Any | None = None
-"""The extension as the last call of :func:`_load` found it, see
-:func:`loaded`."""
-
-
 def _load(selected: bool = False) -> Any | None:
     """The native extension if it is requested (also by ``selected``) and
     loads, else ``None`` (see :func:`_not_requested` and
     :func:`_load_with_info`)."""
-    global _loaded
-    _loaded = None
-    if _not_requested(selected) is None:
-        _loaded, _ = _load_with_info(selected or _jit_requested())
-    return _loaded
+    if _not_requested(selected) is not None:
+        return None
+
+    module, _ = _load_with_info(selected or _jit_requested())
+    return module
 
 
-def loaded() -> Any | None:
-    """
-    The native extension as the last eager use found it, ``None`` before
-    any, without loading it or reading the environment. Code that
-    ``torch.compile`` traces asks this instead of :func:`_load`, which it
-    cannot trace: the extension is used there if the eager code before,
-    such as the build of the neighbour list, used it.
-    """
-    return _loaded
-
-
+@torch.compiler.assume_constant_result
 def is_available() -> bool:
     """Whether the native CPU extension is requested and loaded
-    successfully."""
+    successfully. Treated as a trace-time constant under ``torch.compile``."""
     return _load() is not None
 
 
@@ -578,9 +562,10 @@ def atom_pairs_within_thresholds_native(
     positions: Tensor,
     thresholds: tuple[float, ...],
     anchor_atoms: Tensor | None = None,
-    padding: tuple[int | None, int, tuple[int, ...]] | None = None,
+    padding: tuple[int | None, int] | None = None,
     capacity_bucket: int = 1,
     *,
+    min_capacity: tuple[int, ...] = (),
     owner: Tensor | None = None,
     shift: Tensor | None = None,
     selected: bool = False,
@@ -591,14 +576,14 @@ def atom_pairs_within_thresholds_native(
 
     Parameters mirror that function's own ``tiles.index``, ``tiles.valid``,
     ``tile_a``, ``tile_b``, ``reference_positions``, ``thresholds`` and
-    ``anchor_atoms``. ``padding`` is ``(capacity, value, minimum)``, as in
-    that function's ``_Padding``, and ``capacity_bucket`` is the multiple a
-    ``None`` capacity is rounded up to, to at least the ``minimum`` of its
-    threshold (if given). When ``owner`` and ``shift`` are passed (without
-    ``anchor_atoms``), ghost pairs are remapped directly into atom indices
-    and relative image shifts in the write pass, assuming ``tile_a`` already
-    holds the primary side. ``selected`` requests the extension for a caller
-    that selects it explicitly (see :func:`_not_requested`).
+    ``anchor_atoms``. ``padding`` is ``(capacity, value)``, ``capacity_bucket``
+    is the multiple a ``None`` capacity is rounded up to, and ``min_capacity``
+    gives the optional per-threshold capacity floor. When ``owner`` and
+    ``shift`` are passed (without ``anchor_atoms``), ghost pairs are remapped
+    directly into atom indices and relative image shifts in the write pass,
+    assuming ``tile_a`` already holds the primary side. ``selected`` requests
+    the extension for a caller that selects it explicitly (see
+    :func:`_not_requested`).
 
     Returns
     -------
@@ -615,9 +600,7 @@ def atom_pairs_within_thresholds_native(
     if module is None:
         return None
 
-    capacity, pad_value, minimum = (
-        (None, None, ()) if padding is None else padding
-    )
+    capacity, pad_value = (None, None) if padding is None else padding
     thresholds_sq = [squared_threshold(t, positions.dtype) for t in thresholds]
     result = module.atom_pairs_within_thresholds_cpu(
         index,
@@ -632,7 +615,7 @@ def atom_pairs_within_thresholds_native(
         capacity_bucket=capacity_bucket,
         owner=owner,
         shift=shift,
-        min_capacity=list(minimum),
+        min_capacity=list(min_capacity),
     )
     return list(result)
 
@@ -643,9 +626,9 @@ def triangles_native(
     other: Tensor,
     code: Tensor | None,
     key: Tensor,
+    base: Tensor,
     *,
     n_point: int,
-    n_code: int,
     start: int,
     size: int,
 ) -> Tensor | None:
@@ -653,7 +636,7 @@ def triangles_native(
     Native (OpenMP, CPU-only) decoding of the triangles among the
     candidates ``start`` to ``start + size`` of a triangle index, the
     fields of :class:`~tad_mctc.neighbor.triangles.Triangles` (`code`
-    ``None`` for a molecule, `n_code` the cube of its base).
+    ``None`` for a molecule).
 
     Returns
     -------
@@ -661,17 +644,35 @@ def triangles_native(
         ``(6, n)``, ``torch.int64``: the atoms ``idx_c``, ``idx_j``,
         ``idx_k`` and entries ``side_cj``, ``side_ck``, ``side_jk`` of
         the `n` triangles, in the order of the candidates -- or ``None``
-        if the extension is not requested or did not load, or the index
-        is not on the CPU; the caller then decodes them in Python.
+        if the extension is not requested or did not load, the index is
+        not on the CPU, or execution is under ``vmap``; the caller then
+        decodes them in Python.
     """
-    if first.device.type != "cpu":
+    if first.device.type != "cpu" or is_vmapped(first):
         return None
+
     module = _load()
     if module is None:
         return None
-    return module.triangles_cpu(
-        first, centre, other, code, key, n_point, n_code, start, size
-    )
+
+    plain_first = unwrap_primal(first)
+    plain_centre = unwrap_primal(centre)
+    plain_other = unwrap_primal(other)
+    plain_code = None if code is None else unwrap_primal(code)
+    plain_key = unwrap_primal(key)
+    n_code = int(unwrap_primal(base).item()) ** 3
+    with without_transforms():
+        return module.triangles_cpu(
+            plain_first,
+            plain_centre,
+            plain_other,
+            plain_code,
+            plain_key,
+            n_point,
+            n_code,
+            start,
+            size,
+        )
 
 
 @torch.library.custom_op(
@@ -700,8 +701,8 @@ def triangle_candidates(
     :class:`~tad_mctc.neighbor.triangles.Triangles` (`code` ``None`` for a
     molecule): what :meth:`~tad_mctc.neighbor.triangles.Triangles.chunk`
     computes without ``compact``, value for value. A custom operator, so
-    that ``torch.compile`` keeps it in its graph; it runs the extension
-    that :func:`loaded` returns, which the caller has checked.
+    that ``vmap`` and ``torch.compile`` dispatch it directly once
+    :func:`is_available` is checked by the caller.
 
     Returns
     -------
@@ -710,7 +711,7 @@ def triangle_candidates(
         ``idx_k`` and entries ``side_cj``, ``side_ck``, ``side_jk`` of the
         candidates; and their ``valid``, ``(size,)``.
     """
-    module = loaded()
+    module = _load()
     assert module is not None, "checked by the caller"
     return module.triangle_candidates_cpu(
         first,

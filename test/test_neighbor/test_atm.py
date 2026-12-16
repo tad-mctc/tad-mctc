@@ -23,6 +23,8 @@ run.
 
 from __future__ import annotations
 
+import functools
+from collections.abc import Generator
 from typing import Any
 
 import pytest
@@ -46,6 +48,7 @@ def _random_positions(nat: int, seed: int) -> Tensor:
     return torch.rand(nat, 3, generator=generator, **DD64) * edge
 
 
+@functools.lru_cache(maxsize=None)
 def _index(name: str, cutoff: float = 9.0) -> Triangles:
     """A cell of two atoms, skewed, with many images of each (also closing
     sides between images of one atom); a molecule; and a flat batch of two
@@ -95,6 +98,38 @@ def _damping(
 COEFFICIENTS = [6.0, -0.4, None]
 
 
+def _assert_close_to_scale(got: Tensor, ref: Tensor) -> None:
+    """Compare tensors with an absolute tolerance scaled to `ref`'s magnitude.
+
+    The terms of an ATM derivative carry both signs (through `L`), so a small
+    entry is off by the rounding of its largest terms.
+    """
+    atol = 1e-13 * float(ref.abs().max())
+    torch.testing.assert_close(got, ref, rtol=1e-12, atol=atol)
+
+
+def _assert_grads_close(
+    grads: tuple[Tensor, ...], want: tuple[Tensor, ...], g: Tensor
+) -> None:
+    """Compare factor gradients on all entries (`g` only on live entries)."""
+    live = g.detach() != 0
+    keeps: tuple[slice | Tensor, ...] = (slice(None), live, slice(None))
+    for got, ref, keep in zip(grads, want, keeps):
+        _assert_close_to_scale(got[keep], ref[keep])
+
+
+@pytest.fixture(name="restore_torch_state")
+def fixture_restore_torch_state() -> Generator[None, None, None]:
+    """Restore thread count and deterministic-algorithm flag after a test."""
+    threads = torch.get_num_threads()
+    deterministic = torch.are_deterministic_algorithms_enabled()
+    try:
+        yield
+    finally:
+        torch.set_num_threads(threads)
+        torch.use_deterministic_algorithms(deterministic)
+
+
 @pytest.mark.native
 @pytest.mark.parametrize("coefficient", COEFFICIENTS)
 @pytest.mark.parametrize("name", ["cell", "molecule", "batch"])
@@ -116,24 +151,14 @@ def test_matches_pytorch(name: str, coefficient: float | None) -> None:
     factors = (u, g) if damping is None else (u, g, z)
     grads = torch.autograd.grad(energy, factors, weight)
     want = torch.autograd.grad(expected, factors, weight)
-    live = g.detach() != 0
-    keeps: tuple[slice | Tensor, ...] = (slice(None), live, slice(None))
-
-    # The terms of a derivative have both signs (through `L`), so a small one
-    # is off by the rounding of its largest terms: an absolute tolerance by
-    # the largest derivative.
-    for got, ref, keep in zip(grads, want, keeps):
-        atol = 1e-13 * float(ref[keep].abs().max())
-        torch.testing.assert_close(got[keep], ref[keep], rtol=1e-12, atol=atol)
-
-    assert (grads[1][~live] == 0).all()
+    _assert_grads_close(grads, want, g)
+    assert (grads[1][g.detach() == 0] == 0).all()
 
 
 @pytest.mark.native
 def test_float32() -> None:
-    """In single precision, summed across multiple copies per thread: no
-    further from the sum in double precision than the PyTorch sum in single
-    precision."""
+    """In single precision, accumulated in double: no further from the sum
+    in double precision than the PyTorch sum in single precision."""
     index = _index("molecule")
     u, g, z = (t.detach() for t in _factors(index, torch.float32))
     energy = atm_energy(index, u, g, (z, 6.0))
@@ -146,31 +171,29 @@ def test_float32() -> None:
 
 
 @pytest.mark.native
-def test_threads() -> None:
+@pytest.mark.parametrize("coefficient", [6.0, None], ids=["damped", "undamped"])
+def test_threads(coefficient: float | None, restore_torch_state: None) -> None:
     """On several threads, each taking whole centres, the sums are those of
     one thread up to their order; with deterministic algorithms, the
     backward pass takes one thread, and two runs give the same bits."""
     index = _index("cell", cutoff=11.0)
     assert int(index.first[-1]) > 4 * 16384, "too few for four threads"
     u, g, z = _factors(index)
+    damping = _damping(z, coefficient)
+    factors = (u, g) if damping is None else (u, g, z)
 
     def run() -> tuple[Tensor, ...]:
-        energy = atm_energy(index, u, g, (z, 6.0))
+        energy = atm_energy(index, u, g, damping)
         assert energy is not None
-        return (energy, *torch.autograd.grad(energy.sum(), (u, g, z)))
+        return (energy, *torch.autograd.grad(energy.sum(), factors))
 
-    threads = torch.get_num_threads()
-    deterministic = torch.are_deterministic_algorithms_enabled()
-    try:
-        torch.set_num_threads(1)
-        one = run()
-        torch.set_num_threads(4)
-        several = run()
-        torch.use_deterministic_algorithms(True)
-        first, second = run(), run()
-    finally:
-        torch.set_num_threads(threads)
-        torch.use_deterministic_algorithms(deterministic)
+    torch.set_num_threads(1)
+    one = run()
+    torch.set_num_threads(4)
+    several = run()
+    torch.use_deterministic_algorithms(True)
+    first, second = run(), run()
+
     for a, b in zip(one, several):
         torch.testing.assert_close(a, b, rtol=1e-13, atol=1e-15)
     for a, b in zip(first, second):
@@ -182,7 +205,8 @@ def test_derivatives_to_second_order() -> None:
     """First derivatives by the extension, second ones by PyTorch, against
     finite differences (all `g` non-zero, so that the derivative by each is
     the full one)."""
-    index = _index("molecule", cutoff=5.0)
+    structure = hydrogens(_random_positions(10, seed=1))
+    index = Triangles.build(build_neighborlist(structure, 4.5, capacity=48))
     u, g, z = _factors(index)
     g = (g.detach() + 0.1).requires_grad_()
 
@@ -223,10 +247,7 @@ def test_second_order_of_dependent_factors(coefficient: float | None) -> None:
         (product,) = torch.autograd.grad((grad * vector).sum(), x)
         return product
 
-    # an absolute tolerance as in `test_matches_pytorch`
-    expected = hvp(False)
-    atol = 1e-13 * float(expected.abs().max())
-    torch.testing.assert_close(hvp(True), expected, rtol=1e-12, atol=atol)
+    _assert_close_to_scale(hvp(True), hvp(False))
 
 
 class _Recorder:
@@ -252,91 +273,100 @@ def fixture_recorder(monkeypatch: pytest.MonkeyPatch) -> _Recorder:
 
 
 @pytest.mark.native
-def test_one_pass_for_equal_weights(recorder: _Recorder) -> None:
+def test_one_pass_for_equal_weights(
+    recorder: _Recorder, restore_torch_state: None
+) -> None:
     """Needing a gradient, the forward pass forms the energies to the same
-    bits as without, and the sums of the backward pass; for weights equal
-    within each system of a batch (here two), the backward pass scales
-    them, without a walk of its own; for other weights on the same graph,
-    it walks. On one thread, which keeps one pass under deterministic
-    algorithms."""
+    bits as without, and the sums of the backward pass; for uniform weights
+    or weights equal within each system of a batch, the backward pass scales
+    them without walking again; for other weights on the same graph, it
+    walks."""
     index = _index("batch")
     u, g, z = _factors(index)
-    threads = torch.get_num_threads()
-    try:
-        torch.set_num_threads(1)
-        with torch.no_grad():
-            plain = atm_energy(index, u, g, (z, 6.0))
-        energy = atm_energy(index, u, g, (z, 6.0))
-        assert plain is not None and energy is not None
-        assert torch.equal(energy, plain)
-        assert recorder.calls == ["atm_cpu", "atm_fused_cpu"]
+    torch.set_num_threads(1)
 
-        expected = _atm_torch(index, u, g, (z, 6.0))
-        live = g.detach() != 0
-        keeps: tuple[slice | Tensor, ...] = (slice(None), live, slice(None))
-        per_system = torch.ones(index.n_point, **DD64)
-        per_system[index.n_point // 2 :] = 2.5
-        generator = torch.Generator().manual_seed(11)
-        other = torch.rand(index.n_point, generator=generator, **DD64)
-        for weight, walk in ((per_system, False), (other, True)):
-            recorder.calls.clear()
-            grads = torch.autograd.grad(
-                energy, (u, g, z), weight, retain_graph=True
-            )
-            assert recorder.calls == (["atm_backward_cpu"] if walk else [])
-            want = torch.autograd.grad(
-                expected, (u, g, z), weight, retain_graph=True
-            )
-            # an absolute tolerance as in `test_matches_pytorch`
-            for got, ref, keep in zip(grads, want, keeps):
-                atol = 1e-13 * float(ref[keep].abs().max())
-                torch.testing.assert_close(
-                    got[keep], ref[keep], rtol=1e-12, atol=atol
-                )
-    finally:
-        torch.set_num_threads(threads)
+    with torch.no_grad():
+        plain = atm_energy(index, u, g, (z, 6.0))
+    energy = atm_energy(index, u, g, (z, 6.0))
+    assert plain is not None and energy is not None
+    assert torch.equal(energy, plain)
+    assert recorder.calls == ["atm_cpu", "atm_fused_cpu"]
+
+    expected = _atm_torch(index, u, g, (z, 6.0))
+    uniform = torch.full((index.n_point,), 2.5, **DD64)
+    per_system = torch.ones(index.n_point, **DD64)
+    per_system[index.n_point // 2 :] = 2.5
+    generator = torch.Generator().manual_seed(11)
+    other = torch.rand(index.n_point, generator=generator, **DD64)
+
+    for weight, walk in ((uniform, False), (per_system, False), (other, True)):
+        recorder.calls.clear()
+        grads = torch.autograd.grad(
+            energy, (u, g, z), weight, retain_graph=True
+        )
+        assert recorder.calls == (["atm_backward_cpu"] if walk else [])
+        want = torch.autograd.grad(
+            expected, (u, g, z), weight, retain_graph=True
+        )
+        _assert_grads_close(grads, want, g)
+
+    # A broadcast NaN weight must not take the uniform-scale shortcut.
+    recorder.calls.clear()
+    nan_weight = torch.tensor(float("nan"), **DD64).expand(index.n_point)
+    torch.autograd.grad(energy, (u, g, z), nan_weight, retain_graph=True)
+    assert recorder.calls == ["atm_backward_cpu"]
 
 
 @pytest.mark.native
-def test_one_pass_on_threads(recorder: _Recorder) -> None:
+def test_partial_requires_grad() -> None:
+    """Backward computes only the requested factor gradients when some
+    factors do not require grad."""
+    index = _index("molecule")
+    u, g, z = (t.detach() for t in _factors(index))
+    u = u.requires_grad_()
+
+    energy = atm_energy(index, u, g, (z, 6.0))
+    assert energy is not None
+    expected = _atm_torch(index, u, g, (z, 6.0))
+    (du,) = torch.autograd.grad(energy.sum(), (u,))
+    (want_du,) = torch.autograd.grad(expected.sum(), (u,))
+    _assert_close_to_scale(du, want_du)
+
+
+@pytest.mark.native
+def test_one_pass_on_threads(
+    recorder: _Recorder, restore_torch_state: None
+) -> None:
     """On several threads, without deterministic algorithms, one pass too,
     with the energies to the same bits as without a gradient."""
     index = _index("cell", cutoff=11.0)
     u, g, z = _factors(index)
-    threads = torch.get_num_threads()
-    deterministic = torch.are_deterministic_algorithms_enabled()
-    try:
-        torch.set_num_threads(4)
-        torch.use_deterministic_algorithms(False)
-        with torch.no_grad():
-            plain = atm_energy(index, u, g, (z, 6.0))
-        energy = atm_energy(index, u, g, (z, 6.0))
-    finally:
-        torch.set_num_threads(threads)
-        torch.use_deterministic_algorithms(deterministic)
+    torch.set_num_threads(4)
+    torch.use_deterministic_algorithms(False)
+
+    with torch.no_grad():
+        plain = atm_energy(index, u, g, (z, 6.0))
+    energy = atm_energy(index, u, g, (z, 6.0))
     assert plain is not None and energy is not None
     assert torch.equal(energy, plain)
     assert recorder.calls == ["atm_cpu", "atm_fused_cpu"]
 
 
 @pytest.mark.native
-def test_deterministic_threads_walk_twice(recorder: _Recorder) -> None:
+def test_deterministic_threads_walk_twice(
+    recorder: _Recorder, restore_torch_state: None
+) -> None:
     """With deterministic algorithms on several threads, the forward pass
     keeps its threads and the backward pass walks on one, whose sums are
     the same in every run."""
     index = _index("molecule")
     u, g, z = _factors(index)
-    threads = torch.get_num_threads()
-    deterministic = torch.are_deterministic_algorithms_enabled()
-    try:
-        torch.set_num_threads(4)
-        torch.use_deterministic_algorithms(True)
-        energy = atm_energy(index, u, g, (z, 6.0))
-        assert energy is not None
-        torch.autograd.grad(energy.sum(), (u, g, z))
-    finally:
-        torch.set_num_threads(threads)
-        torch.use_deterministic_algorithms(deterministic)
+    torch.set_num_threads(4)
+    torch.use_deterministic_algorithms(True)
+
+    energy = atm_energy(index, u, g, (z, 6.0))
+    assert energy is not None
+    torch.autograd.grad(energy.sum(), (u, g, z))
     assert recorder.calls == ["atm_cpu", "atm_backward_cpu"]
 
 

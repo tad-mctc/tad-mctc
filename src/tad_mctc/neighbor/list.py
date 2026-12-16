@@ -907,19 +907,15 @@ def _separate_systems(
 
 class _Padding(NamedTuple):
     """
-    How to pad the pairs of a list: to ``capacity`` slots (``None``: the pair count
-    rounded up to a multiple of :data:`_CAPACITY_BUCKET`, but to at least
-    the ``minimum`` of its threshold, if given), with ``value``, the
-    phantom atom index, in every padded slot.
+    How to pad the pairs of a list: to ``capacity`` slots (``None``: the pair
+    count rounded up to a multiple of :data:`_CAPACITY_BUCKET`, but to at
+    least ``minimum``), with ``value``, the phantom atom index, in every
+    padded slot.
     """
 
     capacity: int | None
     value: int
-    minimum: tuple[int, ...] = ()
-
-    def least(self, k: int) -> int:
-        """The least capacity of the list of threshold `k`."""
-        return self.minimum[k] if self.minimum else 0
+    minimum: int = 0
 
 
 class _Pairs(NamedTuple):
@@ -954,12 +950,10 @@ def _join_pairs(
     fragments_j: list[Tensor],
     padding: _Padding | None,
     device: torch.device,
-    minimum: int = 0,
 ) -> _Pairs:
     """
     Concatenate fragments of a list's pairs into one :class:`_Pairs`, padded
-    to its capacity if ``padding`` is given, at least ``minimum`` if it is
-    not fixed.
+    to its capacity if ``padding`` is given.
 
     The padding is part of the same concatenation, so every pair is copied
     once. Each fragment list is emptied as soon as it is joined, to lower
@@ -977,7 +971,7 @@ def _join_pairs(
     if padding is None:
         tail, n_kept = empty, n_found
     else:
-        capacity = _capacity_for(n_found, padding.capacity, minimum)
+        capacity = _capacity_for(n_found, padding.capacity, padding.minimum)
         n_kept = min(n_found, capacity)
         tail = torch.full(
             (capacity - n_kept,), padding.value, dtype=_IDX_DTYPE, device=device
@@ -1008,6 +1002,7 @@ def _try_native_pair_filter(
     distance_kernel: SearchKernelName | None = None,
     anchor_atoms: Tensor | None = None,
     padding: _Padding | None = None,
+    min_capacity: tuple[int, ...] = (),
     owner: Tensor | None = None,
     shift: Tensor | None = None,
 ) -> list[tuple[_Pairs, Tensor | None]] | None:
@@ -1039,6 +1034,9 @@ def _try_native_pair_filter(
 
         return None
 
+    native_padding = (
+        None if padding is None else (padding.capacity, padding.value)
+    )
     native_result = _native.atom_pairs_within_thresholds_native(
         tiles.index,
         tiles.valid,
@@ -1047,8 +1045,9 @@ def _try_native_pair_filter(
         reference_positions,
         thresholds,
         anchor_atoms,
-        padding,
+        native_padding,
         _CAPACITY_BUCKET,
+        min_capacity=min_capacity,
         owner=owner,
         shift=shift,
         selected=want_native,
@@ -1082,6 +1081,7 @@ def _python_atom_pairs_within_thresholds(
     distance_kernel: _distance_kernels.DistanceKernelName | None = None,
     anchor_atoms: Tensor | None = None,
     padding: _Padding | None = None,
+    min_capacity: tuple[int, ...] = (),
 ) -> list[_Pairs]:
     """Pure-Python chunked exact pair filter over candidate tile pairs."""
     tile_width = tiles.tile
@@ -1159,9 +1159,14 @@ def _python_atom_pairs_within_thresholds(
         _join_pairs(
             fragments_i,
             fragments_j,
-            padding,
+            (
+                None
+                if padding is None
+                else padding._replace(
+                    minimum=min_capacity[k] if min_capacity else padding.minimum
+                )
+            ),
             reference_positions.device,
-            0 if padding is None else padding.least(k),
         )
         for k, (fragments_i, fragments_j) in enumerate(
             zip(collected_i, collected_j)
@@ -1179,6 +1184,7 @@ def _atom_pairs_within_thresholds(
     distance_kernel: SearchKernelName | None = None,
     anchor_atoms: Tensor | None = None,
     padding: _Padding | None = None,
+    min_capacity: tuple[int, ...] = (),
 ) -> list[_Pairs]:
     """
     Exact atom pairs for every threshold in ``thresholds``, from
@@ -1242,6 +1248,7 @@ def _atom_pairs_within_thresholds(
         distance_kernel=distance_kernel,
         anchor_atoms=anchor_atoms,
         padding=padding,
+        min_capacity=min_capacity,
     )
     if native_result is not None:
         return [pairs for pairs, _ in native_result]
@@ -1257,6 +1264,7 @@ def _atom_pairs_within_thresholds(
         distance_kernel=distance_kernel,
         anchor_atoms=anchor_atoms,
         padding=padding,
+        min_capacity=min_capacity,
     )
 
 
@@ -1325,9 +1333,8 @@ def _pad_to_capacity(
     pairs = _join_pairs(
         fragments_i,
         fragments_j,
-        _Padding(capacity, nat),
+        _Padding(capacity, nat, minimum),
         build_positions.device,
-        minimum,
     )
     return _neighbor_list(
         pairs,
@@ -1855,6 +1862,7 @@ def _search_molecules(
     stage: StageHook,
     system: Tensor | None = None,
     padding: _Padding | None = None,
+    min_capacity: tuple[int, ...] = (),
 ) -> list[_Pairs]:
     """
     The atom pairs within each threshold, for one molecule or several
@@ -1905,6 +1913,7 @@ def _search_molecules(
             thresholds,
             distance_kernel=distance_kernel,
             padding=padding,
+            min_capacity=min_capacity,
         )
 
 
@@ -1918,6 +1927,7 @@ def _search_cells(
     distance_kernel: SearchKernelName | None,
     stage: StageHook,
     padding: _Padding | None = None,
+    min_capacity: tuple[int, ...] = (),
 ) -> list[tuple[_Pairs, Tensor]]:
     """
     The pairs within each threshold and their image shifts, for one cell
@@ -2017,6 +2027,7 @@ def _search_cells(
             thresholds,
             distance_kernel=distance_kernel,
             padding=padding,
+            min_capacity=min_capacity,
             owner=owner,
             shift=shift_from_original,
         )
@@ -2043,6 +2054,7 @@ def _search_cells(
             thresholds,
             distance_kernel=distance_kernel,
             padding=ghost_padding,
+            min_capacity=min_capacity,
         )
         del tiles, tile_a, tile_b, ghost_positions
 
@@ -2130,7 +2142,8 @@ def _build_single_neighborlists(
                 tile=tile,
                 distance_kernel=distance_kernel,
                 stage=stage,
-                padding=_Padding(capacity, nat, min_capacity),
+                padding=_Padding(capacity, nat),
+                min_capacity=min_capacity,
             )
             with stage("finalize"):
                 return tuple(
@@ -2192,7 +2205,8 @@ def _build_single_neighborlists(
         tile=tile,
         distance_kernel=distance_kernel,
         stage=stage,
-        padding=_Padding(capacity, nat, min_capacity),
+        padding=_Padding(capacity, nat),
+        min_capacity=min_capacity,
     )
 
     with stage("finalize"):

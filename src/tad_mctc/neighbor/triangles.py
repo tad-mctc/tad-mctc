@@ -71,10 +71,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import torch
 from torch.utils import _pytree as pytree
 
-from ..autograd.checks import is_vmapped
-from ..autograd.unwrap import unwrap_primal, without_transforms
 from ..batch.sorting import rank_in_groups
-from ..tools.compile import is_compiling
 from ..tree import Node, child, context
 from ..tree.utils import combine
 from ..typing import Tensor
@@ -265,12 +262,38 @@ class Triangles(Node):
             capacity=capacity,
         )
 
-        index = cls(
-            pairs=pytree.tree_map(lambda t: t[0], nbl) if stacked else nbl,
-            **_row(fields, 0),
+        return cls._from_fields(
+            fields,
+            pairs=nbl,
             capacity=capacity,
             n_point=n_point,
             periodic=shift is not None,
+            stacked=stacked,
+        )
+
+    @classmethod
+    def _from_fields(
+        cls,
+        fields: dict[str, Tensor],
+        *,
+        pairs: NeighborList | None,
+        capacity: int,
+        n_point: int,
+        periodic: bool,
+        stacked: bool,
+    ) -> Triangles:
+        """Build a single or stacked :class:`Triangles` from `_index` fields."""
+        first_pairs = (
+            pytree.tree_map(lambda t: t[0], pairs)
+            if stacked and pairs is not None
+            else pairs
+        )
+        index = cls(
+            pairs=first_pairs,
+            **_row(fields, 0),
+            capacity=capacity,
+            n_point=n_point,
+            periodic=periodic,
         )
         if not stacked:
             return index
@@ -279,8 +302,9 @@ class Triangles(Node):
         # those of all systems: constructing the stack directly would check
         # it against the shapes of the index of one system.
         leaves = {f".{name}": value for name, value in fields.items()}
-        for path, leaf in pytree.tree_flatten_with_path(nbl)[0]:
-            leaves[".pairs" + pytree.keystr(path)] = leaf
+        if pairs is not None:
+            for path, leaf in pytree.tree_flatten_with_path(pairs)[0]:
+                leaves[".pairs" + pytree.keystr(path)] = leaf
         return combine(leaves, index)
 
     @classmethod
@@ -347,7 +371,9 @@ class Triangles(Node):
         _check_points(idx_i, idx_j, shift, n_point)
         stacked = system is not None
         if system is None:
-            system = torch.zeros_like(idx_i, dtype=torch.long)
+            most = idx_i.shape[0]
+            system = torch.zeros(most, dtype=torch.long, device=idx_i.device)
+            slot = torch.arange(most, device=idx_i.device)
         else:
             # by system, as the index stores them, in the given order within
             # each, which the slots number
@@ -356,17 +382,16 @@ class Triangles(Node):
             if shift is not None:
                 shift = shift[order]
 
-        counts = torch.bincount(system, minlength=n_system)
-        most = int(counts.max()) if counts.numel() else 0
+            counts = torch.bincount(system, minlength=n_system)
+            most = int(counts.max()) if counts.numel() else 0
+            slot = rank_in_groups(system, counts)
+
         if n_slot is None:
             n_slot = _bucket_capacity(most)
         elif n_slot < most:
             raise ValueError(
                 f"{most} pairs (of a system) do not fit into {n_slot} slots."
             )
-
-        # the pairs of each system, numbered from zero in the given order
-        slot = rank_in_groups(system, counts)
 
         fields, capacity = _index(
             idx_i,
@@ -379,19 +404,14 @@ class Triangles(Node):
             n_slot=n_slot,
             capacity=capacity,
         )
-        index = cls(
+        return cls._from_fields(
+            fields,
             pairs=None,
-            **_row(fields, 0),
             capacity=capacity,
             n_point=n_point,
             periodic=shift is not None,
+            stacked=stacked,
         )
-        if not stacked:
-            return index
-
-        # stacked, as in `build`
-        leaves = {f".{name}": value for name, value in fields.items()}
-        return combine(leaves, index)
 
     def chunk(
         self, start: int, size: int, *, compact: bool = False
@@ -400,10 +420,10 @@ class Triangles(Node):
         The candidates ``start`` to ``start + size``, fixed in shape: tensor
         algebra on the index, which survives ``vmap`` and
         ``torch.compile(fullgraph=True)``. Those beyond the real candidates,
-        also beyond :attr:`capacity`, are not `valid`. On a CPU, not under
-        ``vmap``, the native extension decodes them if it is requested and
-        loads, value for value the same; under ``torch.compile`` if the
-        eager code before used it (see :func:`._native.loaded`).
+        also beyond :attr:`capacity`, are not `valid`. On a CPU, the native
+        extension decodes them if :func:`._native.is_available` is true
+        (including under ``vmap`` and ``torch.compile``), value for value the
+        same.
 
         Parameters
         ----------
@@ -433,12 +453,14 @@ class Triangles(Node):
                 f"A chunk needs a non-negative 'start' and 'size', not "
                 f"{start} and {size}."
             )
+
         n_entry = self.slot.shape[-1]
         if n_entry == 0 and size > 0:
             raise ValueError(
                 "An index without entries has no candidates: only an empty "
                 "chunk."
             )
+
         if compact:
             return self._compact(start, size)
 
@@ -446,7 +468,11 @@ class Triangles(Node):
         if native is not None:
             return native
 
-        last = max(n_entry - 1, 0)
+        return self._python_candidates(start, size)
+
+    def _python_candidates(self, start: int, size: int) -> TriangleChunk:
+        """All candidates ``start`` to ``start + size`` in pure PyTorch."""
+        last = max(self.slot.shape[-1] - 1, 0)
 
         flat = torch.arange(start, start + size, device=self.first.device)
         valid = flat < self.first[-1]
@@ -490,55 +516,23 @@ class Triangles(Node):
             valid=valid & found,
         )
 
-    def _plain(self) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor]:
-        """
-        ``first``, ``centre``, ``other``, ``code`` (``None`` for a molecule)
-        and ``key``, for the native extension. Index data without a
-        gradient: under ``jacrev`` or ``jacfwd``, the extension reads the
-        plain tensors under the grad-tracking wrappers, with the transforms
-        set aside (:class:`~tad_mctc.autograd.unwrap.without_transforms`), as
-        a list build does (see ``_outside_transforms``).
-        """
-        first, centre, other, code, key = (
-            unwrap_primal(t)
-            for t in (self.first, self.centre, self.other, self.code, self.key)
-        )
-        return first, centre, other, code if self.periodic else None, key
-
     def _native_candidates(self, start: int, size: int) -> TriangleChunk | None:
         """All candidates ``start`` to ``start + size`` by the native
         extension, or ``None`` where it does not run, see :meth:`chunk`."""
-        if self.first.device.type != "cpu":
+        if self.first.device.type != "cpu" or not _native.is_available():
             return None
 
-        if is_compiling():  # pragma: no cover - Dynamo-traced
-            if _native.loaded() is None:
-                return None
-
-            rows, valid = _native.triangle_candidates(
-                self.first,
-                self.centre,
-                self.other,
-                self.code if self.periodic else None,
-                self.key,
-                self.base,
-                self.n_point,
-                start,
-                size,
-            )
-        else:
-            if is_vmapped(self.first) or _native._load() is None:
-                return None
-
-            with without_transforms():
-                rows, valid = _native.triangle_candidates(
-                    *self._plain(),
-                    unwrap_primal(self.base),
-                    self.n_point,
-                    start,
-                    size,
-                )
-
+        rows, valid = _native.triangle_candidates(
+            self.first,
+            self.centre,
+            self.other,
+            self.code if self.periodic else None,
+            self.key,
+            self.base,
+            self.n_point,
+            start,
+            size,
+        )
         idx_c, idx_j, idx_k, side_cj, side_ck, side_jk = rows.unbind(0)
         return TriangleChunk(
             idx_c, idx_j, idx_k, side_cj, side_ck, side_jk, valid
@@ -547,25 +541,19 @@ class Triangles(Node):
     def _compact(self, start: int, size: int) -> TriangleChunk:
         """The triangles among the candidates ``start`` to ``start +
         size``, see :meth:`chunk`."""
-        rows = None
-        if self.first.device.type == "cpu" and not is_vmapped(self.first):
-            first, centre, other, code, key = self._plain()
-            n_code = int(unwrap_primal(self.base).item()) ** 3
-            with without_transforms():
-                rows = _native.triangles_native(
-                    first,
-                    centre,
-                    other,
-                    code,
-                    key,
-                    n_point=self.n_point,
-                    n_code=n_code,
-                    start=start,
-                    size=size,
-                )
-
+        rows = _native.triangles_native(
+            self.first,
+            self.centre,
+            self.other,
+            self.code if self.periodic else None,
+            self.key,
+            self.base,
+            n_point=self.n_point,
+            start=start,
+            size=size,
+        )
         if rows is None:
-            candidates = self.chunk(start, size)
+            candidates = self._python_candidates(start, size)
             keep = candidates.valid.nonzero().squeeze(-1)
             return TriangleChunk(
                 *(field.index_select(0, keep) for field in candidates)

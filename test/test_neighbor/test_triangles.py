@@ -23,6 +23,7 @@ shape over rebuilds and decodes under ``torch.compile`` and ``vmap``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import cast
 
 import pytest
@@ -394,15 +395,26 @@ def test_molecule_in_a_batch_of_cells() -> None:
     assert set(got) == molecule | periodic
 
 
-def _index() -> tuple[NeighborList, Triangles]:
+def _index(cutoff: float = 9.0) -> tuple[NeighborList, Triangles]:
     """Two atoms in a small, skewed cell: many candidates, most of images
     of one atom, also of the centre itself."""
     positions = torch.tensor([[0.0, 0.0, 0.0], [1.1, 0.3, 0.2]], **DD64)
     lattice = torch.tensor(
         [[2.5, 0.0, 0.0], [0.7, 2.6, 0.0], [0.4, 0.5, 2.9]], **DD64
     )
-    nbl = build_neighborlist(hydrogens(positions, lattice=lattice), 9.0)
+    nbl = build_neighborlist(hydrogens(positions, lattice=lattice), cutoff)
     return nbl, Triangles.build(nbl)
+
+
+def _chunk_ranges(index: Triangles) -> list[tuple[int, int]]:
+    """Boundary-spanning `(start, size)` ranges for chunk parity tests."""
+    total = int(index.first[-1])
+    return [(0, 0)] + [
+        (start, size)
+        for size in (1, 7, 100, index.capacity + 10)
+        for start in (0, 5, total // 2 + 1, total - 3, total, total + 4)
+        if total > 0 and start >= 0
+    ]
 
 
 def test_chunks_cover_the_candidates() -> None:
@@ -616,14 +628,7 @@ def test_compact_chunks(name: str, native: bool) -> None:
     images, and a closing side of such an entry for most candidates.
     """
     index = _compact_index(name)
-    total = int(index.first[-1])
-    ranges = [(0, 0)] + [
-        (start, size)
-        for size in (1, 7, 100, index.capacity + 10)
-        for start in (0, 5, total // 2 + 1, total - 3, total, total + 4)
-        if total > 0 and start >= 0
-    ]
-    for start, size in ranges:
+    for start, size in _chunk_ranges(index):
         candidates = index.chunk(start, size)
         keep = candidates.valid.nonzero().squeeze(-1)
         got = index.chunk(start, size, compact=True)
@@ -642,13 +647,7 @@ def test_native_chunks(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from within the candidates of an entry, and at and beyond the end.
     """
     index = _compact_index(name)
-    total = int(index.first[-1])
-    ranges = [(0, 0)] + [
-        (start, size)
-        for size in (1, 7, 100, index.capacity + 10)
-        for start in (0, 5, total // 2 + 1, total - 3, total, total + 4)
-        if start >= 0
-    ]
+    ranges = _chunk_ranges(index)
     native = [index._native_candidates(start, size) for start, size in ranges]
     monkeypatch.setenv("TAD_MCTC_DISABLE_NATIVE", "1")
     assert index._native_candidates(0, 1) is None
@@ -664,12 +663,7 @@ def test_native_chunks(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
 def test_native_compact_chunk_on_threads() -> None:
     """Decoded by the native extension on several threads, each writing a
     part of the candidates, a compact chunk is the same as on one."""
-    positions = torch.tensor([[0.0, 0.0, 0.0], [1.1, 0.3, 0.2]], **DD64)
-    lattice = torch.tensor(
-        [[2.5, 0.0, 0.0], [0.7, 2.6, 0.0], [0.4, 0.5, 2.9]], **DD64
-    )
-    nbl = build_neighborlist(hydrogens(positions, lattice=lattice), 11.0)
-    index = Triangles.build(nbl)
+    _, index = _index(cutoff=11.0)
     assert int(index.first[-1]) > 4 * 16384, "too few for four threads"
 
     threads = torch.get_num_threads()
@@ -807,29 +801,42 @@ def test_chunk_compiles() -> None:
         assert torch.equal(want, got)
 
 
-@cpu_only
-@requires_compile
-@pytest.mark.native
-@pytest.mark.usefixtures("reset_dynamo")
-def test_native_chunk_compiles() -> None:
-    """Under ``torch.compile(fullgraph=True)``, after eager code that used
-    the native extension, it decodes the chunk as a custom operator in the
-    graph, with the eager chunk."""
-    _, triangles = _index()
+def _assert_native_chunk_compiles(
+    fn: Callable[[Triangles], tuple[Tensor, ...]],
+    triangles: Triangles,
+    expected: tuple[Tensor, ...],
+) -> None:
+    """Assert `fn(triangles)` compiles with `tad_mctc.triangle_candidates` in
+    the FX graph and matches `expected` exactly."""
     graphs: list[str] = []
 
     def backend(gm: torch.fx.GraphModule, _: list[Tensor]) -> object:
         graphs.append(str(gm.graph))
         return gm.forward
 
+    got = torch.compile(fn, backend=backend, fullgraph=True)(triangles)
+    assert any("tad_mctc.triangle_candidates" in graph for graph in graphs)
+    for value, want in zip(got, expected):
+        assert torch.equal(value, want)
+
+
+@cpu_only
+@requires_compile
+@pytest.mark.native
+@pytest.mark.usefixtures("reset_dynamo")
+def test_native_chunk_compiles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under ``torch.compile(fullgraph=True)``, chunk decoding emits the
+    native custom operator and matches the Python path."""
+    _, triangles = _index()
+
     def decode(index: Triangles) -> tuple[Tensor, ...]:
         return tuple(index.chunk(0, index.capacity))
 
-    want = decode(triangles)
-    got = torch.compile(decode, backend=backend, fullgraph=True)(triangles)
-    assert any("tad_mctc.triangle_candidates" in graph for graph in graphs)
-    for value, expected in zip(got, want):
-        assert torch.equal(value, expected)
+    with monkeypatch.context() as mp:
+        mp.setenv("TAD_MCTC_DISABLE_NATIVE", "1")
+        want = decode(triangles)
+
+    _assert_native_chunk_compiles(decode, triangles, want)
 
 
 @cpu_only
@@ -837,27 +844,23 @@ def test_native_chunk_compiles() -> None:
 @pytest.mark.native
 @pytest.mark.parametrize("kind", ["molecules", "cells"])
 @pytest.mark.usefixtures("reset_dynamo")
-def test_native_stacked_chunk_compiles(kind: str) -> None:
+def test_native_stacked_chunk_compiles(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Under ``torch.compile(vmap(...), fullgraph=True)``, a stacked index
-    uses the custom operator's ``vmap`` rule and matches eager decoding."""
+    uses the custom operator's ``vmap`` rule and matches the Python path."""
     split = split_by_system(build_neighborlist(_stacked_batch(kind), 7.1))
     stacked = Triangles.build(split)
-    graphs: list[str] = []
-
-    def backend(gm: torch.fx.GraphModule, _: list[Tensor]) -> object:
-        graphs.append(str(gm.graph))
-        return gm.forward
 
     def decode(index: Triangles) -> tuple[Tensor, ...]:
         return tuple(index.chunk(0, stacked.capacity))
 
-    want = torch.func.vmap(decode)(stacked)
-    got = torch.compile(
-        torch.func.vmap(decode), backend=backend, fullgraph=True
-    )(stacked)
-    assert any("tad_mctc.triangle_candidates" in graph for graph in graphs)
-    for value, expected in zip(got, want):
-        assert torch.equal(value, expected)
+    batched_decode = torch.func.vmap(decode)
+    with monkeypatch.context() as mp:
+        mp.setenv("TAD_MCTC_DISABLE_NATIVE", "1")
+        want = batched_decode(stacked)
+
+    _assert_native_chunk_compiles(batched_decode, stacked, want)
 
 
 @cpu_only
@@ -866,7 +869,7 @@ def test_native_stacked_chunk_compiles(kind: str) -> None:
 def test_native_triangle_candidates_vmap(kind: str) -> None:
     """Eager ``vmap`` over :func:`_native.triangle_candidates` matches
     per-system decoding and handles empty batches."""
-    assert _native._load() is not None
+    assert _native.is_available()
     split = split_by_system(build_neighborlist(_stacked_batch(kind), 7.1))
     stacked = Triangles.build(split)
     code = stacked.code if stacked.periodic else None
@@ -929,8 +932,8 @@ def test_non_cpu_device_skips_native() -> None:
             meta.other,
             meta.code if meta.periodic else None,
             meta.key,
+            meta.base,
             n_point=meta.n_point,
-            n_code=1,
             start=0,
             size=4,
         )

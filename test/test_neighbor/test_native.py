@@ -603,7 +603,7 @@ def test_padded_output_matches_python_path(
     torch.manual_seed(3)
     positions = torch.randn(300, 3, dtype=torch.float64, device="cpu") * 12.0
     thresholds = (3.0, 4.0)
-    padding = _Padding(capacity=capacity, value=300, minimum=minimum)
+    padding = _Padding(capacity=capacity, value=300)
 
     tiles = Tiles(positions, tile=16)
     tile_a, tile_b = tile_pairs(tiles, max(thresholds))
@@ -616,6 +616,7 @@ def test_padded_output_matches_python_path(
         thresholds,
         distance_kernel="native",
         padding=padding,
+        min_capacity=minimum,
     )
     python_results = _atom_pairs_within_thresholds(
         tiles,
@@ -625,6 +626,7 @@ def test_padded_output_matches_python_path(
         thresholds,
         distance_kernel="broadcast",
         padding=padding,
+        min_capacity=minimum,
     )
     unpadded_results = _atom_pairs_within_thresholds(
         tiles, tile_a, tile_b, positions, thresholds, distance_kernel="native"
@@ -642,7 +644,8 @@ def test_padded_output_matches_python_path(
         assert bool((native.idx_i[n_kept:] == 300).all())
         if capacity is None:
             rounded = -(-native.n_found // 4096) * 4096
-            assert native.idx_i.shape[0] == max(rounded, padding.least(k))
+            floor = minimum[k] if minimum else 0
+            assert native.idx_i.shape[0] == max(rounded, floor)
         else:
             assert native.idx_i.shape[0] == capacity
 

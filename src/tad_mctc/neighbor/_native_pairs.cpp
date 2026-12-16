@@ -893,6 +893,13 @@ std::vector<SearchResult> search_pairs(
 // Candidates a thread decodes at least: fewer are not worth a thread.
 constexpr int64_t kCandidatesPerThread = 16384;
 
+// Thread count scaled to the number of candidates to process.
+int threads_for(int64_t n_candidate) {
+  return static_cast<int>(std::clamp<int64_t>(
+    n_candidate / kCandidatesPerThread, 1, std::max(at::get_num_threads(), 1)
+  ));
+}
+
 // The arrays of a triangle index, see `Triangles` in `triangles.py`.
 struct TriangleIndex {
     const int64_t *first;  // (n_entry + 1,)
@@ -913,15 +920,45 @@ struct TriangleIndex {
     }
 };
 
-// Writes the triangles among the candidates `[lo, hi)` to the six rows of
-// `out` (`idx_c`, `idx_j`, `idx_k`, `side_cj`, `side_ck`, `side_jk`), each
-// `stride` long, and returns their number, at most `hi - lo`.
-int64_t decode_triangles(
+// Calls `on_triangle(b, s)` for every candidate pairing entry `a` with an
+// entry `b` in `[b_begin, b_end)` whose closing side `s` exists in
+// `[search_begin, search_end)` of `index.key`.
+template <typename Callback>
+inline void for_each_triangle(
   const TriangleIndex &index,
-  int64_t lo,
-  int64_t hi,
-  int64_t *out,
-  int64_t stride
+  int64_t a,
+  int64_t b_begin,
+  int64_t b_end,
+  const int64_t *search_begin,
+  const int64_t *search_end,
+  Callback &&on_triangle
+) {
+  if (b_begin >= b_end || search_begin >= search_end) { return; }
+  const int64_t *key_begin = index.key;
+  const int64_t *side =
+    std::lower_bound(search_begin, search_end, index.closing_key(a, b_begin));
+  for (int64_t b = b_begin; b < b_end && side != search_end; ++b) {
+    const int64_t wanted = index.closing_key(a, b);
+    while (side != search_end && *side < wanted) {
+      ++side;
+    }
+    if (side == search_end || *side != wanted) { continue; }
+    on_triangle(b, side - key_begin);
+  }
+}
+
+// Entry indices `(a, b, s)` of one decoded triangle, buffered sequentially
+// before materialising the six output rows of `triangles_cpu`.
+struct RawTriangle {
+    int64_t a;
+    int64_t b;
+    int64_t s;
+};
+
+// Writes the triangles among the candidates `[lo, hi)` sequentially to `out`
+// and returns their number, at most `hi - lo`.
+int64_t decode_triangles(
+  const TriangleIndex &index, int64_t lo, int64_t hi, RawTriangle *out
 ) {
   if (lo >= hi) { return 0; }
   const int64_t *first = index.first;
@@ -939,24 +976,13 @@ int64_t decode_triangles(
     if (begin >= end) { continue; }
 
     // Candidate `first[a] + m` pairs `a` with entry `a + 1 + m`.
+    const int64_t b_begin = a + 1 + (begin - first[a]);
     const int64_t b_end = a + 1 + (end - first[a]);
-    int64_t b = a + 1 + (begin - first[a]);
-    const int64_t *side =
-      std::lower_bound(key_begin, key_end, index.closing_key(a, b));
-    for (; b < b_end && side != key_end; ++b) {
-      const int64_t wanted = index.closing_key(a, b);
-      while (side != key_end && *side < wanted) {
-        ++side;
+    for_each_triangle(
+      index, a, b_begin, b_end, key_begin, key_end, [&](int64_t b, int64_t s) {
+        out[n++] = RawTriangle{a, b, s};
       }
-      if (side == key_end || *side != wanted) { continue; }
-      out[n] = index.centre[a];
-      out[stride + n] = index.other[a];
-      out[2 * stride + n] = index.other[b];
-      out[3 * stride + n] = a;
-      out[4 * stride + n] = b;
-      out[5 * stride + n] = side - key_begin;
-      ++n;
-    }
+    );
   }
   return n;
 }
@@ -992,6 +1018,7 @@ CheckedIndex check_index(
     centre.size(0) == n_entry && other.size(0) == n_entry,
     "centre and other must have one element per entry"
   );
+  TORCH_CHECK(n_point >= 0, "n_point must be non-negative");
   TORCH_CHECK(n_code >= 1, "n_code must be positive");
 
   CheckedIndex checked{
@@ -1106,13 +1133,23 @@ void decode_candidates(
 
 // Factors per entry: `u`, `g`, `z` and `1 / u`.
 constexpr int64_t kFactors = 4;
-// Sums per entry in the backward pass: by `u`, of `w e` and of `w e Z/D`.
-constexpr int64_t kSums = 3;
-// Copies of the energies of the points per thread: entry `a` adds to copy
-// `a % 8`, and the copies are summed at the end. A sum over fewer entries
-// each rounds less: in `float32` on one thread, the atomic energies are
-// within about 1e-5 of `float64`, instead of 7e-5 in one copy.
-constexpr int64_t kEnergyCopies = 8;
+
+// Which quantities an ATM traversal computes.
+enum class AtmMode { Forward, Backward, Fused };
+
+// Real entries are sorted by ascending `centre` (the most significant field
+// of `key`), followed by padded entries with `INT64_MAX`. Returns offsets so
+// `[begin[p], begin[p + 1])` is the slice of `index.key` with `centre == p`,
+// letting closing-side searches touch only atom `j`'s entries.
+std::vector<int64_t> build_centre_begin(const TriangleIndex &index) {
+  constexpr int64_t kPadKey = std::numeric_limits<int64_t>::max();
+  std::vector<int64_t> begin(static_cast<size_t>(index.n_point + 1), 0);
+  for (int64_t e = 0; e < index.n_entry && index.key[e] != kPadKey; ++e) {
+    ++begin[static_cast<size_t>(index.centre[e]) + 1];
+  }
+  std::partial_sum(begin.begin(), begin.end(), begin.begin());
+  return begin;
+}
 
 // The entries split among `nthreads` at the starts of centres, with about
 // as many candidates each.
@@ -1135,220 +1172,196 @@ std::vector<int64_t> centre_parts(const TriangleIndex &index, int nthreads) {
   return part;
 }
 
-// Calls `triangle(b, s)` for the triangles of entry `a` whose other sides,
-// `b` (from the centre) and `s` (closing), have `g != 0`.
-template <typename scalar_t, typename Triangle>
-inline void for_each_triangle(
+// Unified ATM pass over entries `[begin, end)`. Energies are accumulated in
+// one `double` array per thread (`energy`) so `Forward` and `Fused` share
+// the exact same floating-point evaluation order and `float32` avoids
+// catastrophic summation roundoff without multiple buffer copies.
+// `Backward` and `Fused` accumulate per-entry `(du, we[, wx])` into `own`
+// (for sides `cj` and `ck`) and `closing` (for closing side `jk`, with
+// atomic adds when `kAtomic` is true). `Fused` uses compile-time unit
+// weights (`ws = 3`) without reading `w`, and `!kDamped` omits the damping
+// factor and third gradient column.
+template <typename scalar_t, AtmMode kMode, bool kDamped, bool kAtomic>
+void atm_pass_entries(
   const TriangleIndex &index,
-  const scalar_t *factors,
-  int64_t a,
-  Triangle &&triangle
-) {
-  const int64_t n = index.first[a + 1] - index.first[a];
-  if (n == 0) { return; }
-  const int64_t *key_begin = index.key;
-  const int64_t *key_end = index.key + index.n_entry;
-  const int64_t b_end = a + 1 + n;
-  int64_t b = a + 1;
-  const int64_t *side =
-    std::lower_bound(key_begin, key_end, index.closing_key(a, b));
-  for (; b < b_end && side != key_end; ++b) {
-    const int64_t wanted = index.closing_key(a, b);
-    while (side != key_end && *side < wanted) {
-      ++side;
-    }
-    if (side == key_end || *side != wanted) { continue; }
-    const int64_t s = side - key_begin;
-    if (factors[kFactors * b + 1] == 0 || factors[kFactors * s + 1] == 0) {
-      continue;
-    }
-    triangle(b, s);
-  }
-}
-
-// Adds the energies `e` of the triangles of the entries `[begin, end)` to
-// each of their three points in `energy`, entry `a` to its copy
-// `a % kEnergyCopies` (`kEnergyCopies` times `n_point`).
-template <typename scalar_t>
-void atm_entries(
-  const TriangleIndex &index,
-  const scalar_t *factors,
-  int64_t begin,
-  int64_t end,
-  scalar_t *energy
-) {
-  for (int64_t a = begin; a < end; ++a) {
-    const scalar_t *fa = factors + kFactors * a;
-    if (fa[1] == 0) { continue; }
-    const scalar_t u1 = fa[0], g1 = fa[1], z1 = fa[2];
-    scalar_t *copy = energy + (a % kEnergyCopies) * index.n_point;
-    scalar_t e_a = 0;
-    for_each_triangle(index, factors, a, [&](int64_t b, int64_t s) {
-      const scalar_t *fb = factors + kFactors * b;
-      const scalar_t *fs = factors + kFactors * s;
-      const scalar_t u2 = fb[0], u3 = fs[0];
-      const scalar_t big_u = u1 * u2 * u3;
-      const scalar_t big_d = 1 + z1 * fb[2] * fs[2];
-      const scalar_t l = (u1 + u2 - u3) * (u1 - u2 + u3) * (u2 + u3 - u1);
-      // `G / (D U)` as the backward pass forms it, where its derivatives
-      // share the one division: the energies have the same bits there.
-      const scalar_t g_du = g1 * fb[1] * fs[1] * (1 / (big_d * big_u));
-
-      const scalar_t e = g_du * (big_u + scalar_t(0.375) * l);
-      e_a += e;
-      copy[index.other[b]] += e;
-    });
-    copy[index.centre[a]] += e_a;
-    copy[index.other[a]] += e_a;
-  }
-}
-
-// Adds, for the gradient `w` of the energies of the points, the sums of
-// every side of the triangles of the entries `[begin, end)`: the derivative
-// of `sum(w e)` by its `u`, and `sum(w e)` and `sum(w e Z/D)` over its
-// triangles, from which the caller forms the derivatives by `g` and `z`
-// (`e` is a product of the `g`, and depends on the `z` through `D`). The
-// sides `cj` and `ck` go to `own`, the closing sides to `closing`, with
-// atomic adds if `atomic` (other threads add to them too). With
-// `kEnergy`, also adds the energies `e` to `energy` as `atm_entries`
-// does, to the same bits: one pass for the energies and their gradient.
-template <typename scalar_t, bool kEnergy>
-void atm_backward_entries(
-  const TriangleIndex &index,
+  const std::vector<int64_t> &centre_begin,
   const scalar_t *factors,
   const scalar_t *w,
   int64_t begin,
   int64_t end,
   scalar_t *own,
   scalar_t *closing,
-  bool atomic,
-  scalar_t *energy
+  double *energy
 ) {
+  constexpr bool kEnergy = kMode != AtmMode::Backward;
+  constexpr bool kBackward = kMode != AtmMode::Forward;
+  constexpr int64_t kCols = kDamped ? 3 : 2;
+
   for (int64_t a = begin; a < end; ++a) {
     const scalar_t *fa = factors + kFactors * a;
     if (fa[1] == 0) { continue; }
-    const scalar_t u1 = fa[0], g1 = fa[1], z1 = fa[2], inv_u1 = fa[3];
-    const scalar_t w_a = w[index.centre[a]] + w[index.other[a]];
-    scalar_t *copy =
-      kEnergy ? energy + (a % kEnergyCopies) * index.n_point : nullptr;
-    scalar_t du_a = 0, we_a = 0, wx_a = 0, e_a = 0;
-    for_each_triangle(index, factors, a, [&](int64_t b, int64_t s) {
-      const scalar_t *fb = factors + kFactors * b;
-      const scalar_t *fs = factors + kFactors * s;
-      const scalar_t u2 = fb[0], u3 = fs[0];
-      const scalar_t zzz = z1 * fb[2] * fs[2];
-      const scalar_t big_u = u1 * u2 * u3;
-      const scalar_t big_d = 1 + zzz;
-      const scalar_t inv_du = 1 / (big_d * big_u);
-      const scalar_t x = u1 + u2 - u3, y = u1 - u2 + u3, c = u2 + u3 - u1;
-      const scalar_t l = x * y * c;
-      const scalar_t g_du = g1 * fb[1] * fs[1] * inv_du;
-      const scalar_t e = g_du * (big_u + scalar_t(0.375) * l);
-      if constexpr (kEnergy) { // as `atm_entries`
-        e_a += e;
-        copy[index.other[b]] += e;
+    const int64_t n = index.first[a + 1] - index.first[a];
+    if (n == 0) { continue; }
+
+    const int64_t j = index.other[a];
+    const int64_t *j_begin =
+      index.key + centre_begin[static_cast<size_t>(j)];
+    const int64_t *j_end =
+      index.key + centre_begin[static_cast<size_t>(j + 1)];
+    if (j_begin == j_end) { continue; }
+
+    const scalar_t u1 = fa[0], g1 = fa[1];
+    const scalar_t z1 = kDamped ? fa[2] : scalar_t(0);
+    const scalar_t inv_u1 = kBackward ? fa[3] : scalar_t(0);
+    const scalar_t w_a = kMode == AtmMode::Backward
+                           ? w[index.centre[a]] + w[j]
+                           : scalar_t(0);
+    double e_a = 0.0;
+    scalar_t du_a = 0, we_a = 0, wx_a = 0;
+
+    for_each_triangle(
+      index, a, a + 1, a + 1 + n, j_begin, j_end, [&](int64_t b, int64_t s) {
+        const scalar_t *fb = factors + kFactors * b;
+        const scalar_t *fs = factors + kFactors * s;
+        if (fb[1] == 0 || fs[1] == 0) { return; }
+
+        const scalar_t u2 = fb[0], u3 = fs[0];
+        const scalar_t big_u = u1 * u2 * u3;
+        const scalar_t zzz = kDamped ? z1 * fb[2] * fs[2] : scalar_t(0);
+        const scalar_t inv_du =
+          kDamped ? (scalar_t(1) / ((scalar_t(1) + zzz) * big_u))
+                  : (scalar_t(1) / big_u);
+        const scalar_t x = u1 + u2 - u3, y = u1 - u2 + u3, c = u2 + u3 - u1;
+        const scalar_t l = x * y * c;
+        const scalar_t g_du = g1 * fb[1] * fs[1] * inv_du;
+        const scalar_t e = g_du * (big_u + scalar_t(0.375) * l);
+
+        if constexpr (kEnergy) {
+          const double e_d = static_cast<double>(e);
+          e_a += e_d;
+          energy[index.other[b]] += e_d;
+        }
+
+        if constexpr (kBackward) {
+          const scalar_t ws =
+            kMode == AtmMode::Fused ? scalar_t(3) : w_a + w[index.other[b]];
+          const scalar_t we = ws * e;
+          const scalar_t wx =
+            kDamped ? we * zzz * (big_u * inv_du) : scalar_t(0);
+          const scalar_t base = scalar_t(0.375) * ws * g_du;
+          const scalar_t yc = y * c, xc = x * c, xy = x * y;
+
+          du_a += base * (yc + xc - xy - l * inv_u1);
+          we_a += we;
+          if constexpr (kDamped) { wx_a += wx; }
+
+          scalar_t *db = own + kCols * b;
+          db[0] += base * (yc - xc + xy - l * fb[3]);
+          db[1] += we;
+          if constexpr (kDamped) { db[2] += wx; }
+
+          const scalar_t du_s = base * (xc + xy - yc - l * fs[3]);
+          scalar_t *ds = closing + kCols * s;
+          if constexpr (kAtomic) {
+#pragma omp atomic
+            ds[0] += du_s;
+#pragma omp atomic
+            ds[1] += we;
+            if constexpr (kDamped) {
+#pragma omp atomic
+              ds[2] += wx;
+            }
+          } else {
+            ds[0] += du_s;
+            ds[1] += we;
+            if constexpr (kDamped) { ds[2] += wx; }
+          }
+        }
       }
-      const scalar_t ws = w_a + w[index.other[b]];
-      const scalar_t we = ws * e;
-      const scalar_t wx = we * zzz * (big_u * inv_du); // w e Z / D
-      const scalar_t base = scalar_t(0.375) * ws * g_du;
-      const scalar_t yc = y * c, xc = x * c, xy = x * y;
-      du_a += base * (yc + xc - xy - l * inv_u1);
-      we_a += we;
-      wx_a += wx;
-      scalar_t *db = own + kSums * b;
-      db[0] += base * (yc - xc + xy - l * fb[3]);
-      db[1] += we;
-      db[2] += wx;
-      const scalar_t du_s = base * (xc + xy - yc - l * fs[3]);
-      scalar_t *ds = closing + kSums * s;
-      if (atomic) {
-#pragma omp atomic
-        ds[0] += du_s;
-#pragma omp atomic
-        ds[1] += we;
-#pragma omp atomic
-        ds[2] += wx;
-      } else {
-        ds[0] += du_s;
-        ds[1] += we;
-        ds[2] += wx;
-      }
-    });
-    scalar_t *da = own + kSums * a;
-    da[0] += du_a;
-    da[1] += we_a;
-    da[2] += wx_a;
+    );
+
+    if constexpr (kBackward) {
+      scalar_t *da = own + kCols * a;
+      da[0] += du_a;
+      da[1] += we_a;
+      if constexpr (kDamped) { da[2] += wx_a; }
+    }
     if constexpr (kEnergy) {
-      copy[index.centre[a]] += e_a;
-      copy[index.other[a]] += e_a;
+      energy[index.centre[a]] += e_a;
+      energy[j] += e_a;
     }
   }
 }
 
-// `atm_entries` of the parts of the entries (`centre_parts`), one per
-// thread, each adding into its own `kEnergyCopies` copies of the `n_point`
-// energies in `energies`.
-template <typename scalar_t>
-void atm_parts(
+template <typename scalar_t, AtmMode kMode, bool kDamped, bool kAtomic>
+void atm_pass_parts(
   const TriangleIndex &index,
-  const scalar_t *factors,
-  const std::vector<int64_t> &part,
-  scalar_t *energies
-) {
-  const int nthreads = static_cast<int>(part.size()) - 1;
-#pragma omp parallel for num_threads(nthreads) schedule(static, 1)
-  for (int t = 0; t < nthreads; ++t) {
-    atm_entries(
-      index,
-      factors,
-      part[t],
-      part[t + 1],
-      energies + t * kEnergyCopies * index.n_point
-    );
-  }
-}
-
-// `atm_backward_entries` of the parts of the entries, one per thread:
-// with more than one, the closing sides go to `closing` atomically. With
-// `energies`, each thread also adds the energies into its own copies of
-// them, as `atm_parts` does.
-template <typename scalar_t>
-void atm_backward_parts(
-  const TriangleIndex &index,
+  const std::vector<int64_t> &centre_begin,
   const scalar_t *factors,
   const scalar_t *grad,
   const std::vector<int64_t> &part,
   scalar_t *own,
   scalar_t *closing,
-  scalar_t *energies
+  double *energies
 ) {
   const int nthreads = static_cast<int>(part.size()) - 1;
 #pragma omp parallel for num_threads(nthreads) schedule(static, 1)
   for (int t = 0; t < nthreads; ++t) {
-    if (energies == nullptr) {
-      atm_backward_entries<scalar_t, false>(
-        index,
-        factors,
-        grad,
-        part[t],
-        part[t + 1],
-        own,
-        closing,
-        nthreads > 1,
-        nullptr
+    atm_pass_entries<scalar_t, kMode, kDamped, kAtomic>(
+      index,
+      centre_begin,
+      factors,
+      grad,
+      part[t],
+      part[t + 1],
+      own,
+      closing,
+      energies != nullptr ? energies + t * index.n_point : nullptr
+    );
+  }
+}
+
+template <typename scalar_t, AtmMode kMode>
+void dispatch_atm_parts(
+  const TriangleIndex &index,
+  const std::vector<int64_t> &centre_begin,
+  const scalar_t *factors,
+  const scalar_t *grad,
+  const std::vector<int64_t> &part,
+  scalar_t *own,
+  scalar_t *closing,
+  double *energies,
+  bool damped,
+  bool atomic
+) {
+  if constexpr (kMode == AtmMode::Forward) {
+    if (damped) {
+      atm_pass_parts<scalar_t, kMode, true, false>(
+        index, centre_begin, factors, grad, part, own, closing, energies
       );
     } else {
-      atm_backward_entries<scalar_t, true>(
-        index,
-        factors,
-        grad,
-        part[t],
-        part[t + 1],
-        own,
-        closing,
-        nthreads > 1,
-        energies + t * kEnergyCopies * index.n_point
+      atm_pass_parts<scalar_t, kMode, false, false>(
+        index, centre_begin, factors, grad, part, own, closing, energies
+      );
+    }
+  } else if (damped) {
+    if (atomic) {
+      atm_pass_parts<scalar_t, kMode, true, true>(
+        index, centre_begin, factors, grad, part, own, closing, energies
+      );
+    } else {
+      atm_pass_parts<scalar_t, kMode, true, false>(
+        index, centre_begin, factors, grad, part, own, closing, energies
+      );
+    }
+  } else {
+    if (atomic) {
+      atm_pass_parts<scalar_t, kMode, false, true>(
+        index, centre_begin, factors, grad, part, own, closing, energies
+      );
+    } else {
+      atm_pass_parts<scalar_t, kMode, false, false>(
+        index, centre_begin, factors, grad, part, own, closing, energies
       );
     }
   }
@@ -1369,23 +1382,104 @@ void check_factors(const torch::Tensor &factors, int64_t n_entry) {
   );
 }
 
-// The threads of a pass over the triangles of `index`.
-int atm_threads(const TriangleIndex &index) {
-  return static_cast<int>(std::clamp<int64_t>(
-    index.first[index.n_entry] / kCandidatesPerThread,
-    1,
-    std::max(at::get_num_threads(), 1)
-  ));
+// Sums per-thread `double` energy buffers `(nthreads, n_point)` in thread
+// order and casts to `out_dtype`.
+torch::Tensor
+  sum_energies(const torch::Tensor &energies, torch::ScalarType out_dtype) {
+  torch::Tensor energy;
+  if (energies.size(0) == 1) {
+    energy = energies.squeeze(0);
+  } else {
+    energy = energies[0].clone();
+    for (int64_t t = 1; t < energies.size(0); ++t) {
+      energy.add_(energies[t]);
+    }
+  }
+  return out_dtype == torch::kDouble ? energy : energy.to(out_dtype);
 }
 
-// The energies of the points, `(n_point,)`, the sum of the copies of the
-// threads, `energies` `(nthreads * kEnergyCopies, n_point)`, in order.
-torch::Tensor sum_energies(const torch::Tensor &energies) {
-  torch::Tensor energy = energies[0].clone();
-  for (int64_t t = 1; t < energies.size(0); ++t) {
-    energy.add_(energies[t]);
+// Shared validation, setup, dispatch, and reduction for `atm_cpu`,
+// `atm_backward_cpu`, and `atm_fused_cpu`.
+template <AtmMode kMode>
+std::pair<torch::Tensor, torch::Tensor> run_atm(
+  const torch::Tensor &first,
+  const torch::Tensor &centre,
+  const torch::Tensor &other,
+  const std::optional<torch::Tensor> &code,
+  const torch::Tensor &key,
+  int64_t n_point,
+  int64_t n_code,
+  const torch::Tensor &factors,
+  const torch::Tensor *grad,
+  bool damped,
+  bool deterministic
+) {
+  constexpr bool kEnergy = kMode != AtmMode::Backward;
+  constexpr bool kBackward = kMode != AtmMode::Forward;
+  constexpr const char *kOpName = kMode == AtmMode::Forward
+                                    ? "atm_cpu"
+                                    : (kMode == AtmMode::Backward
+                                         ? "atm_backward_cpu"
+                                         : "atm_fused_cpu");
+
+  const CheckedIndex checked =
+    check_index(first, centre, other, code, key, n_point, n_code);
+  const TriangleIndex &index = checked.index;
+  check_factors(factors, index.n_entry);
+
+  const int64_t kCols = damped ? 3 : 2;
+  const int64_t total = index.first[index.n_entry];
+  if (total == 0) {
+    return {
+      kEnergy ? torch::zeros({n_point}, factors.options()) : torch::Tensor(),
+      kBackward ? torch::zeros({index.n_entry, kCols}, factors.options())
+                : torch::Tensor(),
+    };
   }
-  return energy;
+
+  const torch::Tensor factors_c = factors.contiguous();
+  torch::Tensor grad_c;
+  if constexpr (kMode == AtmMode::Backward) { grad_c = grad->contiguous(); }
+
+  const NoSpinningAfterRegions no_spinning;
+  const int nthreads = deterministic ? 1 : threads_for(total);
+  const std::vector<int64_t> centre_begin = build_centre_begin(index);
+  const std::vector<int64_t> part = centre_parts(index, nthreads);
+
+  torch::Tensor energies;
+  if constexpr (kEnergy) {
+    energies = torch::zeros(
+      {nthreads, n_point}, factors.options().dtype(torch::kDouble)
+    );
+  }
+  torch::Tensor own, closing;
+  if constexpr (kBackward) {
+    own = torch::zeros({index.n_entry, kCols}, factors.options());
+    closing = nthreads > 1 ? torch::zeros_like(own) : own;
+  }
+
+  AT_DISPATCH_FLOATING_TYPES(factors_c.scalar_type(), kOpName, [&] {
+    dispatch_atm_parts<scalar_t, kMode>(
+      index,
+      centre_begin,
+      factors_c.data_ptr<scalar_t>(),
+      kMode == AtmMode::Backward ? grad_c.data_ptr<scalar_t>() : nullptr,
+      part,
+      kBackward ? own.data_ptr<scalar_t>() : nullptr,
+      kBackward ? closing.data_ptr<scalar_t>() : nullptr,
+      kEnergy ? energies.data_ptr<double>() : nullptr,
+      damped,
+      nthreads > 1
+    );
+  });
+
+  if constexpr (kBackward) {
+    if (nthreads > 1) { own.add_(closing); }
+  }
+  return {
+    kEnergy ? sum_energies(energies, factors.scalar_type()) : torch::Tensor(),
+    own,
+  };
 }
 
 } // namespace
@@ -1565,37 +1659,44 @@ torch::Tensor triangles_cpu(
   const int64_t lo = std::min(start, total);
   const int64_t hi = lo + std::min(size, total - lo);
   const int64_t n_candidate = hi - lo;
+  if (n_candidate == 0) { return torch::empty({6, 0}, torch::kLong); }
 
   const NoSpinningAfterRegions no_spinning;
-  const int nthreads = static_cast<int>(std::clamp<int64_t>(
-    n_candidate / kCandidatesPerThread, 1, std::max(at::get_num_threads(), 1)
-  ));
+  const int nthreads = threads_for(n_candidate);
   const auto part = [&](int t) { return lo + n_candidate * t / nthreads; };
-  torch::Tensor buffer = torch::empty({6, n_candidate}, torch::kLong);
-  int64_t *buffer_ptr = buffer.data_ptr<int64_t>();
+  std::vector<RawTriangle> buffer(static_cast<size_t>(n_candidate));
   std::vector<int64_t> offset(nthreads + 1, 0);
 
 #pragma omp parallel for num_threads(nthreads) schedule(static, 1)
   for (int t = 0; t < nthreads; ++t) {
     offset[t + 1] = decode_triangles(
-      index, part(t), part(t + 1), buffer_ptr + (part(t) - lo), n_candidate
+      index, part(t), part(t + 1), buffer.data() + (part(t) - lo)
     );
   }
 
-  // Copied rather than narrowed, so that the buffer, larger by the
-  // candidates that are none, is not kept alive with the triangles.
   std::partial_sum(offset.begin(), offset.end(), offset.begin());
   const int64_t n_triangle = offset[nthreads];
   torch::Tensor triangles = torch::empty({6, n_triangle}, torch::kLong);
-  int64_t *triangles_ptr = triangles.data_ptr<int64_t>();
+  int64_t *row0 = triangles.data_ptr<int64_t>();
+  int64_t *row1 = row0 + n_triangle;
+  int64_t *row2 = row1 + n_triangle;
+  int64_t *row3 = row2 + n_triangle;
+  int64_t *row4 = row3 + n_triangle;
+  int64_t *row5 = row4 + n_triangle;
 
 #pragma omp parallel for num_threads(nthreads) schedule(static, 1)
   for (int t = 0; t < nthreads; ++t) {
     const int64_t count = offset[t + 1] - offset[t];
-    for (int64_t row = 0; row < 6; ++row) {
-      const int64_t *from = buffer_ptr + row * n_candidate + (part(t) - lo);
-      int64_t *to = triangles_ptr + row * n_triangle + offset[t];
-      std::copy(from, from + count, to);
+    const RawTriangle *from = buffer.data() + (part(t) - lo);
+    const int64_t dst = offset[t];
+    for (int64_t k = 0; k < count; ++k) {
+      const RawTriangle &tri = from[k];
+      row0[dst + k] = index.centre[tri.a];
+      row1[dst + k] = index.other[tri.a];
+      row2[dst + k] = index.other[tri.b];
+      row3[dst + k] = tri.a;
+      row4[dst + k] = tri.b;
+      row5[dst + k] = tri.s;
     }
   }
   return triangles;
@@ -1629,9 +1730,7 @@ std::tuple<torch::Tensor, torch::Tensor> triangle_candidates_cpu(
   if (size == 0) { return {rows, valid}; }
 
   const NoSpinningAfterRegions no_spinning;
-  const int nthreads = static_cast<int>(std::clamp<int64_t>(
-    size / kCandidatesPerThread, 1, std::max(at::get_num_threads(), 1)
-  ));
+  const int nthreads = threads_for(size);
   const auto part = [&](int t) { return start + size * t / nthreads; };
   int64_t *rows_ptr = rows.data_ptr<int64_t>();
   bool *valid_ptr = valid.data_ptr<bool>();
@@ -1646,9 +1745,9 @@ std::tuple<torch::Tensor, torch::Tensor> triangle_candidates_cpu(
 }
 
 // The energy of every point, `(n_point,)`, the sum of the energies `e` of
-// its triangles (see `atm_entries`), from the packed factors of the
-// entries. Each thread adds into its own energies, which are then summed in
-// the order of the threads.
+// its triangles (see `atm_pass_entries`), from the packed factors of the
+// entries. Each thread adds into its own `double` array, summed in thread
+// order.
 torch::Tensor atm_cpu(
   torch::Tensor first,
   torch::Tensor centre,
@@ -1657,35 +1756,30 @@ torch::Tensor atm_cpu(
   torch::Tensor key,
   int64_t n_point,
   int64_t n_code,
-  torch::Tensor factors
+  torch::Tensor factors,
+  bool damped
 ) {
-  const CheckedIndex checked =
-    check_index(first, centre, other, code, key, n_point, n_code);
-  const TriangleIndex &index = checked.index;
-  check_factors(factors, index.n_entry);
-  const torch::Tensor factors_c = factors.contiguous();
-
-  const NoSpinningAfterRegions no_spinning;
-  const int nthreads = atm_threads(index);
-  const std::vector<int64_t> part = centre_parts(index, nthreads);
-  torch::Tensor energies =
-    torch::zeros({nthreads * kEnergyCopies, n_point}, factors.options());
-
-  AT_DISPATCH_FLOATING_TYPES(factors_c.scalar_type(), "atm_cpu", [&] {
-    atm_parts(
-      index, factors_c.data_ptr<scalar_t>(), part, energies.data_ptr<scalar_t>()
-    );
-  });
-
-  return sum_energies(energies);
+  return run_atm<AtmMode::Forward>(
+           first,
+           centre,
+           other,
+           code,
+           key,
+           n_point,
+           n_code,
+           factors,
+           nullptr,
+           damped,
+           false
+  )
+    .first;
 }
 
 // For the gradient `grad` of the energies of `atm_cpu`, per entry
-// `(n_entry, 3)`: the derivative by `u`, and the sums of `w e` and of
-// `w e Z/D` over its triangles (see `atm_backward_entries`). The
-// closing sides of several threads are added atomically, in an order that
-// varies from run to run; `deterministic` takes one thread, whose sums
-// are the same in every run.
+// `(n_entry, 3)` when `damped` or `(n_entry, 2)` without damping: the
+// derivative by `u`, and the sums of `w e` (and of `w e Z/D` when `damped`)
+// over its triangles. The closing sides of several threads are added
+// atomically; `deterministic` takes one thread for bit-identical runs.
 torch::Tensor atm_backward_cpu(
   torch::Tensor first,
   torch::Tensor centre,
@@ -1696,47 +1790,34 @@ torch::Tensor atm_backward_cpu(
   int64_t n_code,
   torch::Tensor factors,
   torch::Tensor grad,
-  bool deterministic
+  bool deterministic,
+  bool damped
 ) {
-  const CheckedIndex checked =
-    check_index(first, centre, other, code, key, n_point, n_code);
-  const TriangleIndex &index = checked.index;
-  check_factors(factors, index.n_entry);
   TORCH_CHECK(
     grad.device().is_cpu() && grad.dim() == 1 && grad.size(0) == n_point &&
       grad.scalar_type() == factors.scalar_type(),
     "grad must be a CPU tensor of shape (n_point,) and the dtype of factors"
   );
-  const torch::Tensor factors_c = factors.contiguous();
-  const torch::Tensor grad_c = grad.contiguous();
-
-  const NoSpinningAfterRegions no_spinning;
-  const int nthreads = deterministic ? 1 : atm_threads(index);
-  const std::vector<int64_t> part = centre_parts(index, nthreads);
-  torch::Tensor own = torch::zeros({index.n_entry, kSums}, factors.options());
-  torch::Tensor closing = nthreads > 1 ? torch::zeros_like(own) : own;
-
-  AT_DISPATCH_FLOATING_TYPES(factors_c.scalar_type(), "atm_backward_cpu", [&] {
-    atm_backward_parts(
-      index,
-      factors_c.data_ptr<scalar_t>(),
-      grad_c.data_ptr<scalar_t>(),
-      part,
-      own.data_ptr<scalar_t>(),
-      closing.data_ptr<scalar_t>(),
-      static_cast<scalar_t *>(nullptr)
-    );
-  });
-  if (nthreads > 1) { own.add_(closing); }
-  return own;
+  return run_atm<AtmMode::Backward>(
+           first,
+           centre,
+           other,
+           code,
+           key,
+           n_point,
+           n_code,
+           factors,
+           &grad,
+           damped,
+           deterministic
+  )
+    .second;
 }
 
 // The energies of `atm_cpu`, to the same bits, and the sums of
 // `atm_backward_cpu` for a gradient of ones, in one pass over the
 // triangles: the gradient of the sum of the energies, as forces take it,
-// without a second pass. The closing sides of several threads are added
-// atomically, as in `atm_backward_cpu`; the caller takes one thread
-// for sums that are the same in every run.
+// without a second pass.
 std::tuple<torch::Tensor, torch::Tensor> atm_fused_cpu(
   torch::Tensor first,
   torch::Tensor centre,
@@ -1745,36 +1826,23 @@ std::tuple<torch::Tensor, torch::Tensor> atm_fused_cpu(
   torch::Tensor key,
   int64_t n_point,
   int64_t n_code,
-  torch::Tensor factors
+  torch::Tensor factors,
+  bool damped
 ) {
-  const CheckedIndex checked =
-    check_index(first, centre, other, code, key, n_point, n_code);
-  const TriangleIndex &index = checked.index;
-  check_factors(factors, index.n_entry);
-  const torch::Tensor factors_c = factors.contiguous();
-  const torch::Tensor ones = torch::ones({n_point}, factors.options());
-
-  const NoSpinningAfterRegions no_spinning;
-  const int nthreads = atm_threads(index);
-  const std::vector<int64_t> part = centre_parts(index, nthreads);
-  torch::Tensor energies =
-    torch::zeros({nthreads * kEnergyCopies, n_point}, factors.options());
-  torch::Tensor own = torch::zeros({index.n_entry, kSums}, factors.options());
-  torch::Tensor closing = nthreads > 1 ? torch::zeros_like(own) : own;
-
-  AT_DISPATCH_FLOATING_TYPES(factors_c.scalar_type(), "atm_fused_cpu", [&] {
-    atm_backward_parts(
-      index,
-      factors_c.data_ptr<scalar_t>(),
-      ones.data_ptr<scalar_t>(),
-      part,
-      own.data_ptr<scalar_t>(),
-      closing.data_ptr<scalar_t>(),
-      energies.data_ptr<scalar_t>()
-    );
-  });
-  if (nthreads > 1) { own.add_(closing); }
-  return {sum_energies(energies), own};
+  auto [energy, sums] = run_atm<AtmMode::Fused>(
+    first,
+    centre,
+    other,
+    code,
+    key,
+    n_point,
+    n_code,
+    factors,
+    nullptr,
+    damped,
+    false
+  );
+  return {energy, sums};
 }
 
 // Digest of this file, set by the ahead-of-time build in `setup.py` (see
@@ -1847,7 +1915,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::arg("key"),
     py::arg("n_point"),
     py::arg("n_code"),
-    py::arg("factors")
+    py::arg("factors"),
+    py::arg("damped") = true
   );
   m.def(
     "atm_backward_cpu",
@@ -1862,7 +1931,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::arg("n_code"),
     py::arg("factors"),
     py::arg("grad"),
-    py::arg("deterministic")
+    py::arg("deterministic"),
+    py::arg("damped") = true
   );
   m.def(
     "atm_fused_cpu",
@@ -1876,6 +1946,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::arg("key"),
     py::arg("n_point"),
     py::arg("n_code"),
-    py::arg("factors")
+    py::arg("factors"),
+    py::arg("damped") = true
   );
 }

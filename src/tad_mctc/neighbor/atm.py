@@ -76,6 +76,7 @@ from typing import Any
 import torch
 
 from ..autograd.checks import in_transform, is_functorch_tensor
+from ..storch.elemental import safe_divide
 from ..typing import Tensor
 from . import _native
 from .triangles import Triangles
@@ -85,6 +86,27 @@ __all__ = ["atm_energy", "runs_natively"]
 
 _CHUNK = 65_536
 """Candidates per chunk of the PyTorch sum, :func:`_atm_torch`."""
+
+
+def _load_native(triangles: Triangles, *tensors: Tensor) -> Any | None:
+    """Return the loaded native module when ATM can run natively, else
+    ``None``."""
+    # Any active transform, also one that maps over something else than
+    # the factors (e.g. `s9`): an `autograd.Function` would need a rule
+    # for it (and has no `jvp` for forward-mode AD).
+    if in_transform() or any(
+        is_functorch_tensor(t) for t in (triangles.first, *tensors)
+    ):
+        return None
+
+    if any(t.device.type != "cpu" for t in (triangles.first, *tensors)):
+        return None
+
+    dtypes = {t.dtype for t in tensors}
+    if len(dtypes) != 1 or not dtypes <= set(_native.SUPPORTED_DTYPES):
+        return None
+
+    return _native._load()
 
 
 def runs_natively(triangles: Triangles, *tensors: Tensor) -> bool:
@@ -108,19 +130,7 @@ def runs_natively(triangles: Triangles, *tensors: Tensor) -> bool:
         tensors not on the CPU or of another dtype, under ``torch.compile``,
         ``vmap``, ``forward_ad``, or another ``torch.func`` transform.
     """
-    # Any active transform, also one that maps over something else than
-    # the factors (e.g. `s9`): an `autograd.Function` would need a rule
-    # for it (and has no `jvp` for forward-mode AD).
-    if in_transform() or any(
-        is_functorch_tensor(t) for t in (triangles.first, *tensors)
-    ):
-        return False
-    if any(t.device.type != "cpu" for t in (triangles.first, *tensors)):
-        return False
-    dtypes = {t.dtype for t in tensors}
-    if len(dtypes) != 1 or not dtypes <= set(_native.SUPPORTED_DTYPES):
-        return False
-    return _native._load() is not None
+    return _load_native(triangles, *tensors) is not None
 
 
 def atm_energy(
@@ -161,15 +171,15 @@ def atm_energy(
     Tensor | None
         ``(n_point,)``, or ``None`` where the extension does not run: not
         requested or not loaded, not on the CPU, under ``torch.compile``,
-        ``vmap`` or another ``torch.func`` transform. The caller then sums
-        the triangles itself.
+        ``vmap``, ``forward_ad``, or another ``torch.func`` transform. The
+        caller then sums the triangles itself.
     """
     z, coefficient = (None, 0.0) if damping is None else damping
     factors = (u, g) if z is None else (u, g, z)
-    if not runs_natively(triangles, *factors):
+    module = _load_native(triangles, *factors)
+    if module is None:
         return None
-    module = _native._load()
-    assert module is not None, "checked by `runs_natively`"
+
     # Several threads add the sums of the backward pass atomically, in an
     # order that varies from run to run: deterministically, it takes one
     # thread, and the forward pass keeps its own.
@@ -200,7 +210,8 @@ class _ATM(torch.autograd.Function):
         module: Any,
         fuse: bool,
     ) -> Tensor:
-        factors = _packed(u, g, z, coefficient)
+        damped = z is not None
+        factors = _packed(u, g, z, coefficient, need_inv_u=fuse)
         ctx.save_for_backward(u, g, z)
         ctx.coefficient = coefficient
         ctx.triangles = triangles
@@ -208,9 +219,11 @@ class _ATM(torch.autograd.Function):
         ctx.ones = None
         energy: Tensor
         if fuse:
-            energy, ctx.ones = module.atm_fused_cpu(*_index(triangles), factors)
+            energy, ctx.ones = module.atm_fused_cpu(
+                *_index(triangles), factors, damped
+            )
         else:
-            energy = module.atm_cpu(*_index(triangles), factors)
+            energy = module.atm_cpu(*_index(triangles), factors, damped)
         return energy
 
     @staticmethod
@@ -227,6 +240,7 @@ class _ATM(torch.autograd.Function):
         # the `g`, so d/dg = sum(w e) / g, and depends on `z` through
         # `D = 1 + bZ`, so d/dz = -sum(w e bZ/D) / z. Both sums are zero
         # where `g` or `z` is (no triangle).
+        damped = z is not None
         sums = _scaled_sums(ctx.triangles, ctx.ones, grad)
         if sums is None:
             sums = ctx.module.atm_backward_cpu(
@@ -234,11 +248,20 @@ class _ATM(torch.autograd.Function):
                 _packed(u, g, z, ctx.coefficient),
                 grad.contiguous(),
                 torch.are_deterministic_algorithms_enabled(),
+                damped,
             )
-        du, we, wx = sums.unbind(1)
-        dg = we / torch.where(g != 0, g, 1.0)
-        dz = None if z is None else -wx / torch.where(z != 0, z, 1.0)
-        return du, dg, dz, *nones
+
+        need_u, need_g, need_z = ctx.needs_input_grad[:3]
+        return (
+            sums[:, 0].clone() if need_u else None,
+            safe_divide(sums[:, 1], g, eps=1.0) if need_g else None,
+            (
+                safe_divide(sums[:, 2], z, eps=1.0).neg_()
+                if need_z and z is not None
+                else None
+            ),
+            *nones,
+        )
 
 
 def _scaled_sums(
@@ -254,48 +277,57 @@ def _scaled_sums(
     """
     if ones is None:
         return None
-    _, centre, other, _, _ = (
-        triangles._plain()
-    )  # pylint: disable=protected-access
-    weight = w.index_select(0, centre)
-    if not torch.equal(weight, w.index_select(0, other)):
+
+    if w.numel() == 0:
+        return ones
+
+    # Fast path for uniform weights (e.g. forces from `energy.sum()`): check
+    # `w` of length `n_point` before gathering over `n_entry` pairs.
+    if w.stride(0) == 0 or bool((w == w[0]).all()):
+        scale = float(w[0].item())
+        if not math.isnan(scale):
+            return ones if scale == 1.0 else ones * scale
+
+    weight = w.index_select(0, triangles.centre)
+    if not torch.equal(weight, w.index_select(0, triangles.other)):
         return None
+
     return ones * weight.unsqueeze(-1)
 
 
 def _packed(
-    u: Tensor, g: Tensor, z: Tensor | None, coefficient: float
+    u: Tensor,
+    g: Tensor,
+    z: Tensor | None,
+    coefficient: float,
+    *,
+    need_inv_u: bool = True,
 ) -> Tensor:
     """The factors of the kernels, ``(u, g, z, 1 / u)``, one row per entry,
     so that a kernel reads a side from one place, with the coefficient
     folded into ``z``: the kernels damp by ``1 / (1 + z z z)``, which spares
     them a multiplication. Formed where a kernel needs them, not kept from
     the forward to the backward pass."""
-    if z is None:
-        z = torch.zeros_like(u)
-    else:
-        z = z * math.copysign(abs(coefficient) ** (1.0 / 3.0), coefficient)
-    return torch.stack([u, g, z, 1.0 / u], dim=1)
+    z_col = (
+        u
+        if z is None
+        else z * math.copysign(abs(coefficient) ** (1.0 / 3.0), coefficient)
+    )
+    inv_u = 1.0 / u if need_inv_u else u
+    return torch.stack([u, g, z_col, inv_u], dim=1)
 
 
 def _index(triangles: Triangles) -> tuple[Any, ...]:
     """The arguments of the index to a kernel of the extension."""
     return (
-        *triangles._plain(),  # pylint: disable=protected-access
+        triangles.first,
+        triangles.centre,
+        triangles.other,
+        triangles.code if triangles.periodic else None,
+        triangles.key,
         triangles.n_point,
         int(triangles.base.item()) ** 3,
     )
-
-
-def _damping_denominator(
-    sides: tuple[Tensor, ...], z: Tensor | None, coefficient: float
-) -> tuple[Tensor | float, tuple[Tensor, Tensor, Tensor] | None]:
-    """``D = 1 + b z z z`` of the triangles with `sides`, one without
-    damping, and the factors `z` of their sides."""
-    if z is None:
-        return 1.0, None
-    z1, z2, z3 = (z.index_select(0, s) for s in sides)
-    return 1.0 + coefficient * (z1 * z2 * z3), (z1, z2, z3)
 
 
 def _atm_torch(
@@ -304,16 +336,22 @@ def _atm_torch(
     g: Tensor,
     damping: tuple[Tensor, float] | None = None,
 ) -> Tensor:
-    """:func:`atm_energy` in PyTorch, eagerly: the reference of the
-    tests."""
+    """:func:`atm_energy` in PyTorch, eagerly: used for higher-order
+    derivatives (``create_graph=True``) and as the test reference."""
     z, coefficient = (None, 0.0) if damping is None else damping
     energy = u.new_zeros(triangles.n_point)
     total = int(triangles.first[-1].item())
     for start in range(0, total, _CHUNK):
         tri = triangles.chunk(start, min(_CHUNK, total - start), compact=True)
-        u1, u2, u3 = (u.index_select(0, s) for s in tri[3:6])
-        g1, g2, g3 = (g.index_select(0, s) for s in tri[3:6])
-        big_d, _ = _damping_denominator(tri[3:6], z, coefficient)
+        sides = tri[3:6]
+        u1, u2, u3 = (u.index_select(0, s) for s in sides)
+        g1, g2, g3 = (g.index_select(0, s) for s in sides)
+        if z is None:
+            big_d: Tensor | float = 1.0
+        else:
+            z1, z2, z3 = (z.index_select(0, s) for s in sides)
+            big_d = 1.0 + coefficient * (z1 * z2 * z3)
+
         angular = (u1 + u2 - u3) * (u1 - u2 + u3) * (u2 + u3 - u1)
         e = (g1 * g2 * g3) * (1.0 + 0.375 * angular / (u1 * u2 * u3)) / big_d
         energy = energy.index_add(0, tri.idx_c, e)
@@ -332,46 +370,17 @@ def _atm_vjp_torch(
 ) -> tuple[Tensor, Tensor, Tensor | None]:
     """
     The partial derivatives of ``sum(w * atm_energy(...))`` by `u`, `g` and
-    `z` (``None`` without damping), in PyTorch, eagerly, differentiable to
-    any order: the backward pass with ``create_graph=True``. Written out,
-    as the kernel's backward pass forms them, rather than by autograd
-    through :func:`_atm_torch`: the factors of a consumer depend on each
-    other (`g` and `z` on `u`), and autograd would give the total derivative
-    by `u`, through them too. Unlike the kernel's, the derivative by a `g`
-    of zero is the full one.
+    `z` (``None`` without damping), differentiable to any order: the backward
+    pass with ``create_graph=True``. Uses ``torch.func.vjp`` over
+    :func:`_atm_torch` so `u`, `g` and `z` are differentiated as independent
+    primals even when the caller's `g` or `z` depend on `u`.
     """
-    du, dg = torch.zeros_like(u), torch.zeros_like(g)
-    dz = None if z is None else torch.zeros_like(z)
-    total = int(triangles.first[-1].item())
-    for start in range(0, total, _CHUNK):
-        tri = triangles.chunk(start, min(_CHUNK, total - start), compact=True)
-        sides = tri[3:6]
-        u1, u2, u3 = (u.index_select(0, s) for s in sides)
-        g1, g2, g3 = (g.index_select(0, s) for s in sides)
-        big_d, zs = _damping_denominator(sides, z, coefficient)
-        weight = (
-            w.index_select(0, tri.idx_c)
-            + w.index_select(0, tri.idx_j)
-            + w.index_select(0, tri.idx_k)
-        )
-        x, y, c = u1 + u2 - u3, u1 - u2 + u3, u2 + u3 - u1
-        angular = x * y * c
-        big_u = u1 * u2 * u3
-        # `w e = A G`, with the angular factor and the damping in `A`
-        a = weight * (1.0 + 0.375 * angular / big_u) / big_d
-        base = 0.375 * weight * (g1 * g2 * g3) / (big_d * big_u)
-        by_u = (
-            base * (y * c + x * c - x * y - angular / u1),
-            base * (y * c - x * c + x * y - angular / u2),
-            base * (x * c + x * y - y * c - angular / u3),
-        )
-        by_g = (a * g2 * g3, a * g1 * g3, a * g1 * g2)
-        for side, d_u, d_g in zip(sides, by_u, by_g):
-            du = du.index_add(0, side, d_u)
-            dg = dg.index_add(0, side, d_g)
-        if dz is not None and zs is not None:
-            z1, z2, z3 = zs
-            we = a * (g1 * g2 * g3)
-            for side, others in zip(sides, (z2 * z3, z1 * z3, z1 * z2)):
-                dz = dz.index_add(0, side, -coefficient * we * others / big_d)
-    return du, dg, dz
+
+    def atm_of_factors(u_: Tensor, g_: Tensor, *z_opt: Tensor) -> Tensor:
+        damping = (z_opt[0], coefficient) if z_opt else None
+        return _atm_torch(triangles, u_, g_, damping)
+
+    args: tuple[Tensor, ...] = (u, g) if z is None else (u, g, z)
+    _, vjp_fn = torch.func.vjp(atm_of_factors, *args)
+    partials = vjp_fn(w)
+    return partials[0], partials[1], None if z is None else partials[2]
