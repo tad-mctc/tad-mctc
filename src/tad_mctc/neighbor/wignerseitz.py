@@ -67,6 +67,7 @@ from typing import NamedTuple
 import torch
 
 from ..autograd.unwrap import unwrap_all, unwrap_primal, without_transforms
+from ..math import squared_norm
 from ..typing import Tensor
 from ._distance_kernels import active_lattice
 from .images import (
@@ -117,12 +118,6 @@ def _switch(x: Tensor) -> Tensor:
     return t * t * t * (1.0 + x * (3.0 + 6.0 * x))
 
 
-def _norm2(vec: Tensor) -> Tensor:
-    """Squared Euclidean norm along a trailing 3-vector axis."""
-    x, y, z = vec.unbind(-1)
-    return x * x + y * y + z * z
-
-
 @torch.no_grad()
 def _wsc_reduced_shifts(
     positions: Tensor,
@@ -152,18 +147,18 @@ def _wsc_reduced_shifts(
     sij = frac[..., :, None, :] - frac[..., None, :, :]
     diff = sij - torch.round(sij)
     par_vec = diff @ reduced64.unsqueeze(-3)
-    par2 = _norm2(par_vec)
+    par2 = squared_norm(par_vec)
 
     if all_pbc:
         self_mask = par2 < (4.0 * _THRESHOLD)
     else:
         perp = pos64 - frac @ reduced64
-        perp2 = _norm2(perp[..., :, None, :] - perp[..., None, :, :])
+        perp2 = squared_norm(perp[..., :, None, :] - perp[..., None, :, :])
         self_mask = (perp2 + par2) < (4.0 * _THRESHOLD)
 
     # Shortest active reduced lattice vector, used to step away from self
     # images (`perp2 + par2 < 4 * thr`, including `i == j`).
-    lengths2 = _norm2(reduced64)
+    lengths2 = squared_norm(reduced64)
     active_lengths2 = torch.where(periodic, lengths2, math.inf)
     min_length2, kmin = active_lengths2.min(dim=-1)
     safe_min_length2 = torch.where(periodic.any(dim=-1), min_length2, 1.0)
@@ -318,7 +313,7 @@ def wignerseitz_cell(
     # entry `(i, j, k)` points from atom `i` to image `k` of atom `j`
     vectors = positions[..., None, :, :] - positions[..., :, None, :]
     images = vectors[..., None, :] + translations[..., None, None, :, :]
-    distance_squared = _norm2(images)  # (..., nat, nat, n_shift)
+    distance_squared = squared_norm(images)  # (..., nat, nat, n_shift)
 
     # Non-periodic axes have `rep == 0` per lane, so only padded slots of
     # heterogeneous batches need masking out of the nearest-image search.

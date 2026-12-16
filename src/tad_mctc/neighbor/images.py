@@ -68,6 +68,7 @@ import torch
 
 from ..autograd.checks import is_active_transform
 from ..autograd.unwrap import unwrap_all, unwrap_primal, without_transforms
+from ..math import squared_norm
 from ..tree import Node, child, context
 from ..typing import Tensor
 from ._distance_kernels import active_lattice
@@ -579,7 +580,7 @@ def _reduce_basis_transform(a_act64: Tensor) -> Tensor:
     """
     eye = torch.eye(3, dtype=torch.long, device=a_act64.device)
     rows = [a_act64[..., k, :] for k in range(3)]
-    raw_norms2 = [(row * row).sum(-1) for row in rows]
+    raw_norms2 = [squared_norm(row) for row in rows]
     active = [norm2 > 0.0 for norm2 in raw_norms2]
     safe_norms2 = [
         torch.where(is_act, norm2, 1.0)
@@ -595,7 +596,7 @@ def _reduce_basis_transform(a_act64: Tensor) -> Tensor:
             # another equally short basis of the same lattice.
             q_f = torch.round((rows[i] * rows[j]).sum(-1) / safe_norms2[j])
             cand = rows[i] - q_f.unsqueeze(-1) * rows[j]
-            cand_norm2 = (cand * cand).sum(-1)
+            cand_norm2 = squared_norm(cand)
             accept = (
                 active[i]
                 & active[j]

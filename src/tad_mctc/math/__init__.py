@@ -22,3 +22,4 @@ This module provides mathematical utilities and functions.
 """
 
 from .einsum import *
+from .norm import *
