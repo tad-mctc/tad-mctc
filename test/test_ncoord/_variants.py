@@ -72,8 +72,8 @@ _REF_OVERRIDES: dict[str, CNModel] = {
 }
 
 # Single-precision absolute tolerances for variants whose counting function
-# or EN weighting compounds more `float32` roundoff than `pytest.approx`'s
-# default `1e-6` relative tolerance (see `test_reference._assert_close`).
+# or EN weighting compounds more `float32` roundoff than the `1e-6` relative
+# tolerance in `test_reference._assert_close`.
 _FLOAT_ABS_TOLS: dict[str, float] = {
     "cn_gfn2": 1e-5,
     "cn_eeq_en": 1e-5,

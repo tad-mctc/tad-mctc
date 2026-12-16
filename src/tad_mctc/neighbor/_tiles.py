@@ -354,7 +354,7 @@ class Tiles:
         group_counts = torch.bincount(group_id_sorted, minlength=ngroups)
 
         # Cut tiles within each group, not across bin or primary boundaries.
-        rank_in_group = _rank(group_id_sorted, group_counts)
+        rank_in_group = rank_in_groups(group_id_sorted, group_counts)
         ntile_per_group = (group_counts + tile - 1) // tile
         tile_start = torch.cat(
             [ntile_per_group.new_zeros(1), torch.cumsum(ntile_per_group, dim=0)]

@@ -72,7 +72,10 @@ def _factors(
     not live."""
     n = index.slot.shape[-1]
     generator = torch.Generator().manual_seed(7)
-    rand = lambda: torch.rand(n, generator=generator, **DD64)
+
+    def rand() -> Tensor:
+        return torch.rand(n, generator=generator, **DD64)
+
     u = rand() * 30.0 + 2.0
     g = rand()
     g[::5] = 0.0
@@ -128,8 +131,9 @@ def test_matches_pytorch(name: str, coefficient: float | None) -> None:
 
 @pytest.mark.native
 def test_float32() -> None:
-    """In single precision, accumulated in double: no further from the sum
-    in double precision than the PyTorch sum in single precision."""
+    """In single precision, summed across multiple copies per thread: no
+    further from the sum in double precision than the PyTorch sum in single
+    precision."""
     index = _index("molecule")
     u, g, z = (t.detach() for t in _factors(index, torch.float32))
     energy = atm_energy(index, u, g, (z, 6.0))
@@ -336,6 +340,22 @@ def test_deterministic_threads_walk_twice(recorder: _Recorder) -> None:
     assert recorder.calls == ["atm_cpu", "atm_backward_cpu"]
 
 
+@pytest.mark.native
+def test_empty_index() -> None:
+    """An index with no pairs returns zero energies and empty gradients."""
+    structure = hydrogens(torch.empty((0, 3), **DD64))
+    index = Triangles.build(build_neighborlist(structure, 5.0))
+    u = torch.empty((0,), **DD64).requires_grad_()
+    g = torch.empty((0,), **DD64).requires_grad_()
+    z = torch.empty((0,), **DD64).requires_grad_()
+
+    energy = atm_energy(index, u, g, (z, 6.0))
+    assert energy is not None
+    assert energy.shape == (0,)
+    grads = torch.autograd.grad(energy.sum(), (u, g, z))
+    assert all(grad.shape == (0,) for grad in grads)
+
+
 def test_none_without_the_extension(monkeypatch: pytest.MonkeyPatch) -> None:
     """Not requested, the sum steps aside for the caller's own, as
     :func:`runs_natively` tells beforehand."""
@@ -348,28 +368,53 @@ def test_none_without_the_extension(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.native
 def test_none_under_transforms() -> None:
-    """Under ``vmap`` and ``jacrev``, and for a dtype the kernel lacks or
-    mixed ones, the sum steps aside for the caller's own, as
-    :func:`runs_natively` tells beforehand, which elsewhere tells that it
-    runs."""
+    """Under ``vmap``, ``jacrev``, and eager ``forward_ad``, the sum steps
+    aside for the caller's own, as :func:`runs_natively` tells beforehand."""
     index = _index("molecule")
     u, g, z = (t.detach() for t in _factors(index))
     results: list[tuple[Tensor | None, bool]] = []
 
-    def f(x: Tensor) -> Tensor:
+    def eval_atm(x: Tensor) -> Tensor:
         results.append(
             (atm_energy(index, x, g, (z, 6.0)), runs_natively(index, x))
         )
         return x.sum()
 
-    torch.func.vmap(f)(u.unsqueeze(0).expand(2, -1))
-    torch.func.jacrev(f)(u)
-    for uu, gg, zz in ((u.half(), g.half(), z.half()), (u.float(), g, z)):
+    torch.func.vmap(eval_atm)(u.unsqueeze(0).expand(2, -1))
+    torch.func.jacrev(eval_atm)(u)
+
+    with torch.autograd.forward_ad.dual_level():
+        u_dual = torch.autograd.forward_ad.make_dual(u, torch.ones_like(u))
         results.append(
             (
-                atm_energy(index, uu, gg, (zz, 6.0)),
-                runs_natively(index, uu, gg, zz),
+                atm_energy(index, u_dual, g, (z, 6.0)),
+                runs_natively(index, u_dual, g, z),
             )
         )
-    assert results == [(None, False)] * 4
+
+    assert results == [(None, False)] * 3
     assert runs_natively(index, u, g, z)
+
+
+@pytest.mark.native
+def test_none_for_unsupported_dtypes() -> None:
+    """Unsupported or mixed factor dtypes step aside for the caller's own
+    sum."""
+    index = _index("molecule")
+    u, g, z = (t.detach() for t in _factors(index))
+
+    for uu, gg, zz in ((u.half(), g.half(), z.half()), (u.float(), g, z)):
+        assert not runs_natively(index, uu, gg, zz)
+        assert atm_energy(index, uu, gg, (zz, 6.0)) is None
+
+
+@pytest.mark.native
+def test_none_for_non_cpu_device() -> None:
+    """Non-CPU index or factor tensors step aside for the caller's own sum."""
+    index = _index("molecule")
+    u, g, z = (t.detach() for t in _factors(index))
+    meta_index = index.to(device=torch.device("meta"))
+
+    assert not runs_natively(meta_index, u, g, z)
+    assert atm_energy(meta_index, u, g, (z, 6.0)) is None
+    assert not runs_natively(index, u.to("meta"), g.to("meta"), z.to("meta"))

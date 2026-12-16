@@ -72,19 +72,14 @@ import torch
 from torch.utils import _pytree as pytree
 
 from ..autograd.checks import is_vmapped
-from ..autograd.unwrap import unwrap_gradtracking
+from ..autograd.unwrap import unwrap_primal, without_transforms
 from ..batch.sorting import rank_in_groups
+from ..tools.compile import is_compiling
 from ..tree import Node, child, context
 from ..tree.utils import combine
 from ..typing import Tensor
 from . import _native
-from .list import (
-    _IDX_DTYPE,
-    _IDX_MAX,
-    NeighborList,
-    _bucket_capacity,
-    _pop_transform_layers,
-)
+from .list import _IDX_DTYPE, _IDX_MAX, NeighborList, _bucket_capacity
 
 if TYPE_CHECKING:
     from ..io.structure import Structure
@@ -501,11 +496,11 @@ class Triangles(Node):
         and ``key``, for the native extension. Index data without a
         gradient: under ``jacrev`` or ``jacfwd``, the extension reads the
         plain tensors under the grad-tracking wrappers, with the transforms
-        set aside (:func:`~tad_mctc.neighbor.list._pop_transform_layers`), as
+        set aside (:class:`~tad_mctc.autograd.unwrap.without_transforms`), as
         a list build does (see ``_outside_transforms``).
         """
         first, centre, other, code, key = (
-            unwrap_gradtracking(t)
+            unwrap_primal(t)
             for t in (self.first, self.centre, self.other, self.code, self.key)
         )
         return first, centre, other, code if self.periodic else None, key
@@ -516,7 +511,7 @@ class Triangles(Node):
         if self.first.device.type != "cpu":
             return None
 
-        if torch.compiler.is_compiling():
+        if is_compiling():  # pragma: no cover - Dynamo-traced
             if _native.loaded() is None:
                 return None
 
@@ -535,9 +530,13 @@ class Triangles(Node):
             if is_vmapped(self.first) or _native._load() is None:
                 return None
 
-            with _pop_transform_layers():
+            with without_transforms():
                 rows, valid = _native.triangle_candidates(
-                    *self._plain(), self.base, self.n_point, start, size
+                    *self._plain(),
+                    unwrap_primal(self.base),
+                    self.n_point,
+                    start,
+                    size,
                 )
 
         idx_c, idx_j, idx_k, side_cj, side_ck, side_jk = rows.unbind(0)
@@ -551,7 +550,8 @@ class Triangles(Node):
         rows = None
         if self.first.device.type == "cpu" and not is_vmapped(self.first):
             first, centre, other, code, key = self._plain()
-            with _pop_transform_layers():
+            n_code = int(unwrap_primal(self.base).item()) ** 3
+            with without_transforms():
                 rows = _native.triangles_native(
                     first,
                     centre,
@@ -559,7 +559,7 @@ class Triangles(Node):
                     code,
                     key,
                     n_point=self.n_point,
-                    n_code=int(self.base.item()) ** 3,
+                    n_code=n_code,
                     start=start,
                     size=size,
                 )

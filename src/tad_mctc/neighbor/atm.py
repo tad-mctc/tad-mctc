@@ -74,11 +74,8 @@ import math
 from typing import Any
 
 import torch
-from torch._C._functorch import (  # pyright: ignore[reportMissingImports]
-    peek_interpreter_stack,
-)
 
-from ..autograd.checks import is_functorch_tensor
+from ..autograd.checks import in_transform, is_functorch_tensor
 from ..typing import Tensor
 from . import _native
 from .triangles import Triangles
@@ -109,15 +106,13 @@ def runs_natively(triangles: Triangles, *tensors: Tensor) -> bool:
     bool
         ``False`` where the extension is not requested or not loaded, for
         tensors not on the CPU or of another dtype, under ``torch.compile``,
-        ``vmap`` or another ``torch.func`` transform.
+        ``vmap``, ``forward_ad``, or another ``torch.func`` transform.
     """
     # Any active transform, also one that maps over something else than
     # the factors (e.g. `s9`): an `autograd.Function` would need a rule
-    # for it.
-    if (
-        torch.compiler.is_compiling()
-        or peek_interpreter_stack() is not None
-        or any(is_functorch_tensor(t) for t in (triangles.first, *tensors))
+    # for it (and has no `jvp` for forward-mode AD).
+    if in_transform() or any(
+        is_functorch_tensor(t) for t in (triangles.first, *tensors)
     ):
         return False
     if any(t.device.type != "cpu" for t in (triangles.first, *tensors)):
@@ -145,7 +140,8 @@ def atm_energy(
     A triangle with a side of ``g = 0`` is skipped, with a zero derivative
     by that ``g``: the consumer sets ``g`` to zero for the pairs that are not
     live (beyond the cutoff, padding), whose gradient it drops anyway. A
-    factor folded into ``g`` must therefore not be zero for a live pair.
+    factor folded into ``g`` (and ``z`` when `damping` is given) must
+    therefore not be zero for a live pair.
 
     Parameters
     ----------

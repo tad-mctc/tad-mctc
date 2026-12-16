@@ -756,6 +756,12 @@ def _(
 ) -> tuple[tuple[Tensor, Tensor], tuple[int, int]]:
     # A stacked index (one per system, see `Triangles.build` on a stacked
     # list), traced under `torch.compile`: each system's candidates in turn.
+    if info.batch_size == 0:
+        return (
+            first.new_empty((0, 6, size)),
+            first.new_empty((0, size), dtype=torch.bool),
+        ), (0, 0)
+
     def system(t: Tensor | None, dim: int | None, i: int) -> Tensor | None:
         return t if t is None or dim is None else t.select(dim, i)
 

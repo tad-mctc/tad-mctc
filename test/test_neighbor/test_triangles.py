@@ -30,6 +30,7 @@ import torch
 from torch.utils import _pytree as pytree
 
 from tad_mctc.io.structure import Structure, pack_structures
+from tad_mctc.neighbor import _native
 from tad_mctc.neighbor.list import (
     NeighborList,
     build_neighborlist,
@@ -829,6 +830,128 @@ def test_native_chunk_compiles() -> None:
     assert any("tad_mctc.triangle_candidates" in graph for graph in graphs)
     for value, expected in zip(got, want):
         assert torch.equal(value, expected)
+
+
+@cpu_only
+@requires_compile
+@pytest.mark.native
+@pytest.mark.parametrize("kind", ["molecules", "cells"])
+@pytest.mark.usefixtures("reset_dynamo")
+def test_native_stacked_chunk_compiles(kind: str) -> None:
+    """Under ``torch.compile(vmap(...), fullgraph=True)``, a stacked index
+    uses the custom operator's ``vmap`` rule and matches eager decoding."""
+    split = split_by_system(build_neighborlist(_stacked_batch(kind), 7.1))
+    stacked = Triangles.build(split)
+    graphs: list[str] = []
+
+    def backend(gm: torch.fx.GraphModule, _: list[Tensor]) -> object:
+        graphs.append(str(gm.graph))
+        return gm.forward
+
+    def decode(index: Triangles) -> tuple[Tensor, ...]:
+        return tuple(index.chunk(0, stacked.capacity))
+
+    want = torch.func.vmap(decode)(stacked)
+    got = torch.compile(
+        torch.func.vmap(decode), backend=backend, fullgraph=True
+    )(stacked)
+    assert any("tad_mctc.triangle_candidates" in graph for graph in graphs)
+    for value, expected in zip(got, want):
+        assert torch.equal(value, expected)
+
+
+@cpu_only
+@pytest.mark.native
+@pytest.mark.parametrize("kind", ["molecules", "cells"])
+def test_native_triangle_candidates_vmap(kind: str) -> None:
+    """Eager ``vmap`` over :func:`_native.triangle_candidates` matches
+    per-system decoding and handles empty batches."""
+    assert _native._load() is not None
+    split = split_by_system(build_neighborlist(_stacked_batch(kind), 7.1))
+    stacked = Triangles.build(split)
+    code = stacked.code if stacked.periodic else None
+
+    def call_candidates(
+        first: Tensor,
+        centre: Tensor,
+        other: Tensor,
+        code_i: Tensor | None,
+        key: Tensor,
+        base: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        return _native.triangle_candidates(
+            first, centre, other, code_i, key, base, stacked.n_point, 0, 8
+        )
+
+    in_dims = (0, 0, 0, 0 if code is not None else None, 0, 0)
+    rows, valid = torch.func.vmap(call_candidates, in_dims=in_dims)(
+        stacked.first,
+        stacked.centre,
+        stacked.other,
+        code,
+        stacked.key,
+        stacked.base,
+    )
+    for b in range(stacked.first.shape[0]):
+        mine = pytree.tree_map(lambda t, idx=b: t[idx], stacked)
+        chunk = mine.chunk(0, 8)
+        assert torch.equal(rows[b], torch.stack(chunk[:6]))
+        assert torch.equal(valid[b], chunk.valid)
+
+    empty_code = None if code is None else code[:0]
+    empty_rows, empty_valid = torch.func.vmap(call_candidates, in_dims=in_dims)(
+        stacked.first[:0],
+        stacked.centre[:0],
+        stacked.other[:0],
+        empty_code,
+        stacked.key[:0],
+        stacked.base[:0],
+    )
+    assert empty_rows.shape == (0, 6, 8)
+    assert empty_valid.shape == (0, 8)
+
+
+@pytest.mark.native
+def test_non_cpu_device_skips_native() -> None:
+    """Non-CPU indices skip the native triangle decoders and fall back to the
+    PyTorch path."""
+    _, triangles = _index()
+    meta = triangles.to(device=torch.device("meta"))
+
+    chunk = meta.chunk(0, 4)
+    assert chunk.idx_c.device.type == "meta"
+    assert chunk.idx_c.shape == (4,)
+
+    assert (
+        _native.triangles_native(
+            meta.first,
+            meta.centre,
+            meta.other,
+            meta.code if meta.periodic else None,
+            meta.key,
+            n_point=meta.n_point,
+            n_code=1,
+            start=0,
+            size=4,
+        )
+        is None
+    )
+
+
+@pytest.mark.native
+def test_compact_under_vmap_skips_native() -> None:
+    """Compact decoding under ``vmap`` skips the native decoder and fails in
+    the data-dependent PyTorch fallback."""
+    split = split_by_system(
+        build_neighborlist(_stacked_batch("molecules"), 7.1)
+    )
+    stacked = Triangles.build(split)
+
+    def compact_chunk(index: Triangles) -> Tensor:
+        return index.chunk(0, 4, compact=True).idx_c
+
+    with pytest.raises(RuntimeError):
+        torch.func.vmap(compact_chunk)(stacked)
 
 
 def _stacked_batch(kind: str) -> Structure:

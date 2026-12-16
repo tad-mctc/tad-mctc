@@ -378,8 +378,12 @@ def test_min_capacity(kind: str) -> None:
     one = build_neighborlist(structure, cutoffs[0], min_capacity=floor[0])
     assert one.idx_i.shape[-1] == floor[0]
 
+
+def test_min_capacity_rejects_wrong_length() -> None:
+    """`min_capacity` length must match `cutoffs` when non-empty."""
+    structure = _floor_structure("molecule")
     with pytest.raises(ValueError, match="least capacities"):
-        build_neighborlists(structure, cutoffs, min_capacity=floor[:1])
+        build_neighborlists(structure, (4.0, 6.0), min_capacity=(100,))
 
 
 def test_stale_with_zero_skin_is_always_true() -> None:

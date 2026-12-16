@@ -670,6 +670,33 @@ def test_padded_output_without_candidates() -> None:
 
 
 @pytest.mark.native
+def test_periodic_min_capacity_matches_python_path() -> None:
+    """Fused native periodic search and the Python fallback apply the same
+    `min_capacity` floor and produce identical pairs and zero-padded shifts."""
+    generator = torch.Generator().manual_seed(4)
+    positions = torch.rand(60, 3, generator=generator, dtype=torch.float64)
+    lattice = torch.eye(3, dtype=torch.float64) * 10.0
+    structure = hydrogens(positions * 10.0, lattice=lattice)
+    cutoffs = (3.0, 4.5)
+    plain = build_neighborlists(structure, cutoffs, distance_kernel="broadcast")
+    floor = (plain[0].idx_i.shape[-1] + 5000, 1)
+
+    native_lists = build_neighborlists(
+        structure, cutoffs, min_capacity=floor, distance_kernel="native"
+    )
+    python_lists = build_neighborlists(
+        structure, cutoffs, min_capacity=floor, distance_kernel="broadcast"
+    )
+    for nat_nbl, py_nbl in zip(native_lists, python_lists):
+        assert torch.equal(nat_nbl.idx_i, py_nbl.idx_i)
+        assert torch.equal(nat_nbl.idx_j, py_nbl.idx_j)
+        assert torch.equal(nat_nbl.shift, py_nbl.shift)
+        assert nat_nbl.overflow == py_nbl.overflow
+    assert native_lists[0].idx_i.shape[-1] == floor[0]
+    assert native_lists[1].idx_i.shape[-1] == plain[1].idx_i.shape[-1]
+
+
+@pytest.mark.native
 def test_native_matches_dense_reference() -> None:
     """Cross-check against an independent, dense all-pairs computation --
     not just against the Python chunked path -- so a bug shared by both
