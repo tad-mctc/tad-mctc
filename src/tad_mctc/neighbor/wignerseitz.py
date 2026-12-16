@@ -70,10 +70,11 @@ from ..autograd.unwrap import unwrap_all, unwrap_primal, without_transforms
 from ..typing import Tensor
 from ._distance_kernels import active_lattice
 from .images import (
-    _ActiveCell,
-    _validate_active_cell,
+    _active_metric,
+    _mctclib_shifts_batched,
+    _reduce_basis_transform,
+    _validate_active_lattice,
     lattice_shifts_mctclib,
-    reduce_basis,
 )
 
 __all__ = ["WignerSeitzCell", "wignerseitz_cell"]
@@ -116,44 +117,20 @@ def _switch(x: Tensor) -> Tensor:
     return t * t * t * (1.0 + x * (3.0 + 6.0 * x))
 
 
-def _decode_mctclib_axis(
-    offset: Tensor, block: Tensor
-) -> tuple[Tensor, Tensor, Tensor]:
-    """Decode one ``(|n|, n_signs, remainder)`` axis in mctc-lib order."""
-    mag = (offset // block + 1) // 2
-    n_signs = torch.where(mag > 0, 2, 1)
-    rem = offset - (2 * mag - 1).clamp_min(0) * block
-    return mag, n_signs, rem
-
-
-def _mctclib_shifts_batched(rep: Tensor, max_n: int) -> tuple[Tensor, Tensor]:
-    """
-    Per-lane reduced-basis shifts in :func:`.lattice_shifts_mctclib` order,
-    padded to ``max_n`` with a boolean validity mask.
-    """
-    width = 2 * rep + 1
-    w1, w2 = width[..., 1:2], width[..., 2:3]
-    n_lane = width.prod(dim=-1)
-    idx = torch.arange(max_n, dtype=torch.long, device=rep.device)
-    valid = idx < n_lane.unsqueeze(-1)
-    k = torch.where(valid, idx, 0)
-
-    # Invert mctc-lib's `(ix, iy, iz, jx, jy, jz)` loop order per lane:
-    # magnitude 0 emits 1 sign (+), every magnitude > 0 emits 2 (+, -).
-    ix, s0, off0 = _decode_mctclib_axis(k, w1 * w2)
-    iy, s1, off1 = _decode_mctclib_axis(off0, s0 * w2)
-    iz, s2, off2 = _decode_mctclib_axis(off1, s0 * s1)
-
-    jz = torch.where((off2 % s2) == 0, 1, -1)
-    r1 = off2 // s2
-    jy = torch.where((r1 % s1) == 0, 1, -1)
-    jx = torch.where((r1 // s1) == 0, 1, -1)
-    return torch.stack((ix * jx, iy * jy, iz * jz), dim=-1), valid
+def _norm2(vec: Tensor) -> Tensor:
+    """Squared Euclidean norm along a trailing 3-vector axis."""
+    x, y, z = vec.unbind(-1)
+    return x * x + y * y + z * z
 
 
 @torch.no_grad()
 def _wsc_reduced_shifts(
-    positions: Tensor, cell: _ActiveCell
+    positions: Tensor,
+    reduced64: Tensor,
+    pinv: Tensor,
+    inv_spacing: Tensor,
+    periodic: Tensor,
+    all_pbc: bool,
 ) -> tuple[Tensor, Tensor | None]:
     """
     Reduced-basis candidate shifts covering every competing nearest image
@@ -166,66 +143,47 @@ def _wsc_reduced_shifts(
     ``max(n_lane)`` instead of taking the Cartesian product of per-axis
     maxima across lanes.
     """
-    reduced64 = cell.a_act
-    periodic = cell.periodic
-    with without_transforms():
-        per_u = unwrap_all(periodic)
-        if (
-            unwrap_all(positions).numel() == 0
-            or unwrap_all(reduced64).numel() == 0
-            or not bool(per_u.any())
-        ):
-            n_red = lattice_shifts_mctclib(
-                (0, 0, 0), origin=True, device=positions.device
-            )
-            return n_red, None
-
-        all_pbc = bool(per_u.all())
-
     pos64 = positions.to(dtype=torch.float64)
 
     # Fractional coordinates in the reduced periodic subspace and rounded
     # reduced-lattice candidate offsets. `torch.round` rounds half-to-even
     # (vs. Fortran `anint`, half away from zero); both give valid upper bounds.
-    frac = pos64 @ cell.pinv
+    frac = pos64 @ pinv
     sij = frac[..., :, None, :] - frac[..., None, :, :]
     diff = sij - torch.round(sij)
     par_vec = diff @ reduced64.unsqueeze(-3)
-    par2 = (par_vec * par_vec).sum(-1)
+    par2 = _norm2(par_vec)
 
     if all_pbc:
         self_mask = par2 < (4.0 * _THRESHOLD)
     else:
         perp = pos64 - frac @ reduced64
-        perp_diff = perp[..., :, None, :] - perp[..., None, :, :]
-        perp2 = (perp_diff * perp_diff).sum(-1)
+        perp2 = _norm2(perp[..., :, None, :] - perp[..., None, :, :])
         self_mask = (perp2 + par2) < (4.0 * _THRESHOLD)
 
     # Shortest active reduced lattice vector, used to step away from self
     # images (`perp2 + par2 < 4 * thr`, including `i == j`).
-    lengths = reduced64.norm(dim=-1)
-    active_lengths = torch.where(periodic, lengths, math.inf)
-    min_length, kmin = active_lengths.min(dim=-1)
-    safe_min_length = torch.where(periodic.any(dim=-1), min_length, 1.0)
+    lengths2 = _norm2(reduced64)
+    active_lengths2 = torch.where(periodic, lengths2, math.inf)
+    min_length2, kmin = active_lengths2.min(dim=-1)
+    safe_min_length2 = torch.where(periodic.any(dim=-1), min_length2, 1.0)
 
     step = (
         torch.trunc(
             (2.0 * math.sqrt(_THRESHOLD) + par2.sqrt())
-            / safe_min_length[..., None, None]
+            / safe_min_length2.sqrt()[..., None, None]
         )
         + 1.0
     )
-    a_min = reduced64.gather(
-        -2, kmin[..., None, None].expand(*kmin.shape, 1, 3)
-    )
-    step_par2 = ((par_vec + step.unsqueeze(-1) * a_min.unsqueeze(-3)) ** 2).sum(
-        -1
+    a_min = torch.take_along_dim(reduced64, kmin[..., None, None], dim=-2)
+    par_dot = (par_vec @ a_min.mT.unsqueeze(-3)).squeeze(-1)
+    step_par2 = par2 + step * (
+        2.0 * par_dot + step * safe_min_length2[..., None, None]
     )
     par2 = torch.where(self_mask, step_par2, par2)
 
     # Cauchy-Schwarz ellipsoid bound per reduced axis (`radius / spacing`),
     # widened for round-off so distant unwrapped pairs do not lose edge images.
-    inv_spacing = torch.where(periodic, 1.0 / cell.spacing, 0.0)
     pair_bound = (
         sij.abs()
         + (par2 + _TOLERANCE).sqrt().unsqueeze(-1)
@@ -234,11 +192,11 @@ def _wsc_reduced_shifts(
     bound = pair_bound.amax(dim=(-3, -2))
     bound = bound + _THRESHOLD * (1.0 + bound)
 
+    rep = bound.trunc()
     with without_transforms():
-        bound_u = unwrap_all(bound).reshape(-1, 3)
-        rep_u = bound_u.trunc()
+        rep_u = unwrap_all(rep).reshape(-1, 3)
         counts_u = (2.0 * rep_u + 1.0).prod(dim=-1)
-        lanes_ok = torch.isfinite(bound_u).all(dim=-1) & (
+        lanes_ok = torch.isfinite(rep_u).all(dim=-1) & (
             counts_u <= _MAX_WSC_TRANS
         )
         if not bool(lanes_ok.all()):
@@ -249,17 +207,17 @@ def _wsc_reduced_shifts(
         rep_int = rep_u.long()
         rep_min = rep_int.amin(dim=0).tolist()
         rep_max = rep_int.amax(dim=0).tolist()
+        if rep_min == rep_max:
+            n_red = lattice_shifts_mctclib(
+                (rep_max[0], rep_max[1], rep_max[2]),
+                origin=True,
+                device=positions.device,
+            )
+            return n_red, None
+
         max_n = int(counts_u.max().item())
 
-    if rep_min == rep_max:
-        n_red = lattice_shifts_mctclib(
-            (rep_max[0], rep_max[1], rep_max[2]),
-            origin=True,
-            device=positions.device,
-        )
-        return n_red, None
-
-    return _mctclib_shifts_batched(bound.trunc().long(), max_n)
+    return _mctclib_shifts_batched(rep.long(), max_n)
 
 
 def wignerseitz_cell(
@@ -317,29 +275,50 @@ def wignerseitz_cell(
         The adaptive candidate box of any lane exceeds :data:`_MAX_WSC_TRANS`
         (``100_000``) translations or yields non-finite bounds.
     """
-    a_act = active_lattice(lattice, periodic)
-    batch = torch.broadcast_shapes(
-        positions.shape[:-2], lattice.shape[:-2], periodic.shape[:-1]
-    )
     with torch.no_grad():
+        pos_det = unwrap_primal(positions)
         per_det = unwrap_primal(periodic)
-        reduced64, transform = reduce_basis(
-            unwrap_primal(lattice).to(dtype=torch.float64), per_det
+        a_act64, _, _ = _validate_active_lattice(
+            unwrap_primal(lattice), per_det
         )
-        reduced_cell = _validate_active_cell(reduced64, per_det)
-        n_red, shift_valid = _wsc_reduced_shifts(
-            unwrap_primal(positions), reduced_cell
-        )
-        shifts = n_red @ transform
+        with without_transforms():
+            per_u = unwrap_all(per_det)
+            n_per = int(per_u.sum().item())
+            empty_or_0d = (
+                unwrap_all(pos_det).numel() == 0
+                or unwrap_all(a_act64).numel() == 0
+                or n_per == 0
+            )
+            all_pbc = n_per == per_u.numel()
 
-    # (..., n_shift, 3): `a_act` masks inactive rows so non-periodic axes
-    # never leak values or gradients.
-    translations = shifts.to(positions.dtype) @ a_act
+        if empty_or_0d:
+            shifts = torch.zeros(
+                (1, 3), dtype=torch.long, device=positions.device
+            )
+            shift_valid: Tensor | None = None
+        else:
+            transform = _reduce_basis_transform(a_act64)
+            reduced64 = transform.to(dtype=torch.float64) @ a_act64
+            inv_metric = torch.linalg.inv(_active_metric(reduced64, per_det))
+            pinv = reduced64.mT @ inv_metric
+            inv_spacing = torch.where(
+                per_det, inv_metric.diagonal(dim1=-2, dim2=-1).sqrt(), 0.0
+            )
+            n_red, shift_valid = _wsc_reduced_shifts(
+                pos_det, reduced64, pinv, inv_spacing, per_det, all_pbc
+            )
+            shifts = n_red @ transform
+
+    # (..., n_shift, 3): `active_lattice` masks inactive rows so non-periodic
+    # axes never leak values or gradients.
+    translations = shifts.to(positions.dtype) @ active_lattice(
+        lattice, periodic
+    )
 
     # entry `(i, j, k)` points from atom `i` to image `k` of atom `j`
     vectors = positions[..., None, :, :] - positions[..., :, None, :]
     images = vectors[..., None, :] + translations[..., None, None, :, :]
-    distance_squared = (images * images).sum(-1)  # (..., nat, nat, n_shift)
+    distance_squared = _norm2(images)  # (..., nat, nat, n_shift)
 
     # Non-periodic axes have `rep == 0` per lane, so only padded slots of
     # heterogeneous batches need masking out of the nearest-image search.
@@ -363,4 +342,6 @@ def wignerseitz_cell(
     # The reference has weight one, unless the pair has no image at all.
     total = shape.sum(-1, keepdim=True)
     weights = shape / torch.where(total > 0, total, 1.0)
-    return WignerSeitzCell(shifts=shifts.expand(*batch, -1, 3), weights=weights)
+    return WignerSeitzCell(
+        shifts=shifts.expand(*weights.shape[:-3], -1, 3), weights=weights
+    )

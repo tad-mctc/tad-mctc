@@ -579,30 +579,33 @@ def _reduce_basis_transform(a_act64: Tensor) -> Tensor:
     """
     eye = torch.eye(3, dtype=torch.long, device=a_act64.device)
     rows = [a_act64[..., k, :] for k in range(3)]
-    norms2 = [(row * row).sum(-1) for row in rows]
-    u_rows = [
-        torch.zeros_like(rows[k], dtype=torch.long) + eye[k] for k in range(3)
+    raw_norms2 = [(row * row).sum(-1) for row in rows]
+    active = [norm2 > 0.0 for norm2 in raw_norms2]
+    safe_norms2 = [
+        torch.where(is_act, norm2, 1.0)
+        for is_act, norm2 in zip(active, raw_norms2)
     ]
+    u_rows = [eye[k].expand(rows[k].shape) for k in range(3)]
 
     while True:
-        changed = torch.zeros_like(norms2[0], dtype=torch.bool)
+        changed = torch.zeros_like(active[0])
         for i, j in itertools.permutations(range(3), 2):
-            norm2_j = norms2[j]
-            active_j = norm2_j > 0.0
-            safe_norm2_j = torch.where(active_j, norm2_j, 1.0)
-
             # `torch.round` rounds half-to-even whereas mctc-lib's `anint`
             # rounds half away from zero; exact half-integer ties may pick
             # another equally short basis of the same lattice.
-            q_f = torch.round((rows[i] * rows[j]).sum(-1) / safe_norm2_j)
+            q_f = torch.round((rows[i] * rows[j]).sum(-1) / safe_norms2[j])
             cand = rows[i] - q_f.unsqueeze(-1) * rows[j]
             cand_norm2 = (cand * cand).sum(-1)
-            accept = active_j & (cand_norm2 < (1.0 - _REDUCE_TOL) * norms2[i])
+            accept = (
+                active[i]
+                & active[j]
+                & (cand_norm2 < (1.0 - _REDUCE_TOL) * safe_norms2[i])
+            )
             changed = changed | accept
 
             mask = accept.unsqueeze(-1)
             rows[i] = torch.where(mask, cand, rows[i])
-            norms2[i] = torch.where(accept, cand_norm2, norms2[i])
+            safe_norms2[i] = torch.where(accept, cand_norm2, safe_norms2[i])
             q_i = torch.where(accept, q_f, 0.0).to(dtype=torch.long)
             u_rows[i] = u_rows[i] - q_i.unsqueeze(-1) * u_rows[j]
 
@@ -675,14 +678,13 @@ def reduce_basis(lattice: Tensor, periodic: Tensor) -> tuple[Tensor, Tensor]:
             [-3,  1,  0],
             [ 0,  0,  1]])
     """
-    a_act = active_lattice(lattice, periodic)
     with torch.no_grad():
         a_act64, _, _ = _validate_active_lattice(
             unwrap_primal(lattice), unwrap_primal(periodic)
         )
         transform = _reduce_basis_transform(a_act64)
 
-    reduced = transform.to(lattice.dtype) @ a_act
+    reduced = transform.to(lattice.dtype) @ active_lattice(lattice, periodic)
     return reduced, transform
 
 
@@ -828,6 +830,48 @@ def build_periodic_shifts(
     )
 
 
+def _decode_mctclib_axis(
+    offset: Tensor, block: Tensor | int
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Decode one ``(|n|, n_signs, remainder)`` axis in mctc-lib order."""
+    mag = (offset // block + 1) // 2
+    n_signs = torch.where(mag > 0, 2, 1)
+    rem = offset - (2 * mag - 1).clamp_min(0) * block
+    return mag, n_signs, rem
+
+
+def _decode_mctclib_shifts(
+    k: Tensor, w1: Tensor | int, w2: Tensor | int
+) -> Tensor:
+    """
+    Invert mctc-lib's ``(ix, iy, iz, jx, jy, jz)`` loop order for flat indices
+    ``k``: magnitude 0 emits 1 sign (``+``), every magnitude > 0 emits 2
+    (``+``, ``-``).
+    """
+    ix, s0, off0 = _decode_mctclib_axis(k, w1 * w2)
+    iy, s1, off1 = _decode_mctclib_axis(off0, s0 * w2)
+    iz, s2, off2 = _decode_mctclib_axis(off1, s0 * s1)
+
+    jz = torch.where((off2 % s2) == 0, 1, -1)
+    r1 = off2 // s2
+    jy = torch.where((r1 % s1) == 0, 1, -1)
+    jx = torch.where((r1 // s1) == 0, 1, -1)
+    return torch.stack((ix * jx, iy * jy, iz * jz), dim=-1)
+
+
+def _mctclib_shifts_batched(rep: Tensor, max_n: int) -> tuple[Tensor, Tensor]:
+    """
+    Per-lane lattice shifts in :func:`lattice_shifts_mctclib` order, padded to
+    ``max_n`` with a boolean validity mask.
+    """
+    width = 2 * rep + 1
+    n_lane = width.prod(dim=-1)
+    idx = torch.arange(max_n, dtype=torch.long, device=rep.device)
+    valid = idx < n_lane.unsqueeze(-1)
+    k = torch.where(valid, idx, 0)
+    return _decode_mctclib_shifts(k, width[..., 1:2], width[..., 2:3]), valid
+
+
 def lattice_shifts_mctclib(
     rep: tuple[int, int, int],
     *,
@@ -882,12 +926,8 @@ def lattice_shifts_mctclib(
             [ 0, -1, -1]])
     """
     _check_shift_count(rep)
-    axes = [torch.arange(r + 1, dtype=torch.long, device=device) for r in rep]
-    mag = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1).reshape(
-        -1, 3
+    w0, w1, w2 = (2 * r + 1 for r in rep)
+    k = torch.arange(
+        0 if origin else 1, w0 * w1 * w2, dtype=torch.long, device=device
     )
-    sign_rows = list(itertools.product(*((1, -1) if r else (1,) for r in rep)))
-    signs = torch.tensor(sign_rows, dtype=torch.long, device=device)
-    keep = ((mag[:, None, :] != 0) | (signs[None, :, :] > 0)).all(-1)
-    shifts = (mag[:, None, :] * signs[None, :, :])[keep]
-    return shifts if origin else shifts[1:]
+    return _decode_mctclib_shifts(k, w1, w2)
