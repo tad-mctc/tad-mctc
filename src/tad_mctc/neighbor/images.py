@@ -33,6 +33,9 @@ periodicity at all.
 interplanar spacing ``1 / sqrt(inv(G)[k, k])`` of the active Gram metric
 ``G = A_act A_act^T + diag(~periodic)``, which stays exact for triclinic cells
 as well as 0D/1D/2D cells with zero or placeholder inactive rows.
+:func:`reduce_basis` ports mctc-lib's pairwise lattice basis reduction
+(``reduce_basis`` in ``src/mctc/cutoff.f90``), returning both the shorter
+reduced basis and the unimodular integer basis-change matrix.
 
 The ring-count and shift-table functions are data-dependent (a lattice
 determines how many images exist at all) and are meant to run under
@@ -64,7 +67,8 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 
 from ..autograd.checks import is_active_transform
-from ..autograd.unwrap import unwrap_primal, without_transforms
+from ..autograd.unwrap import unwrap_all, unwrap_primal, without_transforms
+from ..math import squared_norm
 from ..tree import Node, child, context
 from ..typing import Tensor
 from ._distance_kernels import active_lattice
@@ -78,6 +82,7 @@ __all__ = [
     "build_periodic_shifts",
     "count_image_rings",
     "lattice_shifts_mctclib",
+    "reduce_basis",
     "wrap_to_central_cell",
 ]
 
@@ -94,6 +99,10 @@ _LINDEP_TOL_SQ = 1e-24
 # Maximum per-axis ring count and total shift-table size, matching
 # mctc-lib's 32-bit default integer bound (`huge(k)` in `cutoff.f90`).
 _MAX_SHIFTS = torch.iinfo(torch.int32).max
+
+# Relative shrinkage threshold for pairwise lattice basis reduction
+# (`reduce_basis` in `cutoff.f90`); prevents cycling on equal-length ties.
+_REDUCE_TOL = 1e-12
 
 
 def _check_cutoff(cutoff: float, name: str = "cutoff") -> None:
@@ -486,16 +495,14 @@ def wrap_to_central_cell(
 
 
 @torch.no_grad()
-def _validate_active_cell(lattice: Tensor, periodic: Tensor) -> _ActiveCell:
+def _validate_active_lattice(
+    lattice: Tensor, periodic: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
     """
-    Shape and active-subspace linear-independence checks shared by ring
-    counting and periodic neighbour-list builds.
+    Validate ``lattice``/``periodic`` shapes and active linear independence.
 
-    Expects plain (unwrapped) ``lattice`` and ``periodic`` tensors.
-    Left-handed cells and 0D/1D/2D cells with zero or placeholder inactive
-    rows are accepted as long as the active periodic rows are linearly
-    independent with non-degenerate covolume. Returns an :class:`_ActiveCell`
-    whose ``pinv`` and ``spacing`` share one Gram-metric inversion.
+    Returns ``(a_act64, metric, det_g)`` in ``float64`` without inverting
+    ``metric``, so callers like :func:`reduce_basis` avoid an unused inversion.
     """
     if lattice.shape[-2:] != (3, 3):
         raise RuntimeError(
@@ -503,7 +510,14 @@ def _validate_active_cell(lattice: Tensor, periodic: Tensor) -> _ActiveCell:
             f"'{tuple(lattice.shape)}'."
         )
 
-    if periodic.shape != (3,) and periodic.shape != lattice.shape[:-1]:
+    bad_periodic = periodic.ndim == 0 or periodic.shape[-1] != 3
+    if not bad_periodic:
+        try:
+            torch.broadcast_shapes(lattice.shape[:-2], periodic.shape[:-1])
+        except RuntimeError:
+            bad_periodic = True
+
+    if bad_periodic:
         raise RuntimeError(
             "Periodicity mask must be a '(3,)' or '(..., 3)' tensor "
             f"broadcasting against the lattice batch, but shape is "
@@ -520,13 +534,31 @@ def _validate_active_cell(lattice: Tensor, periodic: Tensor) -> _ActiveCell:
         & torch.isfinite(g_prod)
         & (det_g > _LINDEP_TOL_SQ * g_prod)
     )
-    if not bool(ok.all()):
-        raise RuntimeError(
-            "Active lattice vectors must be finite and linearly "
-            "independent with non-degenerate covolume, but active metric "
-            f"determinant(s) are '{det_g}'."
-        )
+    with without_transforms():
+        if not bool(unwrap_all(ok).all()):
+            det_val = unwrap_all(det_g)
+            raise RuntimeError(
+                "Active lattice vectors must be finite and linearly "
+                "independent with non-degenerate covolume, but active metric "
+                f"determinant(s) are '{det_val}'."
+            )
 
+    return a_act64, metric, det_g
+
+
+@torch.no_grad()
+def _validate_active_cell(lattice: Tensor, periodic: Tensor) -> _ActiveCell:
+    """
+    Shape and active-subspace linear-independence checks shared by ring
+    counting and periodic neighbour-list builds.
+
+    Expects plain (unwrapped) ``lattice`` and ``periodic`` tensors.
+    Left-handed cells and 0D/1D/2D cells with zero or placeholder inactive
+    rows are accepted as long as the active periodic rows are linearly
+    independent with non-degenerate covolume. Returns an :class:`_ActiveCell`
+    whose ``pinv`` and ``spacing`` share one Gram-metric inversion.
+    """
+    a_act64, metric, det_g = _validate_active_lattice(lattice, periodic)
     inv_metric = torch.linalg.inv(metric)
     pinv = a_act64.mT @ inv_metric
     spacing = torch.rsqrt(inv_metric.diagonal(dim1=-2, dim2=-1))
@@ -538,6 +570,123 @@ def _validate_active_cell(lattice: Tensor, periodic: Tensor) -> _ActiveCell:
         covolume=covolume,
         periodic=periodic,
     )
+
+
+@torch.no_grad()
+def _reduce_basis_transform(a_act64: Tensor) -> Tensor:
+    """
+    Unimodular integer matrix ``U`` (``torch.long``, ``det(U) == 1``) for
+    pairwise size reduction of active lattice rows ``a_act64`` in ``float64``.
+    """
+    eye = torch.eye(3, dtype=torch.long, device=a_act64.device)
+    rows = [a_act64[..., k, :] for k in range(3)]
+    raw_norms2 = [squared_norm(row) for row in rows]
+    active = [norm2 > 0.0 for norm2 in raw_norms2]
+    safe_norms2 = [
+        torch.where(is_act, norm2, 1.0)
+        for is_act, norm2 in zip(active, raw_norms2)
+    ]
+    u_rows = [eye[k].expand(rows[k].shape) for k in range(3)]
+
+    while True:
+        changed = torch.zeros_like(active[0])
+        for i, j in itertools.permutations(range(3), 2):
+            # `torch.round` rounds half-to-even whereas mctc-lib's `anint`
+            # rounds half away from zero; exact half-integer ties may pick
+            # another equally short basis of the same lattice.
+            q_f = torch.round((rows[i] * rows[j]).sum(-1) / safe_norms2[j])
+            cand = rows[i] - q_f.unsqueeze(-1) * rows[j]
+            cand_norm2 = squared_norm(cand)
+            accept = (
+                active[i]
+                & active[j]
+                & (cand_norm2 < (1.0 - _REDUCE_TOL) * safe_norms2[i])
+            )
+            changed = changed | accept
+
+            mask = accept.unsqueeze(-1)
+            rows[i] = torch.where(mask, cand, rows[i])
+            safe_norms2[i] = torch.where(accept, cand_norm2, safe_norms2[i])
+            q_i = torch.where(accept, q_f, 0.0).to(dtype=torch.long)
+            u_rows[i] = u_rows[i] - q_i.unsqueeze(-1) * u_rows[j]
+
+        with without_transforms():
+            if not bool(unwrap_all(changed).any()):
+                break
+
+    return torch.stack(u_rows, dim=-2)
+
+
+def reduce_basis(lattice: Tensor, periodic: Tensor) -> tuple[Tensor, Tensor]:
+    """
+    Pairwise size reduction of the active periodic lattice vectors.
+
+    Port of ``reduce_basis`` (``mctc-lib/src/mctc/cutoff.f90``): repeatedly
+    replaces an active lattice vector ``a_i`` with ``a_i - round(a_i . a_j /
+    |a_j|^2) * a_j`` whenever that strictly shortens ``a_i`` by more than
+    ``1e-12``, producing a shorter, more orthogonal basis of the same lattice.
+
+    Inactive (non-periodic) rows are zeroed in ``reduced`` and untouched by
+    ``transform`` (identity row and column on non-periodic axes). Because
+    ``reduced = transform.to(lattice.dtype) @ active_lattice(lattice,
+    periodic)``, ``reduced`` stays differentiable with respect to the active
+    rows of ``lattice`` and receives zero gradient on inactive rows.
+
+    Parameters
+    ----------
+    lattice : Tensor
+        Lattice vectors as rows, shape ``(..., 3, 3)``, in Bohr. Inactive
+        rows may be zero or arbitrary placeholders.
+    periodic : Tensor
+        Boolean mask, shape ``(3,)`` or ``(..., 3)``, which axes are
+        periodic.
+
+    Returns
+    -------
+    tuple[Tensor, Tensor]
+        ``reduced``, shape ``(..., 3, 3)``: reduced active lattice rows with
+        inactive rows zeroed, same dtype and device as ``lattice``.
+
+        ``transform``, shape ``(..., 3, 3)``, ``torch.long``: unimodular
+        integer basis-change matrix (``det(transform) == 1``) such that
+        ``reduced == transform.to(lattice.dtype) @ active_lattice(lattice,
+        periodic)``. A shift ``n_red`` in the reduced basis corresponds to
+        ``n_red @ transform`` in the original lattice basis.
+
+    Raises
+    ------
+    RuntimeError
+        ``lattice`` or ``periodic`` has an invalid shape, or active lattice
+        vectors are non-finite or linearly dependent.
+
+    Example
+    -------
+    >>> import torch
+    >>> from tad_mctc.neighbor.images import reduce_basis
+    >>>
+    >>> lattice = torch.tensor(
+    ...     [[5.0, 0.0, 0.0], [14.0, 1.0, 0.0], [0.0, 0.0, 0.0]],
+    ...     dtype=torch.double,
+    ... )
+    >>> periodic = torch.tensor([True, True, False])
+    >>> reduced, transform = reduce_basis(lattice, periodic)
+    >>> reduced
+    tensor([[ 3.,  2.,  0.],
+            [-1.,  1.,  0.],
+            [ 0.,  0.,  0.]], dtype=torch.float64)
+    >>> transform
+    tensor([[-5,  2,  0],
+            [-3,  1,  0],
+            [ 0,  0,  1]])
+    """
+    with torch.no_grad():
+        a_act64, _, _ = _validate_active_lattice(
+            unwrap_primal(lattice), unwrap_primal(periodic)
+        )
+        transform = _reduce_basis_transform(a_act64)
+
+    reduced = transform.to(lattice.dtype) @ active_lattice(lattice, periodic)
+    return reduced, transform
 
 
 def _unwrap_active_cell(lattice: Tensor, periodic: Tensor) -> _ActiveCell:
@@ -682,6 +831,48 @@ def build_periodic_shifts(
     )
 
 
+def _decode_mctclib_axis(
+    offset: Tensor, block: Tensor | int
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Decode one ``(|n|, n_signs, remainder)`` axis in mctc-lib order."""
+    mag = (offset // block + 1) // 2
+    n_signs = torch.where(mag > 0, 2, 1)
+    rem = offset - (2 * mag - 1).clamp_min(0) * block
+    return mag, n_signs, rem
+
+
+def _decode_mctclib_shifts(
+    k: Tensor, w1: Tensor | int, w2: Tensor | int
+) -> Tensor:
+    """
+    Invert mctc-lib's ``(ix, iy, iz, jx, jy, jz)`` loop order for flat indices
+    ``k``: magnitude 0 emits 1 sign (``+``), every magnitude > 0 emits 2
+    (``+``, ``-``).
+    """
+    ix, s0, off0 = _decode_mctclib_axis(k, w1 * w2)
+    iy, s1, off1 = _decode_mctclib_axis(off0, s0 * w2)
+    iz, s2, off2 = _decode_mctclib_axis(off1, s0 * s1)
+
+    jz = torch.where((off2 % s2) == 0, 1, -1)
+    r1 = off2 // s2
+    jy = torch.where((r1 % s1) == 0, 1, -1)
+    jx = torch.where((r1 // s1) == 0, 1, -1)
+    return torch.stack((ix * jx, iy * jy, iz * jz), dim=-1)
+
+
+def _mctclib_shifts_batched(rep: Tensor, max_n: int) -> tuple[Tensor, Tensor]:
+    """
+    Per-lane lattice shifts in :func:`lattice_shifts_mctclib` order, padded to
+    ``max_n`` with a boolean validity mask.
+    """
+    width = 2 * rep + 1
+    n_lane = width.prod(dim=-1)
+    idx = torch.arange(max_n, dtype=torch.long, device=rep.device)
+    valid = idx < n_lane.unsqueeze(-1)
+    k = torch.where(valid, idx, 0)
+    return _decode_mctclib_shifts(k, width[..., 1:2], width[..., 2:3]), valid
+
+
 def lattice_shifts_mctclib(
     rep: tuple[int, int, int],
     *,
@@ -736,12 +927,8 @@ def lattice_shifts_mctclib(
             [ 0, -1, -1]])
     """
     _check_shift_count(rep)
-    shifts: list[tuple[int, ...]] = []
-    for n in itertools.product(*(range(r + 1) for r in rep)):
-        if not origin and not any(n):
-            continue
-
-        for signs in itertools.product(*((1, -1) if k else (1,) for k in n)):
-            shifts.append(tuple(k * sign for k, sign in zip(n, signs)))
-
-    return torch.tensor(shifts, dtype=torch.long, device=device).reshape(-1, 3)
+    w0, w1, w2 = (2 * r + 1 for r in rep)
+    k = torch.arange(
+        0 if origin else 1, w0 * w1 * w2, dtype=torch.long, device=device
+    )
+    return _decode_mctclib_shifts(k, w1, w2)

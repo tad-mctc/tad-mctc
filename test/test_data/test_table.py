@@ -26,7 +26,6 @@ import gc
 import pytest
 import torch
 
-import tad_mctc.data.table as table_module
 from tad_mctc.convert import normalize_device
 from tad_mctc.data import en, radii
 from tad_mctc.data.table import _TABLE_CACHE, resolve_table
@@ -174,7 +173,7 @@ def test_compiling_bypasses_cache(monkeypatch: pytest.MonkeyPatch) -> None:
         calls += 1
         return torch.arange(10, device=device, dtype=dtype)
 
-    monkeypatch.setattr(table_module, "is_compiling", lambda: True)
+    monkeypatch.setattr("tad_mctc.data.table.is_compiling", lambda: True)
 
     like = torch.zeros(3, dtype=torch.double)
     resolve_table(table, like)

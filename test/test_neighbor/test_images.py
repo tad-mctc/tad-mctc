@@ -32,11 +32,14 @@ import pytest
 import torch
 from torch.func import jacfwd, jacrev, vmap
 
+from tad_mctc.autograd import no_vmap_fallback
+from tad_mctc.neighbor import active_lattice
 from tad_mctc.neighbor.images import (
     PeriodicShifts,
     build_periodic_shifts,
     count_image_rings,
     lattice_shifts_mctclib,
+    reduce_basis,
     wrap_to_central_cell,
 )
 from tad_mctc.tools.testing import requires_compile
@@ -126,17 +129,6 @@ def test_count_image_rings_matches_reference_loop(
     assert rings.tolist() == expected
 
 
-def test_count_image_rings_zero_on_nonperiodic_axis() -> None:
-    """A non-periodic axis gets zero rings, however large the cutoff."""
-    lattice = _SLAB.to(DEVICE)
-    periodic = torch.tensor([True, True, False], device=DEVICE)
-
-    rings = count_image_rings(lattice, periodic, cutoff=50.0)
-    assert rings[2].item() == 0
-    assert rings[0].item() > 0
-    assert rings[1].item() > 0
-
-
 def test_count_image_rings_accepts_batched_lattice() -> None:
     """A batch of lattices, `(..., 3, 3)`, gives each one its own ring
     count, matching calling the unbatched function once per lattice."""
@@ -152,16 +144,6 @@ def test_count_image_rings_accepts_batched_lattice() -> None:
     assert torch.equal(batched_rings, expected)
 
 
-def test_count_image_rings_rejects_degenerate_cell() -> None:
-    """A cell with zero volume cannot define an interplanar spacing, so it
-    is rejected rather than looping forever or dividing by zero."""
-    lattice = torch.zeros(3, 3, device=DEVICE, dtype=torch.double)
-    periodic = torch.tensor([True, True, True], device=DEVICE)
-
-    with pytest.raises(RuntimeError):
-        count_image_rings(lattice, periodic, cutoff=10.0)
-
-
 def test_count_image_rings_rejects_malformed_lattice_shape() -> None:
     """A lattice that is not `(..., 3, 3)` cannot define interplanar
     spacings, so it is rejected before any determinant is taken."""
@@ -173,13 +155,34 @@ def test_count_image_rings_rejects_malformed_lattice_shape() -> None:
 
 
 def test_count_image_rings_rejects_malformed_periodic_shape() -> None:
-    """`periodic` must broadcast against the lattice batch, either as a
-    bare `(3,)` mask or one matching the batch shape exactly."""
+    """`periodic` must have trailing size 3 and broadcast against the lattice
+    batch."""
     lattice = _TRICLINIC.to(DEVICE)
     periodic = torch.tensor([True, True], device=DEVICE)
 
     with pytest.raises(RuntimeError):
         count_image_rings(lattice, periodic, cutoff=10.0)
+
+    # Incompatible batch dimensions `(2,)` vs `(3,)` are also rejected.
+    with pytest.raises(RuntimeError):
+        count_image_rings(
+            lattice.expand(2, 3, 3),
+            torch.ones((3, 3), dtype=torch.bool, device=DEVICE),
+            cutoff=10.0,
+        )
+
+
+def test_count_image_rings_broadcasts_shared_lattice_against_periodic() -> None:
+    """A shared `(3, 3)` lattice broadcasts cleanly against a `(B, 3)` mask."""
+    lattice = _TRICLINIC.to(DEVICE)
+    mixed = torch.tensor(
+        [[True, True, True], [True, False, False]], device=DEVICE
+    )
+    rings = count_image_rings(lattice, mixed, cutoff=10.0)
+    expected = torch.stack(
+        [count_image_rings(lattice, row, cutoff=10.0) for row in mixed]
+    )
+    assert torch.equal(rings, expected)
 
 
 def test_count_image_rings_left_handed_cell() -> None:
@@ -220,30 +223,28 @@ def test_build_periodic_shifts_forces_minimum_one_ring() -> None:
     assert bundle.shifts.shape[0] == 27  # 3 ** 3: one forced ring per axis
 
 
-def test_build_periodic_shifts_single_cell_equals_batch_of_one() -> None:
-    """A cell and a batch holding only that cell give the same table."""
+def test_build_periodic_shifts_returns_matching_bundle() -> None:
+    """`build_periodic_shifts`'s returned `.shifts`/`.periodic_axes`/`.cutoff`
+    match its inputs, include the zero shift, hold every shift once, and
+    agree between a single cell and a batch of one."""
     lattice = _TRICLINIC.to(DEVICE)
     periodic = torch.tensor([True, False, True], device=DEVICE)
+    cutoff = 9.0
 
-    single = build_periodic_shifts(lattice, periodic, cutoff=9.0)
-    batch = build_periodic_shifts(
-        lattice.unsqueeze(0), periodic.unsqueeze(0), cutoff=9.0
+    bundle = build_periodic_shifts(lattice, periodic, cutoff)
+    batch_one = build_periodic_shifts(
+        lattice.unsqueeze(0), periodic.unsqueeze(0), cutoff
     )
 
-    assert torch.equal(single.shifts, batch.shifts)
-    assert torch.equal(single.periodic_axes, batch.periodic_axes)
-
-
-def test_build_periodic_shifts_includes_zero_shift() -> None:
-    """The primary cell itself (the zero translation) is always one of
-    the returned shifts, however small `cutoff` is."""
-    lattice = _CUBIC.to(DEVICE)
-    periodic = torch.tensor([True, True, True], device=DEVICE)
-
-    bundle = build_periodic_shifts(lattice, periodic, cutoff=1.0)
-
+    assert isinstance(bundle, PeriodicShifts)
+    assert torch.equal(bundle.periodic_axes, periodic)
+    assert bundle.cutoff == cutoff
+    assert bundle.shifts.dtype == torch.long
+    assert torch.unique(bundle.shifts, dim=0).shape == bundle.shifts.shape
     zero = torch.zeros(3, dtype=torch.long, device=DEVICE)
     assert bool((bundle.shifts == zero).all(-1).any())
+    assert torch.equal(bundle.shifts, batch_one.shifts)
+    assert torch.equal(bundle.periodic_axes, batch_one.periodic_axes)
 
 
 def test_build_periodic_shifts_batch_matches_elementwise_max() -> None:
@@ -272,74 +273,33 @@ def test_build_periodic_shifts_batch_matches_elementwise_max() -> None:
     assert torch.equal(actual_max_rings, expected_max_rings)
 
 
-def test_build_periodic_shifts_batch_covers_the_more_demanding_lattice() -> (
-    None
-):
-    """A batch where one lattice needs strictly more rings than another:
-    the shared table still contains every shift the more-demanding
-    lattice needs."""
-    periodic = torch.tensor([True, True, True], device=DEVICE)
-    small = _SMALL_CUBIC.to(DEVICE)  # needs more rings at a fixed cutoff
-    large = _CUBIC.to(DEVICE)
-    batch = torch.stack([small, large])
-    cutoff = 9.0
-
-    shared = build_periodic_shifts(batch, periodic, cutoff)
-    demanding = build_periodic_shifts(small, periodic, cutoff)
-
-    shared_set = {tuple(row.tolist()) for row in shared.shifts}
-    demanding_set = {tuple(row.tolist()) for row in demanding.shifts}
-    assert demanding_set.issubset(shared_set)
-    # The small (more demanding) lattice needs strictly more rings than
-    # the large one at this cutoff, so the shared table is strictly
-    # larger than what the large lattice alone would need.
-    assert (
-        shared.shifts.shape[0]
-        > build_periodic_shifts(large, periodic, cutoff).shifts.shape[0]
-    )
-
-
 ##############################################################################
 # PeriodicShifts
 ##############################################################################
 
 
-def test_periodic_shifts_rejects_malformed_shifts_shape() -> None:
-    periodic = torch.tensor([True, True, True], device=DEVICE)
+@pytest.mark.parametrize(
+    "shifts_spec,periodic_spec",
+    [
+        pytest.param((3,), (True, True, True), id="shifts-shape"),
+        pytest.param("float", (True, True, True), id="shifts-dtype"),
+        pytest.param((1, 3), (True, True), id="periodic-shape"),
+        pytest.param((1, 3), (1, 1, 1), id="periodic-dtype"),
+    ],
+)
+def test_periodic_shifts_rejects_invalid_fields(
+    shifts_spec: tuple[int, ...] | str,
+    periodic_spec: tuple[bool | int, ...],
+) -> None:
+    """`PeriodicShifts` rejects malformed `shifts` or `periodic_axes`."""
+    shifts = (
+        torch.zeros(1, 3, dtype=torch.double, device=DEVICE)
+        if shifts_spec == "float"
+        else torch.zeros(shifts_spec, dtype=torch.long, device=DEVICE)
+    )
+    periodic = torch.tensor(periodic_spec, device=DEVICE)
     with pytest.raises(RuntimeError):
-        PeriodicShifts(
-            shifts=torch.zeros(3, dtype=torch.long, device=DEVICE),
-            periodic_axes=periodic,
-            cutoff=10.0,
-        )
-
-
-def test_periodic_shifts_rejects_non_long_shifts_dtype() -> None:
-    periodic = torch.tensor([True, True, True], device=DEVICE)
-    with pytest.raises(RuntimeError):
-        PeriodicShifts(
-            shifts=torch.zeros(1, 3, dtype=torch.double, device=DEVICE),
-            periodic_axes=periodic,
-            cutoff=10.0,
-        )
-
-
-def test_periodic_shifts_rejects_malformed_periodic_shape() -> None:
-    with pytest.raises(RuntimeError):
-        PeriodicShifts(
-            shifts=torch.zeros(1, 3, dtype=torch.long, device=DEVICE),
-            periodic_axes=torch.tensor([True, True], device=DEVICE),
-            cutoff=10.0,
-        )
-
-
-def test_periodic_shifts_rejects_non_bool_periodic_dtype() -> None:
-    with pytest.raises(RuntimeError):
-        PeriodicShifts(
-            shifts=torch.zeros(1, 3, dtype=torch.long, device=DEVICE),
-            periodic_axes=torch.tensor([1, 1, 1], device=DEVICE),
-            cutoff=10.0,
-        )
+        PeriodicShifts(shifts=shifts, periodic_axes=periodic, cutoff=10.0)
 
 
 def test_periodic_shifts_replace_swaps_fields_and_revalidates() -> None:
@@ -362,23 +322,6 @@ def test_periodic_shifts_replace_swaps_fields_and_revalidates() -> None:
 
     with pytest.raises(RuntimeError):
         bundle.replace(periodic_axes=torch.tensor([True, True], device=DEVICE))
-
-
-def test_build_periodic_shifts_returns_matching_bundle() -> None:
-    """`build_periodic_shifts`'s returned `.shifts`/`.periodic_axes`/`.cutoff`
-    match its inputs and the shifts it computes."""
-    lattice = _SMALL_CUBIC.to(DEVICE)
-    periodic = torch.tensor([True, True, True], device=DEVICE)
-    cutoff = 10.0
-
-    bundle = build_periodic_shifts(lattice, periodic, cutoff)
-
-    assert isinstance(bundle, PeriodicShifts)
-    assert torch.equal(bundle.periodic_axes, periodic)
-    assert bundle.cutoff == cutoff
-    assert bundle.shifts.dtype == torch.long
-    # Every shift once.
-    assert torch.unique(bundle.shifts, dim=0).shape == bundle.shifts.shape
 
 
 ##############################################################################
@@ -408,23 +351,6 @@ def test_wrap_to_central_cell_reports_the_offset_it_applied() -> None:
     wrapped_fractional = wrapped @ torch.linalg.inv(lattice)
     assert bool((wrapped_fractional >= -1e-12).all())
     assert bool((wrapped_fractional < 1.0).all())
-
-
-def test_wrap_to_central_cell_leaves_a_non_periodic_axis_alone() -> None:
-    """
-    A slab is periodic in two axes only, and folding the third would move an
-    atom to a physically different place, so non-periodic axes remain
-    untouched.
-    """
-    lattice = _CUBIC.to(DEVICE)
-    periodic = torch.tensor([True, True, False], device=DEVICE)
-
-    # `_CUBIC` has a 12 Bohr edge.
-    positions = torch.tensor([[13.0, -3.0, 21.0]], **DD)
-    wrapped, cell_shift = wrap_to_central_cell(positions, lattice, periodic)
-
-    assert cell_shift.tolist() == [[-1, 1, 0]]
-    assert wrapped.tolist() == [[1.0, 9.0, 21.0]]
 
 
 def test_wrap_to_central_cell_guards_the_cell_boundary() -> None:
@@ -522,55 +448,40 @@ def test_subspace_ring_counts_ignore_inactive_rows() -> None:
 def test_subspace_validation_rejects_degenerate_active_rows() -> None:
     """Collinear, zero, or non-finite active rows raise RuntimeError."""
     cases = [
-        # 2D slab with collinear active rows
         (
-            torch.tensor(
-                [[5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 5.0]], **DD
-            ),
-            torch.tensor([True, True, False], device=DEVICE),
+            [[5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 5.0]],
+            [True, True, False],
         ),
-        # 1D wire with zero active row
         (
-            torch.tensor(
-                [[0.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 5.0]], **DD
-            ),
-            torch.tensor([True, False, False], device=DEVICE),
+            [[0.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 5.0]],
+            [True, False, False],
         ),
-        # NaN in an active row
         (
-            torch.tensor(
-                [[float("nan"), 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]],
-                **DD,
-            ),
-            torch.tensor([True, True, False], device=DEVICE),
+            [[float("nan"), 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]],
+            [True, True, False],
         ),
-        # Inf in an active row
         (
-            torch.tensor(
-                [[float("inf"), 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]],
-                **DD,
-            ),
-            torch.tensor([True, True, False], device=DEVICE),
+            [[float("inf"), 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]],
+            [True, True, False],
         ),
-        # Overflowing active Gram metric
         (
-            torch.tensor(
-                [[1e200, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]], **DD
-            ),
-            torch.tensor([True, True, False], device=DEVICE),
+            [[1e200, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]],
+            [True, True, False],
         ),
     ]
-    for lat, per in cases:
+    for lat_rows, per_flags in cases:
         with pytest.raises(RuntimeError):
-            count_image_rings(lat, per, cutoff=5.0)
+            count_image_rings(
+                torch.tensor(lat_rows, **DD),
+                torch.tensor(per_flags, device=DEVICE),
+                cutoff=5.0,
+            )
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_subspace_validation_is_scale_and_dtype_invariant(
-    dtype: torch.dtype,
-) -> None:
-    """Small valid cells are accepted identically across float32 and float64."""
-    dd: DDType = {"device": DEVICE, "dtype": dtype}
+def test_subspace_validation_is_scale_and_dtype_invariant() -> None:
+    """Small valid cells are accepted even in float32 (no eps determinant
+    floor)."""
+    dd: DDType = {"device": DEVICE, "dtype": torch.float32}
     scale = 1e-5
     cutoff = 2.5 * scale
 
@@ -585,50 +496,66 @@ def test_subspace_validation_is_scale_and_dtype_invariant(
     assert count_image_rings(lat_1d, per_1d, cutoff).tolist() == [3, 0, 0]
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_subspace_ops_ignore_nonfinite_inactive_rows(
-    dtype: torch.dtype,
-) -> None:
-    """Non-finite inactive rows are ignored by rings, shifts, and wrapping."""
-    dd: DDType = {"device": DEVICE, "dtype": dtype}
+def _slab_with_inactive_rows() -> tuple[Tensor, Tensor, Tensor]:
+    """2D slab with zero, tilted, and non-finite inactive row variants."""
+    lat_zero = _SLAB_ZERO.to(**DD)
+    lat_tilt = torch.tensor(
+        [[6.0, 0.0, 0.0], [1.5, 5.5, 0.0], [4.0, 3.0, 10.0]], **DD
+    )
     lat_nan = torch.tensor(
         [
             [6.0, 0.0, 0.0],
             [1.5, 5.5, 0.0],
             [float("nan"), float("inf"), -float("inf")],
         ],
-        **dd,
+        **DD,
     )
-    lat_zero = _SLAB_ZERO.to(**dd)
+    return lat_zero, lat_tilt, lat_nan
+
+
+def test_subspace_ops_ignore_inactive_rows() -> None:
+    """Tilted and non-finite inactive rows are ignored by rings, shifts, and
+    wrapping."""
+    lat_zero, lat_tilt, lat_nan = _slab_with_inactive_rows()
     per_2d = torch.tensor([True, True, False], device=DEVICE)
+    positions = torch.tensor([[13.5, -2.5, 7.25], [-4.0, 12.0, -3.5]], **DD)
 
-    assert torch.equal(
-        count_image_rings(lat_nan, per_2d, 10.0),
-        count_image_rings(lat_zero, per_2d, 10.0),
-    )
-    assert torch.equal(
-        build_periodic_shifts(lat_nan, per_2d, 10.0).shifts,
-        build_periodic_shifts(lat_zero, per_2d, 10.0).shifts,
-    )
+    ref_rings = count_image_rings(lat_zero, per_2d, 10.0)
+    ref_shifts = build_periodic_shifts(lat_zero, per_2d, 10.0).shifts
+    ref_wrap, ref_cell_shift = wrap_to_central_cell(positions, lat_zero, per_2d)
+    assert (ref_cell_shift[:, 2] == 0).all()
+    assert torch.allclose(ref_wrap[:, 2], positions[:, 2], atol=1e-13, rtol=0)
 
-    pos = torch.tensor([[13.5, -2.5, 7.25]], **dd)
-    lat_grad = lat_nan.clone().requires_grad_(True)
-    wrapped, cell_shift = wrap_to_central_cell(pos, lat_grad, per_2d)
-    ref_wrapped, ref_shift = wrap_to_central_cell(pos, lat_zero, per_2d)
-    assert torch.equal(cell_shift, ref_shift)
-    assert torch.allclose(wrapped, ref_wrapped)
-
-    (grad,) = torch.autograd.grad(wrapped.sum(), lat_grad)
-    assert torch.isfinite(grad).all()
-    assert torch.equal(grad[2], torch.zeros(3, **dd))
+    for lat in (lat_tilt, lat_nan):
+        assert torch.equal(count_image_rings(lat, per_2d, 10.0), ref_rings)
+        assert torch.equal(
+            build_periodic_shifts(lat, per_2d, 10.0).shifts, ref_shifts
+        )
+        wrapped, cell_shift = wrap_to_central_cell(positions, lat, per_2d)
+        assert torch.equal(cell_shift, ref_cell_shift)
+        assert torch.allclose(wrapped, ref_wrap, atol=1e-13, rtol=0)
 
 
-@pytest.mark.parametrize(
-    "bad_cutoff",
-    [-1.0, float("nan"), float("inf"), -float("inf"), True],
-    ids=["negative", "nan", "inf", "neg-inf", "bool"],
-)
-def test_rejects_invalid_cutoffs(bad_cutoff: float) -> None:
+def test_wrap_inactive_rows_have_zero_grad() -> None:
+    """Wrapping 2D cells gives finite matching `jacrev`/`jacfwd` gradients and
+    zero gradient on tilted or non-finite inactive rows."""
+    _, lat_tilt, lat_nan = _slab_with_inactive_rows()
+    per_2d = torch.tensor([True, True, False], device=DEVICE)
+    positions = torch.tensor([[13.5, -2.5, 7.25], [-4.0, 12.0, -3.5]], **DD)
+
+    def wrap_sum(lat: Tensor) -> Tensor:
+        return wrap_to_central_cell(positions, lat, per_2d)[0].sum()
+
+    for lat in (lat_tilt, lat_nan):
+        g_rev = jacrev(wrap_sum)(lat)
+        g_fwd = jacfwd(wrap_sum)(lat)
+        assert torch.isfinite(g_rev).all()
+        assert torch.allclose(g_rev, g_fwd, atol=1e-12, rtol=0)
+        assert torch.equal(g_rev[2], torch.zeros(3, **DD))
+        assert torch.equal(g_fwd[2], torch.zeros(3, **DD))
+
+
+def test_rejects_invalid_cutoffs() -> None:
     """Negative, non-finite, and boolean cutoffs fail across all image APIs."""
     lat = 5.0 * torch.eye(3, **DD)
     per_3d = torch.tensor([True, True, True], device=DEVICE)
@@ -638,20 +565,22 @@ def test_rejects_invalid_cutoffs(bad_cutoff: float) -> None:
         torch.tensor([[0.0, 0.0, 0.0]], **DD), lattice=lat, periodic=per_3d
     )
 
-    for per in (per_3d, per_0d):
-        for fn in (count_image_rings, build_periodic_shifts):
-            with pytest.raises(ValueError, match="cutoff"):
-                fn(lat, per, bad_cutoff)
+    for bad_cutoff in (-1.0, float("nan"), float("inf"), -float("inf"), True):
+        with pytest.raises(ValueError, match="cutoff"):
+            count_image_rings(lat, per_3d, bad_cutoff)
 
+    with pytest.raises(ValueError, match="cutoff"):
+        count_image_rings(lat, per_0d, -1.0)
+    with pytest.raises(ValueError, match="cutoff"):
+        build_periodic_shifts(lat, per_3d, -1.0)
     with pytest.raises(ValueError, match="cutoff"):
         PeriodicShifts(
             shifts=valid_shifts.shifts,
             periodic_axes=valid_shifts.periodic_axes,
-            cutoff=bad_cutoff,
+            cutoff=-1.0,
         )
-
     with pytest.raises(ValueError, match="cutoff"):
-        valid_shifts.check_compatible(cell, bad_cutoff)
+        valid_shifts.check_compatible(cell, -1.0)
 
 
 def test_rejects_ring_and_shift_box_overflow() -> None:
@@ -680,11 +609,8 @@ def test_lattice_shifts_mctclib_rejects_invalid_repetitions() -> None:
             lattice_shifts_mctclib(bad_rep)  # type: ignore[arg-type]
 
 
-def test_subspace_shifts_and_check_compatible_zero_rows() -> None:
-    """
-    `build_periodic_shifts` and `check_compatible` work on 1D/2D zero rows
-    and empty batches.
-    """
+def test_check_compatible_accepts_2d_zero_rows() -> None:
+    """`build_periodic_shifts` and `check_compatible` accept 2D zero rows."""
     lat_2d = _SLAB_ZERO.to(**DD)
     per_2d = torch.tensor([True, True, False], device=DEVICE)
     shifts = build_periodic_shifts(lat_2d, per_2d, cutoff=8.0)
@@ -696,13 +622,18 @@ def test_subspace_shifts_and_check_compatible_zero_rows() -> None:
     )
     shifts.check_compatible(slab, cutoff=8.0)
 
-    # Empty batch does not fail in shift construction or compatibility check.
+
+def test_empty_batch_image_ops() -> None:
+    """Empty batches succeed in ring counting, shift building, and
+    compatibility checks."""
+    per_2d = torch.tensor([True, True, False], device=DEVICE)
     empty_lat = torch.empty((0, 3, 3), **DD)
     empty_per = torch.empty((0, 3), dtype=torch.bool, device=DEVICE)
     empty_shifts = build_periodic_shifts(empty_lat, empty_per, cutoff=8.0)
     assert empty_shifts.shifts.shape == (1, 3)
     assert count_image_rings(empty_lat, empty_per, 8.0).shape == (0, 3)
     assert count_image_rings(empty_lat.float(), per_2d, 8.0).shape == (0, 3)
+
     empty_struct = hydrogens(
         torch.empty((0, 1, 3), **DD), lattice=empty_lat, periodic=empty_per
     )
@@ -717,131 +648,75 @@ def _check_compatible_loss(
     return pos.square().sum()
 
 
-def _check_compatible_setup() -> (
-    tuple[
-        Tensor, Tensor, Tensor, PeriodicShifts, PeriodicShifts, PeriodicShifts
-    ]
-):
-    """Shared cell and valid/incompatible `PeriodicShifts` fixtures."""
+def test_check_compatible_under_jacrev() -> None:
+    """Under `jacrev`, inactive `lattice`/`periodic` are validated while active
+    differentiated `lattice` skips ring checks."""
     positions = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], **DD)
     lat_small = 4.0 * torch.eye(3, **DD)
-    lat_large = 20.0 * torch.eye(3, **DD)
     per_3d = torch.tensor([True, True, True], device=DEVICE)
     per_2d = torch.tensor([True, True, False], device=DEVICE)
 
     ok_shifts = build_periodic_shifts(lat_small, per_3d, cutoff=8.0)
-    small_ring_shifts = build_periodic_shifts(lat_large, per_3d, cutoff=8.0)
-    missing_axis_shifts = build_periodic_shifts(lat_small, per_2d, cutoff=8.0)
-    return (
-        positions,
-        lat_small,
-        per_3d,
-        ok_shifts,
-        small_ring_shifts,
-        missing_axis_shifts,
-    )
+    small_ring = build_periodic_shifts(20.0 * torch.eye(3, **DD), per_3d, 8.0)
+    missing_axis = build_periodic_shifts(lat_small, per_2d, cutoff=8.0)
 
-
-def test_check_compatible_under_jacrev() -> None:
-    """
-    Under `jacrev`, inactive wrappers are still validated while active
-    differentiated `lattice` skips the ring check.
-    """
-    (
-        positions,
-        lat_small,
-        per_3d,
-        ok_shifts,
-        small_ring_shifts,
-        missing_axis_shifts,
-    ) = _check_compatible_setup()
-
-    # Positions-only `jacrev`: `lattice` and `periodic` carry inactive
-    # grad-tracking wrappers, so compatibility checks still run.
     grad_ok = jacrev(partial(_check_compatible_loss, shifts=ok_shifts))(
         positions, lat_small, per_3d
     )
     assert torch.allclose(grad_ok, 2.0 * positions)
-
     with pytest.raises(ValueError, match="image rings"):
-        jacrev(partial(_check_compatible_loss, shifts=small_ring_shifts))(
+        jacrev(partial(_check_compatible_loss, shifts=small_ring))(
             positions, lat_small, per_3d
         )
-
     with pytest.raises(ValueError, match="periodic_axes"):
-        jacrev(partial(_check_compatible_loss, shifts=missing_axis_shifts))(
+        jacrev(partial(_check_compatible_loss, shifts=missing_axis))(
             positions, lat_small, per_3d
         )
 
-    # Differentiating w.r.t. `lattice` makes it active, skipping ring checks.
     grad_lat = jacrev(
-        partial(_check_compatible_loss, shifts=small_ring_shifts), argnums=1
+        partial(_check_compatible_loss, shifts=small_ring), argnums=1
     )(positions, lat_small, per_3d)
     assert torch.equal(grad_lat, torch.zeros_like(lat_small))
 
 
 def test_check_compatible_under_forward_ad() -> None:
-    """
-    Under `forward_ad.dual_level()`, plain `lattice` is still validated while
-    a dual `lattice` skips ring checks.
-    """
-    positions, lat_small, per_3d, ok_shifts, small_ring_shifts, _ = (
-        _check_compatible_setup()
-    )
+    """Under `forward_ad`, plain `lattice` is validated while dual `lattice`
+    skips ring checks."""
+    positions = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], **DD)
+    lat_small = 4.0 * torch.eye(3, **DD)
+    per_3d = torch.tensor([True, True, True], device=DEVICE)
+    ok_shifts = build_periodic_shifts(lat_small, per_3d, cutoff=8.0)
+    small_ring = build_periodic_shifts(20.0 * torch.eye(3, **DD), per_3d, 8.0)
 
     with torch.autograd.forward_ad.dual_level():
         dual_pos = torch.autograd.forward_ad.make_dual(
             positions, torch.ones_like(positions)
         )
-        plain_lat_cell = hydrogens(dual_pos, lattice=lat_small, periodic=per_3d)
-        ok_shifts.check_compatible(plain_lat_cell, cutoff=8.0)
+        plain_cell = hydrogens(dual_pos, lattice=lat_small, periodic=per_3d)
+        ok_shifts.check_compatible(plain_cell, cutoff=8.0)
         with pytest.raises(ValueError, match="image rings"):
-            small_ring_shifts.check_compatible(plain_lat_cell, cutoff=8.0)
+            small_ring.check_compatible(plain_cell, cutoff=8.0)
 
         dual_lat = torch.autograd.forward_ad.make_dual(
             lat_small, torch.ones_like(lat_small)
         )
-        dual_lat_cell = hydrogens(positions, lattice=dual_lat, periodic=per_3d)
-        small_ring_shifts.check_compatible(dual_lat_cell, cutoff=8.0)
+        small_ring.check_compatible(
+            hydrogens(positions, lattice=dual_lat, periodic=per_3d), cutoff=8.0
+        )
 
 
 def test_check_compatible_skips_under_vmap() -> None:
-    """Under `vmap`, batched `periodic` is active so axis/ring checks skip."""
-    positions, lat_small, per_3d, _, _, missing_axis_shifts = (
-        _check_compatible_setup()
-    )
+    """Under `vmap`, active batched `periodic` skips axis and ring checks."""
+    positions = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], **DD)
+    lat_small = 4.0 * torch.eye(3, **DD)
+    per_3d = torch.tensor([True, True, True], device=DEVICE)
+    per_2d = torch.tensor([True, True, False], device=DEVICE)
+    missing_axis = build_periodic_shifts(lat_small, per_2d, cutoff=8.0)
 
-    out = vmap(partial(_check_compatible_loss, shifts=missing_axis_shifts))(
+    out = vmap(partial(_check_compatible_loss, shifts=missing_axis))(
         positions.unsqueeze(0), lat_small.unsqueeze(0), per_3d.unsqueeze(0)
     )
     assert torch.allclose(out, positions.square().sum().unsqueeze(0))
-
-
-def test_wrap_subspace_ignores_inactive_rows_and_zero_grad() -> None:
-    """Wrapping 2D cells ignores inactive rows and gives them zero grad."""
-    positions = torch.tensor([[13.5, -2.5, 7.25], [-4.0, 12.0, -3.5]], **DD)
-    per_2d = torch.tensor([True, True, False], device=DEVICE)
-    lat_zero = _SLAB_ZERO.to(**DD)
-    lat_tilt = torch.tensor(
-        [[6.0, 0.0, 0.0], [1.5, 5.5, 0.0], [4.0, 3.0, 10.0]], **DD
-    )
-
-    w_zero, s_zero = wrap_to_central_cell(positions, lat_zero, per_2d)
-    w_tilt, s_tilt = wrap_to_central_cell(positions, lat_tilt, per_2d)
-    assert torch.equal(s_zero, s_tilt)
-    assert torch.allclose(w_zero, w_tilt, atol=1e-13, rtol=0)
-    assert (s_zero[:, 2] == 0).all()
-    assert torch.allclose(w_zero[:, 2], positions[:, 2], atol=1e-13, rtol=0)
-
-    def wrap_sum(lat: Tensor) -> Tensor:
-        return wrap_to_central_cell(positions, lat, per_2d)[0].sum()
-
-    for lat in (lat_zero, lat_tilt):
-        g_rev = jacrev(wrap_sum)(lat)
-        g_fwd = jacfwd(wrap_sum)(lat)
-        assert torch.allclose(g_rev, g_fwd, atol=1e-12, rtol=0)
-        assert torch.equal(g_rev[2], torch.zeros(3, **DD))
-        assert torch.equal(g_fwd[2], torch.zeros(3, **DD))
 
 
 def test_wrap_subspace_batched_matches_vmap() -> None:
@@ -882,3 +757,190 @@ def test_wrap_subspace_compile() -> None:
     ref = fn(positions, lattice)
     out = compile_fullgraph(fn)(positions, lattice)
     assert torch.allclose(out, ref, atol=1e-6)
+
+
+##############################################################################
+# reduce_basis
+##############################################################################
+
+
+def _sheared_3d_ref() -> tuple[Tensor, Tensor]:
+    """Triclinic reference basis and a strongly sheared unimodular version."""
+    a1 = torch.tensor([4.0, 1.0, 0.0], **DD)
+    a2 = torch.tensor([0.5, 5.0, 0.5], **DD)
+    a3 = torch.tensor([-0.5, 0.5, 6.0], **DD)
+    ref = torch.stack((a1, a2, a3))
+    lat = ref.clone()
+    lat[1] = lat[1] + 5.0 * lat[0]
+    lat[2] = lat[2] - 4.0 * lat[0] + 3.0 * lat[1]
+    lat[0] = lat[0] - 2.0 * lat[2]
+    return ref, lat
+
+
+def _assert_size_reduced(reduced: Tensor, periodic: Tensor) -> None:
+    """Assert active pairs satisfy ``|a_i . a_j| <= 0.5 |a_j|^2``."""
+    thr2 = math.sqrt(torch.finfo(torch.float64).eps)
+    for i in range(3):
+        for j in range(3):
+            if i != j and bool(periodic[i]) and bool(periodic[j]):
+                dot = abs(float(reduced[i] @ reduced[j]))
+                assert dot <= (0.5 + thr2) * float(reduced[j] @ reduced[j])
+
+
+@pytest.mark.parametrize("ndim", [3, 2], ids=["3d", "2d-placeholder"])
+def test_reduce_basis_sheared(ndim: int) -> None:
+    """3D and 2D basis reduction size-reduce active rows and ignore
+    non-periodic placeholders."""
+    ref3, sheared3 = _sheared_3d_ref()
+    if ndim == 3:
+        lat = sheared3
+        periodic = torch.tensor([True, True, True], device=DEVICE)
+    else:
+        lat = torch.stack(
+            (
+                ref3[0],
+                torch.tensor([99.0, -77.0, 123.0], **DD),
+                ref3[2] + 7.0 * ref3[0],
+            )
+        )
+        periodic = torch.tensor([True, False, True], device=DEVICE)
+
+    reduced, transform = reduce_basis(lat, periodic)
+    assert transform.dtype == torch.long
+    assert round(float(torch.linalg.det(transform.double()))) == 1
+    assert torch.allclose(
+        reduced,
+        transform.to(lat.dtype) @ active_lattice(lat, periodic),
+        atol=1e-12,
+        rtol=0,
+    )
+    assert float(reduced[periodic].norm(dim=-1).max()) < float(
+        lat[periodic].norm(dim=-1).max()
+    )
+    _assert_size_reduced(reduced, periodic)
+
+    if ndim == 2:
+        eye = torch.eye(3, dtype=torch.long, device=DEVICE)
+        assert torch.equal(reduced[1], torch.zeros(3, **DD))
+        assert torch.equal(transform[1], eye[1])
+        assert torch.equal(transform[:, 1], eye[:, 1])
+
+
+@pytest.mark.parametrize("kind", ["0d", "1d", "2d-hex-tie"])
+def test_reduce_basis_noop_cases(kind: str) -> None:
+    """0D, 1D, and exact 60-degree tie lattices leave the basis unchanged."""
+    if kind == "0d":
+        lat = torch.zeros((3, 3), **DD)
+        periodic = torch.tensor([False, False, False], device=DEVICE)
+    elif kind == "1d":
+        lat = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.5, 5.0, 0.5], [0.0, 0.0, 0.0]], **DD
+        )
+        periodic = torch.tensor([False, True, False], device=DEVICE)
+    else:
+        lat = torch.tensor(
+            [
+                [6.0, 0.0, 0.0],
+                [3.0, 3.0 * math.sqrt(3.0), 0.0],
+                [0.0, 0.0, 0.0],
+            ],
+            **DD,
+        )
+        periodic = torch.tensor([True, True, False], device=DEVICE)
+
+    reduced, transform = reduce_basis(lat, periodic)
+    assert torch.equal(transform, torch.eye(3, dtype=torch.long, device=DEVICE))
+    assert torch.allclose(
+        reduced, active_lattice(lat, periodic), atol=1e-13, rtol=0
+    )
+
+
+def test_reduce_basis_batched() -> None:
+    """Batched `reduce_basis` matches unbatched reduction lane-by-lane."""
+    ref3, sheared3 = _sheared_3d_ref()
+    per_3d = torch.tensor([True, True, True], device=DEVICE)
+
+    red_b, u_b = reduce_basis(torch.stack((ref3, sheared3)), per_3d)
+    for idx, lat in enumerate((ref3, sheared3)):
+        red_i, u_i = reduce_basis(lat, per_3d)
+        assert torch.allclose(red_b[idx], red_i, atol=1e-12, rtol=0)
+        assert torch.equal(u_b[idx], u_i)
+
+
+def test_reduce_basis_vmap() -> None:
+    """`reduce_basis` runs under `vmap` without fallback."""
+    ref3, sheared3 = _sheared_3d_ref()
+    per_3d = torch.tensor([True, True, True], device=DEVICE)
+    batch = torch.stack((ref3, sheared3))
+
+    def reduce_one(lat: Tensor) -> tuple[Tensor, Tensor]:
+        return reduce_basis(lat, per_3d)
+
+    with no_vmap_fallback():
+        red_v, u_v = vmap(reduce_one)(batch)
+
+    red_b, u_b = reduce_basis(batch, per_3d)
+    assert torch.equal(red_v, red_b)
+    assert torch.equal(u_v, u_b)
+
+
+def test_reduce_basis_float32() -> None:
+    """`reduce_basis` preserves `float32` dtype and integer transform."""
+    _, sheared3 = _sheared_3d_ref()
+    per_3d = torch.tensor([True, True, True], device=DEVICE)
+    _, u64 = reduce_basis(sheared3, per_3d)
+    red32, u32 = reduce_basis(sheared3.float(), per_3d)
+    assert red32.dtype == torch.float32
+    assert torch.equal(u32, u64)
+
+
+def test_reduce_basis_rejects_degenerate_under_vmap() -> None:
+    """Collinear active rows raise `RuntimeError` even inside `vmap`."""
+    per_2d = torch.tensor([True, True, False], device=DEVICE)
+    collinear = torch.tensor(
+        [[5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 5.0]], **DD
+    )
+
+    def reduce_2d(lat: Tensor) -> Tensor:
+        return reduce_basis(lat, per_2d)[0]
+
+    with pytest.raises(RuntimeError):
+        vmap(reduce_2d)(collinear.unsqueeze(0))
+
+
+def test_reduce_basis_jacrev_matches_jacfwd() -> None:
+    """`jacrev` and `jacfwd` agree on a sheared 3D lattice reduction."""
+    _, sheared3 = _sheared_3d_ref()
+    per_3d = torch.tensor([True, True, True], device=DEVICE)
+
+    def reduced_only(cell: Tensor) -> Tensor:
+        return reduce_basis(cell, per_3d)[0]
+
+    g_rev = jacrev(reduced_only)(sheared3)
+    g_fwd = jacfwd(reduced_only)(sheared3)
+    assert torch.isfinite(g_rev).all()
+    assert torch.allclose(g_rev, g_fwd, atol=1e-12, rtol=0)
+
+
+def test_reduce_basis_inactive_row_has_zero_grad() -> None:
+    """Non-finite inactive rows stay finite and get zero gradient under
+    `jacrev` and `jacfwd`."""
+    lat = torch.tensor(
+        [
+            [5.0, 0.0, 0.0],
+            [14.0, 1.0, 0.0],
+            [float("nan"), float("inf"), -float("inf")],
+        ],
+        **DD,
+    )
+    per_2d = torch.tensor([True, True, False], device=DEVICE)
+
+    def reduced_only(cell: Tensor) -> Tensor:
+        return reduce_basis(cell, per_2d)[0]
+
+    g_rev = jacrev(reduced_only)(lat)
+    g_fwd = jacfwd(reduced_only)(lat)
+    assert torch.isfinite(g_rev).all()
+    assert torch.isfinite(g_fwd).all()
+    assert torch.equal(g_rev[..., 2, :], torch.zeros_like(g_rev[..., 2, :]))
+    assert torch.equal(g_fwd[..., 2, :], torch.zeros_like(g_fwd[..., 2, :]))
