@@ -958,7 +958,10 @@ struct RawTriangle {
 // Writes the triangles among the candidates `[lo, hi)` sequentially to `out`
 // and returns their number, at most `hi - lo`.
 int64_t decode_triangles(
-  const TriangleIndex &index, int64_t lo, int64_t hi, RawTriangle *out
+  const TriangleIndex &index,
+  int64_t lo,
+  int64_t hi,
+  RawTriangle *out
 ) {
   if (lo >= hi) { return 0; }
   const int64_t *first = index.first;
@@ -1204,18 +1207,15 @@ void atm_pass_entries(
     if (n == 0) { continue; }
 
     const int64_t j = index.other[a];
-    const int64_t *j_begin =
-      index.key + centre_begin[static_cast<size_t>(j)];
-    const int64_t *j_end =
-      index.key + centre_begin[static_cast<size_t>(j + 1)];
+    const int64_t *j_begin = index.key + centre_begin[static_cast<size_t>(j)];
+    const int64_t *j_end = index.key + centre_begin[static_cast<size_t>(j + 1)];
     if (j_begin == j_end) { continue; }
 
     const scalar_t u1 = fa[0], g1 = fa[1];
     const scalar_t z1 = kDamped ? fa[2] : scalar_t(0);
     const scalar_t inv_u1 = kBackward ? fa[3] : scalar_t(0);
-    const scalar_t w_a = kMode == AtmMode::Backward
-                           ? w[index.centre[a]] + w[j]
-                           : scalar_t(0);
+    const scalar_t w_a =
+      kMode == AtmMode::Backward ? w[index.centre[a]] + w[j] : scalar_t(0);
     double e_a = 0.0;
     scalar_t du_a = 0, we_a = 0, wx_a = 0;
 
@@ -1416,11 +1416,10 @@ std::pair<torch::Tensor, torch::Tensor> run_atm(
 ) {
   constexpr bool kEnergy = kMode != AtmMode::Backward;
   constexpr bool kBackward = kMode != AtmMode::Forward;
-  constexpr const char *kOpName = kMode == AtmMode::Forward
-                                    ? "atm_cpu"
-                                    : (kMode == AtmMode::Backward
-                                         ? "atm_backward_cpu"
-                                         : "atm_fused_cpu");
+  constexpr const char *kOpName =
+    kMode == AtmMode::Forward
+      ? "atm_cpu"
+      : (kMode == AtmMode::Backward ? "atm_backward_cpu" : "atm_fused_cpu");
 
   const CheckedIndex checked =
     check_index(first, centre, other, code, key, n_point, n_code);

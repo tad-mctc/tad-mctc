@@ -48,7 +48,7 @@ def _random_positions(nat: int, seed: int) -> Tensor:
     return torch.rand(nat, 3, generator=generator, **DD64) * edge
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _index(name: str, cutoff: float = 9.0) -> Triangles:
     """A cell of two atoms, skewed, with many images of each (also closing
     sides between images of one atom); a molecule; and a flat batch of two
