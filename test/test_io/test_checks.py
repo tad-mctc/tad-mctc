@@ -29,7 +29,6 @@ from tad_mctc.exceptions import (
 )
 from tad_mctc.io import checks
 from tad_mctc.io.structure import Structure, pack_structures
-from tad_mctc.typing import MockTensor
 
 natoms = 4
 ncart = 3
@@ -66,13 +65,6 @@ def test_coldfusion_threshold_already_a_tensor() -> None:
 
     with pytest.raises(StructureError):
         checks.coldfusion_check(close, threshold=torch.tensor(0.5))
-
-
-def test_content_checks_leave_distances_alone() -> None:
-    numbers = torch.tensor([1, 2])
-    positions_close = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 0.1]])
-
-    assert checks.content_checks(numbers, positions_close)
 
 
 def test_coldfusion_cutoff_smaller_than_threshold() -> None:
@@ -248,7 +240,7 @@ def test_coldfusion_large_batch_of_small_molecules_is_sparse(
     positions = torch.zeros(frames, atoms, 3, dtype=torch.double)
     positions[..., 0] = 2.0 * torch.arange(atoms, dtype=torch.double)
     ok = Structure(numbers=numbers, positions=positions)
-    assert checks.structure._coldfusion_uses_neighborlist(ok)
+    assert checks.coldfusion_uses_neighborlist(ok)
 
     def fail(*args: object, **kwargs: object) -> None:
         raise AssertionError("the dense all-pairs matrix was built")
@@ -265,18 +257,17 @@ def test_coldfusion_large_batch_of_small_molecules_is_sparse(
 def test_content() -> None:
     # Valid case
     numbers = torch.tensor([1, 8])
-    positions = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 1.5]])
-    assert checks.content_checks(numbers, positions)
+    assert checks.content_checks(numbers)
 
     # Invalid case: atomic number too large (larger than pse.MAX_ELEMENT)
     numbers_large = torch.tensor([1, 200])
     with pytest.raises(StructureError):
-        checks.content_checks(numbers_large, positions)
+        checks.content_checks(numbers_large)
 
     # Invalid case: atomic number too small
     numbers_small = torch.tensor([1, 0])
     with pytest.raises(StructureError):
-        checks.content_checks(numbers_small, positions, allow_batched=False)
+        checks.content_checks(numbers_small, allow_batched=False)
 
 
 def test_deflatable() -> None:
@@ -291,42 +282,46 @@ def test_deflatable_skip_warning() -> None:
     assert checks.deflatable_check(positions, raise_padding_warning=False)
 
 
-def test_shape_valid() -> None:
-    # Valid shapes
-    numbers = torch.zeros((natoms,))
-    positions = torch.zeros((natoms, ncart))
-    assert checks.shape_checks(numbers, positions, allow_batched=True)
+def test_structure_check_cartesian_last_dim() -> None:
+    numbers = torch.randint(1, 118, (natoms,))
+    positions_bad = torch.zeros((natoms, ncart - 1))
+    with pytest.raises(RuntimeError, match="Cartesian"):
+        checks.structure_check(numbers, positions_bad)
+
+    batched_numbers = torch.randint(1, 118, (2, natoms))
+    batched_positions_bad = torch.zeros((2, natoms, ncart + 1))
+    with pytest.raises(RuntimeError, match="Cartesian"):
+        checks.structure_check(batched_numbers, batched_positions_bad)
 
 
-def test_shape_mismatched_shapes() -> None:
-    # Mismatched shapes between numbers and positions
-    numbers = torch.zeros((natoms + 1,))
-    positions = torch.zeros((natoms, ncart))
-    with pytest.raises(ValueError):
-        checks.shape_checks(numbers, positions)
-
-    numbers = torch.zeros(0)
-    positions = torch.zeros((1,))
-    with pytest.raises(ValueError):
-        checks.shape_checks(numbers, positions)
-
-
-def test_shape_incorrect_dimensions_numbers() -> None:
-    nbatch = 10
-
-    # batch dimension
-    numbers = torch.zeros((nbatch, natoms))
+def test_structure_check_allow_batched_false() -> None:
+    nbatch = 4
+    numbers = torch.randint(1, 118, (nbatch, natoms))
     positions = torch.zeros((nbatch, natoms, ncart))
-    with pytest.raises(ValueError):
-        checks.shape_checks(numbers, positions, allow_batched=False)
 
+    assert checks.structure_check(numbers, positions, allow_batched=True)
+    with pytest.raises(RuntimeError):
+        checks.structure_check(numbers, positions, allow_batched=False)
 
-def test_shape_incorrect_cartesian_directions() -> None:
-    # Incorrect size for the last dimension of positions
-    numbers = torch.zeros(natoms)
-    positions = torch.zeros((natoms, ncart - 1))
-    with pytest.raises(ValueError):
-        checks.shape_checks(numbers, positions)
+    unbatched_numbers = torch.randint(1, 118, (natoms,))
+    unbatched_positions = torch.zeros((natoms, ncart))
+    assert checks.structure_check(
+        unbatched_numbers, unbatched_positions, allow_batched=False
+    )
+    with pytest.raises(RuntimeError):
+        checks.structure_check(
+            unbatched_numbers,
+            unbatched_positions,
+            charge=torch.zeros(nbatch),
+            allow_batched=False,
+        )
+    with pytest.raises(RuntimeError):
+        checks.structure_check(
+            unbatched_numbers,
+            unbatched_positions,
+            lattice=torch.eye(3).expand(nbatch, 3, 3),
+            allow_batched=False,
+        )
 
 
 def test_dimensions() -> None:
@@ -395,10 +390,9 @@ def test_structure_check_wrong_numbers_dtype() -> None:
 
 
 def test_structure_check_device_mismatch() -> None:
+    """Reject tensors residing on different devices."""
     numbers = torch.randint(1, 118, (5,), device=torch.device("cpu"))
-
-    positions = MockTensor(torch.randn((5, 3)))
-    positions.device = torch.device("cuda")
+    positions = torch.empty((5, 3), device="meta")
 
     with pytest.raises(DeviceError):
         checks.structure_check(numbers, positions)
@@ -550,19 +544,14 @@ def test_coldfusion_functorch_via_vmap() -> None:
 def test_content_functorch_via_vmap() -> None:
     """
     Inside torch.func.vmap, numbers is a batched functorch tensor.
-    `content_checks` must skip the max-element guard so that an oversized atomic
-    number in one batch element does not raise.
+    `content_checks` must skip the element-range guards so that an oversized
+    atomic number or padding atom does not raise inside a transform.
     """
-    numbers_batch = torch.tensor([[1, 2], [1, 999]], dtype=torch.long)
-    positions_batch = torch.tensor(
-        [
-            [[0.0, 0.0, 0.0], [0.0, 0.0, 1.5]],
-            [[0.0, 0.0, 0.0], [0.0, 0.0, 1.5]],
-        ]
-    )
+    numbers_batch = torch.tensor([[0, 2], [1, 999]], dtype=torch.long)
 
-    def f(nums: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
-        assert checks.content_checks(nums, pos) is True
-        return pos.sum()
+    def f(nums: torch.Tensor) -> torch.Tensor:
+        assert checks.content_checks(nums) is True
+        assert checks.content_checks(nums, allow_batched=False) is True
+        return nums.sum()
 
-    _ = torch.func.vmap(f)(numbers_batch, positions_batch)
+    _ = torch.func.vmap(f)(numbers_batch)

@@ -43,7 +43,7 @@ from tad_mctc.storch.linsolve import (
     gmres,
     require_convergence,
 )
-from tad_mctc.storch.linsolve.result import finalize
+from tad_mctc.storch.linsolve._common import finalize
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE

@@ -29,7 +29,7 @@ import numpy as np
 import torch
 from numpy.typing import DTypeLike, NDArray
 
-from ..autograd.unwrap import unwrap_primal, without_transforms
+from ..autograd.unwrap import outside_transforms
 from ..typing import Tensor, get_default_dtype
 
 __all__ = ["numpy_to_tensor", "tensor_to_numpy"]
@@ -98,8 +98,7 @@ def tensor_to_numpy(x: Tensor, dtype: DTypeLike | None = None) -> NDArray[Any]:
     NDArray[Any]
         Converted numpy array.
     """
-    with without_transforms():
-        primal = unwrap_primal(x)
+    with outside_transforms(x) as primal:
         on_cpu = primal.device.type == "cpu"
         arr: NDArray[Any] = primal.cpu().numpy()
 

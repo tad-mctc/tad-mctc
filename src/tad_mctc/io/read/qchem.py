@@ -44,11 +44,11 @@ from typing import IO, Any
 
 import torch
 
-from ...convert import symbol_to_number
 from ...exceptions import FormatErrorQChem
 from ...units import length
 from ..structure import Structure
-from ._finalize import finalize_geometry, resolve_dd
+from ._finalize import finalize_structure, resolve_dd
+from ._parse import parse_symbol
 from .frompath import create_path_reader
 
 __all__ = ["read_qchem"]
@@ -68,24 +68,6 @@ def _parse_cartesian_triple(
             f"Cannot read coordinates from '{fileobj}': {line!r}."
         ) from e
     return [v * length.AA2AU for v in values]
-
-
-def _resolve_atom_symbol(token: str, fileobj: IO[Any]) -> int:
-    """Resolve an atom token that is either an element symbol or a raw
-    atomic number, matching mctc-lib's own symbol-or-integer fallback."""
-    number = symbol_to_number(token)
-    if number is not None:
-        return number
-    try:
-        number = int(token)
-    except ValueError:
-        number = None
-    if number is None or number <= 0:
-        raise FormatErrorQChem(
-            f"Cannot map symbol {token!r} to an atomic number in "
-            f"'{fileobj}'."
-        )
-    return number
 
 
 def _place_zmatrix_atom(
@@ -209,7 +191,11 @@ def read_qchem_fileobj(
     if not tokens or tokens[0].lower() == "$end":
         raise FormatErrorQChem(f"No atoms found in '{fileobj}'.")
 
-    numbers_list.append(_resolve_atom_symbol(tokens[0], fileobj))
+    numbers_list.append(
+        parse_symbol(
+            tokens[0], fileobj, FormatErrorQChem, allow_atomic_number=True
+        )
+    )
     rest = tokens[1:]
     cartesian = bool(rest)
     if cartesian:
@@ -224,7 +210,11 @@ def read_qchem_fileobj(
         if tokens[0].lower() == "$end":
             break
 
-        numbers_list.append(_resolve_atom_symbol(tokens[0], fileobj))
+        numbers_list.append(
+            parse_symbol(
+                tokens[0], fileobj, FormatErrorQChem, allow_atomic_number=True
+            )
+        )
         rest = tokens[1:]
 
         if cartesian:
@@ -265,9 +255,7 @@ def read_qchem_fileobj(
     numbers = torch.tensor(numbers_list, **ddi)
     positions = torch.tensor(positions_list, **dd)
 
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-
-    return Structure(numbers=numbers, positions=positions)
+    return finalize_structure(numbers, positions, fileobj, **kwargs)
 
 
 read_qchem = create_path_reader(read_qchem_fileobj)

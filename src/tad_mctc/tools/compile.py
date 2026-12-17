@@ -98,7 +98,10 @@ def reject_forward_mode(name: str, *values: Any) -> None:
         A tensor carries a forward-mode tangent.
     """
     for value in values:
-        if not isinstance(value, torch.Tensor):
+        if not (
+            isinstance(value, torch.Tensor)
+            and (value.is_floating_point() or value.is_complex())
+        ):
             continue
         if torch.autograd.forward_ad.unpack_dual(value).tangent is not None:
             raise NotImplementedError(

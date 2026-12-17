@@ -37,18 +37,17 @@ rows zero.
 
 from __future__ import annotations
 
-import math
 from typing import IO, Any
 
 import torch
 
-from ...convert import symbol_to_number
 from ...exceptions import EmptyFileError, FormatErrorTM
 from ...typing import Tensor
 from ...units import length
 from ..structure import Structure
-from ._cell import cell_to_lattice
-from ._finalize import finalize_geometry, resolve_dd
+from ._cell import cell_to_lattice, periodic_mask
+from ._finalize import finalize_structure, resolve_dd
+from ._parse import parse_symbol
 from .frompath import create_path_reader
 
 __all__ = ["read_coord", "read_turbomole", "read_turbomole_energy"]
@@ -230,10 +229,7 @@ def read_turbomole_fileobj(
         if s == "X":
             numbers_list.append(0)
             continue
-        number = symbol_to_number(s)
-        if number is None:
-            raise FormatErrorTM(f"Unknown element symbol {s!r} in '{fileobj}'.")
-        numbers_list.append(number)
+        numbers_list.append(parse_symbol(s, fileobj, FormatErrorTM))
     numbers = torch.tensor(numbers_list, **ddi)
     coords_t = torch.tensor(coords, **dd)
 
@@ -275,18 +271,7 @@ def read_turbomole_fileobj(
                 values[4],
                 values[5],
             )
-        a, b, c, alpha, beta, gamma = cellpar
-        lattice = cell_to_lattice(
-            (
-                a,
-                b,
-                c,
-                math.radians(alpha),
-                math.radians(beta),
-                math.radians(gamma),
-            ),
-            dd,
-        )
+        lattice = cell_to_lattice(cellpar, dd)
     elif has_lattice:
         if lattice_line_count != periodic_dims:
             raise FormatErrorTM(
@@ -320,16 +305,16 @@ def read_turbomole_fileobj(
             @ lattice[:periodic_dims, :periodic_dims]
         )
 
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-
     if periodic_dims == 0:
-        return Structure(numbers=numbers, positions=positions)
+        return finalize_structure(numbers, positions, fileobj, **kwargs)
 
-    periodic = torch.zeros(3, dtype=torch.bool, device=device)
-    periodic[:periodic_dims] = True
-
-    return Structure(
-        numbers=numbers, positions=positions, lattice=lattice, periodic=periodic
+    return finalize_structure(
+        numbers,
+        positions,
+        fileobj,
+        lattice=lattice,
+        periodic=periodic_mask(periodic_dims, device),
+        **kwargs,
     )
 
 

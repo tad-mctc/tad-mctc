@@ -4,7 +4,6 @@
 
 .. toctree::
 
-   agnostic
-   mask/index
+   mask
    pack
    unpack

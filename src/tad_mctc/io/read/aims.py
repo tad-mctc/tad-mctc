@@ -37,23 +37,15 @@ from typing import IO, Any
 
 import torch
 
-from ...convert import symbol_to_number
 from ...exceptions import FormatErrorAIMS
 from ...units import length
 from ..structure import Structure
-from ._finalize import finalize_geometry, resolve_dd
+from ._cell import periodic_mask
+from ._finalize import finalize_structure, resolve_dd
+from ._parse import parse_symbol
 from .frompath import create_path_reader
 
 __all__ = ["read_aims"]
-
-
-def _aims_symbol_to_number(symbol: str, fileobj: IO[Any]) -> int:
-    number = symbol_to_number(symbol)
-    if number is None:
-        raise FormatErrorAIMS(
-            f"Unknown element symbol '{symbol}' in '{fileobj}'."
-        )
-    return number
 
 
 def read_aims_fileobj(
@@ -115,7 +107,7 @@ def read_aims_fileobj(
                     f"Cannot read coordinates from '{fileobj}': {line!r}."
                 ) from e
 
-            numbers_list.append(_aims_symbol_to_number(symbol, fileobj))
+            numbers_list.append(parse_symbol(symbol, fileobj, FormatErrorAIMS))
             if keyword == "atom_frac":
                 frac_rows.append([x, y, z])
                 cart_rows.append([0.0, 0.0, 0.0])
@@ -150,8 +142,7 @@ def read_aims_fileobj(
 
     periodic_dims = len(lattice_rows)
     if periodic_dims == 0:
-        positions = finalize_geometry(numbers, cart, fileobj, **kwargs)
-        return Structure(numbers=numbers, positions=positions)
+        return finalize_structure(numbers, cart, fileobj, **kwargs)
 
     # A non-periodic axis keeps a 1 bohr unit vector as a placeholder, as in
     # the Turbomole reader: mctc-lib leaves it zero, but that singular cell
@@ -171,13 +162,13 @@ def read_aims_fileobj(
     )
     positions[:, periodic_dims:] += frac[:, periodic_dims:] * length.AA2AU
 
-    periodic = torch.zeros(3, dtype=torch.bool, device=device)
-    periodic[:periodic_dims] = True
-
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-
-    return Structure(
-        numbers=numbers, positions=positions, lattice=lattice, periodic=periodic
+    return finalize_structure(
+        numbers,
+        positions,
+        fileobj,
+        lattice=lattice,
+        periodic=periodic_mask(periodic_dims, device),
+        **kwargs,
     )
 
 

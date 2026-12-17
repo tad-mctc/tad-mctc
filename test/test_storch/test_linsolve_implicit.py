@@ -835,12 +835,16 @@ def test_nonfinite_failed_iterate_sanitized_for_shared_params(
 
 
 def test_compiled_reverse_forward_clones() -> None:
-    """`_ImplicitLinearSolveReverse.forward` handles with- and without-`ctx`."""
-    from tad_mctc.storch.linsolve.implicit import _ImplicitLinearSolveReverse
+    """`_ImplicitLinearSolve._reverse.forward` handles with- and without-`ctx`."""
+    from torch.autograd.function import FunctionCtx
+
+    from tad_mctc.storch.linsolve._response import _ImplicitLinearSolve
 
     x = _randn(4, seed=21)
-    for call_args in ((x, x, None), (object(), x, x, None)):
-        out = _ImplicitLinearSolveReverse.forward(*call_args)
+    for call_args in ((x, x, None), (FunctionCtx(), x, x, None)):
+        out = _ImplicitLinearSolve._reverse.forward(
+            *call_args
+        )  # pylint: disable=protected-access
         assert out is not x
         assert torch.equal(out, x)
 

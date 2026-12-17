@@ -61,36 +61,71 @@ the backward pass for weights of one, in the same walk (with the energies
 to the same bits), and the backward pass scales them. The cost is that of
 the backward pass also where the gradient is never taken.
 
-It runs eagerly only, for CPU tensors: :func:`atm_energy` returns
-``None`` where it does not, and the consumer evaluates the term itself.
-:func:`runs_natively` tells beforehand, for a consumer that forms the
-factors differently for the extension (e.g. in chunks, recomputed in the
-backward pass, which only an eager evaluation allows).
+On a CUDA device, the same three passes run as a Triton kernel
+(:mod:`._triton_atm`), which walks the triangles as the extension does
+(on a laptop GPU, an RTX 3050, 9 to 24 times faster than the PyTorch
+evaluation for the energies and 7 times for the forces, at a memory of
+the factors only).
+
+The fast kernels run eagerly and to first order. Everything else, i.e.
+higher derivatives (``create_graph=True``, as for fitting to forces),
+``torch.func`` transforms, ``torch.compile``, a CPU without the extension,
+a GPU without ``triton`` or with deterministic algorithms, is the general
+sum of :mod:`tad_mctc.neighbor.trisum` with the same formula (and of the
+second order of a fast kernel's backward pass): differentiable to any
+order, at a memory of the factors and one chunk of candidates, never of all
+triangles. :func:`atm_energy` therefore always returns the energies;
+:func:`runs_natively` tells whether a fast kernel computes them.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Any
+from collections.abc import Callable
+from typing import Any, Protocol
 
 import torch
 
 from ..autograd.checks import in_transform, is_functorch_tensor
 from ..storch.elemental import safe_divide
 from ..typing import Tensor
-from . import _native
+from . import _native, _triton_atm
 from .triangles import Triangles
+from .trisum import _uniform, triangle_sum, triangle_sum_vjp
 
-__all__ = ["atm_energy", "runs_natively"]
-
-
-_CHUNK = 65_536
-"""Candidates per chunk of the PyTorch sum, :func:`_atm_torch`."""
+__all__ = ["atm_angular", "atm_energy", "runs_natively"]
 
 
-def _load_native(triangles: Triangles | None, *tensors: Tensor) -> Any | None:
-    """Return the loaded native module when ATM can run natively, else
-    ``None``. Without `triangles`, for an index yet to be built."""
+class ATMBackend(Protocol):
+    """Fast first-order ATM kernel adapter (CPU native or CUDA Triton)."""
+
+    def forward(
+        self, triangles: Triangles, factors: Tensor, *, damped: bool
+    ) -> Tensor: ...
+
+    def fused(
+        self, triangles: Triangles, factors: Tensor, *, damped: bool
+    ) -> tuple[Tensor, Tensor]: ...
+
+    def backward(
+        self,
+        triangles: Triangles,
+        factors: Tensor,
+        grad: Tensor,
+        *,
+        damped: bool,
+    ) -> Tensor: ...
+
+    def can_fuse(self) -> bool: ...
+
+
+def _select_backend(
+    triangles: Triangles | None, *tensors: Tensor
+) -> ATMBackend | None:
+    """The fast first-order ATM backend, where one runs: the native extension
+    on CPU, the Triton kernel on CUDA; else ``None``, and :func:`atm_energy`
+    takes the general sum of :mod:`.trisum`. Without `triangles`, for an index
+    yet to be built."""
     index = () if triangles is None else (triangles.first,)
     # Any active transform, also one that maps over something else than
     # the factors (e.g. `s9`): an `autograd.Function` would need a rule
@@ -100,24 +135,28 @@ def _load_native(triangles: Triangles | None, *tensors: Tensor) -> Any | None:
     ):
         return None
 
-    if any(t.device.type != "cpu" for t in (*index, *tensors)):
+    devices = {t.device for t in (*index, *tensors)}
+    if len(devices) != 1:
         return None
 
-    dtypes = {t.dtype for t in tensors}
-    if len(dtypes) != 1 or not dtypes <= set(_native.SUPPORTED_DTYPES):
-        return None
-
-    return _native._load()
+    device_type = next(iter(devices)).type
+    if device_type == "cpu":
+        return _native.atm_backend(index, tensors)
+    if device_type == "cuda":
+        return _triton_atm.atm_backend(index, tensors)
+    return None
 
 
 def runs_natively(triangles: Triangles | None, *tensors: Tensor) -> bool:
     """
-    Whether :func:`atm_energy` sums the triangles of `triangles` by the
-    extension, for factors `tensors`, or tensors of their dtype and device
-    (e.g. the positions they are formed from): so that a consumer can form
-    the factors for the extension before it calls it, or (with ``triangles``
-    ``None``) decide to enumerate the triangles of a neighbour list instead
-    of evaluating all triples densely.
+    Whether :func:`atm_energy` sums the triangles of `triangles` by a fast
+    first-order kernel (the native extension on a CPU, the Triton kernel on
+    a CUDA device), for factors `tensors`, or tensors of their dtype and
+    device (e.g. the positions they are formed from); otherwise it takes the
+    general sum of :mod:`tad_mctc.neighbor.trisum`, which runs everywhere.
+    With ``triangles`` ``None``, before an index is built, e.g. to decide
+    to enumerate the triangles of a neighbour list instead of evaluating all
+    triples densely.
 
     Parameters
     ----------
@@ -129,11 +168,14 @@ def runs_natively(triangles: Triangles | None, *tensors: Tensor) -> bool:
     Returns
     -------
     bool
-        ``False`` where the extension is not requested or not loaded, for
-        tensors not on the CPU or of another dtype, under ``torch.compile``,
-        ``vmap``, ``forward_ad``, or another ``torch.func`` transform.
+        ``False`` for CPU tensors where the extension is not requested or
+        not loaded, for CUDA tensors without ``triton`` or with
+        deterministic algorithms, for tensors on another device, of mixed
+        devices or of another dtype than float32 or float64, under
+        ``torch.compile``, ``vmap``, ``forward_ad``, or another
+        ``torch.func`` transform.
     """
-    return _load_native(triangles, *tensors) is not None
+    return _select_backend(triangles, *tensors) is not None
 
 
 def atm_energy(
@@ -141,25 +183,33 @@ def atm_energy(
     u: Tensor,
     g: Tensor,
     damping: tuple[Tensor, float] | None = None,
-) -> Tensor | None:
+    *,
+    chunk: int | None = None,
+) -> Tensor:
     """
     The ATM energy of every point, the sum of ``e`` over its triangles (see
-    the module docstring), by the native extension, differentiable in the
-    factors: to first order by the extension, to higher orders
-    (``create_graph=True``) by PyTorch. Where the factors need a gradient,
-    the forward pass costs about as much as the backward pass, which it
-    then mostly spares (see the module docstring).
+    the module docstring), differentiable in the factors to any order, in
+    reverse and forward mode, under ``vmap`` and ``torch.compile``.
+
+    Eagerly, energies and their first derivatives come from a fast kernel
+    where one runs (see :func:`runs_natively`); where the factors need a
+    gradient, its forward pass costs about as much as its backward pass,
+    which it then mostly spares. Everything else (higher orders, transforms,
+    other devices) is the general sum of :func:`.trisum.triangle_sum`, at a
+    memory of the factors and one chunk of candidates.
 
     A triangle with a side of ``g = 0`` is skipped, with a zero derivative
     by that ``g``: the consumer sets ``g`` to zero for the pairs that are not
     live (beyond the cutoff, padding), whose gradient it drops anyway. A
     factor folded into ``g`` (and ``z`` when `damping` is given) must
-    therefore not be zero for a live pair.
+    therefore not be zero for a live pair. Other damping functions are a
+    formula for :func:`.trisum.triangle_sum`, see :func:`atm_angular`.
 
     Parameters
     ----------
     triangles : Triangles
-        The index, of one system or a flat batch (not stacked).
+        The index, of one system or a flat batch, or (under ``vmap``) the
+        stacked indices of the systems of a batch.
     u, g : Tensor
         The factors of the entries of the index, ``(n_entry,)``, in the
         order of the entries (see :attr:`Triangles.slot`), of one floating
@@ -168,37 +218,67 @@ def atm_energy(
         The factors ``z`` of the entries, as `u` and `g`, and the
         coefficient ``b`` of the damping ``1 / (1 + b z z z)``. Defaults to
         none.
+    chunk : int | None, optional
+        Candidates per chunk of the general sum, see
+        :func:`.trisum.triangle_sum`.
 
     Returns
     -------
-    Tensor | None
-        ``(n_point,)``, or ``None`` where the extension does not run: not
-        requested or not loaded, not on the CPU, under ``torch.compile``,
-        ``vmap``, ``forward_ad``, or another ``torch.func`` transform. The
-        caller then sums the triangles itself.
+    Tensor
+        ``(n_point,)``.
     """
     z, coefficient = (None, 0.0) if damping is None else damping
     factors = (u, g) if z is None else (u, g, z)
-    module = _load_native(triangles, *factors)
-    if module is None:
-        return None
+    backend = _select_backend(triangles, *factors)
+    if backend is None:
+        fn, fill = _atm_formula(coefficient, z is not None)
+        return triangle_sum(triangles, fn, factors, fill=fill, chunk=chunk)
 
-    # Several threads add the sums of the backward pass atomically, in an
-    # order that varies from run to run: deterministically, it takes one
-    # thread, and the forward pass keeps its own.
     gradient = torch.is_grad_enabled() and any(t.requires_grad for t in factors)
-    fuse = gradient and (
-        not torch.are_deterministic_algorithms_enabled()
-        or torch.get_num_threads() == 1
-    )
-    energy: Tensor = _ATM.apply(u, g, z, coefficient, triangles, module, fuse)
+    fuse = gradient and backend.can_fuse()
+    energy: Tensor = _ATM.apply(u, g, z, coefficient, triangles, backend, fuse)
     return energy
 
 
+def atm_angular(u1: Tensor, u2: Tensor, u3: Tensor) -> Tensor:
+    """
+    The angular factor of the ATM term of a triangle from the squared
+    lengths of its sides,
+    ``1 + 3 cos(a) cos(b) cos(c) = 1 + 3/8 L / (u1 u2 u3)``, for a formula
+    of :func:`.trisum.triangle_sum` with another damping, e.g.::
+
+        def fn(sides, vertices, params):
+            (u1, g1, r1), (u2, g2, r2), (u3, g3, r3) = sides
+            damp = my_damping(r1, r2, r3, *params)
+            return g1 * g2 * g3 * atm_angular(u1, u2, u3) * damp
+    """
+    big_l = (u1 + u2 - u3) * (u1 - u2 + u3) * (u2 + u3 - u1)
+    return 1.0 + 0.375 * big_l / (u1 * u2 * u3)
+
+
+def _atm_formula(
+    coefficient: float, damped: bool
+) -> tuple[Callable[..., Tensor], tuple[float, ...]]:
+    """The formula of :func:`atm_energy` for :func:`.trisum.triangle_sum`,
+    and the values of `u`, `g` (and `z`) the candidates that are no triangle
+    read: one for `u`, so that it is finite, zero for the others."""
+
+    def fn(sides: Any, vertices: Any, params: Any) -> Tensor:
+        (u1, g1, *z1), (u2, g2, *z2), (u3, g3, *z3) = sides
+        e = (g1 * g2 * g3) * atm_angular(u1, u2, u3)
+        if damped:
+            e = e / (1.0 + coefficient * (z1[0] * z2[0] * z3[0]))
+        # skipped with a side of `g = 0`, also in its derivative by that `g`
+        live = (g1 != 0) & (g2 != 0) & (g3 != 0)
+        return torch.where(live, e, 0.0)
+
+    return fn, (1.0, 0.0, 0.0) if damped else (1.0, 0.0)
+
+
 class _ATM(torch.autograd.Function):
-    """:func:`atm_energy` by the extension, with `z` ``None`` for no
-    damping. Where the factors need a gradient, the forward pass also forms
-    the sums of the backward pass for weights of one (see the module
+    """:func:`atm_energy` through an :class:`ATMBackend`, with `z` ``None``
+    for no damping. Where the factors need a gradient, the forward pass also
+    forms the sums of the backward pass for weights of one (see the module
     docstring); the backward pass walks the triangles again only for other
     weights."""
 
@@ -210,7 +290,7 @@ class _ATM(torch.autograd.Function):
         z: Tensor | None,
         coefficient: float,
         triangles: Triangles,
-        module: Any,
+        backend: ATMBackend,
         fuse: bool,
     ) -> Tensor:
         damped = z is not None
@@ -218,15 +298,12 @@ class _ATM(torch.autograd.Function):
         ctx.save_for_backward(u, g, z)
         ctx.coefficient = coefficient
         ctx.triangles = triangles
-        ctx.module = module
+        ctx.backend = backend
         ctx.ones = None
-        energy: Tensor
         if fuse:
-            energy, ctx.ones = module.atm_fused_cpu(
-                *_index(triangles), factors, damped
-            )
+            energy, ctx.ones = backend.fused(triangles, factors, damped=damped)
         else:
-            energy = module.atm_cpu(*_index(triangles), factors, damped)
+            energy = backend.forward(triangles, factors, damped=damped)
         return energy
 
     @staticmethod
@@ -234,10 +311,12 @@ class _ATM(torch.autograd.Function):
         u, g, z = ctx.saved_tensors
         nones = (None, None, None, None)
         if torch.is_grad_enabled():  # `create_graph`: differentiable
-            du, dg, dz = _atm_vjp_torch(
-                ctx.triangles, u, g, z, ctx.coefficient, grad
+            fn, fill = _atm_formula(ctx.coefficient, z is not None)
+            factors = (u, g) if z is None else (u, g, z)
+            d, _, _ = triangle_sum_vjp(
+                ctx.triangles, fn, factors, (), (), grad, fill=fill
             )
-            return du, dg, dz, *nones
+            return d[0], d[1], d[2] if z is not None else None, *nones
 
         # The sums of `w e` and `w e bZ/D` per entry: `e` is a product of
         # the `g`, so d/dg = sum(w e) / g, and depends on `z` through
@@ -246,12 +325,11 @@ class _ATM(torch.autograd.Function):
         damped = z is not None
         sums = _scaled_sums(ctx.triangles, ctx.ones, grad)
         if sums is None:
-            sums = ctx.module.atm_backward_cpu(
-                *_index(ctx.triangles),
+            sums = ctx.backend.backward(
+                ctx.triangles,
                 _packed(u, g, z, ctx.coefficient),
                 grad.contiguous(),
-                torch.are_deterministic_algorithms_enabled(),
-                damped,
+                damped=damped,
             )
 
         need_u, need_g, need_z = ctx.needs_input_grad[:3]
@@ -286,10 +364,11 @@ def _scaled_sums(
 
     # Fast path for uniform weights (e.g. forces from `energy.sum()`): check
     # `w` of length `n_point` before gathering over `n_entry` pairs.
-    if w.stride(0) == 0 or bool((w == w[0]).all()):
-        scale = float(w[0].item())
-        if not math.isnan(scale):
-            return ones if scale == 1.0 else ones * scale
+    scale, is_one = _uniform(w)
+    if scale is not None:
+        return ones if is_one else ones * scale
+    if w.dim() == 1 and w.stride(0) == 0:
+        return None
 
     weight = w.index_select(0, triangles.centre)
     if not torch.equal(weight, w.index_select(0, triangles.other)):
@@ -318,72 +397,3 @@ def _packed(
     )
     inv_u = 1.0 / u if need_inv_u else u
     return torch.stack([u, g, z_col, inv_u], dim=1)
-
-
-def _index(triangles: Triangles) -> tuple[Any, ...]:
-    """The arguments of the index to a kernel of the extension."""
-    return (
-        triangles.first,
-        triangles.centre,
-        triangles.other,
-        triangles.code if triangles.periodic else None,
-        triangles.key,
-        triangles.n_point,
-        int(triangles.base.item()) ** 3,
-    )
-
-
-def _atm_torch(
-    triangles: Triangles,
-    u: Tensor,
-    g: Tensor,
-    damping: tuple[Tensor, float] | None = None,
-) -> Tensor:
-    """:func:`atm_energy` in PyTorch, eagerly: used for higher-order
-    derivatives (``create_graph=True``) and as the test reference."""
-    z, coefficient = (None, 0.0) if damping is None else damping
-    energy = u.new_zeros(triangles.n_point)
-    total = int(triangles.first[-1].item())
-    for start in range(0, total, _CHUNK):
-        tri = triangles.chunk(start, min(_CHUNK, total - start), compact=True)
-        sides = tri[3:6]
-        u1, u2, u3 = (u.index_select(0, s) for s in sides)
-        g1, g2, g3 = (g.index_select(0, s) for s in sides)
-        if z is None:
-            big_d: Tensor | float = 1.0
-        else:
-            z1, z2, z3 = (z.index_select(0, s) for s in sides)
-            big_d = 1.0 + coefficient * (z1 * z2 * z3)
-
-        angular = (u1 + u2 - u3) * (u1 - u2 + u3) * (u2 + u3 - u1)
-        e = (g1 * g2 * g3) * (1.0 + 0.375 * angular / (u1 * u2 * u3)) / big_d
-        energy = energy.index_add(0, tri.idx_c, e)
-        energy = energy.index_add(0, tri.idx_j, e)
-        energy = energy.index_add(0, tri.idx_k, e)
-    return energy
-
-
-def _atm_vjp_torch(
-    triangles: Triangles,
-    u: Tensor,
-    g: Tensor,
-    z: Tensor | None,
-    coefficient: float,
-    w: Tensor,
-) -> tuple[Tensor, Tensor, Tensor | None]:
-    """
-    The partial derivatives of ``sum(w * atm_energy(...))`` by `u`, `g` and
-    `z` (``None`` without damping), differentiable to any order: the backward
-    pass with ``create_graph=True``. Uses ``torch.func.vjp`` over
-    :func:`_atm_torch` so `u`, `g` and `z` are differentiated as independent
-    primals even when the caller's `g` or `z` depend on `u`.
-    """
-
-    def atm_of_factors(u_: Tensor, g_: Tensor, *z_opt: Tensor) -> Tensor:
-        damping = (z_opt[0], coefficient) if z_opt else None
-        return _atm_torch(triangles, u_, g_, damping)
-
-    args: tuple[Tensor, ...] = (u, g) if z is None else (u, g, z)
-    _, vjp_fn = torch.func.vjp(atm_of_factors, *args)
-    partials = vjp_fn(w)
-    return partials[0], partials[1], None if z is None else partials[2]

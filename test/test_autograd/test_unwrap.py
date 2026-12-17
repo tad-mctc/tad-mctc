@@ -27,8 +27,17 @@ import pytest
 import torch
 from torch.func import jacfwd, jacrev, vmap
 
+import tad_mctc.autograd._runtime as runtime
 import tad_mctc.autograd.unwrap as unwrap
-from tad_mctc.autograd import unwrap_all, unwrap_primal, without_transforms
+from tad_mctc.autograd import (
+    host_all,
+    host_any,
+    outside_transforms,
+    unwrap_all,
+    unwrap_primal,
+    without_transforms,
+)
+from tad_mctc.io.structure import Structure
 from tad_mctc.tools.testing import requires_compile
 
 from ..utils import compile_fullgraph
@@ -188,3 +197,127 @@ def test_unwrap_primal_under_compile() -> None:
     out = compile_fullgraph(fn)(x)
     assert not out.requires_grad
     assert torch.equal(out, torch.tensor([2.0, 3.0]))
+
+
+def test_outside_transforms_tensor_tuple_and_structure() -> None:
+    """`outside_transforms` unwraps tensors, tuples (preserving `None`), and
+    `Structure` pytrees, keeps identity on eager plain inputs, and rejects
+    `vmap` when `vmap_error` is given."""
+    plain = torch.tensor([1.0, 2.0], dtype=torch.double)
+    s = Structure(
+        numbers=torch.tensor([1, 1]),
+        positions=torch.tensor(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=torch.double
+        ),
+    )
+    with outside_transforms(plain) as out_t:
+        assert out_t is plain
+    with outside_transforms(s) as out_s:
+        assert out_s is s
+
+    seen: list[tuple[bool, bool, bool]] = []
+
+    def fn(pos: torch.Tensor) -> torch.Tensor:
+        cur = s.replace(positions=pos)
+        with outside_transforms((cur, None)) as (unwrapped_s, absent):
+            assert absent is None
+            assert isinstance(unwrapped_s, Structure)
+            seen.append(
+                (
+                    ft.is_functorch_wrapped_tensor(unwrapped_s.positions),
+                    unwrapped_s.positions.requires_grad,
+                    ft.peek_interpreter_stack() is not None,
+                )
+            )
+        return (pos * pos).sum()
+
+    jacrev(jacrev(fn))(s.positions)
+    jacfwd(fn)(s.positions)
+    assert seen == [(False, False, False), (False, False, False)]
+
+    with pytest.raises(RuntimeError, match="no vmap here"):
+
+        def bad(x: torch.Tensor) -> torch.Tensor:
+            with outside_transforms(x, vmap_error="no vmap here"):
+                return x
+            return x
+
+        vmap(bad)(torch.ones(2, 3))
+
+
+def test_host_any_and_host_all_under_vmap_and_jacrev() -> None:
+    """`host_any` and `host_all` read across all lanes under nested transforms."""
+    seen: list[tuple[bool, bool, bool, bool]] = []
+
+    def inner(x: torch.Tensor) -> torch.Tensor:
+        seen.append(
+            (
+                host_any(x > 0),
+                host_all(x > 0),
+                host_any(x > 10),
+                host_all(x >= 0),
+            )
+        )
+        return (x * x).sum()
+
+    batch = torch.tensor([[0.0, 1.0], [2.0, 3.0]], dtype=torch.double)
+    jacrev(lambda b: vmap(inner)(b).sum())(batch)
+    assert seen == [(True, False, False, True)]
+
+
+def test_in_eager_forward_ad() -> None:
+    """`in_eager_forward_ad` is True only inside eager `forward_ad` outside
+    `torch.func` transforms."""
+    assert runtime.in_eager_forward_ad() is False
+
+    with torch.autograd.forward_ad.dual_level():
+        assert runtime.in_eager_forward_ad() is True
+
+    assert runtime.in_eager_forward_ad() is False
+
+    seen_in_jacfwd: list[tuple[bool, bool]] = []
+
+    def f(x: torch.Tensor) -> torch.Tensor:
+        seen_in_jacfwd.append(
+            (runtime.has_eager_forward_ad(), runtime.in_eager_forward_ad())
+        )
+        return x * x
+
+    jacfwd(f)(torch.tensor([1.0, 2.0]))
+    assert seen_in_jacfwd == [(True, False)]
+
+
+def test_private_functorch_confined_to_runtime_adapter() -> None:
+    """Only `tad_mctc.autograd._runtime` may access private PyTorch transform
+    internals (`_functorch`, `forward_ad._*`)."""
+    import ast
+    from pathlib import Path
+
+    pkg_root = Path(runtime.__file__).resolve().parents[1]
+    runtime_path = Path(runtime.__file__).resolve()
+    forbidden_attrs = {
+        "_functorch",
+        "_current_level",
+        "_set_fwd_grad_enabled",
+    }
+
+    offenders: list[str] = []
+    for path in sorted(pkg_root.rglob("*.py")):
+        if path.resolve() == runtime_path:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                if "_functorch" in node.module or (
+                    node.module == "torch.autograd.forward_ad"
+                    and any(a.name.startswith("_") for a in node.names)
+                ):
+                    offenders.append(
+                        f"{path.relative_to(pkg_root)}:{node.lineno}"
+                    )
+            elif (
+                isinstance(node, ast.Attribute) and node.attr in forbidden_attrs
+            ):
+                offenders.append(f"{path.relative_to(pkg_root)}:{node.lineno}")
+
+    assert offenders == [], f"Private transform internals leaked: {offenders}"

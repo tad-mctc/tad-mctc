@@ -5,8 +5,10 @@
 .. toctree::
 
    atm
+   cell
    images
    list
+   pairs
    radii
    triangles
    wignerseitz

@@ -124,11 +124,16 @@ def make_kpoints(
             f"Expected a `scaled_center` of three entries, got {center}."
         )
 
+    periodic_mask: Tensor | None = None
     if periodic is not None:
         if isinstance(periodic, Tensor):
-            axes = periodic.reshape(-1, 3).all(0).tolist()
+            periodic_mask = periodic.to(device=lattice.device, dtype=torch.bool)
+            axes = periodic_mask.reshape(-1, 3).all(0).tolist()
         else:
             axes = [bool(p) for p in periodic]
+            periodic_mask = torch.tensor(
+                axes, dtype=torch.bool, device=lattice.device
+            )
         for axis, (n, c, p) in enumerate(zip(mesh, center, axes)):
             if not p and (n != 1 or c != 0.0):
                 raise ValueError(
@@ -152,4 +157,6 @@ def make_kpoints(
     fractional = fractional + torch.tensor(center, **dd)
     if lattice.ndim == 3:
         fractional = fractional.expand(lattice.shape[0], -1, -1)
-    return KPoints(points=to_cartesian(fractional, lattice))
+    return KPoints(
+        points=to_cartesian(fractional, lattice, periodic=periodic_mask)
+    )

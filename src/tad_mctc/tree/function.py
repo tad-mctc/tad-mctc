@@ -69,10 +69,12 @@ Example
 >>> x.grad
 tensor(3.)
 
-``torch.compile`` (as of PyTorch 2.14) cannot trace an autograd function with
-a custom ``jvp`` while gradients are recorded and breaks the graph there: it
-runs the function eagerly, and ``fullgraph=True`` fails. From PyTorch 2.7 on,
-a :class:`NodeFunction` with ``jvp`` adds an explanation to this graph break.
+Under ``torch.compile``, a :class:`NodeFunction` traces as one graph
+(``fullgraph=True``) for both inference and first-order reverse-mode
+differentiation, even when it defines a custom ``jvp``. Set
+``differentiable_forward = False`` on subclasses whose ``forward`` does not
+express their true forward-mode derivative so compiled forward-mode transforms
+fail closed instead of differentiating ``forward`` directly.
 """
 
 from __future__ import annotations
@@ -80,26 +82,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, ClassVar
 
-import torch
 from torch import Tensor
 from torch.utils import _pytree as pytree
 
-from .._version import __tversion__
-from ..tools import is_compiling
+from ..autograd._function import CustomFunction
 
 __all__ = ["NodeFunction"]
-
-
-# Dynamo cannot trace a `torch.autograd.Function` with a custom `jvp` while
-# gradients are recorded ("Unsupported custom jvp", as of PyTorch 2.14), so
-# compiling a function and differentiating it in reverse mode fails. Compiled
-# forward mode and code without gradients work. Assumed to be fixed in a later
-# release; raise the bound once a release is checked. A plain Python
-# constant, read when `apply` runs, so it never becomes part of a graph.
-_COMPILE_FAILS_WITH_CUSTOM_JVP = __tversion__ < "2.15.0"
-
-_TENSOR = object()
-"""Placeholder for a saved tensor (see `NodeFunction.save`)."""
 
 
 class NodeFunction:
@@ -114,7 +102,17 @@ class NodeFunction:
     generate_vmap_rule: ClassVar[bool] = False
     """Let torch generate the ``vmap`` rule (as ``torch.autograd.Function``)."""
 
-    _function: ClassVar[type[torch.autograd.Function]]
+    differentiable_forward: ClassVar[bool] = True
+    """Whether ``forward`` is plain differentiable PyTorch expressing the
+    exact forward-mode derivative under ``torch.compile``. Set to ``False``
+    when ``forward`` is non-differentiable or ignores inputs used only by
+    ``backward`` / ``jvp``."""
+
+    compile_name: ClassVar[str | None] = None
+    """Name reported in compiled forward-mode errors when
+    ``differentiable_forward = False``; defaults to ``cls.__qualname__``."""
+
+    _function: ClassVar[type[CustomFunction]]
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -137,8 +135,6 @@ class NodeFunction:
             The output of ``forward``.
         """
         leaves, spec = pytree.tree_flatten(args)
-        if _COMPILE_FAILS_WITH_CUSTOM_JVP and _defines(cls, "jvp"):
-            _check_compiled_jvp(cls, leaves)
         return cls._function.apply(spec, *leaves)
 
     # -- the methods of torch.autograd.Function ---------------------------
@@ -182,12 +178,7 @@ class NodeFunction:
         *objects : Any
             The objects to save.
         """
-        leaves, spec = pytree.tree_flatten(objects)
-        tensors = [leaf for leaf in leaves if isinstance(leaf, Tensor)]
-        ctx.save_for_backward(*tensors)
-        ctx.save_for_forward(*tensors)
-        others = [_TENSOR if isinstance(x, Tensor) else x for x in leaves]
-        ctx.node_function_saved = (others, spec)
+        CustomFunction.save(ctx, *objects)
 
     @staticmethod
     def saved(ctx: Any) -> tuple[Any, ...]:
@@ -204,10 +195,7 @@ class NodeFunction:
         tuple[Any, ...]
             The saved objects.
         """
-        others, spec = ctx.node_function_saved
-        tensors = iter(ctx.saved_tensors)
-        leaves = [next(tensors) if x is _TENSOR else x for x in others]
-        return pytree.tree_unflatten(leaves, spec)
+        return CustomFunction.saved(ctx)
 
 
 def _defines(cls: type[NodeFunction], name: str) -> bool:
@@ -215,18 +203,13 @@ def _defines(cls: type[NodeFunction], name: str) -> bool:
     return getattr(cls, name) is not getattr(NodeFunction, name)
 
 
-def _flat_function(cls: type[NodeFunction]) -> type[torch.autograd.Function]:
+def _flat_function(cls: type[NodeFunction]) -> type[CustomFunction]:
     """
-    The ``torch.autograd.Function`` of a NodeFunction: its inputs are the
+    The :class:`CustomFunction` of a NodeFunction: its inputs are the
     pytree spec of the arguments and their leaves.
     """
 
-    def forward(*args: Any) -> Any:
-        # Without gradients, Dynamo passes the context first to a `forward`
-        # without fixed parameters (as of PyTorch 2.14)
-        if not isinstance(args[0], pytree.TreeSpec):
-            args = args[1:]
-        spec, *leaves = args
+    def forward(spec: pytree.TreeSpec, *leaves: Any) -> Any:
         output = cls.forward(*pytree.tree_unflatten(leaves, spec))
         if not isinstance(output, Tensor) and not (
             isinstance(output, tuple)
@@ -256,6 +239,8 @@ def _flat_function(cls: type[NodeFunction]) -> type[torch.autograd.Function]:
         spec = ctx.node_function_spec
         return cls.jvp(ctx, *pytree.tree_unflatten(list(tangents[1:]), spec))
 
+    jvp.__qualname__ = f"{cls.__qualname__}.jvp"
+
     def vmap(info: Any, in_dims: tuple[Any, ...], *args: Any) -> Any:
         spec, *leaves = args
         dims = pytree.tree_unflatten(list(in_dims[1:]), spec)
@@ -264,9 +249,11 @@ def _flat_function(cls: type[NodeFunction]) -> type[torch.autograd.Function]:
     namespace: dict[str, Any] = {
         "__module__": cls.__module__,
         "__qualname__": f"{cls.__qualname__}.Function",
+        "generate_vmap_rule": cls.generate_vmap_rule,
+        "differentiable_forward": cls.differentiable_forward,
+        "compile_name": cls.compile_name or cls.__qualname__,
         "forward": staticmethod(forward),
         "setup_context": staticmethod(setup_context),
-        "generate_vmap_rule": cls.generate_vmap_rule,
     }
     # only what the subclass defines, so that torch keeps its defaults
     optional: dict[str, Callable[..., Any]] = {
@@ -278,7 +265,7 @@ def _flat_function(cls: type[NodeFunction]) -> type[torch.autograd.Function]:
         if _defines(cls, name):
             namespace[name] = staticmethod(method)
 
-    return type(cls.__name__, (torch.autograd.Function,), namespace)
+    return type(cls.__name__, (CustomFunction,), namespace)
 
 
 def _leaf_gradients(
@@ -324,25 +311,3 @@ def _path(path: tuple[Any, ...]) -> tuple[Any, ...]:
         else:
             parts.append(key)
     return tuple(parts)
-
-
-def _check_compiled_jvp(cls: type[NodeFunction], leaves: list[Any]) -> None:
-    """
-    Break the graph with an explanation if `torch.compile` cannot trace `cls`
-    here (see constant). A graph break, not an error: without ``fullgraph``,
-    the function then runs eagerly, as it would without this check.
-    """
-    if not (is_compiling() and torch.is_grad_enabled()):
-        return
-
-    if any(isinstance(x, Tensor) and x.requires_grad for x in leaves):
-        torch._dynamo.graph_break(  # pylint: disable=protected-access
-            msg=(
-                f"{cls.__qualname__} defines a custom `jvp`, and torch.compile "
-                "cannot trace autograd functions with a custom `jvp` while "
-                f"gradients are recorded (PyTorch {torch.__version__}). "
-                "Compile only code without gradients or with forward mode "
-                "(torch.func.jvp, jacfwd), and differentiate in reverse mode "
-                "outside of torch.compile."
-            )
-        )

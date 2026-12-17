@@ -63,25 +63,23 @@ from typing import Any
 import torch
 
 from ...autograd._function import (
+    CustomFunction,
     differentiable_grad_indices,
     jvp_tangent,
     param_jvp,
     param_vjp,
-    save_function_params,
-    unpack_function_params,
     vmap_to_front,
 )
-from ...autograd.nested import nested_jvp
-from ...tools.compile import is_compiling, reject_forward_mode
 from ...typing import Tensor
-from ..linsolve.implicit import Method, _SolveOptions, implicit_solve
-from ..linsolve.result import (
-    LinearSolveResult,
-    converged_mask,
-    require_like,
-    require_real,
-    require_real_params,
+from ..linsolve._common import require_like, require_real, require_real_params
+from ..linsolve._response import (
+    Method,
+    SolveOptions,
+    solve_response,
+    vmapped,
+    vmapped_optional,
 )
+from ..linsolve.result import LinearSolveResult
 
 __all__ = ["implicit_root", "implicit_fixed_point", "implicit_argmin"]
 
@@ -99,22 +97,18 @@ class _Root:
     method: Method | Callable[..., LinearSolveResult]
     preconditioner: Callable[..., Tensor] | None
     transpose_preconditioner: Callable[..., Tensor] | None
-    options: _SolveOptions
+    options: SolveOptions
 
     def batched(self, dims: tuple[Any, ...]) -> _Root:
         """The problem for a leading batch dimension of the root."""
-
-        def vmapped(fn: Callable[..., Tensor] | None, *extra: int) -> Any:
-            if fn is None:
-                return None
-            return torch.vmap(fn, in_dims=(*extra, 0, *dims))
-
         # residual(z, *p); preconditioners (r, z, *p)
         return replace(
             self,
-            residual=vmapped(self.residual),
-            preconditioner=vmapped(self.preconditioner, 0),
-            transpose_preconditioner=vmapped(self.transpose_preconditioner, 0),
+            residual=vmapped(self.residual, dims),
+            preconditioner=vmapped_optional(self.preconditioner, (0, *dims)),
+            transpose_preconditioner=vmapped_optional(
+                self.transpose_preconditioner, (0, *dims)
+            ),
         )
 
     # Operators of the response equations, as functions of the vector `v`,
@@ -169,11 +163,10 @@ class _Root:
         if adjoint:
             ops, lins, precs = ops[::-1], lins[::-1], precs[::-1]
 
-        result = implicit_solve(
+        return solve_response(
             ops[0],
             rhs,
-            z,
-            *params,
+            (z, *params),
             method=self.method,
             rmatvec=ops[1],
             symmetric=self.symmetric,
@@ -181,38 +174,24 @@ class _Root:
             transpose_preconditioner=precs[1],
             linearize=lins[0],
             rlinearize=lins[1],
-            rtol=self.options.rtol,
-            atol=self.options.atol,
-            maxiter=self.options.maxiter,
-            vdims=self.options.vdims,
-        )
-        converged = converged_mask(result.status, self.options.vdims)
-        return torch.where(
-            converged,
-            result.solution,
-            torch.full_like(result.solution, torch.nan),
+            options=self.options,
         )
 
     def attach(self, root: Tensor, params: tuple[Any, ...]) -> Tensor:
-        if is_compiling():  # pragma: no cover - Dynamo-traced
-            reject_forward_mode("implicit_root", root, *params)
-            # Dynamo drops derivatives of graph inputs that reach a Function
-            # unused by its `forward`; a view avoids it (see `implicit_solve`).
-            params = tuple(
-                p.view_as(p) if isinstance(p, Tensor) else p for p in params
-            )
-            return _ImplicitRootReverse.apply(root, self, *params)
         return _ImplicitRoot.apply(root, self, *params)
 
 
-class _ImplicitRootReverse(torch.autograd.Function):
+class _ImplicitRoot(CustomFunction):
     """
-    Attach implicit reverse-mode derivatives to a (detached) root. The
-    forward is the identity on the root.
+    Attach implicit reverse- and forward-mode derivatives to a (detached)
+    root. The forward is the identity on the root.
     """
+
+    compile_name = "implicit_root"
 
     @staticmethod
     def forward(root: Tensor, problem: _Root, *params: Any) -> Tensor:
+        del problem, params
         return root.clone()
 
     @staticmethod
@@ -220,18 +199,17 @@ class _ImplicitRootReverse(torch.autograd.Function):
         ctx: Any, inputs: tuple[Any, ...], output: Tensor
     ) -> None:
         _, problem, *params = inputs
+        ctx.set_materialize_grads(False)
         ctx.problem = problem
-        save_function_params(ctx, output, params)
+        CustomFunction.save(ctx, output, tuple(params))
 
     @staticmethod
-    def backward(  # pyright: ignore[reportIncompatibleMethodOverride]
-        ctx: Any, grad: Tensor
-    ) -> tuple[Any, ...]:
-        root, params = unpack_function_params(ctx)
+    def backward(ctx: Any, grad: Tensor | None) -> tuple[Any, ...]:
+        root, params = CustomFunction.saved(ctx)
         problem: _Root = ctx.problem
 
         index = differentiable_grad_indices(params, ctx.needs_input_grad, 2)
-        if len(index) == 0:  # pragma: no cover - the root is detached
+        if grad is None or len(index) == 0:  # pragma: no cover - detached root
             return (None, None, *([None] * len(params)))
 
         # F_z^T lambda = grad, grad_p = -F_p^T lambda
@@ -240,6 +218,27 @@ class _ImplicitRootReverse(torch.autograd.Function):
             problem.residual, root, params, index, adjoint, negate=True
         )
         return (None, None, *grads)
+
+    @staticmethod
+    def jvp(
+        ctx: Any,
+        root_dot: Tensor | None,
+        problem_dot: None,
+        *params_dot: Tensor | None,
+    ) -> Tensor:
+        # The tangent of the detached root is meaningless; the root is
+        # defined by the equation alone.
+        del root_dot, problem_dot
+
+        root, params = CustomFunction.saved(ctx)
+        problem: _Root = ctx.problem
+
+        # F_z z_dot = -F_p p_dot
+        rhs = param_jvp(problem.residual, root, params, params_dot)
+        if rhs is None:  # pragma: no cover - the root is detached
+            return torch.zeros_like(root)
+
+        return problem.solve(-rhs, root, params, adjoint=False)
 
     @staticmethod
     def vmap(
@@ -260,32 +259,6 @@ class _ImplicitRootReverse(torch.autograd.Function):
         )
         dims = tuple(None if d is None else 0 for d in dims)
         return problem.batched(dims).attach(root, params), 0
-
-
-class _ImplicitRoot(_ImplicitRootReverse):
-    """Attach implicit reverse- and forward-mode derivatives to a root."""
-
-    @staticmethod
-    @nested_jvp
-    def jvp(  # pyright: ignore[reportIncompatibleMethodOverride]
-        ctx: Any,
-        root_dot: Tensor | None,
-        problem_dot: None,
-        *params_dot: Tensor | None,
-    ) -> Tensor:
-        # The tangent of the detached root is meaningless; the root is
-        # defined by the equation alone.
-        del root_dot, problem_dot
-
-        root, params = unpack_function_params(ctx)
-        problem: _Root = ctx.problem
-
-        # F_z z_dot = -F_p p_dot
-        rhs = param_jvp(problem.residual, root, params, params_dot)
-        if rhs is None:  # pragma: no cover - the root is detached
-            return torch.zeros_like(root)
-
-        return problem.solve(-rhs, root, params, adjoint=False)
 
 
 def implicit_root(
@@ -392,7 +365,7 @@ def implicit_root(
         method=method,
         preconditioner=preconditioner,
         transpose_preconditioner=transpose_preconditioner,
-        options=_SolveOptions(
+        options=SolveOptions(
             rtol=rtol, atol=atol, maxiter=maxiter, vdims=vdims
         ),
     )

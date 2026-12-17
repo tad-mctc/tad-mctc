@@ -139,23 +139,25 @@ def test_build_neighborlist_matches_cpu_with_triton(tile: int) -> None:
 
 @pytest.mark.triton
 def test_atom_pairs_within_thresholds_uses_triton_on_cuda() -> None:
-    """Sanity check on the dispatch flag itself, not just the end result:
-    `_atom_pairs_within_thresholds` must actually pick the Triton branch
-    on CUDA when it is available, not silently fall back. Distinct-pair
-    ordering is not part of this function's own contract (each pair is
-    unordered and appears once; only `idx_i != idx_j` holds), so that is
-    what is checked here, not any numeric `idx_i < idx_j`."""
-    from tad_mctc.neighbor.list import _atom_pairs_within_thresholds
+    """Sanity check on the dispatch itself, not just the end result:
+    `filter_tile_pairs` must actually pick the Triton branch on CUDA when
+    it is available, not silently fall back. Distinct-pair ordering is not
+    part of this function's own contract (each pair is unordered and appears
+    once; only `idx_i != idx_j` holds), so that is what is checked here, not
+    any numeric `idx_i < idx_j`."""
+    from tad_mctc.neighbor._pair_filter import (
+        _select_pair_filter,
+        filter_tile_pairs,
+    )
 
     torch.manual_seed(0)
     positions = (torch.rand(64, 3, dtype=torch.float64) * 20.0).to("cuda")
     tiles = Tiles(positions, tile=8)
     tile_a, tile_b = tile_pairs(tiles, cutoff=6.0)
 
-    idx_i, idx_j, _ = _atom_pairs_within_thresholds(
-        tiles, tile_a, tile_b, positions, (6.0,)
-    )[0]
+    assert _select_pair_filter(positions, tiles.tile).name == "triton"
+    pairs = filter_tile_pairs(tiles, tile_a, tile_b, positions, (6.0,))[0]
 
-    assert idx_i.shape == idx_j.shape
-    assert idx_i.shape[0] > 0
-    assert bool((idx_i != idx_j).all())
+    assert pairs.idx_i.shape == pairs.idx_j.shape
+    assert pairs.idx_i.shape[0] > 0
+    assert bool((pairs.idx_i != pairs.idx_j).all())

@@ -21,6 +21,45 @@ I/O: Write
 This module contains functions for writing files.
 """
 
-from .turbomole import *
-from .writer import *
-from .xyz import *
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from . import topath, turbomole, writer, xyz
+    from .turbomole import write_turbomole
+    from .writer import write, write_to_fileobj
+    from .xyz import write_xyz
+
+_EXPORTS: dict[str, str] = {
+    "write": ".writer",
+    "write_to_fileobj": ".writer",
+    "write_turbomole": ".turbomole",
+    "write_xyz": ".xyz",
+}
+
+_SUBMODULES: frozenset[str] = frozenset(
+    {"topath", "turbomole", "writer", "xyz"}
+)
+
+__all__ = sorted(_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily load format writers so importing ``tad_mctc.io.write`` only loads
+    the requested format writer."""
+    module_name = _EXPORTS.get(name)
+    if module_name is not None:
+        value = getattr(importlib.import_module(module_name, __name__), name)
+        globals()[name] = value
+        return value
+    if name in _SUBMODULES:
+        module = importlib.import_module(f".{name}", __name__)
+        globals()[name] = module
+        return module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_EXPORTS) | _SUBMODULES)

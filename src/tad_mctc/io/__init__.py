@@ -21,4 +21,28 @@ I/O
 This module contains functions for reading and writing files.
 """
 
-from . import read, structure, write
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from . import checks, read, structure, write
+
+__all__ = ["checks", "read", "structure", "write"]
+
+_SUBMODULES = frozenset(__all__)
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily load ``io`` submodules so importing ``tad_mctc.io.structure``
+    does not eagerly pull in all parsers, writers, or ``neighbor``."""
+    if name in _SUBMODULES:
+        module = importlib.import_module(f".{name}", __name__)
+        globals()[name] = module
+        return module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _SUBMODULES)

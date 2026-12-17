@@ -88,11 +88,32 @@ def test_wrap_around() -> None:
 
 
 def test_low_dimensional() -> None:
-    """Non-periodic axes take one point at zero, and nothing else."""
-    periodic = torch.tensor([True, False, True])
+    """Non-periodic axes take one point at zero, work with zero inactive rows,
+    and ignore placeholder inactive rows (including zero gradient)."""
+    periodic = torch.tensor([True, False, True], device=LATTICE.device)
     kpts = make_kpoints(LATTICE, (2, 1, 3), periodic=periodic)
-    fractional = to_fractional(kpts.points, LATTICE)
+    fractional = to_fractional(kpts.points, LATTICE, periodic=periodic)
     assert torch.allclose(fractional[:, 1], torch.zeros(6, **dd))
+
+    # Zero inactive row must not trigger LinAlgError and must yield identical
+    # active-subspace k-points to any placeholder inactive row.
+    lat_zero = LATTICE.clone()
+    lat_zero[1] = 0.0
+    kpts_zero = make_kpoints(lat_zero, (2, 1, 3), periodic=periodic)
+    torch.testing.assert_close(
+        kpts_zero.points, kpts.points, atol=1e-12, rtol=1e-12
+    )
+
+    # Inactive row receives zero gradient under reverse and forward AD.
+    def active_points(lat: Tensor) -> Tensor:
+        return make_kpoints(lat, (2, 1, 3), periodic=periodic).points
+
+    jac_rev = jacrev(active_points)(LATTICE)
+    jac_fwd = jacfwd(active_points)(LATTICE)
+    torch.testing.assert_close(jac_rev, jac_fwd, atol=1e-12, rtol=1e-12)
+    assert torch.allclose(
+        jac_rev[..., 1, :], torch.zeros_like(jac_rev[..., 1, :]), atol=1e-12
+    )
 
     with pytest.raises(ValueError, match="Axis 1 is not periodic"):
         make_kpoints(LATTICE, (2, 2, 3), periodic=periodic)

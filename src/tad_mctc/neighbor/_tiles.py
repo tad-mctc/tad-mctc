@@ -208,10 +208,10 @@ class Tiles:
             may never cross, even if honouring it means exceeding the
             ``tile``-derived ``max_cells`` budget. ``None`` (default)
             applies no bound. A batched search
-            (:func:`tad_mctc.neighbor.list._tiles_of_separated_systems`)
+            (:func:`tad_mctc.neighbor._search._tiles_of_separated_systems`)
             passes the guaranteed minimum gap between two adjacent systems
             (at least ``2 * search_cutoff``, see
-            :func:`~tad_mctc.neighbor.list._separate_systems`) along the one
+            :func:`~tad_mctc.neighbor._search._separate_systems`) along the one
             axis the systems are shifted along, so that the coarsening loop
             can never widen a bin enough to merge atoms from two systems
             into it. An axis with no bound should carry ``float("inf")``.
@@ -437,7 +437,7 @@ def _is_forward(shifts: Tensor) -> Tensor:
     or points *forward*: its first non-zero component is positive.
 
     For every non-zero shift ``n``, exactly one of ``n`` and ``-n`` is
-    forward. :func:`.list._ghost_pool` relies on this to find every bond once,
+    forward. :func:`._search._ghost_pool` relies on this to find every bond once,
     and :func:`tile_pairs` to find every tile pair once.
     """
     x, y, z = shifts.unbind(-1)

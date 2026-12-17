@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import torch
 
-from ..math import einsum
+from ..math import squared_norm
 from ..typing import Tensor
 from .elemental import safe_sqrt
 
@@ -69,15 +69,9 @@ def euclidean_dist_quadratic_expansion(x: Tensor, y: Tensor) -> Tensor:
     Tensor
         Pair-wise distance matrix.
     """
-    eps = torch.tensor(
-        torch.finfo(x.dtype).eps,
-        device=x.device,
-        dtype=x.dtype,
-    )
-
-    # using einsum is slightly faster than `torch.pow(x, 2).sum(-1)`
-    xnorm = einsum("...ij,...ij->...i", x, x)
-    ynorm = einsum("...ij,...ij->...i", y, y)
+    eps = torch.finfo(x.dtype).eps
+    xnorm = squared_norm(x)
+    ynorm = squared_norm(y)
 
     n = xnorm.unsqueeze(-1) + ynorm.unsqueeze(-2)
 
@@ -117,7 +111,7 @@ def cdist_direct_expansion(x: Tensor, y: Tensor, p: int = 2) -> Tensor:
 
     # `sqrt` rather than `pow(..., 0.5)`: a cheaper backward.
     if p == 2:
-        return torch.sqrt(torch.clamp((diff * diff).sum(-1), min=eps))
+        return torch.sqrt(torch.clamp(squared_norm(diff), min=eps))
 
     # An even power needs no absolute value.
     if p % 2 != 0:

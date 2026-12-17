@@ -26,14 +26,17 @@ from __future__ import annotations
 import contextlib
 import itertools
 from collections.abc import Generator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.autograd.gradcheck import gradcheck, gradgradcheck
 from torch.func import jacfwd, jacrev, vmap
 
-from ..io.structure import Structure
 from ..typing import Callable, Tensor, TensorOrTensors
+from . import _runtime
+
+if TYPE_CHECKING:
+    from ..io.structure import Structure
 
 __all__ = [
     "dgradcheck",
@@ -199,13 +202,8 @@ def no_vmap_fallback() -> Generator[None, None, None]:
     None
         Within the context, the vmap fallback is disabled.
     """
-    functorch = torch._C._functorch  # pylint: disable=protected-access
-    previous = functorch._is_vmap_fallback_enabled()
-    functorch._set_vmap_fallback_enabled(False)
-    try:
+    with _runtime.disable_vmap_fallback():
         yield
-    finally:
-        functorch._set_vmap_fallback_enabled(previous)
 
 
 def jacrev_matches_finite_diff(
@@ -250,7 +248,7 @@ def jacrev_matches_finite_diff(
         plus = f(shifted)
         shifted[idx] -= 2 * eps
         minus = f(shifted)
-        numeric[(..., *idx)] = (plus - minus) / (2 * eps)  # type: ignore[index]
+        numeric[(...,) + idx] = (plus - minus) / (2 * eps)
 
     return torch.allclose(jacobian, numeric, atol=atol)
 

@@ -18,8 +18,8 @@
 Data: Getter Functions
 ======================
 
-This module only contains some convenience functions for collecting constants
-for a given set of atomic numbers.
+Convenience functions for gathering cached atomic constants for a given tensor
+of atomic numbers.
 """
 
 from __future__ import annotations
@@ -27,14 +27,27 @@ from __future__ import annotations
 import torch
 
 from ..typing import Tensor
+from ..units import GMOL2AU
+from .hardness import GAM
+from .mass import ATOMIC_MASS
+from .radii import ATOMIC_RADII, VDW_PAIRWISE
+from .table import lookup_table
+from .zeff import ECORE, ZVALENCE
 
-__all__ = ["get_atomic_masses", "get_ecore", "get_zvalence", "get_hardness"]
+__all__ = [
+    "get_atomic_masses",
+    "get_atomic_radii",
+    "get_ecore",
+    "get_hardness",
+    "get_vdw_pairwise",
+    "get_zvalence",
+]
 
 
 def get_atomic_masses(
     numbers: Tensor,
     atomic_units: bool = True,
-    device: torch.device | None = None,
+    device: torch.device | str | None = None,
     dtype: torch.dtype | None = None,
 ) -> Tensor:
     """
@@ -47,29 +60,25 @@ def get_atomic_masses(
     atomic_units : bool, optional
         Flag for unit conversion. If ``True`` (default), the atomic masses
         will be returned in atomic units. If ``False``, the unit remains g/mol.
-    device : :class:`torch.device` | None, optional
-        Device to store the tensor. If ``None`` (default), the default device
+    device : torch.device | str | None, optional
+        Device to store the tensor. If ``None`` (default), ``numbers.device``
         is used.
-    dtype : :class:`torch.dtype`, optional
-        Data type of the tensor. If ``None`` (default), the default dtype
-        is used.
+    dtype : torch.dtype | None, optional
+        Data type of the tensor. If ``None`` (default), ``torch.double`` is
+        used.
 
     Returns
     -------
     Tensor
         Atomic masses of shape ``(..., nat)``.
     """
-    # pylint: disable=import-outside-toplevel
-    from ..units import GMOL2AU
-    from .mass import ATOMIC_MASS
-
-    m = ATOMIC_MASS(device=device, dtype=dtype)[numbers]
-    return m if atomic_units is True else m / GMOL2AU
+    m = lookup_table(ATOMIC_MASS, numbers, device=device, dtype=dtype)
+    return m if atomic_units else m / GMOL2AU
 
 
 def get_atomic_radii(
     numbers: Tensor,
-    device: torch.device | None = None,
+    device: torch.device | str | None = None,
     dtype: torch.dtype | None = None,
 ) -> Tensor:
     """
@@ -79,27 +88,24 @@ def get_atomic_radii(
     ----------
     numbers : Tensor
         Atomic numbers for all atoms in the system of shape ``(..., nat)``.
-    device : :class:`torch.device` | None, optional
-        Device to store the tensor. If ``None`` (default), the default device
+    device : torch.device | str | None, optional
+        Device to store the tensor. If ``None`` (default), ``numbers.device``
         is used.
-    dtype : :class:`torch.dtype`, optional
-        Data type of the tensor. If ``None`` (default), the default dtype
-        is used.
+    dtype : torch.dtype | None, optional
+        Data type of the tensor. If ``None`` (default), ``torch.double`` is
+        used.
 
     Returns
     -------
     Tensor
         Atomic radii of shape ``(..., nat)``.
     """
-    # pylint: disable=import-outside-toplevel
-    from .radii import ATOMIC_RADII
-
-    return ATOMIC_RADII(device=device, dtype=dtype)[numbers]
+    return lookup_table(ATOMIC_RADII, numbers, device=device, dtype=dtype)
 
 
 def get_zvalence(
     numbers: Tensor,
-    device: torch.device | None = None,
+    device: torch.device | str | None = None,
     dtype: torch.dtype | None = None,
 ) -> Tensor:
     """
@@ -109,27 +115,23 @@ def get_zvalence(
     ----------
     numbers : Tensor
         Atomic numbers for all atoms in the system of shape ``(..., nat)``.
-    device : :class:`torch.device` | None, optional
-        Device to store the tensor. If ``None`` (default), the default device
+    device : torch.device | str | None, optional
+        Device to store the tensor. If ``None`` (default), ``numbers.device``
         is used.
-    dtype : :class:`torch.dtype`, optional
-        Data type of the tensor. If ``None`` (default), the default dtype
-        is used.
+    dtype : torch.dtype | None, optional
+        Data type of the tensor. If ``None`` (default), ``torch.int8`` is used.
 
     Returns
     -------
     Tensor
         Charges of valence shell of atoms of shape ``(..., nat)``.
     """
-    # pylint: disable=import-outside-toplevel
-    from .zeff import ZVALENCE
-
-    return ZVALENCE(device=device, dtype=dtype)[numbers]
+    return lookup_table(ZVALENCE, numbers, device=device, dtype=dtype)
 
 
 def get_ecore(
     numbers: Tensor,
-    device: torch.device | None = None,
+    device: torch.device | str | None = None,
     dtype: torch.dtype | None = None,
 ) -> Tensor:
     """
@@ -139,27 +141,23 @@ def get_ecore(
     ----------
     numbers : Tensor
         Atomic numbers for all atoms in the system of shape ``(..., nat)``.
-    device : :class:`torch.device` | None, optional
-        Device to store the tensor. If ``None`` (default), the default device
+    device : torch.device | str | None, optional
+        Device to store the tensor. If ``None`` (default), ``numbers.device``
         is used.
-    dtype : :class:`torch.dtype`, optional
-        Data type of the tensor. If ``None`` (default), the default dtype
-        is used.
+    dtype : torch.dtype | None, optional
+        Data type of the tensor. If ``None`` (default), ``torch.int8`` is used.
 
     Returns
     -------
     Tensor
         Number of core electrons of shape ``(..., nat)``.
     """
-    # pylint: disable=import-outside-toplevel
-    from .zeff import ECORE
-
-    return ECORE(device=device, dtype=dtype)[numbers]
+    return lookup_table(ECORE, numbers, device=device, dtype=dtype)
 
 
 def get_hardness(
     numbers: Tensor,
-    device: torch.device | None = None,
+    device: torch.device | str | None = None,
     dtype: torch.dtype | None = None,
 ) -> Tensor:
     """
@@ -169,28 +167,25 @@ def get_hardness(
     ----------
     numbers : Tensor
         Atomic numbers for all atoms in the system of shape ``(..., nat)``.
-    device : :class:`torch.device` | None, optional
-        Device to store the tensor. If ``None`` (default), the default device
+    device : torch.device | str | None, optional
+        Device to store the tensor. If ``None`` (default), ``numbers.device``
         is used.
-    dtype : :class:`torch.dtype`, optional
-        Data type of the tensor. If ``None`` (default), the default dtype
-        is used.
+    dtype : torch.dtype | None, optional
+        Data type of the tensor. If ``None`` (default), ``torch.double`` is
+        used.
 
     Returns
     -------
     Tensor
         Hardness values of shape ``(..., nat)``.
     """
-    # pylint: disable=import-outside-toplevel
-    from .hardness import GAM
-
-    return GAM(device=device, dtype=dtype)[numbers]
+    return lookup_table(GAM, numbers, device=device, dtype=dtype)
 
 
 def get_vdw_pairwise(
     numbers: Tensor,
-    device: torch.device | None = None,
-    dtype: torch.dtype = torch.double,
+    device: torch.device | str | None = None,
+    dtype: torch.dtype | None = None,
 ) -> Tensor:
     """
     Get pair-wise van-der-Waals radii.
@@ -199,19 +194,16 @@ def get_vdw_pairwise(
     ----------
     numbers : Tensor
         Atomic numbers for all atoms in the system of shape ``(..., nat)``.
-    device : :class:`torch.device` | None, optional
-        Device to store the tensor. If ``None`` (default), the default device
+    device : torch.device | str | None, optional
+        Device to store the tensor. If ``None`` (default), ``numbers.device``
         is used.
-    dtype : :class:`torch.dtype`, optional
-        Data type of the tensor. If ``None`` (default), the default dtype
-        is used.
+    dtype : torch.dtype | None, optional
+        Data type of the tensor. If ``None`` (default), ``torch.double`` is
+        used.
 
     Returns
     -------
     Tensor
         Pair-wise van-der-Waals radii of shape ``(..., nat, nat)``.
     """
-    from .radii import VDW_PAIRWISE
-
-    a = VDW_PAIRWISE(device=device, dtype=dtype)
-    return a[numbers.unsqueeze(-1), numbers.unsqueeze(-2)]
+    return lookup_table(VDW_PAIRWISE, numbers, device=device, dtype=dtype)

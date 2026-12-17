@@ -75,7 +75,7 @@ In particular, the _tad-mctc_ library provides:
 
 - safeops (autograd-safe implementations of common functions)
 
-- typing (base class for tensor-like behavior of arbitrary classes)
+- typing (PyTorch type aliases and Python-version compatibility shims)
 
 - units
 
@@ -152,6 +152,21 @@ environment:
 ```sh
 TAD_MCTC_BUILD_NATIVE=1 pip install --no-build-isolation .
 ```
+
+On a CUDA device, the neighbour search and the Axilrod-Teller-Muto sum
+use Triton kernels where `triton` is installed (it comes with the CUDA
+wheels of PyTorch): the exact pair filter writes each list once, into its
+final buffer, and `atm_energy` walks the triangles without storing them,
+also for the forces. Without `triton` (or with deterministic algorithms,
+for `atm_energy`), they fall back to PyTorch.
+
+These fast kernels cover energies and forces. Everything else goes through
+`tad_mctc.neighbor.trisum.triangle_sum`, which sums any three-body formula
+(e.g. ATM with another damping) over the triangles of a list: it is
+differentiable to any order, in reverse and forward mode, under `vmap`
+(also over the stacked systems of a batch) and `torch.compile` (energies
+and forces), and its memory does not grow with the number of triangles,
+so that higher derivatives, as for fitting to forces, stay affordable.
 
 The following dependencies are required
 

@@ -48,7 +48,6 @@ import torch
 from torch.func import vmap
 
 from tad_mctc.batch import psort
-from tad_mctc.batch.mask import zero_masked_pairs
 from tad_mctc.convert import reshape_fortran, symmetrize
 from tad_mctc.data import getters
 from tad_mctc.io.structure import Structure
@@ -88,6 +87,7 @@ from tad_mctc.typing import DD, Callable, Tensor
 
 from ..conftest import DEVICE
 from ..utils import (
+    compile_fullgraph,
     jacfwd,
     jacrev,
     run_compiled_or_skip,
@@ -388,10 +388,18 @@ def test_eighb_compile() -> None:
 
     _assert_compile(f, a)
     _assert_compile(g, a)
-    # `compile(jacrev(f))` is not covered: Dynamo rejects an autograd
-    # `Function` that defines a `jvp` ("Unsupported custom jvp"), which
-    # `eighb` needs for `jacfwd`. `jacrev(compile(f))` is not supported by
-    # PyTorch either.
+    _assert_compile(jacrev(f), a)
+    _assert_compile(jacrev(g), a)
+
+    # Compiled forward mode must reject broadened `eighb` rather than inlining
+    # unbroadened `torch.linalg.eigh` (which gives NaN at degeneracies).
+    degenerate = torch.eye(2, dtype=torch.double, device=a.device)
+    compiled_fwd = compile_fullgraph(
+        jacfwd(lambda m: eighb(m, broadening_method="cond")[1]),
+        backend="aot_eager",
+    )
+    with pytest.raises(Exception, match="Forward-mode derivatives"):
+        compiled_fwd(degenerate)
 
 
 @requires_compile
@@ -550,27 +558,6 @@ def test_guess_bond_order_compile() -> None:
 # ---------------------------------------------------------------------------
 # batch / convert / data
 # ---------------------------------------------------------------------------
-
-
-def test_zero_masked_pairs_transforms() -> None:
-    t = torch.randn(BATCH, NAT, NAT, 3, **dd)
-
-    def f(x: Tensor) -> Tensor:
-        return zero_masked_pairs(NUMBERS, x)
-
-    _assert_vmap(f, t)
-    _assert_jac(f, t[0])
-
-
-@requires_compile
-def test_zero_masked_pairs_compile() -> None:
-    t = torch.randn(BATCH, NAT, NAT, 3, **dd)[0]
-
-    def f(x: Tensor) -> Tensor:
-        return zero_masked_pairs(NUMBERS, x)
-
-    _assert_compile(f, t)
-    _assert_compile_jacrev(f, t)
 
 
 def test_psort_transforms() -> None:

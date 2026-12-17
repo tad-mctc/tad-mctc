@@ -20,6 +20,7 @@ Test the general file reader.
 
 from __future__ import annotations
 
+import io
 import tempfile
 from pathlib import Path
 
@@ -543,3 +544,47 @@ def test_read_structure_chrg_uhf_sidecars() -> None:
     assert structure.charge.item() == 1
     assert structure.uhf is not None
     assert structure.uhf.item() == 2
+
+
+################################################################################
+
+
+def test_read_from_fileobj_nameless_stream() -> None:
+    """``read_from_fileobj`` works on nameless in-memory streams such as
+    ``io.StringIO`` when ``ftype`` is supplied (case-insensitively), and
+    raises ``ValueError`` (not ``AttributeError``) when ``ftype`` is omitted."""
+    xyz_text = "2\n\nO 0.0 0.0 0.0\nH 1.0 0.0 0.0\n"
+
+    for ftype in ("xyz", "XYZ"):
+        structure = read.read_from_fileobj(io.StringIO(xyz_text), ftype)
+        assert (structure.numbers == torch.tensor([8, 1])).all()
+        assert structure.positions.shape == (2, 3)
+
+    with pytest.raises(ValueError, match="Cannot infer filetype"):
+        read.read_from_fileobj(io.StringIO(xyz_text))
+
+
+def test_read_explicit_ftype_overrides_bare_filename(tmp_path: Path) -> None:
+    """An explicit ``ftype`` takes precedence over bare filenames like
+    ``coord`` rather than being silently overridden by them."""
+    coord_named = tmp_path / "coord"
+    coord_named.write_text(
+        "2\n\nO 0.0 0.0 0.0\nH 1.0 0.0 0.0\n", encoding="utf-8"
+    )
+
+    structure = read.read(coord_named, ftype="xyz")
+    assert (structure.numbers == torch.tensor([8, 1])).all()
+
+    with pytest.raises(ValueError, match="Unknown filetype"):
+        read.read(coord_named, ftype="something")
+
+
+def test_format_registry_lazy_entries_resolve() -> None:
+    """Every lazy reader/writer reference in ``_formats`` resolves cleanly."""
+    from tad_mctc.io import _formats
+
+    for spec in _formats._FORMAT_SPECS:
+        if spec.reader is not None:
+            assert callable(_formats.resolve_reader(spec.extensions[0]))
+        if spec.writer is not None:
+            assert callable(_formats.resolve_writer(spec.extensions[0]))

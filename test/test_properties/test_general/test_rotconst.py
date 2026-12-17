@@ -18,33 +18,67 @@
 Test the calculation of the rotational constants.
 """
 
-# from __future__ import annotations
+from __future__ import annotations
 
-# import pytest
-# import torch
+import pytest
+import torch
 
-# from tad_mctc.data.mass import ATOMIC_MASS
-# from tad_mctc.data.structures import get_structure
-# from tad_mctc.properties import general
-# from tad_mctc.typing import DD
-# from tad_mctc.units import AU2RCM
+from tad_mctc import units
+from tad_mctc.batch import pack
+from tad_mctc.data.getters import get_atomic_masses
+from tad_mctc.data.structures import get_structure
+from tad_mctc.properties import rot_consts
+from tad_mctc.typing import DD
 
-# from ...conftest import DEVICE
-
-# slist = ["SiH4", "PbH4-BiH3", "C6H5I-CH3SH", "MB16_43_01"]
-# slist = ["CO2", "CH4"]
+from ...conftest import DEVICE
 
 
-# @pytest.mark.parametrize("name", slist)
-# @pytest.mark.parametrize("dtype", [torch.float, torch.double])
-# def test_rotconst_single(dtype: torch.dtype, name: str) -> None:
-#     dd: DD = {"device": DEVICE, "dtype": dtype}
+@pytest.mark.parametrize("dtype", [torch.float, torch.double])
+def test_rotconst_linear_diatomic(dtype: torch.dtype) -> None:
+    """For a homonuclear diatomic of mass m and separation d, I = [0, m d^2/2, m d^2/2]."""
+    dd: DD = {"device": DEVICE, "dtype": dtype}
 
-#     sample = samples[name]
-#     numbers = sample["numbers"].to(DEVICE)
-#     positions = sample["positions"].to(**dd)
-#     masses = ATOMIC_MASS(**dd)[numbers]
+    mass = 2.0
+    sep = 1.5
+    masses = torch.tensor([mass, mass], **dd)
+    positions = torch.tensor(
+        [[-0.5 * sep, 0.0, 0.0], [0.5 * sep, 0.0, 0.0]], **dd
+    )
 
-#     ref = torch.tensor([2.0 / 3, 0.0, 0.0], **dd)
-#     a = property.rot_consts(masses, positions)
-#     torch.testing.assert_close(a * AU2RCM, ref, atol=1e-12, rtol=1e-6)
+    i_perp = 0.5 * mass * sep**2
+    b_perp = 1.0 / (4.0 * torch.pi * units.CODATA.c_au * i_perp)
+    expected = torch.tensor([0.0, b_perp, b_perp], **dd)
+
+    got = rot_consts(masses, positions)
+    assert got.device == positions.device
+    assert got.dtype == dtype
+    tol = 1e-6 if dtype == torch.float else 1e-12
+    torch.testing.assert_close(got, expected, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("dtype", [torch.float, torch.double])
+def test_rotconst_batched_matches_single(dtype: torch.dtype) -> None:
+    """Batched ``rot_consts`` agrees with individual evaluations and preserves device."""
+    dd: DD = {"device": DEVICE, "dtype": dtype}
+
+    co2 = get_structure("other", "CO2")
+    h2o = get_structure("heavy28", "h2o")
+
+    m_co2 = get_atomic_masses(co2.numbers.to(DEVICE), **dd)
+    m_h2o = get_atomic_masses(h2o.numbers.to(DEVICE), **dd)
+    p_co2 = co2.positions.to(**dd)
+    p_h2o = h2o.positions.to(**dd)
+
+    b_co2 = rot_consts(m_co2, p_co2)
+    b_h2o = rot_consts(m_h2o, p_h2o)
+    batched = rot_consts(pack([m_co2, m_h2o]), pack([p_co2, p_h2o]))
+
+    assert batched.shape == (2, 3)
+    assert batched.device == p_co2.device
+    tol = 1e-5 if dtype == torch.float else 1e-11
+    torch.testing.assert_close(
+        batched, torch.stack([b_co2, b_h2o]), atol=tol, rtol=tol
+    )
+    # Linear CO2 has one zero rotational constant and two degenerate nonzero ones.
+    assert b_co2[0].item() == 0.0
+    torch.testing.assert_close(b_co2[1], b_co2[2], atol=tol, rtol=tol)

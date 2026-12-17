@@ -129,6 +129,8 @@ def pack(
     mask = None
 
     if isinstance(tensors, Tensor):
+        if return_mask is True:
+            return tensors, torch.ones_like(tensors, dtype=torch.bool)
         return tensors
 
     _count = len(tensors)

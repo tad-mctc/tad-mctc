@@ -30,7 +30,12 @@ import torch
 
 from tad_mctc.batch import pack
 from tad_mctc.data.structures import get_structure
-from tad_mctc.exceptions import EmptyFileError, FormatErrorXYZ, StructureWarning
+from tad_mctc.exceptions import (
+    EmptyFileError,
+    FormatErrorXYZ,
+    StructureError,
+    StructureWarning,
+)
 from tad_mctc.io import read, write
 from tad_mctc.io.read.xyz import _parse_atom_block
 from tad_mctc.io.structure import Structure
@@ -95,6 +100,14 @@ def test_write_batch_fail() -> None:
         positions = torch.rand(2, 3, 4, 3)
         with pytest.raises(ValueError):
             write.write_xyz(filepath, numbers, positions, overwrite=True)
+
+        # unbatched residual zero padding
+        padded_numbers = torch.tensor([8, 1, 0])
+        padded_positions = torch.zeros(3, 3)
+        with pytest.raises(StructureError):
+            write.write_xyz(
+                filepath, padded_numbers, padded_positions, overwrite=True
+            )
 
 
 def test_write_comment_fail() -> None:

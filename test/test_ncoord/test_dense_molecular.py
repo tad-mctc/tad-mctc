@@ -36,8 +36,12 @@ from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure
 from tad_mctc.ncoord import cn_d3, cn_eeq_en
 from tad_mctc.ncoord.common import CNModel
-from tad_mctc.ncoord.count import ErfCount, ExpCount, GFN2Count
-from tad_mctc.typing import CountingFunction
+from tad_mctc.ncoord.count import (
+    CountingFunction,
+    ErfCount,
+    ExpCount,
+    GFN2Count,
+)
 
 from ..conftest import DEVICE
 from ..utils import jacrev

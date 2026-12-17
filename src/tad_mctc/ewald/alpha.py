@@ -46,7 +46,7 @@ from collections.abc import Callable
 
 import torch
 
-from ..kpoints import reciprocal_lattice
+from ..neighbor.cell import reciprocal_lattice
 from ..typing import Tensor
 
 __all__ = ["get_alpha"]

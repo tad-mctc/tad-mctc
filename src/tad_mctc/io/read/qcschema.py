@@ -42,10 +42,9 @@ from typing import IO, Any
 
 import torch
 
-from ...convert import symbol_to_number
-from ...typing import DD
 from ..structure import Structure
-from ._finalize import finalize_geometry, resolve_dd
+from ._finalize import finalize_structure, resolve_dd
+from ._parse import load_json, parse_symbol
 from .frompath import create_path_reader
 
 __all__ = ["read_qcschema"]
@@ -117,8 +116,10 @@ def _resolve_qcschema_molecule(data: Any, fileobj: IO[Any]) -> dict[str, Any]:
 def read_qcschema_from_dict(
     data: Any,
     fileobj: IO[Any],
-    dd: DD,
-    ddi: DD,
+    *,
+    device: torch.device | None = None,
+    dtype: torch.dtype | None = None,
+    dtype_int: torch.dtype = torch.long,
     **kwargs: Any,
 ) -> Structure:
     """
@@ -127,6 +128,8 @@ def read_qcschema_from_dict(
     sniff-and-dispatch caller (:func:`tad_mctc.io.read.json.read_json_fileobj`)
     can reuse it without re-parsing the same JSON text a second time.
     """
+    dd, ddi = resolve_dd(device, dtype, dtype_int)
+
     mol = _resolve_qcschema_molecule(data, fileobj)
 
     if "symbols" not in mol:
@@ -145,15 +148,18 @@ def read_qcschema_from_dict(
 
     numbers_list = []
     for s in mol["symbols"]:
-        number = symbol_to_number(s) if isinstance(s, str) else None
-        if number is None:
+        if not isinstance(s, str):
             raise KeyError(f"Unknown element symbol {s!r} in '{fileobj}'.")
-        numbers_list.append(number)
+        numbers_list.append(parse_symbol(s, fileobj, KeyError))
+
+    if len(coords) != len(numbers_list):
+        raise ValueError(
+            f"Geometry in '{fileobj}' has {len(coords)} coordinate triple(s), "
+            f"which does not match the {len(numbers_list)} symbol(s)."
+        )
 
     numbers = torch.tensor(numbers_list, **ddi)
     positions = torch.tensor(coords, **dd)
-
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
 
     lattice = None
     extras = mol.get("extras")
@@ -168,12 +174,8 @@ def read_qcschema_from_dict(
                 )
             lattice = torch.tensor([float(v) for v in lat], **dd).reshape(3, 3)
 
-    if lattice is None:
-        return Structure(numbers=numbers, positions=positions)
-
-    periodic = torch.ones(3, dtype=torch.bool, device=dd["device"])
-    return Structure(
-        numbers=numbers, positions=positions, lattice=lattice, periodic=periodic
+    return finalize_structure(
+        numbers, positions, fileobj, lattice=lattice, **kwargs
     )
 
 
@@ -207,14 +209,10 @@ def read_qcschema_fileobj(
         file declares ``extras.periodic.lattice``, also the lattice (bohr)
         and an all-True periodicity mask.
     """
-    dd, ddi = resolve_dd(device, dtype, dtype_int)
-
-    # pylint: disable=import-outside-toplevel
-    from json import loads as json_load
-
-    data = json_load(fileobj.read())
-
-    return read_qcschema_from_dict(data, fileobj, dd, ddi, **kwargs)
+    data = load_json(fileobj)
+    return read_qcschema_from_dict(
+        data, fileobj, device=device, dtype=dtype, dtype_int=dtype_int, **kwargs
+    )
 
 
 read_qcschema = create_path_reader(read_qcschema_fileobj)

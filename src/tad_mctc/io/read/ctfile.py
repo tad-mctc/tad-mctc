@@ -43,23 +43,20 @@ from typing import IO, Any
 
 import torch
 
-from ...convert import symbol_to_number
 from ...exceptions import FormatErrorCTFile
 from ...units import length
 from ..structure import Structure
-from ._finalize import finalize_geometry, resolve_dd
+from ._finalize import finalize_structure, resolve_dd
+from ._parse import next_line, parse_symbol
 from .frompath import create_path_reader
 
 __all__ = ["read_molfile", "read_sdf"]
 
 
 def _next_line(lines: Iterator[str], fileobj: IO[Any], context: str) -> str:
-    try:
-        return next(lines).rstrip("\n")
-    except StopIteration as e:
-        raise FormatErrorCTFile(
-            f"Unexpected end of file '{fileobj}' while reading {context}."
-        ) from e
+    return next_line(
+        lines, fileobj, context, FormatErrorCTFile, strip_newline=True
+    )
 
 
 def _read_header(
@@ -118,13 +115,7 @@ def _read_v2000_body(
                 f"'{fileobj}'."
             ) from e
         symbol = line[31:34]
-        number = symbol_to_number(symbol)
-        if number is None:
-            raise FormatErrorCTFile(
-                f"Cannot map symbol {symbol!r} to an atomic number in "
-                f"'{fileobj}'."
-            )
-        numbers_list.append(number)
+        numbers_list.append(parse_symbol(symbol, fileobj, FormatErrorCTFile))
         coords.append([x, y, z])
 
     bonds_list: list[list[int]] = []
@@ -239,13 +230,9 @@ def _read_v3000_body(
                     raise FormatErrorCTFile(
                         f"Mapping atoms is not supported in '{fileobj}'."
                     )
-                number = symbol_to_number(symbol)
-                if number is None:
-                    raise FormatErrorCTFile(
-                        f"Cannot map symbol {symbol!r} to an atomic "
-                        f"number in '{fileobj}'."
-                    )
-                numbers_list.append(number)
+                numbers_list.append(
+                    parse_symbol(symbol, fileobj, FormatErrorCTFile)
+                )
                 coords.append([x, y, z])
             _read_v3000_end(lines, fileobj, "ATOM")
         elif group == "BOND":
@@ -332,13 +319,13 @@ def read_molfile_fileobj(
     bonds = torch.tensor(bonds_list, **ddi).reshape(-1, 2)
     bond_orders = torch.tensor(orders_list, **dd)
 
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-
-    return Structure(
-        numbers=numbers,
-        positions=positions,
+    return finalize_structure(
+        numbers,
+        positions,
+        fileobj,
         bonds=bonds,
         bond_orders=bond_orders,
+        **kwargs,
     )
 
 

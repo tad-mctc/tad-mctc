@@ -67,7 +67,15 @@ def test_str_to_device_with_cuda() -> None:
 def test_normalize_device() -> None:
     assert convert.normalize_device("cpu").type == "cpu"
     assert convert.normalize_device(torch.device("cpu")).type == "cpu"
-    assert convert.normalize_device(None) == torch.tensor(1).device
+    assert convert.normalize_device("meta") == torch.device("meta")
+    assert convert.normalize_device(None) == torch.get_default_device()
+
+    with patch("torch.cuda.is_available", return_value=True):
+        with patch("torch.cuda.current_device", return_value=2):
+            assert convert.normalize_device(
+                torch.device("cuda")
+            ) == torch.device("cuda", 2)
+            assert convert.normalize_device("cuda:1") == torch.device("cuda", 1)
 
 
 ###############################################################################
@@ -143,16 +151,16 @@ def test_any_to_tensor_with_invalid_string() -> None:
     with pytest.raises(ValueError) as exc_info:
         convert.any_to_tensor("not_a_number")
 
-        err_msg = "Cannot convert string 'not_a_number' to float"
-        assert err_msg in str(exc_info.value)
+    err_msg = "Cannot convert string 'not_a_number' to float"
+    assert err_msg in str(exc_info.value)
 
 
 def test_any_to_tensor_with_incompatible_type() -> None:
     with pytest.raises(TypeError) as exc_info:
         convert.any_to_tensor({"key": "value"})
 
-        err_msg = "Tensor-incompatible type"
-        assert err_msg in str(exc_info.value)
+    err_msg = "Tensor-incompatible type"
+    assert err_msg in str(exc_info.value)
 
 
 @pytest.mark.parametrize("invalid", [[1, "2"], [None, 1], [{"key": "value"}]])
@@ -160,5 +168,5 @@ def test_any_to_tensor_with_invalid_list(invalid: list[Any]) -> None:
     with pytest.raises(ValueError) as exc_info:
         convert.any_to_tensor(invalid)
 
-        err_msg = "List items must be float, int, or bool types."
-        assert err_msg in str(exc_info.value)
+    err_msg = "List must contain only float, int, or bool types."
+    assert err_msg in str(exc_info.value)

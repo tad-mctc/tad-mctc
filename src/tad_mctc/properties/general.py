@@ -26,17 +26,17 @@ from __future__ import annotations
 import torch
 
 from .. import storch, units
-from ..batch import eye, real_pairs
-from ..convert import any_to_tensor
+from ..batch import real_pairs
 from ..data import pse
 from ..math import einsum
-from ..typing import DD, Tensor
+from ..typing import Tensor
 
 __all__ = [
-    "inertia_moment",
     "center_of_mass",
-    "rot_consts",
     "enn",
+    "inertia_moment",
+    "positions_rel_com",
+    "rot_consts",
     "sum_formula",
 ]
 
@@ -64,27 +64,23 @@ def enn(
     Tensor
         Nuclear repulsion energy.
     """
-    dd: DD = {"device": positions.device, "dtype": positions.dtype}
-    zero = torch.tensor(0.0, **dd)
-    cutoff = any_to_tensor(cutoff, **dd)
-
     mask = real_pairs(numbers, mask_diagonal=True)
     distances = storch.cdist(positions)
 
-    charges = numbers.type(positions.dtype)
-    charge_products = einsum("i,j->ij", charges, charges)
+    charges = numbers.to(device=positions.device, dtype=positions.dtype)
+    charge_products = charges.unsqueeze(-1) * charges.unsqueeze(-2)
 
-    within_cutoff = mask * (distances <= cutoff)
+    within_cutoff = mask & (distances <= cutoff)
     contributions = torch.where(
-        within_cutoff, storch.safe_divide(charge_products, distances), zero
+        within_cutoff, storch.safe_divide(charge_products, distances), 0.0
     )
 
-    return 0.5 * torch.sum(contributions)
+    return 0.5 * contributions.sum(dim=(-2, -1))
 
 
 def sum_formula(numbers: Tensor) -> str:
     """
-    Calculate the sum formula from atomic numbers.
+    Calculate the sum formula from atomic numbers (ignoring zero-padding).
 
     Parameters
     ----------
@@ -100,9 +96,12 @@ def sum_formula(numbers: Tensor) -> str:
 
     unique, counts = torch.unique(numbers, return_counts=True)
     for u, c in zip(unique, counts):
-        formula += f"{pse.Z2S[int(u)]}"
+        z = int(u)
+        if z == 0:
+            continue
+        formula += pse.Z2S[z]
         if c > 1:
-            formula += f"{c}"
+            formula += f"{int(c)}"
 
     return formula
 
@@ -113,8 +112,8 @@ def center_of_mass(masses: Tensor, positions: Tensor) -> Tensor:
 
     Parameters
     ----------
-    numbers : Tensor
-        Atomic numbers for all atoms in the system of shape ``(..., nat)``.
+    masses : Tensor
+        Atomic masses for all atoms in the system of shape ``(..., nat)``.
     positions : Tensor
         Cartesian coordinates of all atoms (shape: ``(..., nat, 3)``).
 
@@ -181,9 +180,9 @@ def inertia_moment(
     im = einsum("...m,...mx,...my->...xy", masses, positions, positions)
 
     if center_pa is True:
-        # trace = einsum("...ii->...", im)
-        # einsum("...ij,...->...ij", eye(im), trace) - im)
-        return einsum("...ij,...kk->...ij", eye(im.shape), im) - im
+        ident = torch.eye(3, device=im.device, dtype=im.dtype)
+        trace = torch.diagonal(im, dim1=-2, dim2=-1).sum(-1)
+        return trace[..., None, None] * ident - im
     return im
 
 
@@ -216,8 +215,7 @@ def rot_consts(masses: Tensor, positions: Tensor) -> Tensor:
     # and the principal axes of rotation (_) of a molecule.
     w, _ = storch.eighb(im)
 
-    # rotational constant in atomic units
-    c_au = units.CODATA.c * (units.METER2AU / units.SECOND2AU)
-    b = storch.safe_reciprocal(4 * torch.pi * c_au * w)  # hbar = 1
+    # rotational constant in atomic units (hbar = 1)
+    b = storch.safe_reciprocal(4 * torch.pi * units.CODATA.c_au * w)
 
-    return torch.where(w > 1e-6, b, torch.zeros_like(b))
+    return torch.where(w > 1e-6, b, 0.0)

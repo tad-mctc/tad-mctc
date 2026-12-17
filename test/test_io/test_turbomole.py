@@ -90,6 +90,22 @@ def test_write_fail() -> None:
             write.write_turbomole(filepath, numbers, positions)
 
 
+def test_write_turbomole_rejects_batched_and_padding(tmp_path: Path) -> None:
+    """Turbomole writer enforces unbatched shapes and rejects residual zero
+    padding."""
+    numbers = torch.tensor([[8, 1, 1], [8, 1, 1]], device=DEVICE)
+    positions = torch.zeros(2, 3, 3, device=DEVICE)
+    with pytest.raises(RuntimeError):
+        write.write_turbomole(tmp_path / "batched.coord", numbers, positions)
+
+    padded_numbers = torch.tensor([8, 1, 0], device=DEVICE)
+    padded_positions = torch.zeros(3, 3, device=DEVICE)
+    with pytest.raises(StructureError):
+        write.write_turbomole(
+            tmp_path / "padded.coord", padded_numbers, padded_positions
+        )
+
+
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
 @pytest.mark.parametrize("collection,record", _SAMPLE_SOURCES)
 @pytest.mark.parametrize("extra", [True, False])

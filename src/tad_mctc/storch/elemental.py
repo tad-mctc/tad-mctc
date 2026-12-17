@@ -52,38 +52,35 @@ def _resolve_eps(
         return torch.finfo(x.dtype).eps
 
     if isinstance(eps, (float, int)):
-        if strictly_positive is True and not eps > 0:
-            raise ValueError(
-                "Value for clamping must be larger than 0.0, but "
-                f"{eps} was given."
-            )
-
-        if strictly_positive is False and eps < 0.0:
-            raise ValueError(
-                "Value for clamping must be larger than 0.0, but "
-                f"{eps} was given."
-            )
-
-        return eps
-
-    if isinstance(eps, Tensor):
+        invalid = (
+            (not eps > 0 if strictly_positive else not eps >= 0.0)
+            if strictly_positive is not None
+            else False
+        )
+    elif isinstance(eps, Tensor):
         eps = eps.to(device=x.device, dtype=x.dtype)
-        if strictly_positive is not None and not is_compiling():
-            invalid = (
-                not (eps > 0).all() if strictly_positive else bool(eps < 0.0)
+        invalid = (
+            (
+                not bool((eps > 0).all())
+                if strictly_positive
+                else not bool((eps >= 0.0).all())
             )
-            if invalid:
-                raise ValueError(
-                    "Value for clamping must be larger than 0.0, but "
-                    f"{eps} was given."
-                )
+            if strictly_positive is not None and not is_compiling()
+            else False
+        )
+    else:
+        raise TypeError(
+            "Value for clamping must be None (default), Tensor, float, or int, "
+            f"but {type(eps)} was given."
+        )
 
-        return eps
+    if invalid:
+        constraint = "larger than 0.0" if strictly_positive else "non-negative"
+        raise ValueError(
+            f"Value for clamping must be {constraint}, but {eps} was given."
+        )
 
-    raise TypeError(
-        "Value for clamping must be None (default), Tensor, float, or int, "
-        f"but {type(eps)} was given."
-    )
+    return eps
 
 
 def safe_divide(
@@ -110,7 +107,7 @@ def safe_divide(
     Returns
     -------
     Tensor
-        Square root of the input tensor.
+        Quotient of the input tensors.
 
     Raises
     ------
@@ -147,7 +144,8 @@ def safe_reciprocal(
         Value for addition to denominator has wrong type.
     """
     eps = _resolve_eps(x, eps)
-    return torch.reciprocal(x + eps, **kwargs)
+    x_safe = torch.where(x != 0, x, eps)
+    return torch.reciprocal(x_safe, **kwargs)
 
 
 def safe_pow(
@@ -291,7 +289,7 @@ def safe_sqrt(x: Tensor, *, eps: Tensor | float | int | None = None) -> Tensor:
     Returns
     -------
     Tensor
-        Square root of the input tensor.
+        Quotient of the input tensors.
 
     Raises
     ------

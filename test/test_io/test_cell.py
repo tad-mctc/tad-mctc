@@ -34,7 +34,7 @@ def test_negative_vol2_flips_dvol_sign() -> None:
     handles it anyway ("this should not happen, but who knows") by
     flipping the sign of the computed volume rather than raising."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    cellpar = (1.0, 1.0, 1.0, 0.1, 0.1, 3.0)
+    cellpar = (1.0, 1.0, 1.0, 6.0, 6.0, 172.0)
 
     lattice = cell_to_lattice(cellpar, dd)
 

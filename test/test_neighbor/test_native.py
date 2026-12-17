@@ -27,10 +27,9 @@ including the truncation path a too-small `capacity` exercises.
 
 from __future__ import annotations
 
-import importlib
-import importlib.util
 import logging
 import os
+import subprocess
 import sys
 import types
 import warnings
@@ -42,14 +41,10 @@ import torch.utils.cpp_extension
 
 from tad_mctc.io.structure import pack_structures
 from tad_mctc.neighbor import _native, _native_flags
+from tad_mctc.neighbor._native import _NativeLoader, _Probe
+from tad_mctc.neighbor._pair_filter import _Padding, filter_tile_pairs
 from tad_mctc.neighbor._tiles import Tiles, tile_pairs
-from tad_mctc.neighbor.list import (
-    _atom_pairs_within_thresholds,
-    _pad_to_capacity,
-    _Padding,
-    build_neighborlist,
-    build_neighborlists,
-)
+from tad_mctc.neighbor.list import build_neighborlist, build_neighborlists
 from tad_mctc.typing import DD
 
 from ..utils import hydrogens, load_structure
@@ -124,11 +119,12 @@ def test_every_build_configuration_gets_its_own_jit_build(
 
 
 def test_compiler_is_the_one_cxx_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    loader = _NativeLoader()
     monkeypatch.delenv("CXX", raising=False)
-    assert _native._compiler() is None
+    assert loader.compiler() is None
 
     monkeypatch.setenv("CXX", "/no/such/compiler")
-    assert _native._compiler() == "/no/such/compiler"
+    assert loader.compiler() == "/no/such/compiler"
 
 
 def test_only_the_wrong_compiler_warning_is_silenced() -> None:
@@ -172,18 +168,6 @@ def _must_not_load(*args: Any, **kwargs: Any) -> Any:
     raise AssertionError("the native extension must not be loaded")
 
 
-def _no_precompiled_module(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Hide any pre-built module, so that a JIT build is attempted."""
-    find_spec = importlib.util.find_spec
-
-    def find(name: str, *args: Any) -> Any:
-        if name == _native._PRECOMPILED:
-            return None
-        return find_spec(name, *args)
-
-    monkeypatch.setattr(importlib.util, "find_spec", find)
-
-
 def _touch_lock(
     tmp_path: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -204,25 +188,30 @@ def _touch_lock(
 
 
 def test_a_stale_lock_is_reported_instead_of_waited_for(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, fresh_load: None
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:
     """The lock of an interrupted build is not waited for (PyTorch would wait
     forever): the pure-Python path is used, and the warning names the file,
     which is left in place. A fresh lock is a build in progress."""
     name = "tad_mctc_native_pairs_test"
     _touch_lock(tmp_path, monkeypatch, name)
-    monkeypatch.setattr(_native, "_jit_name", lambda *args: name)
     # the lock by the existence of a file, as before PyTorch 2.14
     monkeypatch.delattr(torch.utils.cpp_extension, "FileLock", raising=False)
-    assert _native._stale_lock(name) is None
+    assert _native._default_stale_lock(name) is None
 
     lock = _touch_lock(tmp_path, monkeypatch, name, stale=True)
-    assert _native._stale_lock(name) == str(lock)
+    assert _native._default_stale_lock(name) == str(lock)
 
-    _no_precompiled_module(monkeypatch)
-    monkeypatch.setattr(torch.utils.cpp_extension, "load", _must_not_load)
+    loader = _NativeLoader(
+        _Probe(
+            has_precompiled=lambda: False,
+            jit_load=_must_not_load,
+            stale_lock=lambda _name: str(lock),
+        )
+    )
+    monkeypatch.delenv("TAD_MCTC_DISABLE_NATIVE", raising=False)
     with pytest.warns(UserWarning, match="delete it"):
-        module, info = _native._load_with_info(True)
+        module, info = loader.load(selected=True)
 
     assert module is None
     assert info.origin == "unavailable"
@@ -240,23 +229,29 @@ def test_an_os_file_lock_is_never_stale(
     monkeypatch.setattr(
         torch.utils.cpp_extension, "FileLock", object, raising=False
     )
-    assert _native._stale_lock(name) is None
+    assert _native._default_stale_lock(name) is None
 
 
 def test_a_compiler_without_the_cxx_standard_is_named(
-    monkeypatch: pytest.MonkeyPatch, fresh_load: None
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A build that fails since the compiler lacks PyTorch's C++ standard
     says so, in any language of the compiler's messages, and names a newer
     GCC on `PATH` that has it."""
-    which = _native.shutil.which
 
-    def find(program: str, *args: Any) -> str | None:
+    def find(program: str) -> str | None:
         if program.startswith("g++-"):
             return f"/usr/bin/{program}" if program == "g++-13" else None
-        return which(program, *args)
+        return None
 
-    def fail_on_the_standard(*args: Any, **kwargs: Any) -> Any:
+    def run_cmd(cmd: list[str], **kwargs: Any) -> Any:
+        if "--version" in cmd:
+            return types.SimpleNamespace(stdout="old-c++ 7.5")
+        if "g++-13" in cmd[0]:
+            return types.SimpleNamespace(stdout="")
+        raise subprocess.CalledProcessError(1, cmd)
+
+    def fail_on_the_standard(**kwargs: Any) -> Any:
         raise RuntimeError(
             "Error building extension 'x': [1/2] /old/c++ -std=c++20 -c x.cpp\n"
             "c++: Fehler: unbekannte Kommandozeilenoption »-std=c++20«\n"
@@ -264,15 +259,18 @@ def test_a_compiler_without_the_cxx_standard_is_named(
         )
 
     monkeypatch.setenv("CXX", "/old/c++")
-    monkeypatch.setattr(_native.shutil, "which", find)
-    monkeypatch.setattr(
-        _native, "_accepts_flag", lambda compiler, flag: "g++-13" in compiler
+    monkeypatch.delenv("TAD_MCTC_DISABLE_NATIVE", raising=False)
+    loader = _NativeLoader(
+        _Probe(
+            has_precompiled=lambda: False,
+            which=find,
+            run=run_cmd,
+            jit_load=fail_on_the_standard,
+            stale_lock=lambda _name: None,
+        )
     )
-    monkeypatch.setattr(_native, "_stale_lock", lambda name: None)
-    monkeypatch.setattr(torch.utils.cpp_extension, "load", fail_on_the_standard)
-    _no_precompiled_module(monkeypatch)
     with pytest.warns(UserWarning, match=r"e\.g\. CXX=g\+\+-13"):
-        module, info = _native._load_with_info(True)
+        module, info = loader.load(selected=True)
 
     assert module is None
     assert info.origin == "unavailable"
@@ -283,11 +281,11 @@ def test_a_compiler_without_the_cxx_standard_is_named(
 def test_a_compiler_that_does_not_run_is_not_blamed_for_the_standard() -> None:
     """A compiler that cannot be run tells nothing about the standard, so a
     failed build is reported with its own error."""
-    assert _native._accepts_flag("/no/such/compiler", "-std=c++20") is None
-    assert _native._rejected_standard(None, "c++ -std=c++20") is None
+    loader = _NativeLoader()
+    assert loader.accepts_flag("/no/such/compiler", "-std=c++20") is None
+    assert loader.rejected_standard(None, "c++ -std=c++20") is None
     assert (
-        _native._rejected_standard("/no/such/compiler", "c++ -std=c++20")
-        is None
+        loader.rejected_standard("/no/such/compiler", "c++ -std=c++20") is None
     )
 
 
@@ -298,8 +296,17 @@ def test_the_extension_is_off_by_default(
     loaded or compiled, and the neighbour search runs in pure Python."""
     monkeypatch.delenv("TAD_MCTC_NATIVE", raising=False)
     monkeypatch.delenv("TAD_MCTC_DISABLE_NATIVE", raising=False)
-    _no_precompiled_module(monkeypatch)
-    monkeypatch.setattr(_native, "_load_with_info", _must_not_load)
+    monkeypatch.setattr(
+        _native,
+        "_LOADER",
+        _NativeLoader(
+            _Probe(
+                has_precompiled=lambda: False,
+                import_precompiled=_must_not_load,
+                jit_load=_must_not_load,
+            )
+        ),
+    )
 
     assert _native.build_info() == _native.BuildInfo("off")
     assert not _native.is_available()
@@ -314,30 +321,21 @@ def test_a_precompiled_module_that_does_not_load_without_opt_in(
 ) -> None:
     """Without `TAD_MCTC_NATIVE`, a pre-built module that does not load is
     replaced by the pure-Python path, not by a JIT build."""
-    find_spec = importlib.util.find_spec
-    import_module = importlib.import_module
 
-    def find_a_precompiled_module(name: str, *args: Any) -> Any:
-        if name == _native._PRECOMPILED:
-            return object()
-        return find_spec(name, *args)
-
-    def fail_to_load_it(name: str, *args: Any) -> Any:
-        if name == _native._PRECOMPILED:
-            raise ImportError("libiomp5.so: cannot open shared object file")
-        return import_module(name, *args)
+    def fail_to_load_it() -> Any:
+        raise ImportError("libiomp5.so: cannot open shared object file")
 
     monkeypatch.delenv("TAD_MCTC_NATIVE", raising=False)
     monkeypatch.delenv("TAD_MCTC_DISABLE_NATIVE", raising=False)
-    monkeypatch.setattr(importlib.util, "find_spec", find_a_precompiled_module)
-    monkeypatch.setattr(importlib, "import_module", fail_to_load_it)
-    monkeypatch.setattr(torch.utils.cpp_extension, "load", _must_not_load)
-    _native._load_with_info.cache_clear()
-    try:
-        with pytest.warns(UserWarning, match="pure-Python path"):
-            info = _native.build_info()
-    finally:
-        _native._load_with_info.cache_clear()
+    loader = _NativeLoader(
+        _Probe(
+            has_precompiled=lambda: True,
+            import_precompiled=fail_to_load_it,
+            jit_load=_must_not_load,
+        )
+    )
+    with pytest.warns(UserWarning, match="pure-Python path"):
+        _, info = loader.load()
 
     assert info.origin == "unavailable"
     assert info.error == (
@@ -359,35 +357,28 @@ def test_build_info_names_the_loaded_library() -> None:
 
 
 @pytest.mark.native
-def test_a_precompiled_module_that_does_not_load_is_reported(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_precompiled_module_that_does_not_load_is_reported() -> None:
     """A pre-built module that exists but does not load, such as one built
     with `icpx` without Intel's runtime libraries on the library path, is
     replaced by the JIT build, with a warning and the reason in the build
     info."""
-    find_spec = importlib.util.find_spec
-    import_module = importlib.import_module
 
-    def find_a_precompiled_module(name: str, *args: Any) -> Any:
-        if name == _native._PRECOMPILED:
-            return object()
-        return find_spec(name, *args)
+    def fail_to_load_it() -> Any:
+        raise ImportError("libiomp5.so: cannot open shared object file")
 
-    def fail_to_load_it(name: str, *args: Any) -> Any:
-        if name == _native._PRECOMPILED:
-            raise ImportError("libiomp5.so: cannot open shared object file")
-        return import_module(name, *args)
+    fake_jit = types.SimpleNamespace(__file__="/jit/mod.so")
+    loader = _NativeLoader(
+        _Probe(
+            has_precompiled=lambda: True,
+            import_precompiled=fail_to_load_it,
+            jit_load=lambda **kwargs: fake_jit,
+            getmtime=lambda _path: 0.0,
+        )
+    )
+    with pytest.warns(UserWarning, match="pre-built"):
+        module, info = loader.load(selected=True)
 
-    monkeypatch.setattr(importlib.util, "find_spec", find_a_precompiled_module)
-    monkeypatch.setattr(importlib, "import_module", fail_to_load_it)
-    _native._load_with_info.cache_clear()
-    try:
-        with pytest.warns(UserWarning, match="pre-built"):
-            info = _native.build_info()
-    finally:
-        _native._load_with_info.cache_clear()
-
+    assert module is fake_jit
     assert info.origin == "jit"
     assert info.error == (
         "pre-built module: libiomp5.so: cannot open shared object file"
@@ -395,38 +386,27 @@ def test_a_precompiled_module_that_does_not_load_is_reported(
 
 
 @pytest.mark.native
-def test_a_precompiled_module_of_another_source_is_reported(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_precompiled_module_of_another_source_is_reported() -> None:
     """A pre-built module built from another source than the installed
     one, such as that of an editable install before the source was edited,
     is replaced by the JIT build, with a warning and the reason in the
     build info."""
-    find_spec = importlib.util.find_spec
-    import_module = importlib.import_module
     outdated = types.SimpleNamespace(
         source_digest="0" * 16, __file__="/outdated/_native_pairs_ext.so"
     )
+    fake_jit = types.SimpleNamespace(__file__="/jit/mod.so")
+    loader = _NativeLoader(
+        _Probe(
+            has_precompiled=lambda: True,
+            import_precompiled=lambda: outdated,
+            jit_load=lambda **kwargs: fake_jit,
+            getmtime=lambda _path: 0.0,
+        )
+    )
+    with pytest.warns(UserWarning, match="built from another"):
+        module, info = loader.load(selected=True)
 
-    def find_a_precompiled_module(name: str, *args: Any) -> Any:
-        if name == _native._PRECOMPILED:
-            return object()
-        return find_spec(name, *args)
-
-    def load_the_outdated_module(name: str, *args: Any) -> Any:
-        if name == _native._PRECOMPILED:
-            return outdated
-        return import_module(name, *args)
-
-    monkeypatch.setattr(importlib.util, "find_spec", find_a_precompiled_module)
-    monkeypatch.setattr(importlib, "import_module", load_the_outdated_module)
-    _native._load_with_info.cache_clear()
-    try:
-        with pytest.warns(UserWarning, match="built from another"):
-            info = _native.build_info()
-    finally:
-        _native._load_with_info.cache_clear()
-
+    assert module is fake_jit
     assert info.origin == "jit"
     assert info.error == (
         "pre-built module: built from another _native_pairs.cpp"
@@ -439,30 +419,19 @@ def test_a_precompiled_module_of_the_installed_source_is_used(
 ) -> None:
     """A pre-built module built from the installed source is used as is,
     without a JIT build."""
-    find_spec = importlib.util.find_spec
-    import_module = importlib.import_module
+    monkeypatch.delenv("TAD_MCTC_DISABLE_NATIVE", raising=False)
     current = types.SimpleNamespace(
-        source_digest=_native._source_digest(),
+        source_digest=_native._LOADER.source_digest(),
         __file__="/current/_native_pairs_ext.so",
     )
-
-    def find_a_precompiled_module(name: str, *args: Any) -> Any:
-        if name == _native._PRECOMPILED:
-            return object()
-        return find_spec(name, *args)
-
-    def load_the_current_module(name: str, *args: Any) -> Any:
-        if name == _native._PRECOMPILED:
-            return current
-        return import_module(name, *args)
-
-    monkeypatch.setattr(importlib.util, "find_spec", find_a_precompiled_module)
-    monkeypatch.setattr(importlib, "import_module", load_the_current_module)
-    _native._load_with_info.cache_clear()
-    try:
-        module, info = _native._load_with_info(False)
-    finally:
-        _native._load_with_info.cache_clear()
+    loader = _NativeLoader(
+        _Probe(
+            has_precompiled=lambda: True,
+            import_precompiled=lambda: current,
+            jit_load=_must_not_load,
+        )
+    )
+    module, info = loader.load()
 
     assert module is current
     assert info == _native.BuildInfo(
@@ -475,12 +444,11 @@ def test_the_loaded_module_reports_its_source_digest() -> None:
     """A pre-built module carries the digest of the installed source (it
     would not have been used otherwise); a JIT build, which `setup.py`
     does not configure, carries an empty one."""
-    module = _native._load()
+    module, info = _native.load()
     assert module is not None
-    info = _native.build_info()
 
     if info.origin == "precompiled":
-        assert module.source_digest == _native._source_digest()
+        assert module.source_digest == _native._LOADER.source_digest()
     else:
         assert module.source_digest == ""
 
@@ -510,10 +478,10 @@ def test_matches_python_path(dtype: torch.dtype, tile: int) -> None:
     tiles = Tiles(positions, tile=tile)
     tile_a, tile_b = tile_pairs(tiles, cutoff)
 
-    ((native_i, native_j, _),) = _atom_pairs_within_thresholds(
+    (native_pairs,) = filter_tile_pairs(
         tiles, tile_a, tile_b, positions, (cutoff,), distance_kernel="native"
     )
-    ((python_i, python_j, _),) = _atom_pairs_within_thresholds(
+    (python_pairs,) = filter_tile_pairs(
         tiles,
         tile_a,
         tile_b,
@@ -522,9 +490,11 @@ def test_matches_python_path(dtype: torch.dtype, tile: int) -> None:
         distance_kernel="broadcast",
     )
 
-    assert native_i.shape[0] > 0, "test needs a system with real pairs"
-    assert torch.equal(native_i, python_i)
-    assert torch.equal(native_j, python_j)
+    assert (
+        native_pairs.idx_i.shape[0] > 0
+    ), "test needs a system with real pairs"
+    assert torch.equal(native_pairs.idx_i, python_pairs.idx_i)
+    assert torch.equal(native_pairs.idx_j, python_pairs.idx_j)
 
 
 @pytest.mark.native
@@ -552,10 +522,10 @@ def test_pair_right_at_a_float32_threshold_matches_python_path(
     tiles = Tiles(positions, tile=tile)
     tile_a, tile_b = tile_pairs(tiles, cutoff)
 
-    ((native_i, native_j, _),) = _atom_pairs_within_thresholds(
+    (native_pairs,) = filter_tile_pairs(
         tiles, tile_a, tile_b, positions, (cutoff,), distance_kernel="native"
     )
-    ((python_i, python_j, _),) = _atom_pairs_within_thresholds(
+    (python_pairs,) = filter_tile_pairs(
         tiles,
         tile_a,
         tile_b,
@@ -564,9 +534,9 @@ def test_pair_right_at_a_float32_threshold_matches_python_path(
         distance_kernel="broadcast",
     )
 
-    assert python_i.shape[0] == 1
-    assert torch.equal(native_i, python_i)
-    assert torch.equal(native_j, python_j)
+    assert python_pairs.idx_i.shape[0] == 1
+    assert torch.equal(native_pairs.idx_i, python_pairs.idx_i)
+    assert torch.equal(native_pairs.idx_j, python_pairs.idx_j)
 
 
 @pytest.mark.native
@@ -581,10 +551,10 @@ def test_matches_python_path_multiple_thresholds() -> None:
     tiles = Tiles(positions, tile=16)
     tile_a, tile_b = tile_pairs(tiles, max(thresholds))
 
-    native_results = _atom_pairs_within_thresholds(
+    native_results = filter_tile_pairs(
         tiles, tile_a, tile_b, positions, thresholds, distance_kernel="native"
     )
-    python_results = _atom_pairs_within_thresholds(
+    python_results = filter_tile_pairs(
         tiles,
         tile_a,
         tile_b,
@@ -599,106 +569,35 @@ def test_matches_python_path_multiple_thresholds() -> None:
 
 
 @pytest.mark.native
-def test_matches_python_path_with_anchor_atoms() -> None:
-    """With `anchor_atoms`, both paths must drop exactly the pairs without
-    an anchor atom and keep the order of the rest."""
-    torch.manual_seed(2)
-    positions = torch.randn(500, 3, dtype=torch.float64, device="cpu") * 12.0
-    anchor_atoms = torch.rand(500, device="cpu") < 0.1
-    cutoff = 5.0
-
-    tiles = Tiles(positions, tile=16)
-    tile_a, tile_b = tile_pairs(tiles, cutoff)
-
-    ((native_i, native_j, _),) = _atom_pairs_within_thresholds(
-        tiles,
-        tile_a,
-        tile_b,
-        positions,
-        (cutoff,),
-        distance_kernel="native",
-        anchor_atoms=anchor_atoms,
-    )
-    ((python_i, python_j, _),) = _atom_pairs_within_thresholds(
-        tiles,
-        tile_a,
-        tile_b,
-        positions,
-        (cutoff,),
-        distance_kernel="broadcast",
-        anchor_atoms=anchor_atoms,
-    )
-    ((all_i, all_j, _),) = _atom_pairs_within_thresholds(
-        tiles, tile_a, tile_b, positions, (cutoff,), distance_kernel="native"
-    )
-
-    assert torch.equal(native_i, python_i)
-    assert torch.equal(native_j, python_j)
-
-    has_anchor = anchor_atoms[all_i] | anchor_atoms[all_j]
-    assert 0 < int(has_anchor.sum()) < all_i.shape[0]
-    assert torch.equal(native_i, all_i[has_anchor])
-    assert torch.equal(native_j, all_j[has_anchor])
-
-
-@pytest.mark.native
 def test_undersized_capacity_truncation_matches() -> None:
-    """`_pad_to_capacity` truncates by slicing `[:npair]` when `capacity`
-    is too small, which makes pair *order* observable -- build a
-    `NeighborList` both ways (`distance_kernel="native"` and `"broadcast"`)
-    with a deliberately undersized `capacity` and check the truncated, padded
-    tensors agree exactly, not just the full untruncated ones."""
+    """When `capacity` is too small, truncation keeps the first `capacity`
+    pairs, which makes pair *order* observable -- build a `NeighborList` both
+    ways (`distance_kernel="native"` and `"broadcast"`) with a deliberately
+    undersized `capacity` and check the truncated, padded tensors agree
+    exactly, not just the full untruncated ones."""
     torch.manual_seed(2)
     positions = torch.randn(300, 3, device="cpu") * 12.0
     cutoff = 4.0
-    nat = positions.shape[0]
-    dd: DD = {"device": positions.device, "dtype": positions.dtype}
+    structure = hydrogens(positions)
 
-    full = build_neighborlist(hydrogens(positions), cutoff=cutoff, tile=16)
+    full = build_neighborlist(structure, cutoff=cutoff, tile=16)
     npair = int(full.mask.sum().item())
     assert npair > 16, "test needs a system with more than 16 real pairs"
 
     small_capacity = npair // 2
-
-    tiles = Tiles(positions, tile=16)
-    tile_a, tile_b = tile_pairs(tiles, cutoff)
-
-    ((native_i, native_j, _),) = _atom_pairs_within_thresholds(
-        tiles, tile_a, tile_b, positions, (cutoff,), distance_kernel="native"
+    native_nbl = build_neighborlist(
+        structure,
+        cutoff=cutoff,
+        tile=16,
+        capacity=small_capacity,
+        distance_kernel="native",
     )
-    ((python_i, python_j, _),) = _atom_pairs_within_thresholds(
-        tiles,
-        tile_a,
-        tile_b,
-        positions,
-        (cutoff,),
+    python_nbl = build_neighborlist(
+        structure,
+        cutoff=cutoff,
+        tile=16,
+        capacity=small_capacity,
         distance_kernel="broadcast",
-    )
-
-    is_real = torch.ones(nat, dtype=torch.bool, device=positions.device)
-    native_nbl = _pad_to_capacity(
-        [native_i],
-        [native_j],
-        nat,
-        cutoff,
-        0.0,
-        small_capacity,
-        0,
-        positions,
-        is_real,
-        dd,
-    )
-    python_nbl = _pad_to_capacity(
-        [python_i],
-        [python_j],
-        nat,
-        cutoff,
-        0.0,
-        small_capacity,
-        0,
-        positions,
-        is_real,
-        dd,
     )
     assert native_nbl.overflow
     assert python_nbl.overflow
@@ -728,12 +627,12 @@ def test_padded_output_matches_python_path(
     torch.manual_seed(3)
     positions = torch.randn(300, 3, dtype=torch.float64, device="cpu") * 12.0
     thresholds = (3.0, 4.0)
-    padding = _Padding(capacity=capacity, value=300)
+    padding = _Padding(capacity=capacity, value=300, min_capacity=minimum)
 
     tiles = Tiles(positions, tile=16)
     tile_a, tile_b = tile_pairs(tiles, max(thresholds))
 
-    native_results = _atom_pairs_within_thresholds(
+    native_results = filter_tile_pairs(
         tiles,
         tile_a,
         tile_b,
@@ -741,9 +640,8 @@ def test_padded_output_matches_python_path(
         thresholds,
         distance_kernel="native",
         padding=padding,
-        min_capacity=minimum,
     )
-    python_results = _atom_pairs_within_thresholds(
+    python_results = filter_tile_pairs(
         tiles,
         tile_a,
         tile_b,
@@ -751,9 +649,8 @@ def test_padded_output_matches_python_path(
         thresholds,
         distance_kernel="broadcast",
         padding=padding,
-        min_capacity=minimum,
     )
-    unpadded_results = _atom_pairs_within_thresholds(
+    unpadded_results = filter_tile_pairs(
         tiles, tile_a, tile_b, positions, thresholds, distance_kernel="native"
     )
 
@@ -783,7 +680,7 @@ def test_padded_output_without_candidates() -> None:
     tile_a, tile_b = tile_pairs(tiles, 2.0)
     tile_a, tile_b = tile_a[:0], tile_b[:0]
 
-    ((idx_i, idx_j, n_found),) = _atom_pairs_within_thresholds(
+    (pairs,) = filter_tile_pairs(
         tiles,
         tile_a,
         tile_b,
@@ -793,8 +690,8 @@ def test_padded_output_without_candidates() -> None:
         padding=_Padding(capacity=None, value=2),
     )
 
-    assert n_found == 0
-    assert idx_i.shape[0] == idx_j.shape[0] == 0
+    assert pairs.n_found == 0
+    assert pairs.idx_i.shape[0] == pairs.idx_j.shape[0] == 0
 
 
 @pytest.mark.native
@@ -843,11 +740,10 @@ def test_native_matches_dense_reference() -> None:
 
     tiles = Tiles(positions, tile=8)
     tile_a, tile_b = tile_pairs(tiles, cutoff)
-    ((native_i, native_j, _),) = _atom_pairs_within_thresholds(
-        tiles, tile_a, tile_b, positions, (cutoff,)
-    )
+    (found,) = filter_tile_pairs(tiles, tile_a, tile_b, positions, (cutoff,))
     native_pairs = {
-        frozenset((i, j)) for i, j in zip(native_i.tolist(), native_j.tolist())
+        frozenset((i, j))
+        for i, j in zip(found.idx_i.tolist(), found.idx_j.tolist())
     }
 
     nat = positions.shape[0]
@@ -870,7 +766,7 @@ def test_native_kernel_not_applicable_off_cpu() -> None:
     tile_a, tile_b = tile_pairs(tiles, 3.0)
 
     with pytest.raises(ValueError, match="not applicable"):
-        _atom_pairs_within_thresholds(
+        filter_tile_pairs(
             tiles, tile_a, tile_b, positions, (3.0,), distance_kernel="native"
         )
 
@@ -888,16 +784,16 @@ def test_half_precision_uses_the_python_path(dtype: torch.dtype) -> None:
     tiles = Tiles(positions, tile=8)
     tile_a, tile_b = tile_pairs(tiles, cutoff)
 
-    ((automatic_i, automatic_j, _),) = _atom_pairs_within_thresholds(
+    (automatic,) = filter_tile_pairs(
         tiles, tile_a, tile_b, positions, (cutoff,)
     )
-    ((python_i, python_j, _),) = _atom_pairs_within_thresholds(
+    (python,) = filter_tile_pairs(
         tiles, tile_a, tile_b, positions, (cutoff,), distance_kernel="baddbmm"
     )
 
-    assert automatic_i.shape[0] > 0, "test needs a system with real pairs"
-    assert torch.equal(automatic_i, python_i)
-    assert torch.equal(automatic_j, python_j)
+    assert automatic.idx_i.shape[0] > 0, "test needs a system with real pairs"
+    assert torch.equal(automatic.idx_i, python.idx_i)
+    assert torch.equal(automatic.idx_j, python.idx_j)
 
 
 def test_native_kernel_not_applicable_for_half_precision() -> None:
@@ -909,86 +805,69 @@ def test_native_kernel_not_applicable_for_half_precision() -> None:
     tile_a, tile_b = tile_pairs(tiles, 3.0)
 
     with pytest.raises(ValueError, match="float32 or float64"):
-        _atom_pairs_within_thresholds(
+        filter_tile_pairs(
             tiles, tile_a, tile_b, positions, (3.0,), distance_kernel="native"
         )
 
 
-def test_source_digest_is_none_without_the_source(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(_native, "_SOURCE", "/no/such/_native_pairs.cpp")
-    assert _native._source_digest() is None
+def test_source_digest_is_none_without_the_source() -> None:
+    loader = _NativeLoader(_Probe(read_source=lambda: None))
+    assert loader.source_digest() is None
 
 
 def test_with_version_of_no_program_is_none() -> None:
-    assert _native._with_version(None) is None
+    assert _NativeLoader().with_version(None) is None
 
 
-def test_with_version_of_a_program_that_does_not_run_is_its_name(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_with_version_of_a_program_that_does_not_run_is_its_name() -> None:
     def fail_to_run(*args: Any, **kwargs: Any) -> Any:
         raise OSError("exec format error")
 
-    monkeypatch.setattr(_native.subprocess, "run", fail_to_run)
-    assert _native._with_version("/usr/bin/c++") == "/usr/bin/c++"
+    loader = _NativeLoader(_Probe(run=fail_to_run))
+    assert loader.with_version("/usr/bin/c++") == "/usr/bin/c++"
 
 
-def test_with_version_of_a_program_without_output_is_its_name(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_with_version_of_a_program_without_output_is_its_name() -> None:
     def run_silently(*args: Any, **kwargs: Any) -> Any:
         return types.SimpleNamespace(stdout="")
 
-    monkeypatch.setattr(_native.subprocess, "run", run_silently)
-    assert _native._with_version("/usr/bin/c++") == "/usr/bin/c++"
+    loader = _NativeLoader(_Probe(run=run_silently))
+    assert loader.with_version("/usr/bin/c++") == "/usr/bin/c++"
 
 
-@pytest.fixture
-def fresh_load() -> Any:
-    """Start the test with no cached load and leave none behind, since the
-    tests below make it fail on purpose."""
-    _native._load_with_info.cache_clear()
-    yield
-    _native._load_with_info.cache_clear()
+def _install_failing_loader(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install a loader whose JIT build fails, as without a C++ toolchain."""
+
+    def fail(**kwargs: Any) -> Any:
+        raise RuntimeError("c++: error: no such compiler")
+
+    monkeypatch.setattr(
+        _native,
+        "_LOADER",
+        _NativeLoader(
+            _Probe(
+                has_precompiled=lambda: False,
+                jit_load=fail,
+                stale_lock=lambda _name: None,
+            )
+        ),
+    )
 
 
 def test_disabled_native_extension_is_reported_and_unavailable(
-    monkeypatch: pytest.MonkeyPatch, fresh_load: None
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("TAD_MCTC_DISABLE_NATIVE", "1")
 
+    module, info = _native.load()
+    assert module is None
+    assert info.origin == "disabled"
     assert _native.build_info().origin == "disabled"
     assert not _native.is_available()
 
 
-def test_without_the_extension_the_pair_filter_returns_nothing(
-    monkeypatch: pytest.MonkeyPatch, fresh_load: None
-) -> None:
-    """The caller falls back to the Python path on `None`."""
-    monkeypatch.setenv("TAD_MCTC_DISABLE_NATIVE", "1")
-    positions = torch.randn(20, 3)
-    tiles = Tiles(positions, tile=8)
-    tile_a, tile_b = tile_pairs(tiles, 3.0)
-
-    result = _native.atom_pairs_within_thresholds_native(
-        tiles.index,
-        tiles.valid,
-        tile_a,
-        tile_b,
-        positions,
-        (3.0,),
-        None,
-        None,
-        64,
-    )
-
-    assert result is None
-
-
 def test_native_kernel_without_the_extension_raises(
-    monkeypatch: pytest.MonkeyPatch, fresh_load: None
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Requested explicitly, a missing extension is an error, where the
     automatic choice falls back to the Python path."""
@@ -998,40 +877,27 @@ def test_native_kernel_without_the_extension_raises(
     tile_a, tile_b = tile_pairs(tiles, 3.0)
 
     with pytest.raises(ValueError, match="selected, but it is disabled"):
-        _atom_pairs_within_thresholds(
+        filter_tile_pairs(
             tiles, tile_a, tile_b, positions, (3.0,), distance_kernel="native"
         )
 
-    ((automatic_i, automatic_j, _),) = _atom_pairs_within_thresholds(
-        tiles, tile_a, tile_b, positions, (3.0,)
-    )
-    ((python_i, python_j, _),) = _atom_pairs_within_thresholds(
+    (automatic,) = filter_tile_pairs(tiles, tile_a, tile_b, positions, (3.0,))
+    (python,) = filter_tile_pairs(
         tiles, tile_a, tile_b, positions, (3.0,), distance_kernel="baddbmm"
     )
-    assert torch.equal(automatic_i, python_i)
-    assert torch.equal(automatic_j, python_j)
-
-
-def _fail_to_compile(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make the JIT build fail, as on a machine without a C++ toolchain."""
-    from torch.utils import cpp_extension
-
-    def fail(*args: Any, **kwargs: Any) -> Any:
-        raise RuntimeError("c++: error: no such compiler")
-
-    _no_precompiled_module(monkeypatch)
-    monkeypatch.setattr(cpp_extension, "load", fail)
+    assert torch.equal(automatic.idx_i, python.idx_i)
+    assert torch.equal(automatic.idx_j, python.idx_j)
 
 
 def test_a_failed_build_is_reported_with_a_warning(
-    monkeypatch: pytest.MonkeyPatch, fresh_load: None
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The build was asked for, so its failure warns; the build info
     carries the reason, and the pure-Python path is used."""
     monkeypatch.setenv("TAD_MCTC_NATIVE", "1")
     monkeypatch.delenv("TAD_MCTC_NATIVE_CFLAGS", raising=False)
     monkeypatch.delenv("TAD_MCTC_DISABLE_NATIVE", raising=False)
-    _fail_to_compile(monkeypatch)
+    _install_failing_loader(monkeypatch)
 
     with pytest.warns(UserWarning, match="did not build, so the pure-Python"):
         info = _native.build_info()
@@ -1076,14 +942,14 @@ def test_selecting_the_native_kernel_when_disabled_raises(
 
 
 def test_selecting_a_native_kernel_that_does_not_build_raises(
-    monkeypatch: pytest.MonkeyPatch, fresh_load: None
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A selected extension that does not build is an error naming the
     reason, not a silent fallback."""
     monkeypatch.delenv("TAD_MCTC_NATIVE", raising=False)
     monkeypatch.delenv("TAD_MCTC_NATIVE_CFLAGS", raising=False)
     monkeypatch.delenv("TAD_MCTC_DISABLE_NATIVE", raising=False)
-    _fail_to_compile(monkeypatch)
+    _install_failing_loader(monkeypatch)
     structure, cutoff = _structure_and_cutoff()
 
     with pytest.warns(UserWarning, match="did not build"):
@@ -1092,13 +958,13 @@ def test_selecting_a_native_kernel_that_does_not_build_raises(
 
 
 def test_a_failed_build_with_added_flags_warns(
-    monkeypatch: pytest.MonkeyPatch, fresh_load: None
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """With flags the user added, a failure is likely theirs to fix."""
     monkeypatch.setenv("TAD_MCTC_NATIVE", "1")
     monkeypatch.delenv("TAD_MCTC_DISABLE_NATIVE", raising=False)
     monkeypatch.setenv("TAD_MCTC_NATIVE_CFLAGS", "-mno-such-flag")
-    _fail_to_compile(monkeypatch)
+    _install_failing_loader(monkeypatch)
 
     with pytest.warns(UserWarning, match="TAD_MCTC_NATIVE_CFLAGS"):
         info = _native.build_info()

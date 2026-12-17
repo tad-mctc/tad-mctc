@@ -35,6 +35,7 @@ from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.ncoord import cn_d3, cn_d4, cn_eeq_en
 from tad_mctc.ncoord import common as common_module
 from tad_mctc.ncoord.common import CNModel, sum_over_neighborlist
+from tad_mctc.neighbor import pairs as pairs_module
 from tad_mctc.neighbor.list import NeighborList, build_neighborlist
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD, Tensor
@@ -255,9 +256,9 @@ def test_sum_over_neighborlist_is_reusable(
 @pytest.mark.parametrize(
     "threads,expected",
     [
-        pytest.param(1, common_module._CHUNK_SIZE_CPU_PER_THREAD, id="t1"),
-        pytest.param(4, 4 * common_module._CHUNK_SIZE_CPU_PER_THREAD, id="t4"),
-        pytest.param(64, common_module._CHUNK_SIZE_CPU_MAX, id="t64-capped"),
+        pytest.param(1, pairs_module._CHUNK_SIZE_CPU_PER_THREAD, id="t1"),
+        pytest.param(4, 4 * pairs_module._CHUNK_SIZE_CPU_PER_THREAD, id="t4"),
+        pytest.param(64, pairs_module._CHUNK_SIZE_CPU_MAX, id="t64-capped"),
     ],
 )
 def test_chunk_size_scales_with_cpu_threads(
@@ -266,12 +267,12 @@ def test_chunk_size_scales_with_cpu_threads(
     """CPU chunk size scales with thread count, caps, and differs on meta."""
     monkeypatch.setattr(torch, "get_num_threads", lambda: threads)
     assert (
-        common_module._chunk_size(torch.empty(1, device="cpu"), capacity=100)
+        pairs_module._chunk_size(torch.empty(1, device="cpu"), capacity=100)
         == expected
     )
     assert (
-        common_module._chunk_size(torch.empty(1, device="meta"), capacity=100)
-        == common_module._CHUNK_SIZE_GPU
+        pairs_module._chunk_size(torch.empty(1, device="meta"), capacity=100)
+        == pairs_module._CHUNK_SIZE_GPU
     )
 
 
@@ -287,13 +288,13 @@ def test_chunk_size_under_compiling(
         raise AssertionError("get_num_threads must not run while compiling")
 
     monkeypatch.setattr(torch, "get_num_threads", fail_if_called)
-    monkeypatch.setattr(common_module, "is_compiling", lambda: True)
+    monkeypatch.setattr(pairs_module, "is_compiling", lambda: True)
     cpu = torch.empty(1, device="cpu")
-    assert common_module._chunk_size(cpu, capacity=500, mode="graph") == 500
-    assert common_module._chunk_size(cpu, capacity=0, mode="graph") == 1
+    assert pairs_module._chunk_size(cpu, capacity=500, mode="graph") == 500
+    assert pairs_module._chunk_size(cpu, capacity=0, mode="graph") == 1
     assert (
-        common_module._chunk_size(cpu, capacity=500, mode="recompute")
-        == common_module._CHUNK_SIZE_CPU_PER_THREAD
+        pairs_module._chunk_size(cpu, capacity=500, mode="recompute")
+        == pairs_module._CHUNK_SIZE_CPU_PER_THREAD
     )
 
 
@@ -309,7 +310,7 @@ def test_graph_mode_under_tracing_takes_one_chunk(
     one_chunk = _value_and_gradients(cn_d3, structure, nbl)
 
     set_chunk_size(monkeypatch, 1)
-    monkeypatch.setattr(common_module, "is_compiling", lambda: True)
+    monkeypatch.setattr(pairs_module, "is_compiling", lambda: True)
     traced = _value_and_gradients(cn_d3, structure, nbl)
 
     for expected, actual in zip(one_chunk, traced):

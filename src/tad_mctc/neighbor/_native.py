@@ -20,7 +20,7 @@ Neighbour search: optional native CPU acceleration
 
 An OpenMP-parallel C++ implementation (:file:`_native_pairs.cpp`) of the
 per-candidate "filter down to exact atom pairs" step inside
-:func:`tad_mctc.neighbor.list._atom_pairs_within_thresholds`, opt-in and
+:func:`tad_mctc.neighbor._pair_filter.filter_tile_pairs`, opt-in and
 compiled lazily.
 
 Why this exists
@@ -63,8 +63,8 @@ of three ways:
 
 Since the extension was asked for, any failure at all -- no C++ compiler,
 no OpenMP support, a build-toolchain quirk, whatever -- is reported with a
-warning by :func:`_load_with_info`, and native support is off;
-:func:`tad_mctc.neighbor.list._atom_pairs_within_thresholds` falls back to
+warning by :func:`load`, and native support is off;
+:func:`tad_mctc.neighbor._pair_filter.filter_tile_pairs` falls back to
 the pure-Python path, or raises for an explicit ``distance_kernel="native"``.
 The pure-Python path also handles positions of a dtype the kernel is not
 compiled for (see :data:`SUPPORTED_DTYPES`). Installing or importing
@@ -80,7 +80,7 @@ in a new container pays a one-off compile-and-link cost (measured at
 ~13.5s) before :func:`torch.utils.cpp_extension.load` finds its own on-disk
 build cache and every subsequent process just loads the cached ``.so``. On
 something rebuilt often (CI, an ephemeral container image), the pre-built
-module avoids that cost. :func:`_load_with_info` tries importing it first.
+module avoids that cost. :func:`load` tries importing it first.
 If it is not there, does not load, or was built from another source than
 the installed one (as after editing :file:`_native_pairs.cpp` in an
 editable install), the JIT build replaces it with ``TAD_MCTC_NATIVE``, and
@@ -182,7 +182,6 @@ pairs, so this order is observable, not an internal detail:
   (``valid``) slot.
 - Every threshold is compared against the same computed distance, so a
   pair within a smaller threshold is within every larger one too.
-- With ``anchor_atoms``, a pair needs at least one anchor atom.
 - With ``padding``, the output has the capacity of ``_capacity_for`` in
   :mod:`tad_mctc.neighbor.list`, the pairs first and the padding value
   after them.
@@ -230,7 +229,6 @@ which ``test/test_neighbor/test_atm.py`` checks.
 from __future__ import annotations
 
 import contextlib
-import functools
 import hashlib
 import importlib
 import importlib.util
@@ -243,23 +241,28 @@ import subprocess
 import sys
 import time
 import warnings
-from collections.abc import Generator
-from typing import Any, Literal, NamedTuple
+from collections.abc import Callable, Generator
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import torch
 
 from ..autograd.checks import is_vmapped
-from ..autograd.unwrap import unwrap_primal, without_transforms
+from ..autograd.unwrap import outside_transforms
 from ..typing import Tensor
 from . import _native_flags
-from ._distance_kernels import squared_threshold
+
+if TYPE_CHECKING:
+    from .triangles import Triangles
 
 __all__ = [
     "BuildInfo",
     "SUPPORTED_DTYPES",
-    "atom_pairs_within_thresholds_native",
+    "atm_backend",
     "build_info",
     "is_available",
+    "load",
+    "reset_cache",
     "triangle_candidates",
     "triangles_native",
 ]
@@ -310,16 +313,72 @@ class BuildInfo(NamedTuple):
     """JIT only: the C++ compiler of the build, with its version."""
 
 
-def _compiler() -> str | None:
-    """
-    The C++ compiler set by ``CXX``, which the JIT build runs instead of
-    ``c++``, as a full path if it is on ``PATH``, or ``None`` if ``CXX`` is
-    not set.
-    """
-    compiler = os.environ.get("CXX")
-    if not compiler:
+def _default_has_precompiled() -> bool:
+    return importlib.util.find_spec(_PRECOMPILED) is not None
+
+
+def _default_import_precompiled() -> Any:
+    return importlib.import_module(_PRECOMPILED)
+
+
+def _default_read_source() -> bytes | None:
+    try:
+        with open(_SOURCE, "rb") as f:
+            return f.read()
+    except OSError:
         return None
-    return shutil.which(compiler) or compiler
+
+
+def _default_jit_load(**kwargs: Any) -> Any:
+    from torch.utils.cpp_extension import load as cpp_load
+
+    return cpp_load(**kwargs)
+
+
+def _default_stale_lock(name: str) -> str | None:
+    """
+    The lock file of the build directory of the JIT build ``name`` if it is
+    older than :data:`_STALE_LOCK_SECONDS`, else ``None``.
+
+    PyTorch before 2.14 takes the lock of the build directory by creating
+    the file (``FileBaton``) and waits, without a timeout, while it exists.
+    A build that is killed leaves it behind, and every later process would
+    then wait forever. Only reported, never deleted: a build of another
+    process might still hold it. From PyTorch 2.14 on, the lock is an OS
+    file lock (``FileLock``), released when its process ends, and the file
+    stays without holding anything, so there is nothing to detect.
+    """
+    from torch.utils import cpp_extension
+
+    if getattr(cpp_extension, "FileLock", None) is not None:
+        return None
+
+    try:
+        directory = cpp_extension._get_build_directory(name, verbose=False)
+        lock = os.path.join(directory, "lock")
+        age = time.time() - os.path.getmtime(lock)
+    except Exception:  # no lock, or another private API of PyTorch
+        return None
+    return lock if age > _STALE_LOCK_SECONDS else None
+
+
+_STALE_LOCK_SECONDS = 600.0
+"""Age of the lock file of a JIT build beyond which it is taken to be left
+behind by an interrupted build (a build takes well under a minute)."""
+
+
+@dataclass(frozen=True)
+class _Probe:
+    """OS and toolchain boundary used by :class:`_NativeLoader`."""
+
+    has_precompiled: Callable[[], bool] = _default_has_precompiled
+    import_precompiled: Callable[[], Any] = _default_import_precompiled
+    read_source: Callable[[], bytes | None] = _default_read_source
+    which: Callable[[str], str | None] = shutil.which
+    run: Callable[..., Any] = subprocess.run
+    jit_load: Callable[..., Any] = _default_jit_load
+    stale_lock: Callable[[str], str | None] = _default_stale_lock
+    getmtime: Callable[[str], float] = os.path.getmtime
 
 
 def _jit_name(
@@ -349,193 +408,9 @@ def _jit_name(
     return f"tad_mctc_native_pairs_{digest}"
 
 
-def _source_digest() -> str | None:
-    """Digest of the installed source (see
-    :func:`._native_flags.source_digest`), or ``None`` if there is none to
-    read."""
-    try:
-        with open(_SOURCE, "rb") as f:
-            return _native_flags.source_digest(f.read())
-    except OSError:
-        return None
-
-
 def _jit_requested() -> bool:
     """Whether ``TAD_MCTC_NATIVE`` asks for the just-in-time build."""
     return bool(os.environ.get("TAD_MCTC_NATIVE"))
-
-
-def _not_requested(selected: bool = False) -> BuildInfo | None:
-    """
-    Why the pure-Python path is used without trying to load the extension,
-    or ``None`` if the extension is requested: by ``TAD_MCTC_NATIVE``, by a
-    pre-built module or, with ``selected``, by a caller that selects it
-    explicitly (see the module docstring). ``TAD_MCTC_DISABLE_NATIVE`` wins
-    over all of them. Read on every call, so that the environment variables
-    take effect at any time; only loading is done once.
-    """
-    if os.environ.get("TAD_MCTC_DISABLE_NATIVE"):
-        return BuildInfo("disabled")
-    if (
-        selected
-        or _jit_requested()
-        or importlib.util.find_spec(_PRECOMPILED) is not None
-    ):
-        return None
-    return BuildInfo("off")
-
-
-@functools.lru_cache(maxsize=2)
-def _load_with_info(jit: bool) -> tuple[Any | None, BuildInfo]:
-    """
-    Load the requested native extension, once per process (and value of
-    ``jit``).
-
-    Tries the ahead-of-time-compiled ``_native_pairs_ext`` module first
-    (present only when the package was installed with
-    ``TAD_MCTC_BUILD_NATIVE=1``, see the module docstring) so that install
-    never pays any JIT compile cost; otherwise, with ``jit``
-    (``TAD_MCTC_NATIVE`` or an explicit selection), compiles the same
-    source just-in-time via :func:`torch.utils.cpp_extension.load`. A
-    pre-built module that is installed but does not import, or that was
-    built from another source than the installed one (its
-    ``source_digest``), is replaced by the JIT build, or without ``jit`` by
-    the pure-Python path. Both, and a failed JIT build, come with a
-    warning, since the extension was asked for, and
-    :attr:`BuildInfo.error` says why.
-
-    Returns the loaded module, or ``None`` on any failure (missing
-    compiler, missing OpenMP, or any other compile/load error), and how it
-    was obtained. Never raises: the caller decides whether a failure falls
-    back to the pure-Python path or is an error.
-    """
-    # A pre-built module that does not load, such as one built with `icpx`
-    # whose runtime libraries are not on the library path, is reported, and
-    # so is one built from another source, such as that of an editable
-    # install before the source was edited.
-    fallback = (
-        "it is compiled just-in-time instead"
-        if jit
-        else "the pure-Python path is used instead"
-    )
-    module: Any  # the pre-built or the just-in-time compiled extension
-    precompiled_error = None
-    if importlib.util.find_spec(_PRECOMPILED) is not None:
-        try:
-            module = importlib.import_module(_PRECOMPILED)
-        except ImportError as error:
-            precompiled_error = f"pre-built module: {_error_summary(error)}"
-            warnings.warn(
-                f"The pre-built native neighbour search did not load, so "
-                f"{fallback}:\n{error}",
-                stacklevel=2,
-            )
-        else:
-            # Without the source to compare with, the module cannot be
-            # checked, but there is no JIT build to fall back to either.
-            digest = _source_digest()
-            if digest is None or digest == getattr(
-                module, "source_digest", None
-            ):
-                return module, BuildInfo("precompiled", module.__file__)
-            precompiled_error = (
-                f"pre-built module: built from another {_SOURCE_NAME}"
-            )
-            warnings.warn(
-                f"The pre-built native neighbour search "
-                f"({module.__file__}) was built from another "
-                f"{_SOURCE_NAME} than the installed one, so {fallback}. "
-                f"Reinstall with TAD_MCTC_BUILD_NATIVE=1 to update it.",
-                stacklevel=2,
-            )
-
-    if not jit:
-        return None, BuildInfo("unavailable", error=precompiled_error)
-
-    compiler_path = _compiler() or shutil.which("c++")
-    compiler = _with_version(compiler_path)
-    ninja = _with_version(shutil.which("ninja"))
-    extra = _native_flags.extra_cflags()
-    cflags = _native_flags.cflags(extra)
-    name = _jit_name(compiler, ninja, cflags)
-
-    # PyTorch waits for the lock of a build directory without a timeout, so
-    # the lock of an interrupted build would block every later process.
-    lock = _stale_lock(name)
-    if lock is not None:
-        warnings.warn(
-            f"The lock file {lock} of a build of the native neighbour search "
-            f"is older than {_STALE_LOCK_SECONDS / 60:.0f} minutes, so the "
-            "pure-Python path is used instead of waiting for it. An "
-            "interrupted build leaves it behind: delete it if no other "
-            "process is compiling the extension.",
-            stacklevel=2,
-        )
-        return None, BuildInfo(
-            "unavailable",
-            cflags=cflags,
-            error=f"stale lock file: {lock}",
-            compiler=compiler,
-        )
-
-    try:
-        from torch.utils.cpp_extension import load
-
-        started = time.time()
-        with _without_wrong_compiler_warning():
-            module = load(
-                name=name,
-                sources=[_SOURCE],
-                extra_cflags=list(cflags),
-                extra_ldflags=["-fopenmp"],
-                verbose=False,
-            )
-    except Exception as error:
-        # The build was asked for, so its failure is reported. With added
-        # flags, it is most likely a flag the compiler rejects.
-        standard = _rejected_standard(compiler_path, str(error))
-        if standard is not None:
-            # The most common failure on an older system: PyTorch builds its
-            # extensions with a C++ standard the default compiler lacks.
-            summary = (
-                f"the C++ compiler {compiler} does not support {standard}, "
-                "which PyTorch builds its extensions with"
-            )
-            warnings.warn(
-                f"The native neighbour search did not build, since {summary}, "
-                "so the pure-Python path is used instead. Set CXX to a newer "
-                f"compiler{_compiler_suggestion(standard)}.\n"
-                f"{_error_summary(error)}",
-                stacklevel=2,
-            )
-            return None, BuildInfo(
-                "unavailable", cflags=cflags, error=summary, compiler=compiler
-            )
-
-        flags = (
-            f" with TAD_MCTC_NATIVE_CFLAGS={' '.join(extra)!r}" if extra else ""
-        )
-        warnings.warn(
-            f"The native neighbour search did not build{flags}, so the "
-            f"pure-Python path is used instead:\n{error}",
-            stacklevel=2,
-        )
-        return None, BuildInfo(
-            "unavailable", cflags=cflags, error=_error_summary(error)
-        )
-
-    # A library written after the load started was compiled by it.
-    compiled_now = os.path.getmtime(module.__file__) >= started
-    info = BuildInfo(
-        "jit",
-        library=module.__file__,
-        compiled_now=compiled_now,
-        ninja=ninja,
-        cflags=cflags,
-        error=precompiled_error,
-        compiler=compiler,
-    )
-    return module, info
 
 
 @contextlib.contextmanager
@@ -567,93 +442,6 @@ def _without_wrong_compiler_warning() -> Generator[None, None, None]:
         logger.removeFilter(is_not_the_warning)
 
 
-_STALE_LOCK_SECONDS = 600.0
-"""Age of the lock file of a JIT build beyond which it is taken to be left
-behind by an interrupted build (a build takes well under a minute)."""
-
-
-def _stale_lock(name: str) -> str | None:
-    """
-    The lock file of the build directory of the JIT build ``name`` if it is
-    older than :data:`_STALE_LOCK_SECONDS`, else ``None``.
-
-    PyTorch before 2.14 takes the lock of the build directory by creating
-    the file (``FileBaton``) and waits, without a timeout, while it exists.
-    A build that is killed leaves it behind, and every later process would
-    then wait forever. Only reported, never deleted: a build of another
-    process might still hold it. From PyTorch 2.14 on, the lock is an OS
-    file lock (``FileLock``), released when its process ends, and the file
-    stays without holding anything, so there is nothing to detect.
-    """
-    from torch.utils import cpp_extension
-
-    if getattr(cpp_extension, "FileLock", None) is not None:
-        return None
-
-    try:
-        directory = cpp_extension._get_build_directory(name, verbose=False)
-        lock = os.path.join(directory, "lock")
-        age = time.time() - os.path.getmtime(lock)
-    except Exception:  # no lock, or another private API of PyTorch
-        return None
-    return lock if age > _STALE_LOCK_SECONDS else None
-
-
-def _rejected_standard(compiler: str | None, message: str) -> str | None:
-    """
-    The C++ standard flag (``-std=c++20``) of the failed build that
-    ``compiler`` rejects, or ``None`` if it accepts all of them (or that
-    cannot be told, e.g. without a compiler to ask). The flags are read from
-    the build's message, which holds its compile command, and probed with
-    the compiler itself, so that neither PyTorch's choice of standard nor
-    the language of the compiler's messages has to be known.
-    """
-    if compiler is None:
-        return None
-    for flag in dict.fromkeys(re.findall(r"-std=(?:c|gnu)\+\+\w+", message)):
-        if _accepts_flag(compiler, flag) is False:
-            return flag
-    return None
-
-
-def _accepts_flag(compiler: str, flag: str) -> bool | None:
-    """
-    Whether ``compiler`` (a command line, e.g. ``"ccache g++"``) compiles an
-    empty C++ file with ``flag``, or ``None`` if it could not be run.
-    """
-    try:
-        subprocess.run(
-            [
-                *shlex.split(compiler),
-                flag,
-                "-fsyntax-only",
-                "-x",
-                "c++",
-                os.devnull,
-            ],
-            capture_output=True,
-            check=True,
-            timeout=30,
-        )
-    except subprocess.CalledProcessError:
-        return False
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-    return True
-
-
-def _compiler_suggestion(flag: str) -> str:
-    """
-    ``", e.g. CXX=g++-13"`` for the newest versioned GCC on ``PATH`` that
-    accepts ``flag``, or ``""`` if there is none.
-    """
-    for version in range(20, 8, -1):
-        candidate = shutil.which(f"g++-{version}")
-        if candidate is not None and _accepts_flag(candidate, flag):
-            return f", e.g. CXX=g++-{version}"
-    return ""
-
-
 def _error_summary(error: Exception) -> str:
     """
     One line saying why a build failed: the compiler's first ``error:``
@@ -665,33 +453,251 @@ def _error_summary(error: Exception) -> str:
     return (compiler_errors or lines)[0].strip()
 
 
-def _with_version(program: str | None) -> str | None:
-    """``program`` with the first line of its ``--version`` output, or
-    ``None`` if there is no program."""
-    if program is None:
+class _NativeLoader:
+    """
+    Stateful loader for the optional native C++ extension, parameterized by
+    an injectable :class:`_Probe` so OS/toolchain edge cases can be tested
+    without monkeypatching global stdlib or PyTorch modules.
+    """
+
+    def __init__(self, probe: _Probe = _Probe()) -> None:
+        self._probe = probe
+        self._cache: dict[bool, tuple[Any | None, BuildInfo]] = {}
+
+    def reset_cache(self) -> None:
+        """Drop cached load outcomes so the next call re-probes."""
+        self._cache.clear()
+
+    def source_digest(self) -> str | None:
+        """Digest of the installed source, or ``None`` if unreadable."""
+        data = self._probe.read_source()
+        return None if data is None else _native_flags.source_digest(data)
+
+    def compiler(self) -> str | None:
+        """Compiler named by ``CXX`` (resolved on ``PATH``), or ``None``."""
+        compiler = os.environ.get("CXX")
+        if not compiler:
+            return None
+        return self._probe.which(compiler) or compiler
+
+    def with_version(self, program: str | None) -> str | None:
+        """``program`` with the first line of its ``--version`` output."""
+        if program is None:
+            return None
+        try:
+            output = self._probe.run(
+                [program, "--version"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return program
+        lines = output.strip().splitlines()
+        return f"{program} ({lines[0]})" if lines else program
+
+    def accepts_flag(self, compiler: str, flag: str) -> bool | None:
+        """Whether ``compiler`` compiles an empty C++ file with ``flag``."""
+        try:
+            self._probe.run(
+                [
+                    *shlex.split(compiler),
+                    flag,
+                    "-fsyntax-only",
+                    "-x",
+                    "c++",
+                    os.devnull,
+                ],
+                capture_output=True,
+                check=True,
+                timeout=30,
+            )
+        except subprocess.CalledProcessError:
+            return False
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        return True
+
+    def rejected_standard(
+        self, compiler: str | None, message: str
+    ) -> str | None:
+        """C++ standard flag from ``message`` rejected by ``compiler``."""
+        if compiler is None:
+            return None
+        for flag in dict.fromkeys(
+            re.findall(r"-std=(?:c|gnu)\+\+\w+", message)
+        ):
+            if self.accepts_flag(compiler, flag) is False:
+                return flag
         return None
-    try:
-        output = subprocess.run(
-            [program, "--version"],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=10,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return program
-    lines = output.strip().splitlines()
-    return f"{program} ({lines[0]})" if lines else program
+
+    def _compiler_suggestion(self, flag: str) -> str:
+        """``", e.g. CXX=g++-13"`` for the newest versioned GCC accepting ``flag``."""
+        for version in range(20, 8, -1):
+            candidate = self._probe.which(f"g++-{version}")
+            if candidate is not None and self.accepts_flag(candidate, flag):
+                return f", e.g. CXX=g++-{version}"
+        return ""
+
+    def _not_requested(self, selected: bool = False) -> BuildInfo | None:
+        """Reason to skip loading without attempting a load, or ``None``."""
+        if os.environ.get("TAD_MCTC_DISABLE_NATIVE"):
+            return BuildInfo("disabled")
+        if selected or _jit_requested() or self._probe.has_precompiled():
+            return None
+        return BuildInfo("off")
+
+    def _load_uncached(self, jit: bool) -> tuple[Any | None, BuildInfo]:
+        """Try the pre-built module first, then (if ``jit``) a JIT build."""
+        fallback = (
+            "it is compiled just-in-time instead"
+            if jit
+            else "the pure-Python path is used instead"
+        )
+        module: Any
+        precompiled_error = None
+        if self._probe.has_precompiled():
+            try:
+                module = self._probe.import_precompiled()
+            except ImportError as error:
+                precompiled_error = f"pre-built module: {_error_summary(error)}"
+                warnings.warn(
+                    f"The pre-built native neighbour search did not load, so "
+                    f"{fallback}:\n{error}",
+                    stacklevel=3,
+                )
+            else:
+                digest = self.source_digest()
+                if digest is None or digest == getattr(
+                    module, "source_digest", None
+                ):
+                    return module, BuildInfo("precompiled", module.__file__)
+                precompiled_error = (
+                    f"pre-built module: built from another {_SOURCE_NAME}"
+                )
+                warnings.warn(
+                    f"The pre-built native neighbour search "
+                    f"({module.__file__}) was built from another "
+                    f"{_SOURCE_NAME} than the installed one, so {fallback}. "
+                    f"Reinstall with TAD_MCTC_BUILD_NATIVE=1 to update it.",
+                    stacklevel=3,
+                )
+
+        if not jit:
+            return None, BuildInfo("unavailable", error=precompiled_error)
+
+        compiler_path = self.compiler() or self._probe.which("c++")
+        compiler = self.with_version(compiler_path)
+        ninja = self.with_version(self._probe.which("ninja"))
+        extra = _native_flags.extra_cflags()
+        cflags = _native_flags.cflags(extra)
+        name = _jit_name(compiler, ninja, cflags)
+
+        lock = self._probe.stale_lock(name)
+        if lock is not None:
+            warnings.warn(
+                f"The lock file {lock} of a build of the native neighbour "
+                f"search is older than {_STALE_LOCK_SECONDS / 60:.0f} minutes, "
+                "so the pure-Python path is used instead of waiting for it. An "
+                "interrupted build leaves it behind: delete it if no other "
+                "process is compiling the extension.",
+                stacklevel=3,
+            )
+            return None, BuildInfo(
+                "unavailable",
+                cflags=cflags,
+                error=f"stale lock file: {lock}",
+                compiler=compiler,
+            )
+
+        try:
+            started = time.time()
+            with _without_wrong_compiler_warning():
+                module = self._probe.jit_load(
+                    name=name,
+                    sources=[_SOURCE],
+                    extra_cflags=list(cflags),
+                    extra_ldflags=["-fopenmp"],
+                    verbose=False,
+                )
+        except Exception as error:
+            standard = self.rejected_standard(compiler_path, str(error))
+            if standard is not None:
+                summary = (
+                    f"the C++ compiler {compiler} does not support {standard}, "
+                    "which PyTorch builds its extensions with"
+                )
+                warnings.warn(
+                    f"The native neighbour search did not build, since "
+                    f"{summary}, so the pure-Python path is used instead. Set "
+                    f"CXX to a newer compiler"
+                    f"{self._compiler_suggestion(standard)}.\n"
+                    f"{_error_summary(error)}",
+                    stacklevel=3,
+                )
+                return None, BuildInfo(
+                    "unavailable",
+                    cflags=cflags,
+                    error=summary,
+                    compiler=compiler,
+                )
+
+            flags = (
+                f" with TAD_MCTC_NATIVE_CFLAGS={' '.join(extra)!r}"
+                if extra
+                else ""
+            )
+            warnings.warn(
+                f"The native neighbour search did not build{flags}, so the "
+                f"pure-Python path is used instead:\n{error}",
+                stacklevel=3,
+            )
+            return None, BuildInfo(
+                "unavailable", cflags=cflags, error=_error_summary(error)
+            )
+
+        compiled_now = self._probe.getmtime(module.__file__) >= started
+        info = BuildInfo(
+            "jit",
+            library=module.__file__,
+            compiled_now=compiled_now,
+            ninja=ninja,
+            cflags=cflags,
+            error=precompiled_error,
+            compiler=compiler,
+        )
+        return module, info
+
+    def load(self, selected: bool = False) -> tuple[Any | None, BuildInfo]:
+        """Return ``(module, info)``, caching once per ``jit`` mode."""
+        reason = self._not_requested(selected)
+        if reason is not None:
+            return None, reason
+        jit = selected or _jit_requested()
+        cached = self._cache.get(jit)
+        if cached is None:
+            cached = self._load_uncached(jit)
+            self._cache[jit] = cached
+        return cached
+
+
+_LOADER = _NativeLoader()
+
+
+def reset_cache() -> None:
+    """Clear the cached native-extension load result."""
+    _LOADER.reset_cache()
+
+
+def load(selected: bool = False) -> tuple[Any | None, BuildInfo]:
+    """Return ``(module, BuildInfo)`` for the native extension (loading once)."""
+    return _LOADER.load(selected=selected)
 
 
 def _load(selected: bool = False) -> Any | None:
-    """The native extension if it is requested (also by ``selected``) and
-    loads, else ``None`` (see :func:`_not_requested` and
-    :func:`_load_with_info`)."""
-    if _not_requested(selected) is not None:
-        return None
-
-    module, _ = _load_with_info(selected or _jit_requested())
+    """The native extension if requested and loaded, else ``None``."""
+    module, _ = _LOADER.load(selected=selected)
     return module
 
 
@@ -707,77 +713,8 @@ def build_info(selected: bool = False) -> BuildInfo:
     use it; with ``selected``, for a caller that selects it explicitly.
     Loads it (and may compile it) if it is requested and that has not
     happened yet."""
-    reason = _not_requested(selected)
-    if reason is not None:
-        return reason
-    _, info = _load_with_info(selected or _jit_requested())
+    _, info = _LOADER.load(selected=selected)
     return info
-
-
-def atom_pairs_within_thresholds_native(
-    index: Tensor,
-    valid: Tensor,
-    tile_a: Tensor,
-    tile_b: Tensor,
-    positions: Tensor,
-    thresholds: tuple[float, ...],
-    anchor_atoms: Tensor | None = None,
-    padding: tuple[int | None, int] | None = None,
-    capacity_bucket: int = 1,
-    *,
-    min_capacity: tuple[int, ...] = (),
-    owner: Tensor | None = None,
-    shift: Tensor | None = None,
-    selected: bool = False,
-) -> list[tuple[Tensor, Tensor, Tensor | None, int]] | None:
-    """
-    Native (OpenMP, CPU-only) equivalent of the exact-pair filter inside
-    :func:`tad_mctc.neighbor.list._atom_pairs_within_thresholds`.
-
-    Parameters mirror that function's own ``tiles.index``, ``tiles.valid``,
-    ``tile_a``, ``tile_b``, ``reference_positions``, ``thresholds`` and
-    ``anchor_atoms``. ``padding`` is ``(capacity, value)``, ``capacity_bucket``
-    is the multiple a ``None`` capacity is rounded up to, and ``min_capacity``
-    gives the optional per-threshold capacity floor. When ``owner`` and
-    ``shift`` are passed (without ``anchor_atoms``), ghost pairs are remapped
-    directly into atom indices and relative image shifts in the write pass,
-    assuming ``tile_a`` already holds the primary side. ``selected`` requests
-    the extension for a caller that selects it explicitly (see
-    :func:`_not_requested`).
-
-    Returns
-    -------
-    list[tuple[Tensor, Tensor, Tensor | None, int]] | None
-        ``(idx_i, idx_j, pair_shift, n_found)`` per threshold, in the same
-        order as ``thresholds``: 1D ``torch.int32`` index tensors (padded to
-        their capacity when ``padding`` is given), the ``(length, 3)`` shift
-        tensor (or ``None`` when ``owner``/``shift`` are omitted), and the
-        number of pairs found -- or ``None`` if the native extension is not
-        requested or did not load (see the module docstring); the caller then
-        falls back to the pure-Python path.
-    """
-    module = _load(selected)
-    if module is None:
-        return None
-
-    capacity, pad_value = (None, None) if padding is None else padding
-    thresholds_sq = [squared_threshold(t, positions.dtype) for t in thresholds]
-    result = module.atom_pairs_within_thresholds_cpu(
-        index,
-        valid,
-        tile_a,
-        tile_b,
-        positions,
-        thresholds_sq,
-        anchor=anchor_atoms,
-        pad_value=pad_value,
-        capacity=capacity,
-        capacity_bucket=capacity_bucket,
-        owner=owner,
-        shift=shift,
-        min_capacity=list(min_capacity),
-    )
-    return list(result)
 
 
 def triangles_native(
@@ -815,13 +752,15 @@ def triangles_native(
     if module is None:
         return None
 
-    plain_first = unwrap_primal(first)
-    plain_centre = unwrap_primal(centre)
-    plain_other = unwrap_primal(other)
-    plain_code = None if code is None else unwrap_primal(code)
-    plain_key = unwrap_primal(key)
-    n_code = int(unwrap_primal(base).item()) ** 3
-    with without_transforms():
+    with outside_transforms((first, centre, other, code, key, base)) as (
+        plain_first,
+        plain_centre,
+        plain_other,
+        plain_code,
+        plain_key,
+        plain_base,
+    ):
+        n_code = int(plain_base.item()) ** 3 if plain_code is not None else 1
         return module.triangles_cpu(
             plain_first,
             plain_centre,
@@ -880,7 +819,7 @@ def triangle_candidates(
         code,
         key,
         n_point,
-        int(base.item()) ** 3,
+        int(base.item()) ** 3 if code is not None else 1,
         start,
         size,
     )
@@ -939,3 +878,63 @@ def _(
         )
     )
     return (torch.stack(rows), torch.stack(valid)), (0, 0)
+
+
+class _NativeATM:
+    """CPU OpenMP ATM kernel adapter backed by the native C++ extension."""
+
+    def __init__(self, module: Any) -> None:
+        self._module = module
+
+    def forward(
+        self, triangles: Triangles, factors: Tensor, *, damped: bool
+    ) -> Tensor:
+        energy: Tensor = self._module.atm_cpu(
+            *triangles._kernel_args(), factors, damped
+        )
+        return energy
+
+    def fused(
+        self, triangles: Triangles, factors: Tensor, *, damped: bool
+    ) -> tuple[Tensor, Tensor]:
+        energy, ones = self._module.atm_fused_cpu(
+            *triangles._kernel_args(), factors, damped
+        )
+        return energy, ones
+
+    def backward(
+        self,
+        triangles: Triangles,
+        factors: Tensor,
+        grad: Tensor,
+        *,
+        damped: bool,
+    ) -> Tensor:
+        sums: Tensor = self._module.atm_backward_cpu(
+            *triangles._kernel_args(),
+            factors,
+            grad,
+            torch.are_deterministic_algorithms_enabled(),
+            damped,
+        )
+        return sums
+
+    def can_fuse(self) -> bool:
+        # Several threads add backward sums atomically; deterministically,
+        # backward runs on one thread while forward keeps its threads.
+        return (
+            not torch.are_deterministic_algorithms_enabled()
+        ) or torch.get_num_threads() == 1
+
+
+def atm_backend(
+    index: tuple[Tensor, ...], factors: tuple[Tensor, ...]
+) -> _NativeATM | None:
+    """CPU native ATM backend if applicable and loaded, else ``None``."""
+    if not all(t.device.type == "cpu" for t in (*index, *factors)):
+        return None
+    dtypes = {t.dtype for t in factors}
+    if len(dtypes) != 1 or not dtypes <= set(SUPPORTED_DTYPES):
+        return None
+    module = _load()
+    return None if module is None else _NativeATM(module)

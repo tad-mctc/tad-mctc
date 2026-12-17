@@ -65,23 +65,26 @@ chunk by chunk, from :meth:`Triangles.chunk`.
 
 from __future__ import annotations
 
+import functools
 import math
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 from torch.utils import _pytree as pytree
 
 from ..batch.sorting import rank_in_groups
+from ..io.structure import Structure
 from ..tree import Node, child, context
 from ..tree.utils import combine
 from ..typing import Tensor
 from . import _native
-from .list import _IDX_DTYPE, _IDX_MAX, NeighborList, _bucket_capacity
-
-if TYPE_CHECKING:
-    from ..io.structure import Structure
+from ._pair_filter import _IDX_DTYPE, _IDX_MAX
+from .list import NeighborList, _bucket_capacity
 
 __all__ = ["TriangleChunk", "Triangles"]
+
+_PAD_KEY = torch.iinfo(torch.int64).max
+"""Sentinel key stored in padding entries of :attr:`Triangles.key`."""
 
 
 class TriangleChunk(NamedTuple):
@@ -461,109 +464,74 @@ class Triangles(Node):
                 "chunk."
             )
 
-        if compact:
-            return self._compact(start, size)
-
-        native = self._native_candidates(start, size)
-        if native is not None:
-            return native
-
-        return self._python_candidates(start, size)
-
-    def _python_candidates(self, start: int, size: int) -> TriangleChunk:
-        """All candidates ``start`` to ``start + size`` in pure PyTorch."""
-        last = max(self.slot.shape[-1] - 1, 0)
-
-        flat = torch.arange(start, start + size, device=self.first.device)
-        valid = flat < self.first[-1]
-
-        # The entry whose candidates hold `flat`: the last one starting at
-        # or before it. Entries without candidates start where the next one
-        # does, and `right=True` passes them.
-        a = torch.searchsorted(self.first, flat, right=True) - 1
-        a = a.clamp(0, last)
-        b = (a + 1 + flat - self.first.index_select(0, a)).clamp(0, last)
-
-        idx_c = self.centre.index_select(0, a).long()
-        idx_j = self.other.index_select(0, a).long()
-        idx_k = self.other.index_select(0, b).long()
-
-        # The closing side, from `j` to `k`: the entries of a centre are
-        # sorted by their other point, so `(j, S_j) < (k, S_k)`, and the
-        # side is already from its smaller point, with the shift
-        # `S_k - S_j`, by the linearity of the codes.
-        key = _key(
-            idx_j,
-            idx_k,
-            (
-                self.code.index_select(0, b) - self.code.index_select(0, a)
-                if self.periodic
-                else None
-            ),
-            self.n_point,
-            self.base,
-        )
-        jk = torch.searchsorted(self.key, key).clamp(0, last)
-        found = self.key.index_select(0, jk) == key
-
-        return TriangleChunk(
-            idx_c=idx_c,
-            idx_j=idx_j,
-            idx_k=idx_k,
-            side_cj=a,
-            side_ck=b,
-            side_jk=jk,
-            valid=valid & found,
-        )
-
-    def _native_candidates(self, start: int, size: int) -> TriangleChunk | None:
-        """All candidates ``start`` to ``start + size`` by the native
-        extension, or ``None`` where it does not run, see :meth:`chunk`."""
-        if self.first.device.type != "cpu" or not _native.is_available():
-            return None
-
-        rows, valid = _native.triangle_candidates(
-            self.first,
-            self.centre,
-            self.other,
-            self.code if self.periodic else None,
-            self.key,
-            self.base,
-            self.n_point,
-            start,
-            size,
-        )
-        idx_c, idx_j, idx_k, side_cj, side_ck, side_jk = rows.unbind(0)
-        return TriangleChunk(
-            idx_c, idx_j, idx_k, side_cj, side_ck, side_jk, valid
-        )
-
-    def _compact(self, start: int, size: int) -> TriangleChunk:
-        """The triangles among the candidates ``start`` to ``start +
-        size``, see :meth:`chunk`."""
-        rows = _native.triangles_native(
-            self.first,
-            self.centre,
-            self.other,
-            self.code if self.periodic else None,
-            self.key,
-            self.base,
+        c, j, k, a, b, s, valid = decode_candidates(
+            *self._raw_fields(),
             n_point=self.n_point,
             start=start,
             size=size,
+            compact=compact,
         )
-        if rows is None:
-            candidates = self._python_candidates(start, size)
-            keep = candidates.valid.nonzero().squeeze(-1)
-            return TriangleChunk(
-                *(field.index_select(0, keep) for field in candidates)
-            )
+        if valid is None:
+            valid = torch.ones_like(c, dtype=torch.bool)
+        return TriangleChunk(c, j, k, a, b, s, valid)
 
-        idx_c, idx_j, idx_k, side_cj, side_ck, side_jk = rows
-        valid = torch.ones_like(idx_c, dtype=torch.bool)
-        return TriangleChunk(
-            idx_c, idx_j, idx_k, side_cj, side_ck, side_jk, valid
+    def _raw_fields(
+        self,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor, Tensor]:
+        """Raw index tensors ``(first, centre, other, code, key, base)``
+        with ``code`` set to ``None`` for non-periodic indices."""
+        return (
+            self.first,
+            self.centre,
+            self.other,
+            self.code if self.periodic else None,
+            self.key,
+            self.base,
         )
+
+    @functools.cached_property
+    def _n_code(self) -> int:
+        """Shift-code radix ``base ** 3`` (``1`` for non-periodic indices)."""
+        return int(self.base.item()) ** 3 if self.periodic else 1
+
+    def _kernel_args(
+        self,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor, int, int]:
+        """Unpacked index arguments for native CPU and CUDA Triton kernels."""
+        return (
+            self.first,
+            self.centre,
+            self.other,
+            self.code if self.periodic else None,
+            self.key,
+            self.n_point,
+            self._n_code,
+        )
+
+    @functools.cached_property
+    def centre_offsets(self) -> tuple[Tensor, int]:
+        """
+        CSR offsets ``(n_point + 1,)`` of the real entries per centre
+        (padding entries excluded) and the maximum real degree per centre.
+
+        Computed lazily on first access and cached on this index; copies
+        created by :meth:`to`, :meth:`replace`, or pytree unflattening
+        recompute from their own tensors.
+        """
+        if self.centre.dim() != 1:
+            raise ValueError(
+                "centre_offsets is only defined for a single Triangles index, "
+                f"not a stacked one of shape {tuple(self.centre.shape)}."
+            )
+        real = self.key != _PAD_KEY
+        owner = torch.where(real, self.centre.long(), self.n_point)
+        points = torch.arange(
+            self.n_point + 1, device=owner.device, dtype=owner.dtype
+        )
+        begin = torch.searchsorted(owner, points)
+        counts = begin[1:] - begin[:-1]
+        most = int(counts.max().item()) if counts.numel() > 0 else 0
+        return begin, most
 
     def check_compatible(self, structure: Structure, cutoff: float) -> None:
         """
@@ -585,6 +553,120 @@ class Triangles(Node):
                 "no neighbour list."
             )
         return self.pairs
+
+
+def _decode_candidates_torch(
+    first: Tensor,
+    centre: Tensor,
+    other: Tensor,
+    code: Tensor | None,
+    key: Tensor,
+    base: Tensor,
+    *,
+    n_point: int,
+    start: int,
+    size: int,
+    compact: bool = False,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
+    """Pure-PyTorch candidate decoding (fixed-shape or compacted)."""
+    last = max(centre.shape[-1] - 1, 0)
+    flat = torch.arange(start, start + size, device=first.device)
+    valid = flat < first[-1]
+    # The entry whose candidates hold `flat`: the last one starting at or
+    # before it. Entries without candidates start where the next one does,
+    # and `right=True` passes them.
+    a = (torch.searchsorted(first, flat, right=True) - 1).clamp(0, last)
+    b = (a + 1 + flat - first.index_select(0, a)).clamp(0, last)
+    j = other.index_select(0, a).long()
+    k = other.index_select(0, b).long()
+    # The closing side, from `j` to `k`: entries of a centre are sorted by
+    # their other point, so `(j, S_j) < (k, S_k)`, and the side is already
+    # from its smaller point with shift `S_k - S_j`, by linearity of codes.
+    shift = (
+        code.index_select(0, b) - code.index_select(0, a)
+        if code is not None
+        else None
+    )
+    want = _key(j, k, shift, n_point, base)
+    s = torch.searchsorted(key, want).clamp(0, last)
+    valid = valid & (key.index_select(0, s) == want)
+    if compact:
+        keep = valid.nonzero().squeeze(-1)
+        a = a.index_select(0, keep)
+        b = b.index_select(0, keep)
+        s = s.index_select(0, keep)
+        c = centre.index_select(0, a).long()
+        j = j.index_select(0, keep)
+        k = k.index_select(0, keep)
+        return c, j, k, a, b, s, None
+    c = centre.index_select(0, a).long()
+    return c, j, k, a, b, s, valid
+
+
+def decode_candidates(
+    first: Tensor,
+    centre: Tensor,
+    other: Tensor,
+    code: Tensor | None,
+    key: Tensor,
+    base: Tensor,
+    *,
+    n_point: int,
+    start: int,
+    size: int,
+    compact: bool = False,
+    use_native: bool | None = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
+    """
+    Decode candidate triangles ``start`` to ``start + size`` from raw
+    :class:`Triangles` index tensors.
+
+    With ``compact=True``, returns only valid triangles with ``valid=None``
+    (data-dependent length, eager only). With ``compact=False``, returns all
+    ``size`` candidates and their boolean ``valid`` mask (fixed shape, safe
+    under ``vmap`` and ``torch.compile``). Uses the native CPU extension when
+    available.
+    """
+    native_ok = (
+        first.device.type == "cpu" and _native.is_available()
+        if use_native is None
+        else use_native
+    )
+    if native_ok:
+        if compact:
+            native = _native.triangles_native(
+                first,
+                centre,
+                other,
+                code,
+                key,
+                base,
+                n_point=n_point,
+                start=start,
+                size=size,
+            )
+            if native is not None:
+                c, j, k, a, b, s = native
+                return c, j, k, a, b, s, None
+        else:
+            rows, valid = _native.triangle_candidates(
+                first, centre, other, code, key, base, n_point, start, size
+            )
+            c, j, k, a, b, s = rows.unbind(0)
+            return c, j, k, a, b, s, valid
+
+    return _decode_candidates_torch(
+        first,
+        centre,
+        other,
+        code,
+        key,
+        base,
+        n_point=n_point,
+        start=start,
+        size=size,
+        compact=compact,
+    )
 
 
 def _check_points(
@@ -748,7 +830,7 @@ def _index(
             if code is not None
             else idx_i.new_zeros(1, 1).expand(n_system, n_slot)
         ),
-        "key": padded(key, torch.iinfo(torch.long).max),
+        "key": padded(key, _PAD_KEY),
         "first": first,
         "base": torch.full((n_system,), base, device=device),
     }

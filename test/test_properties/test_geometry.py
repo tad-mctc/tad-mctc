@@ -59,7 +59,7 @@ def test_linear(dtype: torch.dtype, name: str) -> None:
     positions = samples[name].positions.to(**dd)
 
     mask = geometry.is_linear(numbers, positions)
-    assert (mask == torch.tensor([True])).all()
+    assert (mask == torch.tensor([True], device=DEVICE)).all()
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -82,7 +82,7 @@ def test_linear_batch(dtype: torch.dtype, name1: str, name2: str) -> None:
     )
 
     mask = geometry.is_linear(numbers, positions)
-    assert (mask == torch.tensor([True, True])).all()
+    assert (mask == torch.tensor([True, True], device=DEVICE)).all()
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -94,7 +94,7 @@ def test_nonlinear(dtype: torch.dtype, name: str) -> None:
     positions = samples[name].positions.to(**dd)
 
     mask = geometry.is_linear(numbers, positions)
-    assert (mask == torch.tensor([False])).all()
+    assert (mask == torch.tensor([False], device=DEVICE)).all()
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -117,7 +117,7 @@ def test_nonlinear_batch(dtype: torch.dtype, name1: str, name2: str) -> None:
     )
 
     mask = geometry.is_linear(numbers, positions)
-    assert (mask == torch.tensor([False, False])).all()
+    assert (mask == torch.tensor([False, False], device=DEVICE)).all()
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -140,4 +140,42 @@ def test_mixed_batch(dtype: torch.dtype, name1: str, name2: str) -> None:
     )
 
     mask = geometry.is_linear(numbers, positions)
-    assert (mask == torch.tensor([False, True])).all()
+    assert (mask == torch.tensor([False, True], device=DEVICE)).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float, torch.double])
+def test_bond_angles_exact_and_batched(dtype: torch.dtype) -> None:
+    """``bond_angles`` computes exact right/straight angles and masks padded atoms."""
+    dd: DD = {"device": DEVICE, "dtype": dtype}
+
+    # Right triangle at atom 1: 0=(1,0,0), 1=(0,0,0), 2=(0,1,0) -> angle(0,1,2)=90
+    nums_right = torch.tensor([1, 8, 1], device=DEVICE)
+    pos_right = torch.tensor(
+        [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], **dd
+    )
+    ang = geometry.bond_angles(nums_right, pos_right)
+    tol = 1e-5 if dtype == torch.float else 1e-12
+    torch.testing.assert_close(
+        ang[0, 1, 2], torch.tensor(90.0, **dd), atol=tol, rtol=0
+    )
+    torch.testing.assert_close(
+        ang[0, 2, 1], torch.tensor(45.0, **dd), atol=tol, rtol=0
+    )
+    assert ang[0, 0, 1].item() == 0.0
+
+    # Batched with a linear 3-atom molecule + padded 4th slot
+    nums_lin = torch.tensor([8, 6, 8, 0], device=DEVICE)
+    pos_lin = torch.tensor(
+        [[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        **dd,
+    )
+    batched = geometry.bond_angles(
+        pack([nums_right, nums_lin]), pack([pos_right, pos_lin])
+    )
+    torch.testing.assert_close(
+        batched[0, 0, 1, 2], torch.tensor(90.0, **dd), atol=tol, rtol=0
+    )
+    torch.testing.assert_close(
+        batched[1, 0, 1, 2], torch.tensor(180.0, **dd), atol=tol, rtol=0
+    )
+    assert (batched[1, :, :, 3] == 0.0).all()

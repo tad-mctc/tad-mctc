@@ -23,7 +23,7 @@ implementations of projects from the
 `Grimme group <https://github.com/grimme-lab>`__.
 In particular, the *tad-mctc* library provides:
 
-- autograd functions (Jacobian, Hessian)
+- autograd utilities (gradient checks, unwrapping, custom autograd functions)
 
 - atomic data (radii, EN, example molecules, ...)
 
@@ -37,9 +37,9 @@ In particular, the *tad-mctc* library provides:
 
 - molecular properties (bond lengths/orders/angles, moment of inertia, ...)
 
-- safeops (autograd-safe implementations of common functions)
+- storch (autograd-safe operations, broadened eigensolver, implicit/linear solvers)
 
-- typing (base class for tensor-like behavior of arbitrary classes)
+- typing (PyTorch type aliases and Python-version compatibility shims)
 
 - tree (frozen tensor containers that work under `torch.func` transforms and
   `torch.compile`)
@@ -105,8 +105,6 @@ tensor([[2.6886, 2.6886, 2.6314, 2.6314, 0.8595, 0.9231, 0.8605, 0.8605, 0.8595,
 >>> torch.set_printoptions(profile="default")
 """
 
-import torch
-
 from . import (
     autograd,
     batch,
@@ -119,7 +117,9 @@ from . import (
     math,
     ncoord,
     neighbor,
+    properties,
     storch,
+    tools,
     tree,
     typing,
     units,
@@ -130,22 +130,27 @@ from .io.structure import Structure
 from .io.write import write
 
 __all__ = [
+    "Structure",
+    "__version__",
     "autograd",
     "batch",
     "convert",
     "data",
+    "ewald",
     "exceptions",
     "io",
+    "kpoints",
     "math",
     "ncoord",
     "neighbor",
-    "storch",
-    "typing",
-    "units",
-    "__version__",
-    "Structure",
+    "properties",
     "read",
     "read_chrg",
     "read_uhf",
+    "storch",
+    "tools",
+    "tree",
+    "typing",
+    "units",
     "write",
 ]

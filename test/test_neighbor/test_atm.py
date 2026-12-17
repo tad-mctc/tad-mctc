@@ -25,14 +25,13 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Generator
-from typing import Any
 
 import pytest
 import torch
 
 from tad_mctc.io.structure import pack_structures
 from tad_mctc.neighbor import _native
-from tad_mctc.neighbor.atm import _atm_torch, atm_energy, runs_natively
+from tad_mctc.neighbor.atm import ATMBackend, atm_energy, runs_natively
 from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.neighbor.triangles import Triangles
 from tad_mctc.typing import DD, Tensor
@@ -41,11 +40,43 @@ from ..utils import hydrogens
 
 DD64: DD = {"device": torch.device("cpu"), "dtype": torch.float64}
 
+_CHUNK = 65_536
 
-def _random_positions(nat: int, seed: int) -> Tensor:
+
+def _atm_torch(
+    triangles: Triangles,
+    u: Tensor,
+    g: Tensor,
+    damping: tuple[Tensor, float] | None = None,
+) -> Tensor:
+    """Reference ATM sum in plain PyTorch, chunked over compact triangles."""
+    z, coefficient = (None, 0.0) if damping is None else damping
+    energy = u.new_zeros(triangles.n_point)
+    total = int(triangles.first[-1].item())
+    for start in range(0, total, _CHUNK):
+        tri = triangles.chunk(start, min(_CHUNK, total - start), compact=True)
+        sides = tri[3:6]
+        u1, u2, u3 = (u.index_select(0, s) for s in sides)
+        g1, g2, g3 = (g.index_select(0, s) for s in sides)
+        if z is None:
+            big_d: Tensor | float = 1.0
+        else:
+            z1, z2, z3 = (z.index_select(0, s) for s in sides)
+            big_d = 1.0 + coefficient * (z1 * z2 * z3)
+
+        angular = (u1 + u2 - u3) * (u1 - u2 + u3) * (u2 + u3 - u1)
+        e = (g1 * g2 * g3) * (1.0 + 0.375 * angular / (u1 * u2 * u3)) / big_d
+        energy = energy.index_add(0, tri.idx_c, e)
+        energy = energy.index_add(0, tri.idx_j, e)
+        energy = energy.index_add(0, tri.idx_k, e)
+    return energy
+
+
+def _random_positions(nat: int, seed: int, dd: DD = DD64) -> Tensor:
     edge = (nat / 0.05) ** (1.0 / 3.0)
-    generator = torch.Generator().manual_seed(seed)
-    return torch.rand(nat, 3, generator=generator, **DD64) * edge
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    pos = torch.rand(nat, 3, generator=generator, **DD64) * edge
+    return pos.to(**dd)
 
 
 @functools.cache
@@ -98,24 +129,40 @@ def _damping(
 COEFFICIENTS = [6.0, -0.4, None]
 
 
-def _assert_close_to_scale(got: Tensor, ref: Tensor) -> None:
+def _assert_close_to_scale(
+    got: Tensor,
+    ref: Tensor,
+    *,
+    rtol: float = 1e-12,
+    atol_scale: float = 1e-13,
+    min_scale: float = 0.0,
+) -> None:
     """Compare tensors with an absolute tolerance scaled to `ref`'s magnitude.
 
     The terms of an ATM derivative carry both signs (through `L`), so a small
     entry is off by the rounding of its largest terms.
     """
-    atol = 1e-13 * float(ref.abs().max())
-    torch.testing.assert_close(got, ref, rtol=1e-12, atol=atol)
+    scale = max(float(ref.detach().abs().max()), min_scale)
+    torch.testing.assert_close(got, ref, rtol=rtol, atol=atol_scale * scale)
 
 
 def _assert_grads_close(
-    grads: tuple[Tensor, ...], want: tuple[Tensor, ...], g: Tensor
+    grads: tuple[Tensor, ...],
+    want: tuple[Tensor, ...],
+    g: Tensor,
+    *,
+    rtol: float = 1e-12,
+    atol_scale: float = 1e-13,
+    cast_double: bool = False,
 ) -> None:
     """Compare factor gradients on all entries (`g` only on live entries)."""
     live = g.detach() != 0
     keeps: tuple[slice | Tensor, ...] = (slice(None), live, slice(None))
     for got, ref, keep in zip(grads, want, keeps):
-        _assert_close_to_scale(got[keep], ref[keep])
+        a, b = got[keep], ref[keep]
+        if cast_double:
+            a, b = a.double(), b.double()
+        _assert_close_to_scale(a, b, rtol=rtol, atol_scale=atol_scale)
 
 
 @pytest.fixture(name="restore_torch_state")
@@ -143,7 +190,6 @@ def test_matches_pytorch(name: str, coefficient: float | None) -> None:
     damping = _damping(z, coefficient)
 
     energy = atm_energy(index, u, g, damping)
-    assert energy is not None
     expected = _atm_torch(index, u, g, damping)
     assert expected.abs().sum() > 0
     torch.testing.assert_close(energy, expected, rtol=1e-13, atol=1e-15)
@@ -162,7 +208,7 @@ def test_float32() -> None:
     index = _index("molecule")
     u, g, z = (t.detach() for t in _factors(index, torch.float32))
     energy = atm_energy(index, u, g, (z, 6.0))
-    assert energy is not None and energy.dtype == torch.float32
+    assert energy.dtype == torch.float32
     exact = _atm_torch(index, u.double(), g.double(), (z.double(), 6.0))
     single = _atm_torch(index, u, g, (z, 6.0))
     error = (energy.double() - exact).abs().max()
@@ -184,7 +230,6 @@ def test_threads(coefficient: float | None, restore_torch_state: None) -> None:
 
     def run() -> tuple[Tensor, ...]:
         energy = atm_energy(index, u, g, damping)
-        assert energy is not None
         return (energy, *torch.autograd.grad(energy.sum(), factors))
 
     torch.set_num_threads(1)
@@ -211,9 +256,7 @@ def test_derivatives_to_second_order() -> None:
     g = (g.detach() + 0.1).requires_grad_()
 
     def energy(u: Tensor, g: Tensor, z: Tensor) -> Tensor:
-        result = atm_energy(index, u, g, (z, 6.0))
-        assert result is not None
-        return result
+        return atm_energy(index, u, g, (z, 6.0))
 
     assert torch.autograd.gradcheck(energy, (u, g, z))
     assert torch.autograd.gradgradcheck(energy, (u, g, z))
@@ -242,7 +285,6 @@ def test_second_order_of_dependent_factors(coefficient: float | None) -> None:
             if native
             else _atm_torch(index, u, g, damping)
         )
-        assert energy is not None
         (grad,) = torch.autograd.grad(energy.sum(), x, create_graph=True)
         (product,) = torch.autograd.grad((grad * vector).sum(), x)
         return product
@@ -251,24 +293,57 @@ def test_second_order_of_dependent_factors(coefficient: float | None) -> None:
 
 
 class _Recorder:
-    """The extension, recording which of its sums it is asked for."""
+    """An :class:`ATMBackend` wrapper recording which passes are invoked."""
 
-    def __init__(self, module: Any) -> None:
-        self.module = module
+    def __init__(self, backend: ATMBackend) -> None:
+        self.backend = backend
         self.calls: list[str] = []
 
-    def __getattr__(self, name: str) -> Any:
-        if name.startswith("atm_"):
-            self.calls.append(name)
-        return getattr(self.module, name)
+    def forward(
+        self, triangles: Triangles, factors: Tensor, *, damped: bool
+    ) -> Tensor:
+        self.calls.append("forward")
+        return self.backend.forward(triangles, factors, damped=damped)
+
+    def fused(
+        self, triangles: Triangles, factors: Tensor, *, damped: bool
+    ) -> tuple[Tensor, Tensor]:
+        self.calls.append("fused")
+        return self.backend.fused(triangles, factors, damped=damped)
+
+    def backward(
+        self,
+        triangles: Triangles,
+        factors: Tensor,
+        grad: Tensor,
+        *,
+        damped: bool,
+    ) -> Tensor:
+        self.calls.append("backward")
+        return self.backend.backward(
+            triangles,
+            factors,
+            grad,
+            damped=damped,
+        )
+
+    def can_fuse(self) -> bool:
+        return self.backend.can_fuse()
 
 
 @pytest.fixture(name="recorder")
 def fixture_recorder(monkeypatch: pytest.MonkeyPatch) -> _Recorder:
-    module = _native._load()
-    assert module is not None
-    recorder = _Recorder(module)
-    monkeypatch.setattr(_native, "_load", lambda *_, **__: recorder)
+    orig = _native.atm_backend
+    backend = orig((), (torch.empty(0, **DD64),))
+    assert backend is not None
+    recorder = _Recorder(backend)
+    monkeypatch.setattr(
+        _native,
+        "atm_backend",
+        lambda index, factors: (
+            recorder if orig(index, factors) is not None else None
+        ),
+    )
     return recorder
 
 
@@ -288,9 +363,8 @@ def test_one_pass_for_equal_weights(
     with torch.no_grad():
         plain = atm_energy(index, u, g, (z, 6.0))
     energy = atm_energy(index, u, g, (z, 6.0))
-    assert plain is not None and energy is not None
     assert torch.equal(energy, plain)
-    assert recorder.calls == ["atm_cpu", "atm_fused_cpu"]
+    assert recorder.calls == ["forward", "fused"]
 
     expected = _atm_torch(index, u, g, (z, 6.0))
     uniform = torch.full((index.n_point,), 2.5, **DD64)
@@ -304,7 +378,7 @@ def test_one_pass_for_equal_weights(
         grads = torch.autograd.grad(
             energy, (u, g, z), weight, retain_graph=True
         )
-        assert recorder.calls == (["atm_backward_cpu"] if walk else [])
+        assert recorder.calls == (["backward"] if walk else [])
         want = torch.autograd.grad(
             expected, (u, g, z), weight, retain_graph=True
         )
@@ -314,7 +388,7 @@ def test_one_pass_for_equal_weights(
     recorder.calls.clear()
     nan_weight = torch.tensor(float("nan"), **DD64).expand(index.n_point)
     torch.autograd.grad(energy, (u, g, z), nan_weight, retain_graph=True)
-    assert recorder.calls == ["atm_backward_cpu"]
+    assert recorder.calls == ["backward"]
 
 
 @pytest.mark.native
@@ -326,7 +400,6 @@ def test_partial_requires_grad() -> None:
     u = u.requires_grad_()
 
     energy = atm_energy(index, u, g, (z, 6.0))
-    assert energy is not None
     expected = _atm_torch(index, u, g, (z, 6.0))
     (du,) = torch.autograd.grad(energy.sum(), (u,))
     (want_du,) = torch.autograd.grad(expected.sum(), (u,))
@@ -347,9 +420,8 @@ def test_one_pass_on_threads(
     with torch.no_grad():
         plain = atm_energy(index, u, g, (z, 6.0))
     energy = atm_energy(index, u, g, (z, 6.0))
-    assert plain is not None and energy is not None
     assert torch.equal(energy, plain)
-    assert recorder.calls == ["atm_cpu", "atm_fused_cpu"]
+    assert recorder.calls == ["forward", "fused"]
 
 
 @pytest.mark.native
@@ -365,9 +437,8 @@ def test_deterministic_threads_walk_twice(
     torch.use_deterministic_algorithms(True)
 
     energy = atm_energy(index, u, g, (z, 6.0))
-    assert energy is not None
     torch.autograd.grad(energy.sum(), (u, g, z))
-    assert recorder.calls == ["atm_cpu", "atm_backward_cpu"]
+    assert recorder.calls == ["forward", "backward"]
 
 
 @pytest.mark.native
@@ -380,75 +451,104 @@ def test_empty_index() -> None:
     z = torch.empty((0,), **DD64).requires_grad_()
 
     energy = atm_energy(index, u, g, (z, 6.0))
-    assert energy is not None
     assert energy.shape == (0,)
     grads = torch.autograd.grad(energy.sum(), (u, g, z))
     assert all(grad.shape == (0,) for grad in grads)
 
 
-def test_none_without_the_extension(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Not requested, the sum steps aside for the caller's own, as
-    :func:`runs_natively` tells beforehand."""
+def test_general_sum_without_the_extension(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without the extension, the general sum of :mod:`.trisum` (as
+    :func:`runs_natively` tells): the PyTorch sum and its derivatives."""
     monkeypatch.setenv("TAD_MCTC_DISABLE_NATIVE", "1")
     index = _index("molecule")
     u, g, z = _factors(index)
     assert not runs_natively(index, u, g, z)
     assert not runs_natively(None, u, g, z)
-    assert atm_energy(index, u, g, (z, 6.0)) is None
+    energy = atm_energy(index, u, g, (z, 6.0))
+    expected = _atm_torch(index, u, g, (z, 6.0))
+    _assert_close_to_scale(energy, expected)
+    weight = torch.rand(
+        index.n_point, generator=torch.Generator().manual_seed(3), **DD64
+    )
+    grads = torch.autograd.grad(energy, (u, g, z), weight)
+    want = torch.autograd.grad(expected, (u, g, z), weight)
+    _assert_grads_close(grads, want, g)
+    assert (grads[1][g.detach() == 0] == 0).all()
 
 
 @pytest.mark.native
-def test_none_under_transforms() -> None:
-    """Under ``vmap``, ``jacrev``, and eager ``forward_ad``, the sum steps
-    aside for the caller's own, as :func:`runs_natively` tells beforehand."""
+def test_general_sum_under_transforms() -> None:
+    """Under ``vmap``, ``jacrev``, and eager ``forward_ad``, the general sum
+    of :mod:`.trisum`, not the extension (as :func:`runs_natively` tells),
+    with the values and derivatives of the PyTorch sum."""
     index = _index("molecule")
     u, g, z = (t.detach() for t in _factors(index))
-    results: list[tuple[Tensor | None, bool]] = []
+    natively: list[bool] = []
 
     def eval_atm(x: Tensor) -> Tensor:
         native = runs_natively(index, x)
         assert runs_natively(None, x) == native
-        results.append((atm_energy(index, x, g, (z, 6.0)), native))
-        return x.sum()
+        natively.append(native)
+        return atm_energy(index, x, g, (z, 6.0))
 
-    torch.func.vmap(eval_atm)(u.unsqueeze(0).expand(2, -1))
-    torch.func.jacrev(eval_atm)(u)
+    def reference(x: Tensor) -> Tensor:
+        return _atm_torch(index, x, g, (z, 6.0))
 
+    stacked = torch.stack([u, 1.1 * u])
+    batched = torch.func.vmap(eval_atm)(stacked)
+    _assert_close_to_scale(
+        batched, torch.stack([reference(x) for x in stacked])
+    )
+    jac = torch.func.jacrev(eval_atm)(u)
+    _assert_close_to_scale(jac, torch.func.jacrev(reference)(u))
+
+    tangent = torch.ones_like(u)
     with torch.autograd.forward_ad.dual_level():
-        u_dual = torch.autograd.forward_ad.make_dual(u, torch.ones_like(u))
-        results.append(
-            (
-                atm_energy(index, u_dual, g, (z, 6.0)),
-                runs_natively(index, u_dual, g, z),
-            )
-        )
+        u_dual = torch.autograd.forward_ad.make_dual(u, tangent)
+        natively.append(runs_natively(index, u_dual, g, z))
+        out = torch.autograd.forward_ad.unpack_dual(
+            atm_energy(index, u_dual, g, (z, 6.0))
+        ).tangent
+    _, want = torch.func.jvp(reference, (u,), (tangent,))  # type: ignore[misc]
+    _assert_close_to_scale(out, want)
 
-    assert results == [(None, False)] * 3
+    assert natively and not any(natively)
     assert runs_natively(index, u, g, z)
     assert runs_natively(None, u, g, z)
 
 
 @pytest.mark.native
-def test_none_for_unsupported_dtypes() -> None:
-    """Unsupported or mixed factor dtypes step aside for the caller's own
-    sum."""
+def test_general_sum_for_other_dtypes() -> None:
+    """Other or mixed factor dtypes take the general sum."""
     index = _index("molecule")
     u, g, z = (t.detach() for t in _factors(index))
 
     for uu, gg, zz in ((u.half(), g.half(), z.half()), (u.float(), g, z)):
         assert not runs_natively(index, uu, gg, zz)
         assert not runs_natively(None, uu, gg, zz)
-        assert atm_energy(index, uu, gg, (zz, 6.0)) is None
+        energy = atm_energy(index, uu, gg, (zz, 6.0))
+        expected = _atm_torch(index, u, g, (z, 6.0))
+        torch.testing.assert_close(
+            energy.double(),
+            expected,
+            rtol=1e-2,
+            atol=1e-2 * float(expected.abs().max()),
+        )
 
 
 @pytest.mark.native
-def test_none_for_non_cpu_device() -> None:
-    """Non-CPU index or factor tensors step aside for the caller's own sum."""
+def test_general_sum_on_other_devices() -> None:
+    """On the meta device, the general sum, of the right shape."""
     index = _index("molecule")
     u, g, z = (t.detach() for t in _factors(index))
     meta_index = index.to(device=torch.device("meta"))
+    meta = [t.to("meta") for t in (u, g, z)]
 
-    assert not runs_natively(meta_index, u, g, z)
-    assert atm_energy(meta_index, u, g, (z, 6.0)) is None
-    assert not runs_natively(index, u.to("meta"), g.to("meta"), z.to("meta"))
-    assert not runs_natively(None, u.to("meta"), g.to("meta"), z.to("meta"))
+    assert not runs_natively(meta_index, *meta)
+    assert not runs_natively(index, *meta)
+    assert not runs_natively(None, *meta)
+    energy = atm_energy(meta_index, meta[0], meta[1], (meta[2], 6.0))
+    assert energy.device.type == "meta"
+    assert energy.shape == (index.n_point,)

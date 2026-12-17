@@ -59,17 +59,12 @@ from ...autograd.checks import is_functorch_tensor
 from ...batch import deflate, real_pairs
 from ...data import pse
 from ...exceptions import StructureError, StructureWarning
-from ...neighbor import (
-    build_neighborlist,
-    pair_distance_squared_from_columns,
-    position_columns,
-    split_lattice,
-)
 from ...typing import DD, Tensor
 from ..structure import Structure, dimension_check, structure_check
 
 __all__ = [
     "coldfusion_check",
+    "coldfusion_uses_neighborlist",
     "content_checks",
     "deflatable_check",
     "dimension_check",
@@ -162,7 +157,7 @@ def coldfusion_check(
     elif not isinstance(threshold, Tensor):
         threshold = torch.tensor(threshold, **dd)
 
-    if _coldfusion_uses_neighborlist(structure):
+    if coldfusion_uses_neighborlist(structure):
         _coldfusion_check_sparse(structure, threshold, cutoff)
         return True
 
@@ -180,13 +175,13 @@ def coldfusion_check(
     return True
 
 
-def _coldfusion_uses_neighborlist(structure: Structure) -> bool:
+def coldfusion_uses_neighborlist(structure: Structure) -> bool:
     """
     Whether :func:`coldfusion_check` searches ``structure`` with a
     neighbour list: a cell or batch of cells, or molecules whose all-pairs
     distance matrix has more than :data:`_COLDFUSION_DENSE_MAX_ATOMS` ``**
-    2`` entries. Lets a caller (the command line) know whether the check
-    will load the native extension.
+    2`` entries. Lets a caller (such as the command line) know whether the
+    check will trigger a neighbour-list search.
     """
     if structure.lattice is not None:
         return True
@@ -202,27 +197,22 @@ def _coldfusion_check_sparse(
     The neighbour-list form of :func:`coldfusion_check`, for a single
     structure or a batch, of cells or molecules.
     """
+    from ...neighbor import PairGeometry, build_neighborlist
+
     effective_cutoff = max(cutoff, float(threshold))
     nbl = build_neighborlist(structure, effective_cutoff)
 
     idx_i, idx_j, shift = nbl.real_entries()
-    shared_lattice, system_lattices = split_lattice(
-        structure.lattice, structure.periodic
-    )
-    columns = position_columns(structure.positions.reshape(-1, 3))
+    geometry = PairGeometry.from_structure(structure)
     # In blocks, so that the pair-sized temporaries of the distances (and,
     # before PyTorch 2.8, the widening to `int64`) stay bounded for a large
     # list.
     for start in range(0, idx_i.shape[0], _COLDFUSION_PAIR_BLOCK):
         stop = start + _COLDFUSION_PAIR_BLOCK
-        distance_squared = pair_distance_squared_from_columns(
+        distance_squared = geometry.distance_squared(
             idx_i[start:stop],
             idx_j[start:stop],
             shift[start:stop],
-            columns,
-            shared_lattice=shared_lattice,
-            system_lattices=system_lattices,
-            atoms_per_system=structure.numbers.shape[-1],
         )
 
         if torch.any(distance_squared < threshold * threshold):
@@ -233,12 +223,11 @@ def _coldfusion_check_sparse(
 
 def content_checks(
     numbers: Tensor,
-    positions: Tensor,
     max_element: int = pse.MAX_ELEMENT,
     allow_batched: bool = True,
 ) -> bool | NoReturn:
     """
-    Check the content of the numbers and positions tensors.
+    Check the atomic numbers tensor for valid element range.
 
     Raises on failure, so call it as a plain statement: wrapping it in
     ``assert`` would skip the check under ``python -O``.
@@ -247,13 +236,12 @@ def content_checks(
     ----------
     numbers : Tensor
         Atomic numbers for all atoms in the system of shape ``(..., nat)``.
-    positions : Tensor
-        Cartesian coordinates of all atoms (shape: ``(..., nat, 3)``).
     max_element : int, optional
         Maximum atomic number allowed. Defaults to
         :data:`tad_mctc.data.pse.MAX_ELEMENT`.
     allow_batched : bool, optional
-        Allow batched tensors. Defaults to ``True``.
+        Allow batched tensors (atomic number 0 as padding). Defaults to
+        ``True``.
 
     Returns
     -------
@@ -271,8 +259,7 @@ def content_checks(
                 f"Atomic number larger than {max_element} found."
             )
 
-    if allow_batched is False:
-        if numbers.min() < 1:
+        if allow_batched is False and numbers.min() < 1:
             raise StructureError(
                 "Atomic number smaller than 1 found. This may indicate "
                 "residual padding. Remove before writing to file."
@@ -282,7 +269,14 @@ def content_checks(
 
 
 def deflatable_check(
-    positions: Tensor, fileobj: IO[Any] | None = None, **kwargs: Any
+    positions: Tensor,
+    fileobj: IO[Any] | None = None,
+    *,
+    padding_value: float | int = 0,
+    raise_padding_exception: bool = False,
+    raise_padding_warning: bool = True,
+    shift_for_last: bool = False,
+    shift_value: float | int = 1.0,
 ) -> bool | NoReturn:
     """
     Check for the last coordinate being at the origin as this might clash with
@@ -299,41 +293,46 @@ def deflatable_check(
         A 2D tensor of shape ``(nat, 3)`` containing atomic positions.
     fileobj : IO[Any] | None, optional
         The file-like object from which is read (only for printing).
+    padding_value : float | int, optional
+        Value for padding used in check. Defaults to ``0``.
+    raise_padding_exception : bool, optional
+        Raise :exc:`StructureError` on clash. Defaults to ``False``.
+    raise_padding_warning : bool, optional
+        Issue :exc:`StructureWarning` on clash. Defaults to ``True``.
+    shift_for_last : bool, optional
+        Shift all positions in place by ``shift_value`` on clash. Defaults to
+        ``False``.
+    shift_value : float | int, optional
+        Constant added to ``positions`` when ``shift_for_last=True``.
+        Defaults to ``1.0``.
 
     Returns
     -------
     bool
-        True if content is correct.
+        ``True`` if content is correct.
 
     Raises
     ------
     StructureError
-        Padding clashes with coordinates. Requires the keyword argument
-        ``raise_padding_exception=True``.
+        Padding clashes with coordinates and ``raise_padding_exception=True``.
     """
-    # collect the padding value
-    pad = kwargs.pop("padding_value", 0)
-
     # do not deflate the coordinate axis (all z-coordinates could be zero)
-    dpos = deflate(positions, value=pad, axis=1)
+    dpos = deflate(positions, value=padding_value, axis=1)
     if dpos.shape != positions.shape:
         msg = (
             f"The position tensor from '{fileobj}' cannot handle the padding "
-            f"value '{pad}'. This commonly occurs for zero-padding if the last "
-            "atom is in the origin."
+            f"value '{padding_value}'. This commonly occurs for zero-padding "
+            "if the last atom is in the origin."
         )
 
-        # raise exception
-        if kwargs.pop("raise_padding_exception", False):
+        if raise_padding_exception:
             raise StructureError(msg)
 
-        # shift all atoms
-        if kwargs.pop("shift_for_last", False):
-            positions += kwargs.pop("shift_value", 1.0)
+        if shift_for_last:
+            positions += shift_value
             return True
 
-        # issue warning
-        if kwargs.pop("raise_padding_warning", True):
+        if raise_padding_warning:
             # pylint: disable=import-outside-toplevel
             from warnings import warn
 

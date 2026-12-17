@@ -33,8 +33,8 @@ def test_real_triples_single() -> None:
     mask = batch.real_triples(numbers, mask_diagonal=False, mask_self=False)
     assert (mask == ref).all()
 
-    ref *= ~torch.diag_embed(torch.ones(size, dtype=torch.bool))
-    mask = batch.real_pairs(numbers, mask_diagonal=True)
+    ref *= ~torch.diag_embed(torch.ones((size, size), dtype=torch.bool))
+    mask = batch.real_triples(numbers, mask_diagonal=True, mask_self=False)
     assert (mask == ref).all()
 
 

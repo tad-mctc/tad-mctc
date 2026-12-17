@@ -648,11 +648,11 @@ def test_native_chunks(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """
     index = _compact_index(name)
     ranges = _chunk_ranges(index)
-    native = [index._native_candidates(start, size) for start, size in ranges]
+    assert _native.is_available()
+    native = [index.chunk(start, size) for start, size in ranges]
     monkeypatch.setenv("TAD_MCTC_DISABLE_NATIVE", "1")
-    assert index._native_candidates(0, 1) is None
+    assert not _native.is_available()
     for (start, size), got in zip(ranges, native):
-        assert got is not None
         want = index.chunk(start, size)
         for field in TriangleChunk._fields:
             assert torch.equal(getattr(got, field), getattr(want, field))
@@ -1055,3 +1055,62 @@ def test_cuda_matches_cpu() -> None:
     on_cuda = _triangles(Triangles.build(build_neighborlist(cuda, 8.1)))
     assert len(on_cpu) > 0
     assert sorted(on_cuda) == sorted(on_cpu)
+
+
+@pytest.mark.parametrize("name", ["cell", "molecule", "no pairs"])
+def test_centre_offsets(name: str) -> None:
+    """CSR offsets and max degree match real entries per centre, cache on the
+    same index, and recompute on :meth:`Triangles.replace` /
+    :meth:`Triangles.to`."""
+    index = _compact_index(name)
+    begin, max_degree = index.centre_offsets
+
+    # Verify exact CSR slices against real entries (padding excluded).
+    real = index.key != torch.iinfo(torch.int64).max
+    assert begin.shape == (index.n_point + 1,)
+    assert int(begin[0]) == 0
+    assert int(begin[-1]) == int(real.sum())
+    max_deg = 0
+    for c in range(index.n_point):
+        start, end = int(begin[c]), int(begin[c + 1])
+        deg = end - start
+        max_deg = max(max_deg, deg)
+        expected = int(((index.centre == c) & real).sum())
+        assert deg == expected
+        if deg > 0:
+            assert bool((index.centre[start:end] == c).all())
+            assert bool(real[start:end].all())
+    assert max_degree == max_deg
+
+    # Cached on the same instance, invalidated on replace().
+    begin_again, max_degree_again = index.centre_offsets
+    assert begin_again is begin and max_degree_again == max_degree
+
+    copied = index.replace(key=index.key.clone())
+    begin_copy, max_degree_copy = copied.centre_offsets
+    assert begin_copy is not begin
+    assert torch.equal(begin_copy, begin)
+    assert max_degree_copy == max_degree
+
+    if torch.cuda.is_available():
+        gpu_index = index.to(device=torch.device("cuda"))
+        gpu_begin, gpu_max_degree = gpu_index.centre_offsets
+        assert gpu_begin.device.type == "cuda"
+        assert torch.equal(gpu_begin.cpu(), begin.cpu())
+        assert gpu_max_degree == max_degree
+
+
+def test_centre_offsets_empty_and_stacked() -> None:
+    """Empty 0-point index gives ``([0], 0)``; stacked index raises."""
+    empty_structure = hydrogens(torch.empty((0, 3), **DD64))
+    empty = Triangles.build(build_neighborlist(empty_structure, 5.0))
+    begin, max_degree = empty.centre_offsets
+    assert begin.tolist() == [0]
+    assert max_degree == 0
+
+    split = split_by_system(
+        build_neighborlist(_stacked_batch("molecules"), 7.1)
+    )
+    stacked = Triangles.build(split)
+    with pytest.raises(ValueError, match="single Triangles index"):
+        _ = stacked.centre_offsets

@@ -53,6 +53,7 @@ from typing import cast
 import torch
 
 from ..batch import pack
+from ..neighbor.cell import active_lattice, reciprocal_lattice
 from ..tree import Node, child
 from ..typing import DD, Tensor
 
@@ -183,29 +184,16 @@ def pack_kpoints(kpoints: Sequence[KPoints]) -> KPoints:
     )
 
 
-def reciprocal_lattice(lattice: Tensor) -> Tensor:
-    """
-    Reciprocal lattice vectors as rows, :math:`2\\pi \\mathbf{A}^{-T}`, so
-    that :math:`\\mathbf{a}_i \\cdot \\mathbf{b}_j = 2\\pi \\delta_{ij}`.
-
-    Parameters
-    ----------
-    lattice : Tensor
-        Lattice vectors as rows, shape ``([batch,] 3, 3)``, in Bohr.
-
-    Returns
-    -------
-    Tensor
-        Reciprocal lattice vectors as rows, shape ``([batch,] 3, 3)``, in
-        1/Bohr.
-    """
-    return 2.0 * math.pi * torch.linalg.inv(lattice).mT
-
-
-def to_fractional(points: Tensor, lattice: Tensor) -> Tensor:
+def to_fractional(
+    points: Tensor, lattice: Tensor, periodic: Tensor | None = None
+) -> Tensor:
     """
     Fractional coordinates of Cartesian k-points,
-    :math:`\\boldsymbol{\\kappa} = \\mathbf{k} \\mathbf{A}^T / 2\\pi`.
+    :math:`\\boldsymbol{\\kappa} = \\mathbf{k} \\mathbf{A}_{\\mathrm{act}}^T / 2\\pi`.
+
+    When ``periodic`` is given, inactive lattice rows are zeroed via
+    :func:`~tad_mctc.neighbor.cell.active_lattice` so open axes have zero
+    fractional coordinate and receive zero gradient.
 
     Parameters
     ----------
@@ -213,19 +201,29 @@ def to_fractional(points: Tensor, lattice: Tensor) -> Tensor:
         Cartesian k-points, shape ``([batch,] nk, 3)``, in 1/Bohr.
     lattice : Tensor
         Lattice vectors as rows, shape ``([batch,] 3, 3)``, in Bohr.
+    periodic : Tensor | None, optional
+        Boolean periodicity mask, shape ``(3,)`` or ``([batch,] 3)``. Defaults
+        to ``None`` (all three axes periodic).
 
     Returns
     -------
     Tensor
         Fractional coordinates, shape ``([batch,] nk, 3)``.
     """
-    return points @ lattice.mT / (2.0 * math.pi)
+    a = lattice if periodic is None else active_lattice(lattice, periodic)
+    return points @ a.mT / (2.0 * math.pi)
 
 
-def to_cartesian(fractional: Tensor, lattice: Tensor) -> Tensor:
+def to_cartesian(
+    fractional: Tensor, lattice: Tensor, periodic: Tensor | None = None
+) -> Tensor:
     """
     Cartesian k-points of fractional coordinates,
     :math:`\\mathbf{k} = \\boldsymbol{\\kappa} \\mathbf{B}`.
+
+    When ``periodic`` is given, uses the active-subspace reciprocal lattice so
+    1D/2D cells with zero or placeholder inactive lattice rows work cleanly and
+    inactive rows receive zero gradient.
 
     Parameters
     ----------
@@ -233,10 +231,13 @@ def to_cartesian(fractional: Tensor, lattice: Tensor) -> Tensor:
         Fractional coordinates, shape ``([batch,] nk, 3)``.
     lattice : Tensor
         Lattice vectors as rows, shape ``([batch,] 3, 3)``, in Bohr.
+    periodic : Tensor | None, optional
+        Boolean periodicity mask, shape ``(3,)`` or ``([batch,] 3)``. Defaults
+        to ``None`` (all three axes periodic).
 
     Returns
     -------
     Tensor
         Cartesian k-points, shape ``([batch,] nk, 3)``, in 1/Bohr.
     """
-    return fractional @ reciprocal_lattice(lattice)
+    return fractional @ reciprocal_lattice(lattice, periodic=periodic)

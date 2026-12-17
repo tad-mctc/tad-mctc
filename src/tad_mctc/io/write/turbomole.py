@@ -15,11 +15,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-I/O Write: XYZ
-==============
+I/O Write: Turbomole
+====================
 
-Writer for standard XYZ files.
-See https://en.wikipedia.org/wiki/XYZ_file_format.
+Writer for Turbomole coordinate (``coord``) files.
 """
 
 from __future__ import annotations
@@ -28,14 +27,19 @@ from typing import IO, Any
 
 from ...data import pse
 from ...typing import Tensor
-from ..checks import content_checks, shape_checks
-from .topath import create_path_writer
+from ..checks import content_checks
+from ..structure import structure_check
+from .topath import DEFAULT_COORD_FMT, create_path_writer
 
 __all__ = ["write_turbomole"]
 
 
 def write_turbomole_fileobj(
-    fileobj: IO[Any], numbers: Tensor, positions: Tensor, **kwargs: Any
+    fileobj: IO[Any],
+    numbers: Tensor,
+    positions: Tensor,
+    *,
+    fmt: str = DEFAULT_COORD_FMT,
 ) -> None:
     """
     Write atomic coordinates in Turbomole format to a file object.
@@ -48,15 +52,14 @@ def write_turbomole_fileobj(
     numbers : Tensor
         A 1D tensor containing atomic numbers.
     positions : Tensor
-        A 2D tensor of shape (n_atoms, 3) containing atomic positions in atomic
-        units (bohrs).
+        A 2D tensor of shape ``(nat, 3)`` containing atomic positions in
+        atomic units (bohrs).
     fmt : str, optional
-        Format string for the position coordinates.
+        Format string for the position coordinates. Defaults to
+        :data:`~tad_mctc.io.write.topath.DEFAULT_COORD_FMT`.
     """
-    shape_checks(numbers, positions)
-    content_checks(numbers, positions)
-
-    fmt = kwargs.pop("fmt", "%20.14f")
+    structure_check(numbers, positions, allow_batched=False)
+    content_checks(numbers, allow_batched=False)
 
     fileobj.write("$coord\n")
 

@@ -51,10 +51,6 @@
 // most of the kernel's page faults on that first write (see
 // `request_huge_pages`).
 //
-// An optional per-atom `anchor` mask drops every pair without an anchor
-// atom. A periodic search passes the primary-cell atoms of its ghost pool,
-// so pairs of two periodic images never reach the output.
-//
 // A second kernel, `triangles_cpu`, decodes the triangles of a triangle
 // index (`tad_mctc.neighbor.triangles`) for a three-body term; see the
 // comment above `decode_triangles`.
@@ -257,7 +253,6 @@ struct HitMasks {
 // squared distances of the current row to them.
 template <typename scalar_t> struct RowScratch {
     std::vector<int64_t> near_col;
-    std::vector<uint8_t> near_is_anchor;
     std::vector<MaskWord> near_bit;  // the column's bit in its mask word
     std::vector<int64_t> word_start; // first near column of each mask word
     std::vector<scalar_t> near_x;
@@ -267,7 +262,6 @@ template <typename scalar_t> struct RowScratch {
 
     RowScratch(int64_t tile_width, int64_t n_words)
       : near_col(static_cast<size_t>(tile_width)),
-        near_is_anchor(static_cast<size_t>(tile_width)),
         near_bit(static_cast<size_t>(tile_width)),
         word_start(static_cast<size_t>(n_words + 1)),
         near_x(static_cast<size_t>(tile_width)),
@@ -277,25 +271,21 @@ template <typename scalar_t> struct RowScratch {
 };
 
 // The row of one candidate currently visited, see `for_each_row`: its slot
-// in tile A, whether every near column passes the anchor filter (either this
-// row is an anchor or every near column in tile B is), and the range
-// `[first, n_near)` of near columns it can pair with.
+// in tile A and the range `[first, n_near)` of near columns it can pair with.
 struct Row {
     int64_t slot;
-    bool anchors_satisfied;
     int64_t first;
     int64_t n_near;
 };
 
-// Everything both passes read: the tiles, the candidate tile pairs, the
-// anchor mask and the thresholds.
+// Everything both passes read: the tiles, the candidate tile pairs and the
+// thresholds.
 template <typename scalar_t> struct CandidateSearch {
     const int64_t *index_ptr;
     const bool *valid_ptr;
     const int64_t *tile_a_ptr;
     const int64_t *tile_b_ptr;
     const TileGeometry<scalar_t> &geometry;
-    const bool *anchor_ptr; // `nullptr` keeps every pair
     int64_t tile_width;
     int64_t n_words; // hit mask words per row
     const std::vector<scalar_t> &thresholds_sq;
@@ -312,8 +302,6 @@ template <typename scalar_t> struct CandidateSearch {
     ) const {
       const int64_t a = tile_a_ptr[c];
       const int64_t b = tile_b_ptr[c];
-      const int64_t *index_a = index_ptr + a * tile_width;
-      const int64_t *index_b = index_ptr + b * tile_width;
       const bool *valid_a = valid_ptr + a * tile_width;
       const bool *valid_b = valid_ptr + b * tile_width;
       const scalar_t *x_a = geometry.x(a), *y_a = geometry.y(a),
@@ -323,12 +311,8 @@ template <typename scalar_t> struct CandidateSearch {
 
       // Skip padded slots, and atoms farther from tile A's box than the
       // largest threshold: those are farther than that from every atom
-      // of tile A. Track whether any/all near columns are anchors so
-      // non-anchor rows can skip early or bypass per-column anchor checks.
-      const bool has_anchor = anchor_ptr != nullptr;
+      // of tile A.
       int64_t n_near = 0;
-      bool any_near_anchor = !has_anchor;
-      bool all_near_anchor = true;
       for (int64_t col = 0; col < tile_width; ++col) {
         if (!valid_b[col]) { continue; }
         const scalar_t to_box_a = squared_distance_to_box(
@@ -338,12 +322,6 @@ template <typename scalar_t> struct CandidateSearch {
 
         const auto q = static_cast<size_t>(n_near);
         scratch.near_col[q] = col;
-        if (has_anchor) {
-          const bool col_anchor = anchor_ptr[index_b[col]];
-          scratch.near_is_anchor[q] = static_cast<uint8_t>(col_anchor);
-          any_near_anchor |= col_anchor;
-          all_near_anchor &= col_anchor;
-        }
         scratch.near_bit[q] = MaskWord{1} << (col % kBitsPerWord);
         scratch.near_x[q] = x_b[col];
         scratch.near_y[q] = y_b[col];
@@ -365,8 +343,6 @@ template <typename scalar_t> struct CandidateSearch {
 
       for (int64_t row = 0; row < tile_width; ++row) {
         if (!valid_a[row]) { continue; }
-        const bool is_anchor = !has_anchor || anchor_ptr[index_a[row]];
-        if (!is_anchor && !any_near_anchor) { continue; }
 
         const scalar_t to_box_b = squared_distance_to_box(
           geometry.box_lo(b), geometry.box_hi(b), x_a[row], y_a[row], z_a[row]
@@ -398,7 +374,7 @@ template <typename scalar_t> struct CandidateSearch {
           );
         }
 
-        on_row(Row{row, is_anchor || all_near_anchor, first, n_near});
+        on_row(Row{row, first, n_near});
       }
     }
 
@@ -413,9 +389,7 @@ template <typename scalar_t> struct CandidateSearch {
     }
 
     // Writes the hit mask of `row` for `threshold_sq` to `mask` and returns
-    // its number of pairs. A pair needs at least one anchor atom, so the
-    // partner's cached anchor flag is read only when neither the row nor all
-    // near columns are anchors. Both loops are branch-free, so they vectorise.
+    // its number of pairs. Branch-free so it vectorises.
     int64_t hit_mask(
       const Row &row,
       const RowScratch<scalar_t> &scratch,
@@ -428,18 +402,9 @@ template <typename scalar_t> struct CandidateSearch {
           std::max(row.first, scratch.word_start[static_cast<size_t>(w)]);
         const int64_t end = scratch.word_start[static_cast<size_t>(w + 1)];
         MaskWord word = 0;
-        if (row.anchors_satisfied) {
-          for (int64_t q = begin; q < end; ++q) {
-            const bool keep = within(scratch, q, threshold_sq);
-            word |= bit_if(keep, scratch.near_bit[static_cast<size_t>(q)]);
-          }
-        } else {
-          for (int64_t q = begin; q < end; ++q) {
-            const bool keep =
-              within(scratch, q, threshold_sq) &
-              static_cast<bool>(scratch.near_is_anchor[static_cast<size_t>(q)]);
-            word |= bit_if(keep, scratch.near_bit[static_cast<size_t>(q)]);
-          }
+        for (int64_t q = begin; q < end; ++q) {
+          const bool keep = within(scratch, q, threshold_sq);
+          word |= bit_if(keep, scratch.near_bit[static_cast<size_t>(q)]);
         }
         mask[w] = word;
         n_pairs += count_bits(word);
@@ -755,7 +720,6 @@ std::vector<SearchResult> search_pairs(
   const torch::Tensor &tile_b,
   const torch::Tensor &positions,
   const std::vector<double> &thresholds_sq,
-  const bool *anchor_ptr,
   const int32_t *owner_ptr,
   const torch::Tensor *shift_c,
   std::optional<int64_t> pad_value,
@@ -794,7 +758,6 @@ std::vector<SearchResult> search_pairs(
     tile_a.data_ptr<int64_t>(),
     tile_b.data_ptr<int64_t>(),
     geometry,
-    anchor_ptr,
     tile_width,
     masks.n_words,
     thresholds_sq_scalar,
@@ -950,9 +913,9 @@ inline void for_each_triangle(
 // Entry indices `(a, b, s)` of one decoded triangle, buffered sequentially
 // before materialising the six output rows of `triangles_cpu`.
 struct RawTriangle {
-    int64_t a;
-    int64_t b;
-    int64_t s;
+    int32_t a;
+    int32_t b;
+    int32_t s;
 };
 
 // Writes the triangles among the candidates `[lo, hi)` sequentially to `out`
@@ -983,7 +946,11 @@ int64_t decode_triangles(
     const int64_t b_end = a + 1 + (end - first[a]);
     for_each_triangle(
       index, a, b_begin, b_end, key_begin, key_end, [&](int64_t b, int64_t s) {
-        out[n++] = RawTriangle{a, b, s};
+        out[n++] = RawTriangle{
+          static_cast<int32_t>(a),
+          static_cast<int32_t>(b),
+          static_cast<int32_t>(s),
+        };
       }
     );
   }
@@ -1484,12 +1451,12 @@ std::pair<torch::Tensor, torch::Tensor> run_atm(
 } // namespace
 
 // Returns, per threshold, `(idx_i, idx_j, pair_shift, n_found)`. Without
-// `owner`/`shift`, `pair_shift` is `None`. With `owner`/`shift` (without
-// `anchor`), ghost pairs are remapped directly into atom indices and
-// relative image shifts in the write pass. Without `pad_value`, outputs
-// hold exactly `n_found` pairs; with it, they have `capacity_for` slots
-// (with the `min_capacity` of each threshold, if given), with `pad_value`
-// (and zero shifts) in the trailing padding slots.
+// `owner`/`shift`, `pair_shift` is `None`. With `owner`/`shift`, ghost pairs
+// are remapped directly into atom indices and relative image shifts in the
+// write pass (assuming `tile_a` holds the primary side). Without `pad_value`,
+// outputs hold exactly `n_found` pairs; with it, they have `capacity_for`
+// slots (with the `min_capacity` of each threshold, if given), with
+// `pad_value` (and zero shifts) in the trailing padding slots.
 std::vector<SearchResult> atom_pairs_within_thresholds_cpu(
   torch::Tensor index,
   torch::Tensor valid,
@@ -1497,7 +1464,6 @@ std::vector<SearchResult> atom_pairs_within_thresholds_cpu(
   torch::Tensor tile_b,
   torch::Tensor positions,
   std::vector<double> thresholds_sq,
-  std::optional<torch::Tensor> anchor,
   std::optional<int64_t> pad_value,
   std::optional<int64_t> capacity,
   int64_t capacity_bucket,
@@ -1557,30 +1523,11 @@ std::vector<SearchResult> atom_pairs_within_thresholds_cpu(
     ")"
   );
 
-  // `anchor`, when given, is one boolean per atom: only pairs with at
-  // least one anchor atom are returned (`nullptr` keeps every pair).
-  torch::Tensor anchor_c;
-  const bool *anchor_ptr = nullptr;
-  if (anchor.has_value()) {
-    TORCH_CHECK(anchor->device().is_cpu(), "anchor must be a CPU tensor");
-    TORCH_CHECK(anchor->scalar_type() == torch::kBool, "anchor must be bool");
-    TORCH_CHECK(
-      anchor->dim() == 1 && anchor->size(0) == positions.size(0),
-      "anchor must have shape (nat,)"
-    );
-    anchor_c = anchor->contiguous();
-    anchor_ptr = anchor_c.data_ptr<bool>();
-  }
-
   torch::Tensor owner_c;
   torch::Tensor shift_c;
   const int32_t *owner_ptr = nullptr;
   const torch::Tensor *shift_ptr = nullptr;
   if (owner.has_value()) {
-    TORCH_CHECK(
-      !anchor.has_value(),
-      "owner and shift assume tile_a already holds the anchor side"
-    );
     TORCH_CHECK(owner->device().is_cpu(), "owner must be a CPU tensor");
     TORCH_CHECK(shift->device().is_cpu(), "shift must be a CPU tensor");
     TORCH_CHECK(
@@ -1614,7 +1561,6 @@ std::vector<SearchResult> atom_pairs_within_thresholds_cpu(
         tile_b.contiguous(),
         positions.contiguous(),
         thresholds_sq,
-        anchor_ptr,
         owner_ptr,
         shift_ptr,
         pad_value,
@@ -1652,6 +1598,10 @@ torch::Tensor triangles_cpu(
   const TriangleIndex &index = checked.index;
   const int64_t n_entry = index.n_entry;
   TORCH_CHECK(start >= 0 && size >= 0, "start and size must be >= 0");
+  TORCH_CHECK(
+    n_entry <= std::numeric_limits<int32_t>::max(),
+    "too many entries for int32"
+  );
 
   // The candidates beyond the last are none.
   const int64_t total = index.first[n_entry];
@@ -1663,13 +1613,15 @@ torch::Tensor triangles_cpu(
   const NoSpinningAfterRegions no_spinning;
   const int nthreads = threads_for(n_candidate);
   const auto part = [&](int t) { return lo + n_candidate * t / nthreads; };
-  std::vector<RawTriangle> buffer(static_cast<size_t>(n_candidate));
+  std::unique_ptr<RawTriangle[]> buffer(
+    new RawTriangle[static_cast<size_t>(n_candidate)]
+  );
   std::vector<int64_t> offset(nthreads + 1, 0);
 
 #pragma omp parallel for num_threads(nthreads) schedule(static, 1)
   for (int t = 0; t < nthreads; ++t) {
     offset[t + 1] = decode_triangles(
-      index, part(t), part(t + 1), buffer.data() + (part(t) - lo)
+      index, part(t), part(t + 1), buffer.get() + (part(t) - lo)
     );
   }
 
@@ -1686,7 +1638,7 @@ torch::Tensor triangles_cpu(
 #pragma omp parallel for num_threads(nthreads) schedule(static, 1)
   for (int t = 0; t < nthreads; ++t) {
     const int64_t count = offset[t + 1] - offset[t];
-    const RawTriangle *from = buffer.data() + (part(t) - lo);
+    const RawTriangle *from = buffer.get() + (part(t) - lo);
     const int64_t dst = offset[t];
     for (int64_t k = 0; k < count; ++k) {
       const RawTriangle &tri = from[k];
@@ -1867,7 +1819,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::arg("tile_b"),
     py::arg("positions"),
     py::arg("thresholds_sq"),
-    py::arg("anchor") = py::none(),
     py::arg("pad_value") = py::none(),
     py::arg("capacity") = py::none(),
     py::arg("capacity_bucket") = 1,

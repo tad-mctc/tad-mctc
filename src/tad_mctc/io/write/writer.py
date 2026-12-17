@@ -23,16 +23,94 @@ General writer for files to a path.
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
+from typing import IO, Any, overload
 
 from ...typing import PathLike, Tensor
-from .turbomole import write_turbomole_fileobj
-from .xyz import write_xyz_fileobj
+from .._formats import resolve_writer
+from ..structure import Structure
+from .topath import open_for_write, unpack_geometry
 
-__all__ = ["write"]
+__all__ = ["write", "write_to_fileobj"]
 
 
+@overload
+def write_to_fileobj(
+    fileobj: IO[Any],
+    numbers: Structure,
+    positions: None = None,
+    *,
+    ftype: str | None = None,
+    **kwargs: Any,
+) -> None: ...
+
+
+@overload
+def write_to_fileobj(
+    fileobj: IO[Any],
+    numbers: Tensor,
+    positions: Tensor,
+    ftype: str | None = None,
+    **kwargs: Any,
+) -> None: ...
+
+
+def write_to_fileobj(
+    fileobj: IO[Any],
+    numbers: Structure | Tensor,
+    positions: Tensor | None = None,
+    ftype: str | None = None,
+    **kwargs: Any,
+) -> None:
+    """
+    Write a structure (or ``numbers``/``positions``) to an open file-like
+    object.
+
+    Parameters
+    ----------
+    fileobj : IO[Any]
+        Destination file-like object. May be an in-memory stream such as
+        :class:`io.StringIO` when ``ftype`` is passed explicitly.
+    numbers : Structure | Tensor
+        Either a :class:`~tad_mctc.io.structure.Structure` or a tensor of
+        atomic numbers.
+    positions : Tensor | None, optional
+        Tensor of atomic positions (in atomic units) when ``numbers`` is a
+        tensor. Omit when passing a ``Structure``.
+    ftype : str | None, optional
+        File type. If ``None``, inferred from ``fileobj.name``.
+    **kwargs : Any
+        Additional arguments for the specific writer (e.g. ``fmt``,
+        ``comment``).
+
+    Raises
+    ------
+    ValueError
+        If the file type is unknown or cannot be inferred from a nameless
+        stream.
+    NotImplementedError
+        If the file type is recognized but no writer is available, or if a
+        periodic ``Structure`` is passed.
+    """
+    writer = resolve_writer(ftype, fileobj=fileobj)
+    num, pos = unpack_geometry(numbers, positions)
+    writer(fileobj, num, pos, **kwargs)
+
+
+@overload
+def write(
+    filepath: PathLike,
+    numbers: Structure,
+    positions: None = None,
+    *,
+    ftype: str | None = None,
+    mode: str = "w",
+    overwrite: bool = False,
+    encoding: str = "utf-8",
+    **kwargs: Any,
+) -> None: ...
+
+
+@overload
 def write(
     filepath: PathLike,
     numbers: Tensor,
@@ -40,85 +118,63 @@ def write(
     ftype: str | None = None,
     mode: str = "w",
     overwrite: bool = False,
+    encoding: str = "utf-8",
+    **kwargs: Any,
+) -> None: ...
+
+
+def write(
+    filepath: PathLike,
+    numbers: Structure | Tensor,
+    positions: Tensor | None = None,
+    ftype: str | None = None,
+    mode: str = "w",
+    overwrite: bool = False,
+    encoding: str = "utf-8",
     **kwargs: Any,
 ) -> None:
     """
-    Write the structure to the given file path.
+    Write a structure (or ``numbers``/``positions``) to the given file path.
 
     Parameters
     ----------
     filepath : PathLike
         File path to write the structure to.
-    numbers : Tensor
-        Tensor of atomic numbers.
-    positions : Tensor
-        Tensor of atomic positions (shape: ``(nat, 3)`` in atomic units).
+    numbers : Structure | Tensor
+        Either a :class:`~tad_mctc.io.structure.Structure` or a tensor of
+        atomic numbers.
+    positions : Tensor | None, optional
+        Tensor of atomic positions (shape: ``(..., nat, 3)`` in atomic units)
+        when ``numbers`` is a tensor. Omit when passing a ``Structure``.
     ftype : str | None, optional
-        File type. If None, the file extension is used to infer the type.
+        File type. If ``None``, the filename or extension is used to infer the
+        type.
     mode : str, optional
-        Mode in which the file is opened. Defaults to ``"w"``.
+        Mode in which the file is opened. Defaults to ``"w"``. Append modes
+        such as ``"a"`` append to existing files without requiring
+        ``overwrite=True``.
     overwrite : bool, optional
-        If False and the file exists, a FileExistsError is raised.
+        If ``False`` and the file exists in write mode, raises
+        :exc:`FileExistsError`. Defaults to ``False``.
+    encoding : str, optional
+        Encoding used to open the output file. Defaults to ``"utf-8"``.
     **kwargs : Any
-        Additional arguments for the specific writer.
+        Additional arguments for the specific writer (e.g. ``fmt``,
+        ``comment``).
 
     Raises
     ------
     FileExistsError
-        If the file exists and overwrite is False.
+        If the file exists in write mode and ``overwrite`` is ``False``.
     ValueError
         If the file type is unknown.
     NotImplementedError
-        If the file type is recognized but no writer is available.
+        If the file type is recognized but no writer is available, or if a
+        periodic ``Structure`` is passed.
     """
-    path = Path(filepath)
-    if path.exists() and not overwrite:
-        raise FileExistsError(
-            f"The file '{filepath}' already exists. "
-            "If you want to overwrite it, set `overwrite=True`."
-        )
-
-    # Infer file type from file extension if not provided.
-    if ftype is None and path.suffix:
-        ftype = path.suffix.casefold()[1:]
-
-    fname = path.name.casefold()
-
-    if ftype in ("xyz", "log"):
-        writer = write_xyz_fileobj
-    elif ftype in ("qm9",):
-        raise NotImplementedError(
-            f"Filetype '{ftype}' (QM9 XYZ) recognized but no writer available."
-        )
-    elif ftype in ("tmol", "tm", "turbomole") or fname == "coord":
-        writer = write_turbomole_fileobj
-    elif ftype in ("mol", "sdf", "gen", "pdb"):
-        raise NotImplementedError(
-            f"Filetype '{ftype}' recognized but no writer available."
-        )
-    elif ftype in ("qchem",):
-        raise NotImplementedError(
-            f"Filetype '{ftype}' (Q-Chem) recognized but no writer available."
-        )
-    elif ftype in ("poscar", "contcar", "vasp", "crystal") or fname in (
-        "poscar",
-        "contcar",
-        "vasp",
-    ):
-        raise NotImplementedError(
-            f"Filetype '{ftype}' (VASP/CRYSTAL) recognized but no writer available."
-        )
-    elif ftype in ("ein", "gaussian"):
-        raise NotImplementedError(
-            f"Filetype '{ftype}' (Gaussian) recognized but no writer available."
-        )
-    elif ftype in ("json", "qcschema"):
-        raise NotImplementedError(
-            f"Filetype '{ftype}' (QCSchema) recognized but no writer available."
-        )
-    else:
-        raise ValueError(f"Unknown filetype '{ftype}' in '{fname}'.")
-
-    # Open the file and call the selected writer.
-    with open(path, mode=mode, encoding="utf-8") as fileobj:
-        writer(fileobj, numbers, positions, **kwargs)
+    writer = resolve_writer(ftype, filepath=filepath)
+    num, pos = unpack_geometry(numbers, positions)
+    with open_for_write(
+        filepath, mode=mode, overwrite=overwrite, encoding=encoding
+    ) as fileobj:
+        writer(fileobj, num, pos, **kwargs)
