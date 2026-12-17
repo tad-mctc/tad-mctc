@@ -57,8 +57,8 @@ from tad_mctc.ncoord import (
 from tad_mctc.ncoord.common import (
     NeighborListMode,
     PairWeightFunction,
-    _PairTable,
     _DirectPairWeight,
+    _PairTable,
     _PairWeightLUT,
 )
 from tad_mctc.ncoord.count import ErfCount, ExpCount

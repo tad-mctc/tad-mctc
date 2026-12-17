@@ -32,9 +32,9 @@ from tad_mctc.neighbor import (
     PairGeometry,
     build_neighborlist,
     gather_rows,
-    pairs as pairs_module,
     sum_over_neighborlist,
 )
+from tad_mctc.neighbor import pairs as pairs_module
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE

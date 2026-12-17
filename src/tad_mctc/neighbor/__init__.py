@@ -27,11 +27,9 @@ conditions (:mod:`.images`) replicate atoms into a ghost pool ahead of
 that same search, rather than changing it.
 """
 
-from ._native import (
-    BuildInfo as NativeBuildInfo,
-    build_info as native_build_info,
-    is_available as native_is_available,
-)
+from ._native import BuildInfo as NativeBuildInfo
+from ._native import build_info as native_build_info
+from ._native import is_available as native_is_available
 from .cell import *
 from .images import *
 from .list import *

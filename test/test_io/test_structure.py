@@ -148,11 +148,11 @@ def test_io_lazy_submodules_and_direct_neighbor_import() -> None:
     import tad_mctc.io as mctc_io
     from tad_mctc.neighbor import (
         images,
-        list as nblist,
         pairs,
         radii,
         triangles,
     )
+    from tad_mctc.neighbor import list as nblist
 
     for name in ("checks", "read", "structure", "write"):
         assert name in dir(mctc_io)

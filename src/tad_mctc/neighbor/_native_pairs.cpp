@@ -1599,8 +1599,7 @@ torch::Tensor triangles_cpu(
   const int64_t n_entry = index.n_entry;
   TORCH_CHECK(start >= 0 && size >= 0, "start and size must be >= 0");
   TORCH_CHECK(
-    n_entry <= std::numeric_limits<int32_t>::max(),
-    "too many entries for int32"
+    n_entry <= std::numeric_limits<int32_t>::max(), "too many entries for int32"
   );
 
   // The candidates beyond the last are none.

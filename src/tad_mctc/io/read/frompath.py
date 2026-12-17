@@ -30,9 +30,9 @@ Example
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Iterator
 from contextlib import contextmanager
-import functools
 from pathlib import Path
 from typing import IO, Any, Protocol, TypeVar
 

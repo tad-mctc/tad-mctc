@@ -38,13 +38,13 @@ from tad_mctc.neighbor import (
     PairGeometry,
     _native,
     gather_index,
-    pairs as pairs_module,
     sum_over_neighborlist,
 )
+from tad_mctc.neighbor import pairs as pairs_module
 from tad_mctc.neighbor._pair_filter import (
     _IDX_DTYPE,
-    _Padding,
     _check_index_range,
+    _Padding,
     filter_tile_pairs,
 )
 from tad_mctc.neighbor._tiles import Tiles, tile_pairs

@@ -47,7 +47,7 @@ CPU = torch.device("cpu")
 DD64: DD = {"device": CPU, "dtype": torch.float64}
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _index(name: str, cutoff: float = 7.0) -> Triangles:
     """A skewed cell of two atoms with many images, a molecule, and a flat
     batch of two molecules with padding."""
