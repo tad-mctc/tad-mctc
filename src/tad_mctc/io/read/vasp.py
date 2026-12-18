@@ -34,11 +34,11 @@ from typing import IO, Any
 
 import torch
 
-from ...convert import symbol_to_number
 from ...exceptions import EmptyFileError, FormatErrorVASP
 from ...units import length
 from ..structure import Structure
-from ._finalize import finalize_geometry, resolve_dd
+from ._finalize import finalize_structure, resolve_dd
+from ._parse import next_line, parse_symbol
 from .frompath import create_path_reader
 
 __all__ = ["read_poscar"]
@@ -46,13 +46,7 @@ __all__ = ["read_poscar"]
 
 def _next_line(lines: Iterator[str], fileobj: IO[Any], context: str) -> str:
     """Pop the next raw line, translating exhaustion into `FormatErrorVASP`."""
-    try:
-        return next(lines)
-    except StopIteration as e:
-        raise FormatErrorVASP(
-            f"Unexpected end of POSCAR file '{fileobj}' while reading "
-            f"{context}."
-        ) from e
+    return next_line(lines, fileobj, context, FormatErrorVASP)
 
 
 def _parse_floats(
@@ -158,14 +152,9 @@ def read_poscar_fileobj(
             f"Cannot read atom counts from '{fileobj}': {counts_tokens}."
         ) from e
 
-    numbers_per_symbol = []
-    for s in symbols:
-        number = symbol_to_number(s)
-        if number is None:
-            raise FormatErrorVASP(
-                f"Unknown element symbol {s!r} in '{fileobj}'."
-            )
-        numbers_per_symbol.append(number)
+    numbers_per_symbol = [
+        parse_symbol(s, fileobj, FormatErrorVASP) for s in symbols
+    ]
 
     line = _next_line(lines, fileobj, "selective dynamics or coordinate type")
     if line.strip()[:1] in ("s", "S"):
@@ -199,11 +188,8 @@ def read_poscar_fileobj(
         **ddi,
     )
 
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-    periodic = torch.ones(3, dtype=torch.bool, device=device)
-
-    return Structure(
-        numbers=numbers, positions=positions, lattice=lattice, periodic=periodic
+    return finalize_structure(
+        numbers, positions, fileobj, lattice=lattice, **kwargs
     )
 
 

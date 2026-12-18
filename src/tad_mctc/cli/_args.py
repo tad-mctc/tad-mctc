@@ -27,27 +27,18 @@ import argparse
 
 import torch
 
-from ..ncoord import (
-    cn_d3,
-    cn_d4,
-    cn_eeq,
-    cn_eeqbc2025,
-    cn_eeqbc_gxtb,
-    cn_gfn2,
-)
+from ..ncoord import PRESETS
 from ..ncoord.common import CNModel
 
 __all__ = ["CN_MODELS", "DTYPES", "build_parser"]
 
 CN_MODELS: dict[str, CNModel] = {
-    "d3": cn_d3,
-    "d4": cn_d4,
-    "eeq": cn_eeq,
-    "eeqbc2025": cn_eeqbc2025,
-    "eeqbc_gxtb": cn_eeqbc_gxtb,
-    "gfn2": cn_gfn2,
+    name.removeprefix("cn_"): model
+    for name, model in PRESETS.items()
+    if not name.endswith("_en")
 }
-"""Available ``--cn`` choices, keyed by the name used on the command line."""
+"""Available ``--cn`` choices, derived from :data:`tad_mctc.ncoord.PRESETS`
+(omitting auxiliary ``*_en`` difference models)."""
 
 DTYPES: dict[str, torch.dtype] = {
     "float32": torch.float32,

@@ -82,7 +82,7 @@ def test_read_cartesian_symbols() -> None:
     )
 
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_cartesian_blank_line_between_atoms_skipped() -> None:
@@ -206,7 +206,9 @@ def test_read_zmatrix() -> None:
     ref_distances_aa = [1.407461, 1.407521, 1.407521, 1.487800]
     for atom_idx, dist_aa in enumerate(ref_distances_aa, start=1):
         got = float(torch.linalg.norm(positions[atom_idx] - p_pos).cpu())
-        assert got == pytest.approx(dist_aa * length.AA2AU, abs=1e-10)
+        torch.testing.assert_close(
+            got, dist_aa * length.AA2AU, atol=1e-10, rtol=0.0
+        )
 
 
 def test_read_zmatrix_non_first_reference() -> None:
@@ -225,11 +227,15 @@ def test_read_zmatrix_non_first_reference() -> None:
     assert (numbers == torch.tensor([8, 1, 1])).all()
 
     dist_atom2 = float(torch.linalg.norm(positions[1] - positions[0]).cpu())
-    assert dist_atom2 == pytest.approx(0.96 * length.AA2AU, abs=1e-8)
+    torch.testing.assert_close(
+        dist_atom2, 0.96 * length.AA2AU, atol=1e-8, rtol=0.0
+    )
 
     # atom 3 references atom 2 (not atom 1) for its distance
     dist_atom3 = float(torch.linalg.norm(positions[2] - positions[1]).cpu())
-    assert dist_atom3 == pytest.approx(0.96 * length.AA2AU, abs=1e-8)
+    torch.testing.assert_close(
+        dist_atom3, 0.96 * length.AA2AU, atol=1e-8, rtol=0.0
+    )
 
 
 ################################################################################

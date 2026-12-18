@@ -19,35 +19,30 @@ I/O Read: Finalize (internal)
 =============================
 
 The steps every structure reader shares around its format-specific parsing:
-resolving the float/integer tensor options before parsing, and validating
-the parsed geometry afterwards. Not part of the public API; each reader
-imports these directly.
+resolving the float/integer tensor options before parsing, validating the
+parsed geometry, and assembling a single :class:`~tad_mctc.io.structure.Structure`.
+Not part of the public API; each reader imports these directly.
 """
 
 from __future__ import annotations
 
+import inspect
 from typing import IO, Any
 
 import torch
 
-from ...typing import DD, Tensor, get_default_dtype
-from ..checks import content_checks, deflatable_check, shape_checks
+from ...typing import DD, Tensor
+from ..checks.structure import content_checks, deflatable_check
+from ..structure import Structure, structure_check
 
 __all__: list[str] = []
 
-# The reader options: those :func:`~tad_mctc.io.checks.deflatable_check`
-# reads, and `batch_agnostic`, which the xyz reader reads itself and passes
-# on. Every reader hands its keyword arguments to `finalize_geometry`, which
-# rejects any other name instead of ignoring it.
-_READER_OPTIONS = frozenset(
-    {
-        "padding_value",
-        "raise_padding_exception",
-        "raise_padding_warning",
-        "shift_for_last",
-        "shift_value",
-        "batch_agnostic",
-    }
+# Derived directly from `deflatable_check`'s keyword-only parameters so this
+# module never duplicates or drifts from `io.checks.structure`.
+_READER_OPTIONS: frozenset[str] = frozenset(
+    name
+    for name, param in inspect.signature(deflatable_check).parameters.items()
+    if param.kind is inspect.Parameter.KEYWORD_ONLY
 )
 
 
@@ -64,7 +59,7 @@ def resolve_dd(
     device : :class:`torch.device` | None
         Device to store the tensors on.
     dtype : :class:`torch.dtype` | None
-        Floating point data type. ``None`` resolves to PyTorch's default.
+        Floating point data type. ``None`` resolves to ``torch.double``.
     dtype_int : :class:`torch.dtype`
         Integer data type.
 
@@ -75,62 +70,104 @@ def resolve_dd(
     """
     dd: DD = {
         "device": device,
-        "dtype": dtype if dtype is not None else get_default_dtype(),
+        "dtype": dtype if dtype is not None else torch.double,
     }
     ddi: DD = {"device": device, "dtype": dtype_int}
     return dd, ddi
+
+
+def _reject_unknown_options(extra: dict[str, Any]) -> None:
+    if not extra:
+        return
+    unknown = sorted(extra)
+    raise TypeError(
+        f"Unknown reader option(s): {unknown}. The reader options are "
+        f"{sorted(_READER_OPTIONS)}. The interatomic distance check "
+        "needs the whole structure: pass `check_coldfusion=True` to "
+        "`read`/`read_structure`, or call "
+        "`tad_mctc.io.checks.coldfusion_check` on the structure."
+    )
 
 
 def finalize_geometry(
     numbers: Tensor,
     positions: Tensor,
     fileobj: IO[Any],
-    **kwargs: Any,
+    *,
+    padding_value: float | int = 0,
+    raise_padding_exception: bool = False,
+    raise_padding_warning: bool = True,
+    shift_for_last: bool = False,
+    shift_value: float | int = 1.0,
+    **extra: Any,
 ) -> Tensor:
     """
-    Validate a single parsed geometry (shapes, atomic numbers, and clashes
-    with the padding value). Interatomic distances are checked on the
-    whole structure instead, by :func:`~tad_mctc.io.read.read_structure`.
-
-    The checks raise on failure, so they also run under ``python -O``.
-
-    Parameters
-    ----------
-    numbers : Tensor
-        Atomic numbers of shape ``(nat,)``.
-    positions : Tensor
-        Cartesian coordinates of shape ``(nat, 3)``.
-    fileobj : IO[Any]
-        The file-like object that was read (only for error messages).
-    **kwargs : Any
-        The reader's keyword arguments. The padding options
-        (``padding_value``, ``shift_for_last``, ...) are forwarded to
-        :func:`~tad_mctc.io.checks.deflatable_check`.
-
-    Returns
-    -------
-    Tensor
-        The positions. With ``shift_for_last=True``, a clash with the
-        padding value shifts them in place.
-
-    Raises
-    ------
-    TypeError
-        A keyword argument is not a reader option. The padding checks only
-        read their options when the positions clash with the padding
-        value, so a misspelled option would otherwise be ignored silently.
+    Validate a single parsed geometry frame (used by multi-frame XYZ before
+    packing; single-structure readers use :func:`finalize_structure` so
+    ``structure_check`` runs only once).
     """
-    unknown = sorted(set(kwargs) - _READER_OPTIONS)
-    if unknown:
-        raise TypeError(
-            f"Unknown reader option(s): {unknown}. The reader options are "
-            f"{sorted(_READER_OPTIONS)}. The interatomic distance check "
-            "needs the whole structure: pass `check_coldfusion=True` to "
-            "`read`/`read_structure`, or call "
-            "`tad_mctc.io.checks.coldfusion_check` on the structure."
-        )
-
-    shape_checks(numbers, positions, allow_batched=False)
-    content_checks(numbers, positions, allow_batched=False)
-    deflatable_check(positions, fileobj, **kwargs)
+    _reject_unknown_options(extra)
+    structure_check(numbers, positions, allow_batched=False)
+    content_checks(numbers, allow_batched=False)
+    deflatable_check(
+        positions,
+        fileobj,
+        padding_value=padding_value,
+        raise_padding_exception=raise_padding_exception,
+        raise_padding_warning=raise_padding_warning,
+        shift_for_last=shift_for_last,
+        shift_value=shift_value,
+    )
     return positions
+
+
+def finalize_structure(
+    numbers: Tensor,
+    positions: Tensor,
+    fileobj: IO[Any],
+    *,
+    lattice: Tensor | None = None,
+    periodic: Tensor | None = None,
+    bonds: Tensor | None = None,
+    bond_orders: Tensor | None = None,
+    padding_value: float | int = 0,
+    raise_padding_exception: bool = False,
+    raise_padding_warning: bool = True,
+    shift_for_last: bool = False,
+    shift_value: float | int = 1.0,
+    **extra: Any,
+) -> Structure:
+    """
+    Validate a single parsed structure and assemble :class:`Structure` once.
+
+    Runs :func:`~tad_mctc.io.structure.structure_check` once (inside
+    :class:`Structure`), fills an all-``True`` ``periodic`` mask whenever
+    ``lattice`` is given without ``periodic`` (via ``Structure._normalize``),
+    and validates element numbers and padding clashes.
+    """
+    _reject_unknown_options(extra)
+
+    structure = Structure(
+        numbers=numbers,
+        positions=positions,
+        lattice=lattice,
+        periodic=periodic,
+        bonds=bonds,
+        bond_orders=bond_orders,
+    )
+    if structure.numbers.ndim != 1:
+        raise RuntimeError(
+            "Expected unbatched 1D `numbers` from a single-structure reader, "
+            f"got shape {tuple(structure.numbers.shape)}."
+        )
+    content_checks(structure.numbers, allow_batched=False)
+    deflatable_check(
+        structure.positions,
+        fileobj,
+        padding_value=padding_value,
+        raise_padding_exception=raise_padding_exception,
+        raise_padding_warning=raise_padding_warning,
+        shift_for_last=shift_for_last,
+        shift_value=shift_value,
+    )
+    return structure

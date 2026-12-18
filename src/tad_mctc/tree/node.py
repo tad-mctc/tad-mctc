@@ -129,6 +129,12 @@ _CHILD = "child"
 _CONTEXT = "context"
 _RESERVED = frozenset({"to", "type", "replace", "dtype", "device", "dd"})
 _LAYOUT = "_node_leaf_fields"
+# Plain `str` (non-identifier, so never auto-interned): Dynamo's
+# `SourcelessBuilder` handles `str` defaults in dataclass `__init__`
+# signatures, whereas `Node` / `Tensor` / `object()` defaults fail
+# `torch.compile` when constructing a `Node`.
+_NODE_DEFAULT_SENTINEL = "<tad_mctc.Node.default>"
+_NODE_DEFAULT_PREFIX = "_node_default__"
 
 
 class NodeLayoutError(TypeError):
@@ -258,6 +264,7 @@ class Node:
     _child_names: ClassVar[tuple[str, ...]] = ()
     _context_names: ClassVar[tuple[str, ...]] = ()
     _keep_dtype_names: ClassVar[frozenset[str]] = frozenset()
+    _node_default_names: ClassVar[tuple[str, ...]] = ()
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -268,6 +275,7 @@ class Node:
                     " must not; use `_normalize`, `_validate` or a classmethod "
                     "constructor instead."
                 )
+        _extract_node_defaults(cls)
         dataclasses.dataclass(frozen=True, eq=False, kw_only=True, repr=False)(
             cls
         )
@@ -505,6 +513,44 @@ def _copy_with(node: Node, changes: dict[str, Any]) -> Any:
     return new
 
 
+def _extract_node_defaults(cls: type[Node]) -> None:
+    """
+    Move ``Node``- and tensor-valued field defaults out of dataclass
+    ``Field.default`` into class attributes so ``torch.compile`` does not hit
+    Dynamo's ``SourcelessBuilder`` when constructing ``cls`` (see
+    :func:`_finish_init`).
+    """
+    # Inherit extracted defaults from bases unless redeclared on `cls`.
+    names: list[str] = []
+    for base in reversed(cls.__mro__[1:]):
+        if issubclass(base, Node):
+            for name in base._node_default_names:
+                if name not in cls.__dict__ and name not in names:
+                    names.append(name)
+
+    for name, value in list(cls.__dict__.items()):
+        if (
+            isinstance(value, dataclasses.Field)
+            and value.default is not dataclasses.MISSING
+            and _holds_array(value.default)
+        ):
+            setattr(cls, f"{_NODE_DEFAULT_PREFIX}{name}", value.default)
+            # Fresh Field carrying the sentinel so shared Field objects are
+            # never mutated in place.
+            setattr(
+                cls,
+                name,
+                dataclasses.field(
+                    default=_NODE_DEFAULT_SENTINEL,
+                    metadata=dict(value.metadata),
+                ),
+            )
+            if name not in names:
+                names.append(name)
+
+    cls._node_default_names = tuple(names)
+
+
 def _set_layout(cls: type[Node]) -> None:
     fields = dataclasses.fields(cls)
     children, contexts, keep = [], [], set()
@@ -565,6 +611,13 @@ def _wrap_init(cls: type[Node]) -> None:
 
 
 def _finish_init(node: Node) -> None:
+    cls = type(node)
+    for name in cls._node_default_names:
+        if getattr(node, name) is _NODE_DEFAULT_SENTINEL:
+            object.__setattr__(
+                node, name, getattr(cls, f"{_NODE_DEFAULT_PREFIX}{name}")
+            )
+
     updates = node._normalize()
     names = {f.name for f in dataclasses.fields(node)}
     for name, value in updates.items():

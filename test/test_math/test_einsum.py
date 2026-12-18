@@ -45,20 +45,22 @@ def test_optimization_flags() -> None:
     equation = "ij,jk->ik"
 
     ref = torch.einsum(equation, *operands)
-    assert pytest.approx(ref.cpu()) == math.einsum(equation, *operands).cpu()
+    torch.testing.assert_close(
+        math.einsum(equation, *operands), ref, atol=1e-12, rtol=1e-6
+    )
 
     e_auto = math.einsum(equation, *operands, optimize="auto")
-    assert pytest.approx(ref.cpu()) == e_auto.cpu()
+    torch.testing.assert_close(e_auto, ref, atol=1e-12, rtol=1e-6)
 
     e_greedy = math.einsum_greedy(equation, *operands)
-    assert pytest.approx(ref.cpu()) == e_greedy.cpu()
+    torch.testing.assert_close(e_greedy, ref, atol=1e-12, rtol=1e-6)
     e_greedy_2 = math.einsum(equation, *operands, optimize="greedy")
-    assert pytest.approx(ref.cpu()) == e_greedy_2.cpu()
+    torch.testing.assert_close(e_greedy_2, ref, atol=1e-12, rtol=1e-6)
 
     e_optimal = math.einsum_optimal(equation, *operands)
-    assert pytest.approx(ref.cpu()) == e_optimal.cpu()
+    torch.testing.assert_close(e_optimal, ref, atol=1e-12, rtol=1e-6)
     e_optimal_2 = math.einsum(equation, *operands, optimize="optimal")
-    assert pytest.approx(ref.cpu()) == e_optimal_2.cpu()
+    torch.testing.assert_close(e_optimal_2, ref, atol=1e-12, rtol=1e-6)
 
 
 def test_eager_still_uses_opt_einsum() -> None:
@@ -81,7 +83,7 @@ def test_eager_still_uses_opt_einsum() -> None:
         result = math.einsum("ij,jk->ik", *operands)
 
     spy.assert_called_once()
-    assert pytest.approx(ref.cpu()) == result.cpu()
+    torch.testing.assert_close(result, ref, atol=1e-12, rtol=1e-6)
 
 
 @requires_compile

@@ -88,11 +88,32 @@ def test_wrap_around() -> None:
 
 
 def test_low_dimensional() -> None:
-    """Non-periodic axes take one point at zero, and nothing else."""
-    periodic = torch.tensor([True, False, True])
+    """Non-periodic axes take one point at zero, work with zero inactive rows,
+    and ignore placeholder inactive rows (including zero gradient)."""
+    periodic = torch.tensor([True, False, True], device=LATTICE.device)
     kpts = make_kpoints(LATTICE, (2, 1, 3), periodic=periodic)
-    fractional = to_fractional(kpts.points, LATTICE)
+    fractional = to_fractional(kpts.points, LATTICE, periodic=periodic)
     assert torch.allclose(fractional[:, 1], torch.zeros(6, **dd))
+
+    # Zero inactive row must not trigger LinAlgError and must yield identical
+    # active-subspace k-points to any placeholder inactive row.
+    lat_zero = LATTICE.clone()
+    lat_zero[1] = 0.0
+    kpts_zero = make_kpoints(lat_zero, (2, 1, 3), periodic=periodic)
+    torch.testing.assert_close(
+        kpts_zero.points, kpts.points, atol=1e-12, rtol=1e-12
+    )
+
+    # Inactive row receives zero gradient under reverse and forward AD.
+    def active_points(lat: Tensor) -> Tensor:
+        return make_kpoints(lat, (2, 1, 3), periodic=periodic).points
+
+    jac_rev = jacrev(active_points)(LATTICE)
+    jac_fwd = jacfwd(active_points)(LATTICE)
+    torch.testing.assert_close(jac_rev, jac_fwd, atol=1e-12, rtol=1e-12)
+    assert torch.allclose(
+        jac_rev[..., 1, :], torch.zeros_like(jac_rev[..., 1, :]), atol=1e-12
+    )
 
     with pytest.raises(ValueError, match="Axis 1 is not periodic"):
         make_kpoints(LATTICE, (2, 2, 3), periodic=periodic)
@@ -108,11 +129,29 @@ def test_low_dimensional() -> None:
 def test_low_dimensional_batch() -> None:
     """In a batch, an axis is non-periodic if it is in any structure."""
     lattice = torch.stack([LATTICE, 1.1 * LATTICE])
-    periodic = torch.tensor([[True, True, True], [True, True, False]])
-    kpts = make_kpoints(lattice, (2, 3, 1), periodic=periodic)
-    assert kpts.points.shape == (2, 6, 3)
+    periodic = torch.tensor(
+        [[True, False, True], [True, True, False]], device=LATTICE.device
+    )
+    kpts = make_kpoints(lattice, (2, 1, 1), periodic=periodic)
+    assert kpts.points.shape == (2, 2, 3)
+
+    def single_points(lat: Tensor, per: Tensor) -> Tensor:
+        return make_kpoints(lat, (2, 1, 1), periodic=per).points
+
+    def bad_points(lat: Tensor, per: Tensor) -> Tensor:
+        return make_kpoints(lat, (1, 2, 1), periodic=per).points
+
+    # Verify vmap over both lattice and periodic, including non-zero batch dim.
+    via_vmap = vmap(single_points)(lattice, periodic)
+    via_vmap_t = vmap(single_points, in_dims=(0, 1))(lattice, periodic.T)
+    torch.testing.assert_close(via_vmap, kpts.points, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(via_vmap_t, kpts.points, atol=1e-12, rtol=1e-12)
+
     with pytest.raises(ValueError, match="Axis 2 is not periodic"):
         make_kpoints(lattice, (1, 1, 2), periodic=periodic)
+
+    with pytest.raises(ValueError, match="Axis 1 is not periodic"):
+        vmap(bad_points, in_dims=(0, 1))(lattice, periodic.T)
 
 
 def test_invalid() -> None:
@@ -154,11 +193,25 @@ def test_derivatives() -> None:
     assert torch.allclose(frac, torch.zeros_like(frac), atol=1e-12)
 
 
+@pytest.mark.usefixtures("reset_dynamo")
 def test_compile() -> None:
-    """The grid compiles as one graph and equals eager."""
+    """The grid compiles as one graph and equals eager, including low-D masks."""
 
     def points(lattice: Tensor) -> Tensor:
         return make_kpoints(lattice, (3, 2, 2), with_gamma_point=False).points
 
     compiled = compile_fullgraph(points)
     assert torch.allclose(compiled(LATTICE), points(LATTICE))
+
+    periodic = torch.tensor([True, False, True], device=LATTICE.device)
+
+    def points_low_d(lattice: Tensor, per: Tensor) -> Tensor:
+        return make_kpoints(lattice, (2, 1, 3), periodic=per).points
+
+    compiled_low_d = compile_fullgraph(points_low_d)
+    torch.testing.assert_close(
+        compiled_low_d(LATTICE, periodic),
+        points_low_d(LATTICE, periodic),
+        atol=1e-12,
+        rtol=1e-12,
+    )

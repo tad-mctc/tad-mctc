@@ -24,8 +24,14 @@ import pytest
 import torch
 
 from tad_mctc.io.structure import Structure
-from tad_mctc.ncoord import CNModel, ErfCount, ExpCount, GFN2Count
-from tad_mctc.typing import DD, CountingFunction
+from tad_mctc.ncoord import (
+    CNModel,
+    CountingFunction,
+    ErfCount,
+    ExpCount,
+    GFN2Count,
+)
+from tad_mctc.typing import DD
 
 from ..conftest import DEVICE
 from ._variants import PRESETS

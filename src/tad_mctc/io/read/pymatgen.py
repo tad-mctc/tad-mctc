@@ -32,32 +32,25 @@ still raises) but not propagated.
 
 from __future__ import annotations
 
-import json
-from numbers import Real
 from typing import IO, Any
 
 import torch
 
-from ...convert import symbol_to_number
 from ...exceptions import FormatErrorPymatgen
-from ...typing import DD
 from ...units import length
 from ..structure import Structure
-from ._finalize import finalize_geometry, resolve_dd
+from ._finalize import finalize_structure, resolve_dd
+from ._parse import is_json_int, is_json_number, load_json, parse_symbol
 from .frompath import create_path_reader
 
 __all__ = ["read_pymatgen"]
-
-
-def _is_number(value: Any) -> bool:
-    return isinstance(value, Real) and not isinstance(value, bool)
 
 
 def _read_vec3(value: Any) -> list[float] | None:
     if (
         not isinstance(value, list)
         or len(value) != 3
-        or not all(_is_number(v) for v in value)
+        or not all(is_json_number(v) for v in value)
     ):
         return None
     return [float(v) for v in value]
@@ -66,9 +59,10 @@ def _read_vec3(value: Any) -> list[float] | None:
 def read_pymatgen_from_dict(
     data: Any,
     fileobj: IO[Any],
-    dd: DD,
-    ddi: DD,
+    *,
     device: torch.device | None = None,
+    dtype: torch.dtype | None = None,
+    dtype_int: torch.dtype = torch.long,
     **kwargs: Any,
 ) -> Structure:
     """
@@ -84,6 +78,8 @@ def read_pymatgen_from_dict(
         The parsed JSON does not conform with the expected pymatgen
         schema.
     """
+    dd, ddi = resolve_dd(device, dtype, dtype_int)
+
     if not isinstance(data, dict):
         raise FormatErrorPymatgen(
             f"Invalid JSON object in '{fileobj}': expected a JSON object."
@@ -113,12 +109,12 @@ def read_pymatgen_from_dict(
     periodic_flag = class_name == "Structure"
 
     charge = data.get("charge", 0.0)
-    if not _is_number(charge):
+    if not is_json_number(charge):
         raise FormatErrorPymatgen(f"Could not read charge from '{fileobj}'.")
 
     if not periodic_flag:
         multiplicity = data.get("spin_multiplicity", 1)
-        if not isinstance(multiplicity, int) or isinstance(multiplicity, bool):
+        if not is_json_int(multiplicity):
             raise FormatErrorPymatgen(
                 f"Could not read spin multiplicity from '{fileobj}'."
             )
@@ -145,11 +141,7 @@ def read_pymatgen_from_dict(
             raise FormatErrorPymatgen(
                 f"Could not read site label in '{fileobj}'."
             )
-        number = symbol_to_number(label)
-        if number is None:
-            raise FormatErrorPymatgen(
-                f"Unknown element symbol {label!r} in '{fileobj}'."
-            )
+        number = parse_symbol(label, fileobj, FormatErrorPymatgen)
 
         xyz = _read_vec3(site.get("xyz"))
         if xyz is None:
@@ -165,8 +157,7 @@ def read_pymatgen_from_dict(
     positions = torch.tensor(coords, **dd) * length.AA2AU
 
     if not periodic_flag:
-        positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-        return Structure(numbers=numbers, positions=positions)
+        return finalize_structure(numbers, positions, fileobj, **kwargs)
 
     lattice_obj = data.get("lattice")
     if not isinstance(lattice_obj, dict):
@@ -190,12 +181,8 @@ def read_pymatgen_from_dict(
         lattice_rows.append(vec)
     lattice = torch.tensor(lattice_rows, **dd) * length.AA2AU
 
-    periodic = torch.ones(3, dtype=torch.bool, device=device)
-
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-
-    return Structure(
-        numbers=numbers, positions=positions, lattice=lattice, periodic=periodic
+    return finalize_structure(
+        numbers, positions, fileobj, lattice=lattice, **kwargs
     )
 
 
@@ -234,15 +221,9 @@ def read_pymatgen_fileobj(
         The file is not valid JSON, or is valid JSON that does not
         conform with the expected pymatgen schema.
     """
-    dd, ddi = resolve_dd(device, dtype, dtype_int)
-
-    try:
-        data = json.load(fileobj)
-    except json.JSONDecodeError as e:
-        raise FormatErrorPymatgen(f"Invalid JSON in '{fileobj}': {e}") from e
-
+    data = load_json(fileobj, FormatErrorPymatgen)
     return read_pymatgen_from_dict(
-        data, fileobj, dd, ddi, device=device, **kwargs
+        data, fileobj, device=device, dtype=dtype, dtype_int=dtype_int, **kwargs
     )
 
 

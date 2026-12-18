@@ -28,12 +28,9 @@ without a separating space. Coordinates are already in bohr (Gaussian's
 external interface, unlike most geometry formats, never uses Angstrom).
 
 The header also carries a charge and spin multiplicity; both are parsed
-(so a malformed header still raises) but, unlike lattice/periodicity in
-the VASP/Turbomole/aims readers, not propagated -- see the module's tests
-for why: threading them through would collide with the existing
-(numbers, positions, lattice, periodic) 4-tuple meaning shared by
-Turbomole and aims. A caller that needs them uses ``.CHRG``/``.UHF``
-sidecar files, as for every other format.
+(so a malformed header still raises) but not propagated: ``Structure.charge``
+and ``Structure.uhf`` come from ``.CHRG``/``.UHF`` sidecar files via
+:func:`tad_mctc.io.read.read_structure`, as for every other format.
 """
 
 from __future__ import annotations
@@ -44,7 +41,7 @@ import torch
 
 from ...exceptions import FormatErrorGaussian
 from ..structure import Structure
-from ._finalize import finalize_geometry, resolve_dd
+from ._finalize import finalize_structure, resolve_dd
 from .frompath import create_path_reader
 
 __all__ = ["read_gaussian"]
@@ -157,9 +154,7 @@ def read_gaussian_fileobj(
     numbers = torch.tensor(numbers_list, **ddi)
     positions = torch.tensor(coords, **dd)
 
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-
-    return Structure(numbers=numbers, positions=positions)
+    return finalize_structure(numbers, positions, fileobj, **kwargs)
 
 
 read_gaussian = create_path_reader(read_gaussian_fileobj)

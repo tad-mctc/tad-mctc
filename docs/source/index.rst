@@ -66,7 +66,7 @@ In particular, the *tad-mctc* library provides:
 
 - safeops (autograd-safe implementations of common functions)
 
-- typing (base class for tensor-like behavior of arbitrary classes)
+- typing (PyTorch type aliases and Python-version compatibility shims)
 
 - units
 

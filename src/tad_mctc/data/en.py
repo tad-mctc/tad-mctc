@@ -26,6 +26,7 @@ from __future__ import annotations
 import torch
 
 from ..typing import Tensor
+from .table import build_table
 
 __all__ = ["PAULING", "EEQBC2025_EN"]
 
@@ -79,18 +80,18 @@ _EEQBC2025_EN: tuple[float, ...] = tuple(
 
 
 def PAULING(
-    device: torch.device | None = None, dtype: torch.dtype = torch.double
+    device: torch.device | None = None,
+    dtype: torch.dtype | None = torch.double,
 ) -> Tensor:
     """
     Pauling electronegativities, used for the covalent coordination number.
     """
-    return torch.tensor(
-        _PAULING, dtype=dtype, device=device, requires_grad=False
-    )
+    return build_table(_PAULING, device=device, dtype=dtype)
 
 
 def EEQBC2025_EN(
-    device: torch.device | None = None, dtype: torch.dtype = torch.double
+    device: torch.device | None = None,
+    dtype: torch.dtype | None = torch.double,
 ) -> Tensor:
     """
     Fluorine-normalized electronegativities shared by the EEQBC2025
@@ -110,7 +111,7 @@ def EEQBC2025_EN(
     ----------
     device : torch.device | None, optional
         Device of the returned tensor. Defaults to ``None``.
-    dtype : torch.dtype, optional
+    dtype : torch.dtype | None, optional
         Floating-point precision of the returned tensor. Defaults to
         ``torch.double``.
 
@@ -119,6 +120,4 @@ def EEQBC2025_EN(
     Tensor
         Normalized electronegativities, shape ``(104,)``.
     """
-    return torch.tensor(
-        _EEQBC2025_EN, dtype=dtype, device=device, requires_grad=False
-    )
+    return build_table(_EEQBC2025_EN, device=device, dtype=dtype)

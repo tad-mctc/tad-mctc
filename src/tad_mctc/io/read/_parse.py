@@ -1,0 +1,101 @@
+# This file is part of tad-mctc.
+#
+# SPDX-Identifier: Apache-2.0
+# Copyright (C) 2024 Grimme Group
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""
+I/O Read: Parser Primitives (internal)
+======================================
+
+Small parsing helpers shared across structure readers (element-symbol
+resolution, line reading with format-specific EOF errors, and JSON loading
+and type predicates). Not part of the public API.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from numbers import Real
+from typing import IO, Any
+
+from ...convert import symbol_to_number
+
+__all__: list[str] = []
+
+
+def parse_symbol(
+    symbol: str,
+    fileobj: IO[Any],
+    error_cls: type[Exception],
+    *,
+    allow_atomic_number: bool = False,
+) -> int:
+    """
+    Resolve an element symbol (and optionally a positive integer string) to
+    an atomic number, raising ``error_cls`` if unresolved.
+    """
+    number = symbol_to_number(symbol)
+    if number is not None:
+        return number
+    if allow_atomic_number:
+        try:
+            parsed = int(symbol)
+        except ValueError:
+            parsed = 0
+        if parsed > 0:
+            return parsed
+    raise error_cls(
+        f"Cannot map symbol {symbol!r} to an atomic number in '{fileobj}'."
+    )
+
+
+def next_line(
+    lines: Iterator[str],
+    fileobj: IO[Any],
+    context: str,
+    error_cls: type[Exception],
+    *,
+    strip_newline: bool = False,
+) -> str:
+    """Pop the next line from ``lines``, raising ``error_cls`` on EOF."""
+    try:
+        line = next(lines)
+    except StopIteration as e:
+        raise error_cls(
+            f"Unexpected end of file '{fileobj}' while reading {context}."
+        ) from e
+    return line.rstrip("\n") if strip_newline else line
+
+
+def load_json(
+    fileobj: IO[Any], error_cls: type[Exception] | None = None
+) -> Any:
+    """Load JSON from ``fileobj``, optionally wrapping decode errors."""
+    try:
+        return json.load(fileobj)
+    except json.JSONDecodeError as e:
+        if error_cls is not None:
+            raise error_cls(f"Invalid JSON in '{fileobj}': {e}") from e
+        raise
+
+
+def is_json_number(value: Any) -> bool:
+    """Whether ``value`` is a JSON number (``int`` or ``float``, not ``bool``)."""
+    return isinstance(value, Real) and not isinstance(value, bool)
+
+
+def is_json_int(value: Any) -> bool:
+    """Whether ``value`` is a JSON integer (``int``, not ``bool``)."""
+    return isinstance(value, int) and not isinstance(value, bool)

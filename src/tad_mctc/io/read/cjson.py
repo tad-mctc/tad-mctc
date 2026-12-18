@@ -38,31 +38,20 @@ tests for the worked-out regression case.
 
 from __future__ import annotations
 
-import json
-import math
-from numbers import Real
 from typing import IO, Any
 
 import torch
 
 from ...data import pse
 from ...exceptions import FormatErrorCJSON
-from ...typing import DD
 from ...units import length
 from ..structure import Structure
 from ._cell import cell_to_lattice
-from ._finalize import finalize_geometry, resolve_dd
+from ._finalize import finalize_structure, resolve_dd
+from ._parse import is_json_int, is_json_number, load_json
 from .frompath import create_path_reader
 
 __all__ = ["read_cjson"]
-
-
-def _is_number(value: Any) -> bool:
-    return isinstance(value, Real) and not isinstance(value, bool)
-
-
-def _is_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _get_alias(data: dict[str, Any], key1: str, key2: str) -> Any:
@@ -77,9 +66,10 @@ def _get_alias(data: dict[str, Any], key1: str, key2: str) -> Any:
 def read_cjson_from_dict(
     data: Any,
     fileobj: IO[Any],
-    dd: DD,
-    ddi: DD,
+    *,
     device: torch.device | None = None,
+    dtype: torch.dtype | None = None,
+    dtype_int: torch.dtype = torch.long,
     **kwargs: Any,
 ) -> Structure:
     """
@@ -94,13 +84,15 @@ def read_cjson_from_dict(
     FormatErrorCJSON
         The parsed JSON does not conform with the expected cjson schema.
     """
+    dd, ddi = resolve_dd(device, dtype, dtype_int)
+
     if not isinstance(data, dict):
         raise FormatErrorCJSON(
             f"Invalid JSON object in '{fileobj}': expected a JSON object."
         )
 
     schema_version = _get_alias(data, "chemicalJson", "chemical json")
-    if not _is_int(schema_version):
+    if not is_json_int(schema_version):
         raise FormatErrorCJSON(
             f"Could not read schema version from '{fileobj}': expected an "
             "integer value."
@@ -120,7 +112,7 @@ def read_cjson_from_dict(
                 "object."
             )
         try:
-            cellpar_aa = tuple(
+            a, b, c, alpha, beta, gamma = (
                 float(unit_cell[key])
                 for key in ("a", "b", "c", "alpha", "beta", "gamma")
             )
@@ -129,15 +121,14 @@ def read_cjson_from_dict(
                 f"Could not read unit cell parameters from '{fileobj}': "
                 "expected float values."
             ) from e
-        a, b, c, alpha, beta, gamma = cellpar_aa
         lattice = cell_to_lattice(
             (
                 a * length.AA2AU,
                 b * length.AA2AU,
                 c * length.AA2AU,
-                math.radians(alpha),
-                math.radians(beta),
-                math.radians(gamma),
+                alpha,
+                beta,
+                gamma,
             ),
             dd,
         )
@@ -149,7 +140,7 @@ def read_cjson_from_dict(
     elements = atoms.get("elements")
     numbers_raw = elements.get("number") if isinstance(elements, dict) else None
     if not isinstance(numbers_raw, list) or not all(
-        _is_int(v) for v in numbers_raw
+        is_json_int(v) for v in numbers_raw
     ):
         raise FormatErrorCJSON(
             f"Could not read atomic numbers from '{fileobj}'."
@@ -171,7 +162,7 @@ def read_cjson_from_dict(
     cartesian = geo is not None
     if not cartesian and lattice is not None:
         geo = _get_alias(coords_obj, "3dFractional", "3d fractional")
-    if not isinstance(geo, list) or not all(_is_number(v) for v in geo):
+    if not isinstance(geo, list) or not all(is_json_number(v) for v in geo):
         raise FormatErrorCJSON(
             f"Could not read coordinates from '{fileobj}': expected an "
             "array of real values."
@@ -211,7 +202,7 @@ def read_cjson_from_dict(
             if (
                 not isinstance(index_list, list)
                 or len(index_list) % 2 != 0
-                or not all(_is_int(v) for v in index_list)
+                or not all(is_json_int(v) for v in index_list)
             ):
                 raise FormatErrorCJSON(
                     f"Could not read bond connectivity from '{fileobj}'."
@@ -224,7 +215,7 @@ def read_cjson_from_dict(
             if (
                 not isinstance(order, list)
                 or len(order) != nbond
-                or not all(_is_number(v) for v in order)
+                or not all(is_json_number(v) for v in order)
             ):
                 raise FormatErrorCJSON(
                     "Number of bond orders and connectivity indices must "
@@ -234,21 +225,14 @@ def read_cjson_from_dict(
             bonds = torch.tensor(index_list, **ddi).reshape(nbond, 2)
             bond_orders = torch.tensor([float(v) for v in order], **dd)
 
-    periodic = (
-        torch.ones(3, dtype=torch.bool, device=device)
-        if lattice is not None
-        else None
-    )
-
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-
-    return Structure(
-        numbers=numbers,
-        positions=positions,
+    return finalize_structure(
+        numbers,
+        positions,
+        fileobj,
         lattice=lattice,
-        periodic=periodic,
         bonds=bonds,
         bond_orders=bond_orders,
+        **kwargs,
     )
 
 
@@ -287,14 +271,10 @@ def read_cjson_fileobj(
         The file is not valid JSON, or is valid JSON that does not
         conform with the expected cjson schema.
     """
-    dd, ddi = resolve_dd(device, dtype, dtype_int)
-
-    try:
-        data = json.load(fileobj)
-    except json.JSONDecodeError as e:
-        raise FormatErrorCJSON(f"Invalid JSON in '{fileobj}': {e}") from e
-
-    return read_cjson_from_dict(data, fileobj, dd, ddi, device=device, **kwargs)
+    data = load_json(fileobj, FormatErrorCJSON)
+    return read_cjson_from_dict(
+        data, fileobj, device=device, dtype=dtype, dtype_int=dtype_int, **kwargs
+    )
 
 
 read_cjson = create_path_reader(read_cjson_fileobj)

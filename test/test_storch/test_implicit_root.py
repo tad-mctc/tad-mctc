@@ -44,6 +44,7 @@ from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
 from ..conftest import DEVICE
+from ..utils import compile_fullgraph
 
 DD = {"dtype": torch.double, "device": DEVICE}
 
@@ -192,14 +193,51 @@ def test_root_scalar() -> None:
 
 
 def test_root_singular_jacobian_is_nan() -> None:
-    """Fail-closed: a singular F_z gives NaN derivatives."""
+    """Fail-closed: a singular F_z gives NaN derivatives at 1st and 2nd order."""
 
     def square(z: Tensor, p: Tensor) -> Tensor:
         return z**2 - p
 
     p = torch.zeros(2, **DD)
-    grad = jacrev(lambda p: implicit_root(square, torch.zeros(2, **DD), p))(p)
-    assert torch.isnan(grad).all()
+    fn = lambda p: implicit_root(square, torch.zeros(2, **DD), p)  # noqa: E731
+    assert torch.isnan(jacrev(fn)(p)).all()
+    assert torch.isnan(jacfwd(fn)(p)).all()
+
+    scalar_fn = lambda p: fn(p).sum()  # noqa: E731
+    for modes in ("rr", "ff", "rf", "fr"):
+        assert torch.isnan(_nest(scalar_fn, modes)(p)).all(), modes
+
+
+@pytest.mark.parametrize("modes", ["r", "f", "rr", "ff", "rf", "fr"])
+def test_root_unconverged_response_is_nan_at_second_order(modes: str) -> None:
+    """An unconverged response solve (`maxiter=0`) must stay NaN through
+    second-order differentiation rather than collapsing to zero."""
+
+    def f(p: Tensor) -> Tensor:
+        return root_solution(p, maxiter=0).sum()
+
+    out = _nest(f, modes)(P)
+    assert torch.isnan(out).all(), modes
+
+
+def test_root_batched_singular_does_not_poison_converged_lane() -> None:
+    """With independent systems (`vdims=1`), a singular lane fails closed to
+    NaN while a converged lane keeps exact 1st and 2nd derivatives."""
+
+    def square(z: Tensor, p: Tensor) -> Tensor:
+        return z**2 - p
+
+    p = torch.tensor([[4.0], [0.0]], **DD)
+    z0 = torch.tensor([[2.0], [0.0]], **DD)
+
+    def solve_one(p_i: Tensor, z_i: Tensor) -> Tensor:
+        return implicit_root(square, z_i, p_i, vdims=1).sum()
+
+    for modes in ("r", "f", "rr", "ff", "rf", "fr"):
+        out = vmap(_nest(solve_one, modes))(p, z0)
+        ref = _nest(lambda x: x.sqrt().sum(), modes)(p[0])
+        assert_close(out[0], ref)
+        assert torch.isnan(out[1]).all(), modes
 
 
 def test_root_no_differentiable_params() -> None:
@@ -341,11 +379,33 @@ def test_compile_backward() -> None:
 
 
 @requires_compile
+def test_compile_no_grad_variadic_params() -> None:
+    """No-grad `torch.compile` works for 0, 1, and 2 residual parameters."""
+
+    def solve0() -> Tensor:
+        return implicit_root(lambda z: residual(z, P), newton(P))
+
+    def solve2(p: Tensor, q: Tensor) -> Tensor:
+        return implicit_root(
+            lambda z, p_, q_: residual(z, p_ + 0.0 * q_),
+            newton(p.detach()),
+            p,
+            q,
+        )
+
+    with torch.no_grad():
+        c0 = compile_fullgraph(solve0, backend="aot_eager")
+        assert_close(c0(), newton(P))
+
+        c2 = compile_fullgraph(solve2, backend="aot_eager")
+        assert_close(c2(P, P), newton(P))
+
+
+@requires_compile
 def test_compile_forward_mode_raises() -> None:
     """Dynamo would ignore the `jvp` rule and return wrong tangents."""
-    compiled = torch.compile(
+    compiled = compile_fullgraph(
         jacfwd(lambda p: root_solution(p, maxiter=8).sum()),
-        fullgraph=True,
         backend="aot_eager",
     )
     with pytest.raises(

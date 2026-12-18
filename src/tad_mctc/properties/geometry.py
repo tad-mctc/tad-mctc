@@ -30,8 +30,8 @@ import torch
 
 from .. import storch
 from ..batch.mask import real_triples
-from ..math import einsum
-from ..typing import DD, Tensor
+from ..math import squared_norm
+from ..typing import Tensor
 
 __all__ = ["bond_angles", "is_linear"]
 
@@ -52,10 +52,6 @@ def bond_angles(numbers: Tensor, positions: Tensor) -> Tensor:
     Tensor
         Tensor of bond angles of shape `(..., nat, nat, nat)`.
     """
-    dd: DD = {"device": positions.device, "dtype": positions.dtype}
-
-    # masking utility to avoid NaN's
-    zero = torch.tensor(0.0, **dd)
     mask = real_triples(numbers, mask_diagonal=True, mask_self=True)
 
     # Expanding dimensions to compute vectors for all combinations
@@ -66,21 +62,19 @@ def bond_angles(numbers: Tensor, positions: Tensor) -> Tensor:
     vector1 = p1 - p2  # Shape: [..., N, N, 1, 3]
     vector2 = p3 - p2  # Shape: [..., 1, N, N, 3]
 
-    # Compute dot product across the last dimension
-    dot_product = einsum("...i,...i->...", vector1, vector2)
-
-    # Compute norms of the vectors
-    norm1 = torch.norm(vector1, dim=-1)
-    norm2 = torch.norm(vector2, dim=-1)
+    # Compute dot product and safe Euclidean norms across Cartesian axis
+    dot_product = (vector1 * vector2).sum(dim=-1)
+    norm1 = storch.safe_sqrt(squared_norm(vector1))
+    norm2 = storch.safe_sqrt(squared_norm(vector2))
 
     # Compute cos(theta) and handle potential numerical issues
     cos_theta = storch.safe_divide(dot_product, norm1 * norm2)
-    cos_theta = torch.where(mask, cos_theta, zero)
+    cos_theta = torch.where(mask, cos_theta, 0.0)
     cos_theta = torch.clamp(cos_theta, -1.0, 1.0)
 
     # Calculate bond angles in degrees
     deg = torch.rad2deg(torch.acos(cos_theta))
-    return torch.where(mask, deg, -zero)
+    return torch.where(mask, deg, 0.0)
 
 
 def is_linear(

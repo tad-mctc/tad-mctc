@@ -47,17 +47,10 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
-from torch._C._functorch import (  # pylint: disable=no-name-in-module
-    TransformType,
-    _unwrap_for_grad,
-    _wrap_for_grad,
-    get_interpreter_stack,
-)
-from torch._functorch.pyfunctorch import retrieve_current_functorch_interpreter
-from torch.autograd.forward_ad import _set_fwd_grad_enabled
 from torch.utils import _pytree as pytree
 
 from ..typing import Tensor
+from . import _runtime
 
 __all__ = ["nested_jvp"]
 
@@ -74,7 +67,7 @@ class _LoweredContext:
 
     def _unwrap(self, value: Any) -> Any:
         if isinstance(value, Tensor):
-            return _unwrap_for_grad(value, self._level)
+            return _runtime.unwrap_for_grad(value, self._level)
         return value
 
     @property
@@ -92,6 +85,7 @@ def nested_jvp(rule: Callable[..., Any]) -> Callable[..., Any]:
 
     Apply it below ``@staticmethod``. The rule must compute the tangent
     from differentiable operations on the context and the input tangents.
+    Wrapping an already-wrapped rule is a no-op.
 
     Parameters
     ----------
@@ -132,18 +126,14 @@ def nested_jvp(rule: Callable[..., Any]) -> Callable[..., Any]:
     >>> jacfwd(jacfwd(Cube.apply))(x)  # 6 x
     tensor(12.)
     """
+    if getattr(rule, "_tad_nested_jvp", False):
+        return rule
 
     @functools.wraps(rule)
     def jvp(ctx: Any, *tangents: Any) -> Any:
-        stack = get_interpreter_stack()
-        if not stack:
-            # `torch.autograd.forward_ad`, which cannot be nested
-            return rule(ctx, *tangents)
-
-        interpreter = retrieve_current_functorch_interpreter()
-        if interpreter.key() != TransformType.Jvp:
-            outer = [i for i in stack if i.key() == TransformType.Jvp]
-            if len(outer) > 1:
+        interpreter, blocked = _runtime.current_jvp_interpreter()
+        if interpreter is None:
+            if blocked:
                 raise NotImplementedError(
                     f"The forward-mode rule of '{rule.__qualname__}' runs in "
                     "a generated `vmap` rule below another forward-mode "
@@ -153,20 +143,17 @@ def nested_jvp(rule: Callable[..., Any]) -> Callable[..., Any]:
                 )
             return rule(ctx, *tangents)
 
-        level = interpreter.level()
-
-        def unwrap(value: Any) -> Any:
-            if isinstance(value, Tensor):
-                return _unwrap_for_grad(value, level)
-            return value
-
-        with interpreter.lower(), _set_fwd_grad_enabled(True):
-            out = rule(
-                _LoweredContext(ctx, level), *(unwrap(t) for t in tangents)
+        with _runtime.lowered_jvp(interpreter) as level:
+            lowered = pytree.tree_map_only(
+                Tensor,
+                lambda t: _runtime.unwrap_for_grad(t, level),
+                tangents,
             )
+            out = rule(_LoweredContext(ctx, level), *lowered)
 
         return pytree.tree_map_only(
-            Tensor, lambda t: _wrap_for_grad(t, level), out
+            Tensor, lambda t: _runtime.wrap_for_grad(t, level), out
         )
 
+    setattr(jvp, "_tad_nested_jvp", True)
     return jvp

@@ -25,34 +25,15 @@ from __future__ import annotations
 
 import torch
 
+from ..typing import Tensor
 from ..units.mass import GMOL2AU
+from .table import build_table
 
 __all__ = ["ATOMIC_MASS"]
 
-
-def ATOMIC_MASS(
-    device: torch.device | None = None, dtype: torch.dtype | None = torch.double
-) -> torch.Tensor:
-    """
-    Isotope-averaged atom masses in atomic units (in g/mol) from
-    https://www.angelo.edu/faculty/kboudrea/periodic/structure_mass.htm.
-
-    Parameters
-    ----------
-    dtype : torch.dtype, optional
-        Floating point precision for tensor. Defaults to `torch.double`.
-    device : Optional[torch.device], optional
-        Device of tensor. Defaults to None.
-
-    Returns
-    -------
-    Tensor
-        Atomic masses in atomic units.
-    """
-    if dtype is None:
-        dtype = torch.double
-
-    _ATOMIC = [
+_ATOMIC_MASS: tuple[float, ...] = tuple(
+    GMOL2AU * m
+    for m in (
         0.0,  # dummy
         1.00797,
         4.00260,
@@ -114,7 +95,7 @@ def ATOMIC_MASS(
         140.12,
         140.9077,
         144.24,
-        145,
+        145.0,
         150.4,
         151.96,
         157.25,
@@ -137,10 +118,31 @@ def ATOMIC_MASS(
         204.37,
         207.2,
         208.9804,
-        209,
-        210,
-        222,
-    ]
-    return GMOL2AU * torch.tensor(
-        _ATOMIC, dtype=dtype, device=device, requires_grad=False
+        209.0,
+        210.0,
+        222.0,
     )
+)
+
+
+def ATOMIC_MASS(
+    device: torch.device | None = None,
+    dtype: torch.dtype | None = torch.double,
+) -> Tensor:
+    """
+    Isotope-averaged atom masses in atomic units (from g/mol at
+    https://www.angelo.edu/faculty/kboudrea/periodic/structure_mass.htm).
+
+    Parameters
+    ----------
+    device : torch.device | None, optional
+        Device of tensor. Defaults to ``None``.
+    dtype : torch.dtype | None, optional
+        Floating point precision for tensor. Defaults to ``torch.double``.
+
+    Returns
+    -------
+    Tensor
+        Atomic masses in atomic units.
+    """
+    return build_table(_ATOMIC_MASS, device=device, dtype=dtype)

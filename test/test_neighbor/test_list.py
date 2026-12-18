@@ -30,22 +30,22 @@ from tad_mctc.batch import real_atoms
 from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.ncoord import cn_d3
+from tad_mctc.neighbor._pair_filter import _Pairs
+from tad_mctc.neighbor._search import (
+    _ghost_pool,
+    _ghost_shift_in_original_coordinates,
+    _split_cells_by_pair_budget,
+    _tile_screen_cutoff,
+)
 from tad_mctc.neighbor._tiles import _is_forward
+from tad_mctc.neighbor.cell import ActiveCell, wrap_to_central_cell
 from tad_mctc.neighbor.images import (
-    _validate_active_cell,
-    _wrap_with_pinv,
     build_periodic_shifts,
     count_image_rings,
-    wrap_to_central_cell,
 )
 from tad_mctc.neighbor.list import (
     NeighborList,
-    _ghost_pool,
-    _ghost_shift_in_original_coordinates,
     _neighbor_list,
-    _Pairs,
-    _split_cells_by_pair_budget,
-    _tile_screen_cutoff,
     build_neighborlist,
     build_neighborlists,
 )
@@ -279,11 +279,10 @@ def test_padding_atoms_of_a_single_structure_have_no_pairs() -> None:
 
 
 def test_to_keeps_integer_and_boolean_slots() -> None:
-    """`NeighborList.to()` must move every slot to the requested device
-    and dtype, but never cast `idx_i`/`idx_j` away from `int32`, `shift`
-    away from `int16`, or `mask` away from `bool` -- those are index data,
-    not floating-point physics. `TensorLike.to()`, which `NeighborList`
-    overrides, casts every slot to the requested floating dtype."""
+    """`NeighborList.to()` must move every field to the requested device,
+    but never cast `idx_i`/`idx_j` away from `int32`, `shift` away from
+    `int16`, or `mask` away from `bool` -- those are index data, not
+    floating-point physics (`Node.to()` only casts floating-point leaves)."""
     positions = torch.randn(10, 3, dtype=torch.float64)
     nbl = build_neighborlist(hydrogens(positions), cutoff=3.0, tile=4)
 
@@ -328,6 +327,62 @@ def test_sufficient_capacity_does_not_overflow() -> None:
         hydrogens(positions), cutoff=6.0, tile=16, capacity=npair + 64
     )
     assert generous.overflow is False
+
+
+def _floor_structure(kind: str) -> Structure:
+    """A molecule, one with padding atoms, a cell and a batch of two
+    molecules, for the four paths that pad a list."""
+    generator = torch.Generator().manual_seed(4)
+    positions = (torch.rand(120, 3, generator=generator) * 14.0).to(DEVICE)
+    if kind == "cell":
+        lattice = torch.eye(3, device=DEVICE) * 14.0
+        return hydrogens(positions, lattice=lattice)
+    if kind == "batch":
+        return pack_structures(
+            [hydrogens(positions), hydrogens(positions[:90])]
+        )
+    structure = hydrogens(positions)
+    if kind == "padded molecule":
+        numbers = structure.numbers.clone()
+        numbers[-7:] = 0
+        structure = Structure(numbers=numbers, positions=positions)
+    return structure
+
+
+@pytest.mark.parametrize(
+    "kind", ["molecule", "padded molecule", "cell", "batch"]
+)
+def test_min_capacity(kind: str) -> None:
+    """A least capacity pads a list out to it, as to the capacity of the
+    list of a step before; a smaller one leaves the rounded capacity. The
+    pairs are those without, the slots beyond them padding."""
+    structure = _floor_structure(kind)
+    cutoffs = (4.0, 6.0)
+    plain = build_neighborlists(structure, cutoffs)
+    floor = (plain[0].idx_i.shape[-1] + 5000, 1)
+    got = build_neighborlists(structure, cutoffs, min_capacity=floor)
+
+    assert got[0].idx_i.shape[-1] == floor[0]
+    assert got[1].idx_i.shape[-1] == plain[1].idx_i.shape[-1]
+    phantom = structure.numbers.numel()
+    for new, old in zip(got, plain):
+        n = int(old.mask.sum())
+        assert int(new.mask.sum()) == n and not new.overflow
+        assert torch.equal(new.idx_i[:n], old.idx_i[:n])
+        assert torch.equal(new.idx_j[:n], old.idx_j[:n])
+        assert torch.equal(new.shift[:n], old.shift[:n])
+        assert bool((new.idx_i[n:] == phantom).all())
+        assert bool((new.shift[n:] == 0).all())
+
+    one = build_neighborlist(structure, cutoffs[0], min_capacity=floor[0])
+    assert one.idx_i.shape[-1] == floor[0]
+
+
+def test_min_capacity_rejects_wrong_length() -> None:
+    """`min_capacity` length must match `cutoffs` when non-empty."""
+    structure = _floor_structure("molecule")
+    with pytest.raises(ValueError, match="least capacities"):
+        build_neighborlists(structure, (4.0, 6.0), min_capacity=(100,))
 
 
 def test_stale_with_zero_skin_is_always_true() -> None:
@@ -1335,17 +1390,17 @@ def _batched_build_capturing_tiles(
     `Tiles` the build constructs rather than recomputed here from the
     same formula the implementation uses.
     """
-    from tad_mctc.neighbor import list as list_module
+    from tad_mctc.neighbor import _search as search_module
 
     captured: list[int] = []
-    original = list_module.Tiles
+    original = search_module.Tiles
 
     def recording_tiles(*args, **kwargs):  # type: ignore[no-untyped-def]
         tiles = original(*args, **kwargs)
         captured.append(tiles.ncells)
         return tiles
 
-    monkeypatch.setattr(list_module, "Tiles", recording_tiles)
+    monkeypatch.setattr(search_module, "Tiles", recording_tiles)
     nbl = build_neighborlist(structure, cutoff)
 
     assert len(captured) == 1, "expected exactly one Tiles build"
@@ -1651,7 +1706,7 @@ def test_batched_cells_match_their_own_lists(
     pool is sized for. The pair budget makes the search run as one chunk
     or as one chunk per cell, with the same result."""
     monkeypatch.setattr(
-        "tad_mctc.neighbor.list._PAIRS_PER_CELL_SEARCH", pair_budget
+        "tad_mctc.neighbor._search._PAIRS_PER_CELL_SEARCH", pair_budget
     )
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     bulk = load_structure("other", "periodic_cubic", dd)
@@ -1694,7 +1749,7 @@ def test_ghost_pool_of_a_batch_gives_each_cell_only_its_own_images() -> None:
     periodics = batch.periodic.expand(2, 3)
 
     wrapped, _ = wrap_to_central_cell(batch.positions, batch.lattice, periodics)
-    cell = _validate_active_cell(batch.lattice, periodics)
+    cell = ActiveCell.from_lattice(batch.lattice, periodics)
     _, owner, _, system, _ = _ghost_pool(is_real, wrapped, cell, cutoff)
 
     for b in range(2):
@@ -1726,7 +1781,7 @@ def test_ghost_pool_matches_a_loop_over_systems_atoms_and_shifts() -> None:
     is_real = batch.numbers != 0
     periodics = batch.periodic.expand(n_systems, 3)
 
-    cell = _validate_active_cell(batch.lattice, periodics)
+    cell = ActiveCell.from_lattice(batch.lattice, periodics)
     ghost_positions, owner, shift, system, is_primary = _ghost_pool(
         is_real, batch.positions, cell, cutoff
     )
@@ -1787,7 +1842,7 @@ def test_ghost_pool_holds_the_primary_cell_and_half_of_the_images() -> None:
     assert cell.lattice is not None and cell.periodic is not None
     nat = cell.numbers.shape[-1]
 
-    active = _validate_active_cell(
+    active = ActiveCell.from_lattice(
         cell.lattice.unsqueeze(0), cell.periodic.unsqueeze(0)
     )
     ghost_positions, _, shift, _, is_primary = _ghost_pool(
@@ -1906,7 +1961,7 @@ def test_ghost_pool_pruning_shrinks_large_cell() -> None:
     ghost_pos, _, _, _, _ = _ghost_pool(
         torch.ones((1, pos.shape[0]), dtype=torch.bool, device=DEVICE),
         pos.unsqueeze(0),
-        _validate_active_cell(lat.unsqueeze(0), per.unsqueeze(0)),
+        ActiveCell.from_lattice(lat.unsqueeze(0), per.unsqueeze(0)),
         cutoff,
     )
     assert ghost_pos.shape[0] < 3 * pos.shape[0]
@@ -2034,7 +2089,7 @@ def test_ghost_pool_mixed_1d_batch_checks_rings_per_system() -> None:
     ghost_pos, owner, shift, system, is_primary = _ghost_pool(
         is_real,
         positions,
-        _validate_active_cell(lattices, periodics),
+        ActiveCell.from_lattice(lattices, periodics),
         cutoff=700.0,
     )
     assert ghost_pos.shape == (3 * 701, 3)
@@ -2058,11 +2113,11 @@ def test_cells_are_split_into_chunks_by_estimated_pairs(
     periodic = batch.periodic
     assert lattice is not None and periodic is not None
     is_real = real_atoms(batch.numbers)
-    active_cell = _validate_active_cell(lattice, periodic)
+    active_cell = ActiveCell.from_lattice(lattice, periodic)
 
     def chunks(budget: int) -> list[tuple[int, int]]:
         monkeypatch.setattr(
-            "tad_mctc.neighbor.list._PAIRS_PER_CELL_SEARCH", budget
+            "tad_mctc.neighbor._search._PAIRS_PER_CELL_SEARCH", budget
         )
         return _split_cells_by_pair_budget(is_real, active_cell, 6.5)
 
@@ -2139,7 +2194,7 @@ def test_inactive_lattice_rows_ignored_by_list_and_stale(
     ref_pool = _ghost_pool(
         is_real,
         pos.unsqueeze(0),
-        _validate_active_cell(lat_zero.unsqueeze(0), per.unsqueeze(0)),
+        ActiveCell.from_lattice(lat_zero.unsqueeze(0), per.unsqueeze(0)),
         6.0,
     )
     base = hydrogens(pos, lattice=lat_zero, periodic=per)
@@ -2153,7 +2208,7 @@ def test_inactive_lattice_rows_ignored_by_list_and_stale(
         pool = _ghost_pool(
             is_real,
             pos.unsqueeze(0),
-            _validate_active_cell(alt.unsqueeze(0), per.unsqueeze(0)),
+            ActiveCell.from_lattice(alt.unsqueeze(0), per.unsqueeze(0)),
             6.0,
         )
         assert torch.isfinite(pool[0]).all()
@@ -2336,7 +2391,7 @@ def test_ghost_pool_strongly_skewed_float32_boundary() -> None:
 
     # Place atom 1 on the cutoff boundary of atom 0 across a long skewed shift
     # where float32 roundoff exceeds `_GHOST_SHELL_SLACK`.
-    cell = _validate_active_cell(lat, per)
+    cell = ActiveCell.from_lattice(lat, per)
     n0 = cell.pinv[:, 0] * cell.spacing[0]
     r_max = min(int(cell.image_rings(cutoff)[0]), 20)
     s_vec = torch.tensor([r_max, -r_max, 0], dtype=torch.double, device=DEVICE)
@@ -2349,12 +2404,12 @@ def test_ghost_pool_strongly_skewed_float32_boundary() -> None:
     wrap1 = torch.floor(w1 @ cell.pinv)
     p1 = w1 - wrap1 @ lat.double()
     pos = torch.stack([origin, p1]).to(torch.float32)
-    wrapped, cell_shift = _wrap_with_pinv(pos, lat, per, cell.pinv)
+    wrapped, cell_shift = cell.wrap(pos)
 
     _, owner, shift, _, _ = _ghost_pool(
         torch.ones((1, 2), dtype=torch.bool, device=DEVICE),
         wrapped.unsqueeze(0),
-        _validate_active_cell(lat.unsqueeze(0), per.unsqueeze(0)),
+        ActiveCell.from_lattice(lat.unsqueeze(0), per.unsqueeze(0)),
         cutoff,
     )
 

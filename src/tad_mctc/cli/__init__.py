@@ -30,9 +30,19 @@ including the steps of the neighbour-list build.
 
 The package splits into the argument parser (:mod:`._args`), the step
 timer (:mod:`._timing`), the printed sections (:mod:`._output`) and the
-run itself (:mod:`._main`).
+execution entry points (:mod:`._main`).
 """
 
-from ._main import main
+from ._args import CN_MODELS
+from ._main import RunConfig, RunReport, main, parse_config, run
+from ._output import render_report
 
-__all__ = ["main"]
+__all__ = [
+    "CN_MODELS",
+    "RunConfig",
+    "RunReport",
+    "main",
+    "parse_config",
+    "render_report",
+    "run",
+]

@@ -175,3 +175,23 @@ def test_bo_batch(dtype: torch.dtype) -> None:
 
     bond_order = guess_bond_order(numbers, positions, cn)
     torch.testing.assert_close(bond_order, ref, atol=1e-4, rtol=0)
+
+
+def test_guess_bond_length_preserves_float64_precision() -> None:
+    """GFN-FF tables preserve full float64 literals (no import-time float32 truncation)."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    numbers = torch.tensor([1, 6], device=DEVICE)
+    cn = torch.tensor([1.0, 3.0], **dd)
+
+    got = guess_bond_length(numbers, cn)
+    # Exact Python float64 evaluation from GFN-FF literals for H (Z=1) and C (Z=6):
+    r_h = 0.55682207 + 0.17957827 * 1.0
+    r_c = 0.98310699 + 0.10514203 * 3.0
+    ediff = abs(2.30085633 - 2.49640820)
+    p1_avg = 0.5 * (0.2984522887 + (-0.0170549806))
+    p2_avg = 0.5 * (-0.0887843763 + 0.0210878369)
+    expected_hc = (1.0 - p1_avg * ediff - p2_avg * ediff**2) * (r_h + r_c)
+
+    torch.testing.assert_close(
+        got[0, 1].item(), expected_hc, atol=1e-14, rtol=1e-14
+    )

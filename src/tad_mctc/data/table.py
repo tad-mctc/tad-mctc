@@ -18,22 +18,47 @@
 Data: Tables
 ============
 
-Resolution of per-element tables, indexed by atomic number, that are given
-either as a :class:`Tensor` or as a :class:`~tad_mctc.typing.TableFunction`
-such as :func:`tad_mctc.data.radii.COV_D3`.
+Uniform construction, process-wide caching, and atomic-number lookup for
+per-element tables (1D element tables and 2D pairwise tables) given either as
+a :class:`Tensor` or as a :class:`TableFunction` such as
+:func:`tad_mctc.data.radii.COV_D3`.
 """
 
 from __future__ import annotations
 
 import weakref
+from collections.abc import Callable, Sequence
+from typing import Protocol, TypeVar
 
 import torch
 
-from ..autograd.unwrap import unwrap_primal
+from ..autograd.unwrap import unwrap_primal, without_transforms
+from ..convert.pytorch import normalize_device
 from ..tools import is_compiling
-from ..typing import TableFunction, Tensor
+from ..typing import Tensor
 
-__all__ = ["resolve_table"]
+__all__ = ["TableFunction", "lookup_table", "resolve_table"]
+
+_F = TypeVar("_F")
+
+
+class TableFunction(Protocol):
+    """
+    A per-element table (such as ``radii.COV_D3``), created on the given
+    device and dtype.
+
+    The result must depend on ``device`` and ``dtype`` only: a
+    :class:`~tad_mctc.ncoord.CNModel` builds each table once per
+    device/dtype and reuses it for the rest of the process. To change the
+    values, pass a new table (or a tensor) via
+    :meth:`~tad_mctc.ncoord.CNModel.replace` instead of mutating state the
+    callable reads.
+    """
+
+    def __call__(
+        self, *, device: torch.device | None = None, dtype: torch.dtype
+    ) -> Tensor:
+        """Return the per-element table on ``device`` and ``dtype``."""
 
 
 # Cache of the tensors built by a `TableFunction`, per device and dtype.
@@ -53,15 +78,87 @@ _TABLE_CACHE: weakref.WeakKeyDictionary[
 ] = weakref.WeakKeyDictionary()
 
 
+def default_table_dtype(dtype: torch.dtype) -> Callable[[_F], _F]:
+    """Tag a table factory with its default dtype for :func:`lookup_table`."""
+
+    def mark(fn: _F) -> _F:
+        setattr(fn, "_default_dtype", dtype)
+        return fn
+
+    return mark
+
+
+def _default_dtype(table: Tensor | TableFunction) -> torch.dtype:
+    """Default dtype of ``table`` when :func:`lookup_table` receives ``dtype=None``."""
+    if isinstance(table, Tensor):
+        return table.dtype
+    return getattr(table, "_default_dtype", torch.double)
+
+
+def build_table(
+    values: Sequence[float] | Sequence[int] | Tensor,
+    *,
+    device: torch.device | str | None = None,
+    dtype: torch.dtype | None = None,
+    default_dtype: torch.dtype = torch.double,
+) -> Tensor:
+    """
+    Construct a fresh, non-differentiable constant table tensor from immutable
+    reference data (a Python sequence or a base CPU tensor).
+
+    Used by all module-level atomic data tables in :mod:`tad_mctc.data` so they
+    share one ``(device, dtype)`` contract and ``dtype=None`` fallback.
+    """
+    resolved_dtype = default_dtype if dtype is None else dtype
+    if isinstance(values, Tensor):
+        return values.to(device=device, dtype=resolved_dtype, copy=True)
+    return torch.tensor(
+        values, dtype=resolved_dtype, device=device, requires_grad=False
+    )
+
+
+def _resolve_cached(
+    table: Tensor | TableFunction,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Tensor:
+    """Resolve ``table`` to ``(device, dtype)`` using ``_TABLE_CACHE`` when
+    safe (non-compiling and weakly referenceable)."""
+    if isinstance(table, Tensor):
+        return table.to(device=device, dtype=dtype)
+
+    # A cold cache filled while tracing would make the table an output of
+    # the graph. Inside a `torch.func` transform (e.g.
+    # `torch.compile(jacrev(...))`), that output is a functorch wrapper,
+    # which fails to compile with "Cannot access storage of TensorWrapper".
+    # Without the cache, the table is just a constant of the graph.
+    if is_compiling():
+        return table(device=device, dtype=dtype)
+
+    try:
+        per_table = _TABLE_CACHE.setdefault(table, {})
+    except TypeError:  # not weakly referenceable
+        return table(device=device, dtype=dtype)
+
+    key = (device, dtype)
+    cached = per_table.get(key)
+    if cached is None:
+        # Build outside active `torch.func` layers so a cold cache filled
+        # under `jacrev`/`jacfwd`/`vmap` always stores a plain Tensor.
+        with without_transforms():
+            cached = unwrap_primal(table(device=device, dtype=dtype))
+        per_table[key] = cached
+    return cached
+
+
 def resolve_table(table: Tensor | TableFunction, like: Tensor) -> Tensor:
     """
     Resolve a per-element table on the device and dtype of `like`.
 
     A :class:`Tensor` is just moved with :meth:`Tensor.to` (a no-op if it is
-    already on the right device and dtype). A
-    :class:`~tad_mctc.typing.TableFunction` is called once per device and
-    dtype, and the table it builds is cached for as long as the function
-    itself exists.
+    already on the right device and dtype). A :class:`TableFunction` is called
+    once per device and dtype, and the table it builds is cached for as long as
+    the function itself exists.
 
     The cache is bypassed while ``torch.compile`` traces, where the table is
     simply built as part of the graph, and for functions that cannot be
@@ -83,27 +180,54 @@ def resolve_table(table: Tensor | TableFunction, like: Tensor) -> Tensor:
         read-only: it is shared, via the cache, with every other call
         site that resolves the same table on the same device and dtype.
     """
-    if isinstance(table, Tensor):
-        return table.to(device=like.device, dtype=like.dtype)
+    return _resolve_cached(table, like.device, like.dtype)
 
-    # A cold cache filled while tracing would make the table an output of
-    # the graph. Inside a `torch.func` transform (e.g.
-    # `torch.compile(jacrev(...))`), that output is a functorch wrapper,
-    # which fails to compile with "Cannot access storage of TensorWrapper".
-    # Without the cache, the table is just a constant of the graph.
-    if is_compiling():
-        return table(device=like.device, dtype=like.dtype)
 
-    try:
-        per_table = _TABLE_CACHE.setdefault(table, {})
-    except TypeError:  # not weakly referenceable
-        return table(device=like.device, dtype=like.dtype)
+def lookup_table(
+    table: Tensor | TableFunction,
+    numbers: Tensor,
+    *,
+    device: torch.device | str | None = None,
+    dtype: torch.dtype | None = None,
+) -> Tensor:
+    """
+    Look up atomic constants for ``numbers`` from a cached per-element (1D) or
+    pairwise (2D) table.
 
-    key = (like.device, like.dtype)
-    cached = per_table.get(key)
-    if cached is None:
-        # A table built inside a `jacrev`/`jacfwd` is wrapped at that level,
-        # and would escape it from the cache (see `unwrap_primal`).
-        cached = unwrap_primal(table(device=like.device, dtype=like.dtype))
-        per_table[key] = cached
-    return cached
+    Resolves ``table`` through the shared process-wide table cache on
+    ``numbers.device`` (unless ``device`` is given explicitly) and ``dtype``
+    (defaulting to ``table.dtype`` for a :class:`Tensor`, the table's own
+    default dtype for built-in table factories, or ``torch.double`` for
+    untagged :class:`TableFunction` callables). Because advanced indexing
+    allocates a new tensor, callers may safely mutate the returned tensor
+    without affecting the cache.
+
+    Parameters
+    ----------
+    table : Tensor | TableFunction
+        Per-element 1D table of shape ``(max_z + 1,)`` or pairwise 2D table of
+        shape ``(max_z + 1, max_z + 1)``, or a :class:`TableFunction` building
+        one.
+    numbers : Tensor
+        Atomic numbers of shape ``(..., nat)``.
+    device : torch.device | str | None, optional
+        Target device for the lookup result. Defaults to ``numbers.device``.
+    dtype : torch.dtype | None, optional
+        Target dtype for the table values. Defaults to the table's own dtype
+        (or ``torch.double`` for untagged callables).
+
+    Returns
+    -------
+    Tensor
+        Gathered atomic constants of shape ``(..., nat)`` for a 1D table or
+        ``(..., nat, nat)`` for a 2D pairwise table.
+    """
+    target_device = (
+        numbers.device if device is None else normalize_device(device)
+    )
+    target_dtype = _default_dtype(table) if dtype is None else dtype
+    resolved = _resolve_cached(table, target_device, target_dtype)
+    idx = numbers.to(device=target_device)
+    if resolved.ndim == 2:
+        return resolved[idx.unsqueeze(-1), idx.unsqueeze(-2)]
+    return resolved[idx]

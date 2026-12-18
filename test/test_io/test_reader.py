@@ -20,6 +20,7 @@ Test the general file reader.
 
 from __future__ import annotations
 
+import io
 import tempfile
 from pathlib import Path
 
@@ -331,7 +332,7 @@ def test_types(dtype: torch.dtype, file: str) -> None:
     numbers, positions = structure.numbers, structure.positions
 
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 ################################################################################
@@ -345,12 +346,15 @@ def _poscar_reference() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
                 [0.5, 0.5, 0.0],
                 [0.0, 0.5, 0.5],
                 [0.5, 0.0, 0.5],
-            ]
+            ],
+            dtype=torch.double,
         )
         * 3.7
         * length.AA2AU
     )
-    frac = torch.tensor([[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]])
+    frac = torch.tensor(
+        [[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]], dtype=torch.double
+    )
     ref_positions = frac @ ref_lattice
     return ref_numbers, ref_positions, ref_lattice
 
@@ -368,8 +372,8 @@ def test_read_poscar_dispatch_by_filename(ftype: str | None) -> None:
 
     ref_numbers, ref_positions, ref_lattice = _poscar_reference()
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("suffix", ["poscar", "vasp", "contcar"])
@@ -392,8 +396,8 @@ def test_read_poscar_dispatch_by_extension(suffix: str) -> None:
 
     ref_numbers, ref_positions, ref_lattice = _poscar_reference()
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_structure_poscar_lattice() -> None:
@@ -439,10 +443,10 @@ def test_read_aims_dispatch_by_filename(ftype: str | None) -> None:
     numbers, positions = result.numbers, result.positions
 
     assert (numbers == torch.tensor([6, 1])).all()
-    ref_positions = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]) * (
-        length.AA2AU
-    )
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    ref_positions = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=torch.double
+    ) * (length.AA2AU)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_structure_aims_periodic() -> None:
@@ -539,7 +543,53 @@ def test_read_structure_chrg_uhf_sidecars() -> None:
         structure = read.read_structure(filepath)
 
     assert isinstance(structure, Structure)
+    assert structure.positions.dtype == torch.double
     assert structure.charge is not None
-    assert structure.charge.item() == pytest.approx(1.0)
+    assert structure.charge.dtype == torch.double
+    assert structure.charge.item() == 1
     assert structure.uhf is not None
     assert structure.uhf.item() == 2
+
+
+################################################################################
+
+
+def test_read_from_fileobj_nameless_stream() -> None:
+    """``read_from_fileobj`` works on nameless in-memory streams such as
+    ``io.StringIO`` when ``ftype`` is supplied (case-insensitively), and
+    raises ``ValueError`` (not ``AttributeError``) when ``ftype`` is omitted."""
+    xyz_text = "2\n\nO 0.0 0.0 0.0\nH 1.0 0.0 0.0\n"
+
+    for ftype in ("xyz", "XYZ"):
+        structure = read.read_from_fileobj(io.StringIO(xyz_text), ftype)
+        assert (structure.numbers == torch.tensor([8, 1])).all()
+        assert structure.positions.shape == (2, 3)
+
+    with pytest.raises(ValueError, match="Cannot infer filetype"):
+        read.read_from_fileobj(io.StringIO(xyz_text))
+
+
+def test_read_explicit_ftype_overrides_bare_filename(tmp_path: Path) -> None:
+    """An explicit ``ftype`` takes precedence over bare filenames like
+    ``coord`` rather than being silently overridden by them."""
+    coord_named = tmp_path / "coord"
+    coord_named.write_text(
+        "2\n\nO 0.0 0.0 0.0\nH 1.0 0.0 0.0\n", encoding="utf-8"
+    )
+
+    structure = read.read(coord_named, ftype="xyz")
+    assert (structure.numbers == torch.tensor([8, 1])).all()
+
+    with pytest.raises(ValueError, match="Unknown filetype"):
+        read.read(coord_named, ftype="something")
+
+
+def test_format_registry_lazy_entries_resolve() -> None:
+    """Every lazy reader/writer reference in ``_formats`` resolves cleanly."""
+    from tad_mctc.io import _formats
+
+    for spec in _formats._FORMAT_SPECS:
+        if spec.reader is not None:
+            assert callable(_formats.resolve_reader(spec.extensions[0]))
+        if spec.writer is not None:
+            assert callable(_formats.resolve_writer(spec.extensions[0]))

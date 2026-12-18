@@ -31,18 +31,16 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-import torch
-
-from ..tools.compile import is_compiling, reject_forward_mode
 from ..typing import Tensor
-from ._function import vmap_to_front
-from .nested import nested_jvp
+from ._function import CustomFunction, vmap_to_front
 
 __all__ = ["attach_gradient"]
 
 
-class _AttachGradientReverse(torch.autograd.Function):
-    """Value of ``function(x)`` with the supplied gradient (reverse mode)."""
+class _AttachGradient(CustomFunction):
+    """Value of ``function(x)`` with the supplied gradient."""
+
+    compile_name = "attach_gradient"
 
     @staticmethod
     def forward(
@@ -54,14 +52,23 @@ class _AttachGradientReverse(torch.autograd.Function):
     def setup_context(ctx: Any, inputs: Any, output: Tensor) -> None:
         x, gradient, _ = inputs
         ctx.event_dims = x.ndim - output.ndim
-        ctx.save_for_backward(gradient)
-        ctx.save_for_forward(gradient)
+        CustomFunction.save(ctx, gradient)
 
     @staticmethod
     def backward(ctx: Any, grad: Tensor) -> tuple[Tensor, None, None]:
-        (gradient,) = ctx.saved_tensors
+        (gradient,) = CustomFunction.saved(ctx)
         grad = grad.reshape(*grad.shape, *(1,) * ctx.event_dims)
         return grad * gradient, None, None
+
+    @staticmethod
+    def jvp(
+        ctx: Any, x_dot: Tensor, gradient_dot: Tensor | None, _: None
+    ) -> Tensor:
+        (gradient,) = CustomFunction.saved(ctx)
+        product = gradient * x_dot
+        if ctx.event_dims == 0:
+            return product
+        return product.sum(tuple(range(-ctx.event_dims, 0)))
 
     @staticmethod
     def vmap(
@@ -80,21 +87,6 @@ class _AttachGradientReverse(torch.autograd.Function):
             ),
             0,
         )
-
-
-class _AttachGradient(_AttachGradientReverse):
-    """Adds the forward-mode rule (not supported by Dynamo)."""
-
-    @staticmethod
-    @nested_jvp
-    def jvp(
-        ctx: Any, x_dot: Tensor, gradient_dot: Tensor | None, _: None
-    ) -> Tensor:
-        (gradient,) = ctx.saved_tensors
-        product = gradient * x_dot
-        if ctx.event_dims == 0:
-            return product
-        return product.sum(tuple(range(-ctx.event_dims, 0)))
 
 
 def attach_gradient(
@@ -152,13 +144,5 @@ def attach_gradient(
         raise ValueError(
             f"The gradient (shape {tuple(gradient.shape)}) must have the "
             f"shape of the input (shape {tuple(x.shape)})."
-        )
-    if is_compiling():  # pragma: no cover - Dynamo-traced
-        # Dynamo would differentiate `function` instead of using `gradient`
-        reject_forward_mode("attach_gradient", x, gradient)
-        # Dynamo drops the derivatives of Function inputs that are graph
-        # inputs themselves (see `tad_mctc.storch.linsolve`); a view avoids it.
-        return _AttachGradientReverse.apply(
-            x.view_as(x), gradient.view_as(gradient), function
         )
     return _AttachGradient.apply(x, gradient, function)

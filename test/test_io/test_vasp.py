@@ -94,8 +94,8 @@ def test_read_cartesian_vasp5(dtype: torch.dtype) -> None:
     )
 
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_direct_vasp5() -> None:
@@ -138,8 +138,8 @@ def test_read_direct_vasp5() -> None:
     ref_positions = frac @ ref_lattice
 
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_pre_vasp5_format() -> None:
@@ -201,7 +201,7 @@ def test_read_selective_dynamics() -> None:
     )
 
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_scaling_factor() -> None:
@@ -228,8 +228,8 @@ def test_read_scaling_factor() -> None:
     ref_lattice = torch.eye(3, **dd) * 2.0 * length.AA2AU
     ref_positions = torch.tensor([[0.5, 0.5, 0.5]], **dd) * 2.0 * length.AA2AU
 
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_single_char_symbol() -> None:

@@ -23,18 +23,30 @@ Removal of the wrappers that ``torch.func`` transforms put around tensors.
 
 from __future__ import annotations
 
-from types import TracebackType
-from typing import Any
+import contextlib
+from collections.abc import Iterator
+from typing import TypeVar
 
-import torch
+from torch.utils import _pytree as pytree
 
 from ..tools.compile import is_compiling
 from ..typing import Tensor
+from . import _runtime
+from .checks import is_vmapped
 
-__all__ = ["unwrap_all", "unwrap_primal", "without_transforms"]
+__all__ = [
+    "host_all",
+    "host_any",
+    "outside_transforms",
+    "unwrap_all",
+    "unwrap_primal",
+    "without_transforms",
+]
+
+_T = TypeVar("_T")
 
 
-class without_transforms:
+class without_transforms(_runtime.TransformStackGuard):
     """
     Context manager that temporarily sets aside every active ``torch.func``
     transform layer.
@@ -46,36 +58,10 @@ class without_transforms:
     with no allocations.
     """
 
-    __slots__ = ("_popped",)
+    __slots__ = ()
 
     def __init__(self) -> None:
-        self._popped: list[Any] | None = None
-
-    def __enter__(self) -> None:
-        ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
-        if ft.peek_interpreter_stack() is None:
-            return
-
-        popped: list[Any] = []
-        while ft.peek_interpreter_stack() is not None:
-            popped.append(ft.pop_dynamic_layer_stack())
-
-        self._popped = popped
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        if self._popped is None:
-            return
-
-        ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
-        for layer in reversed(self._popped):
-            ft.push_dynamic_layer_stack(layer)
-
-        self._popped = None
+        super().__init__(pop_on_enter=True, above_level=None)
 
 
 def unwrap_all(x: Tensor) -> Tensor:
@@ -100,9 +86,8 @@ def unwrap_all(x: Tensor) -> Tensor:
     if is_compiling():
         return x
 
-    ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
-    while ft.is_functorch_wrapped_tensor(x):
-        x = ft.get_unwrapped(x)
+    while _runtime.is_wrapped(x):
+        x = _runtime.unwrap_one(x)
 
     return x
 
@@ -142,32 +127,23 @@ def unwrap_primal(x: Tensor) -> Tensor:
     if is_compiling():
         return x.detach()
 
-    ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
     cur = x
-    while ft.is_gradtrackingtensor(cur):
-        cur = ft.get_unwrapped(cur)
+    while _runtime.is_grad_tracking(cur):
+        cur = _runtime.unwrap_one(cur)
 
-    if ft.is_batchedtensor(cur):
+    if _runtime.is_batched(cur):
         # Pop transform layers above `cur`'s `vmap` level so `.detach()` runs
         # at `cur`'s own `vmap` level instead of being re-wrapped by an inner
         # `jacrev`/`jacfwd` layer.
-        lvl = ft.maybe_get_level(cur)
-        popped: list[Any] = []
-        while (top := ft.peek_interpreter_stack()) is not None and (
-            top.level() > lvl
+        with _runtime.TransformStackGuard(
+            above_level=_runtime.wrapper_level(cur)
         ):
-            popped.append(ft.pop_dynamic_layer_stack())
-
-        try:
             # If the stack is empty (e.g. inside `without_transforms`), a
             # `BatchedTensor` cannot run ops; return it as-is.
-            if ft.peek_interpreter_stack() is None:
+            if not _runtime.has_functorch_stack():
                 return cur
 
             return cur.detach()
-        finally:
-            for layer in reversed(popped):
-                ft.push_dynamic_layer_stack(layer)
 
     # Non-differentiable dtypes cannot carry forward-AD duals or require grad;
     # return without `.detach()`, which would re-wrap inside active `jacrev`.
@@ -177,8 +153,112 @@ def unwrap_primal(x: Tensor) -> Tensor:
     # Pop active functorch layers so eager forward-AD duals are unpacked
     # cleanly without dispatching `aten::_unpack_dual` through `vmap`.
     with without_transforms():
-        primal, tangent = torch.autograd.forward_ad.unpack_dual(cur)
+        primal, tangent = _runtime.unpack_dual(cur)
         if tangent is None and not primal.requires_grad:
             return primal
 
         return primal.detach()
+
+
+@contextlib.contextmanager
+def outside_transforms(
+    value: _T,
+    *,
+    all_layers: bool = False,
+    vmap_error: str | None = None,
+) -> Iterator[_T]:
+    """
+    Temporarily step outside active ``torch.func`` transform layers and yield
+    ``value`` with its tensor leaves unwrapped.
+
+    Accepts a single :class:`~torch.Tensor` or any registered pytree (e.g. a
+    tuple of tensors, or a :class:`~tad_mctc.tree.Node` such as
+    :class:`~tad_mctc.io.structure.Structure`). When no leaf changes (such as
+    in plain eager mode on detached tensors), the original object is yielded
+    without rebuilding the container.
+
+    Parameters
+    ----------
+    value : _T
+        Tensor or pytree to unwrap.
+    all_layers : bool, optional
+        If ``True``, unwrap every wrapper via :func:`unwrap_all` (including
+        ``vmap`` ``BatchedTensor`` layers) for whole-batch host reads. If
+        ``False`` (default), unwrap primals via :func:`unwrap_primal`.
+    vmap_error : str | None, optional
+        If provided, check every tensor leaf with :func:`is_vmapped` before
+        stepping outside transforms and raise ``RuntimeError(vmap_error)`` if
+        any leaf is ``vmap``-batched.
+
+    Yields
+    ------
+    _T
+        ``value`` with its tensor leaves unwrapped.
+
+    Raises
+    ------
+    RuntimeError
+        If ``vmap_error`` is set and any tensor leaf is ``vmap``-batched.
+    """
+    unwrap_fn = unwrap_all if all_layers else unwrap_primal
+
+    if isinstance(value, Tensor):
+        if vmap_error is not None and is_vmapped(value):
+            raise RuntimeError(vmap_error)
+        with without_transforms():
+            yield unwrap_fn(value)  # type: ignore[misc]
+        return
+
+    if (
+        isinstance(value, tuple)
+        and type(value) is tuple
+        and all(item is None or isinstance(item, Tensor) for item in value)
+    ):
+        if vmap_error is not None and any(
+            isinstance(item, Tensor) and is_vmapped(item) for item in value
+        ):
+            raise RuntimeError(vmap_error)
+        with without_transforms():
+            unwrapped_tuple = tuple(
+                unwrap_fn(item) if isinstance(item, Tensor) else None
+                for item in value
+            )
+            if all(new is old for new, old in zip(unwrapped_tuple, value)):
+                yield value
+            else:
+                yield unwrapped_tuple  # type: ignore[misc]
+        return
+
+    leaves, spec = pytree.tree_flatten(value)
+    if vmap_error is not None and any(
+        isinstance(leaf, Tensor) and is_vmapped(leaf) for leaf in leaves
+    ):
+        raise RuntimeError(vmap_error)
+
+    with without_transforms():
+        unwrapped = [
+            unwrap_fn(leaf) if isinstance(leaf, Tensor) else leaf
+            for leaf in leaves
+        ]
+        if all(new is old for new, old in zip(unwrapped, leaves)):
+            yield value
+        else:
+            yield pytree.tree_unflatten(unwrapped, spec)
+
+
+def host_any(mask: Tensor) -> bool:
+    """
+    Whether any element of ``mask`` is set, read on the host across all
+    ``torch.func`` transform layers (including ``vmap``).
+    """
+    with without_transforms():
+        return bool(unwrap_all(mask).any())
+
+
+def host_all(mask: Tensor) -> bool:
+    """
+    Whether all elements of ``mask`` are set, read on the host across all
+    ``torch.func`` transform layers (including ``vmap``).
+    """
+    with without_transforms():
+        return bool(unwrap_all(mask).all())

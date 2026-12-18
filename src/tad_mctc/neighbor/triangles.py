@@ -51,7 +51,8 @@ not traced again. Its evaluation is fixed-shape tensor algebra (a
 and ``torch.compile(fullgraph=True)``. Only the build is data dependent.
 
 The index is pure index math over the pairs: no three-body physics, which
-is the consumer's (e.g. the Axilrod-Teller-Muto dispersion term). It can also
+is the consumer's (e.g. the Axilrod-Teller-Muto dispersion term; one form of
+it has an optional native evaluation, :mod:`tad_mctc.neighbor.atm`). It can also
 be built from bare pairs of other points than atoms
 (:meth:`Triangles.from_pairs`), e.g. of clusters of atoms.
 
@@ -64,22 +65,26 @@ chunk by chunk, from :meth:`Triangles.chunk`.
 
 from __future__ import annotations
 
+import functools
 import math
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 from torch.utils import _pytree as pytree
 
+from ..batch.sorting import rank_in_groups
+from ..io.structure import Structure
 from ..tree import Node, child, context
 from ..tree.utils import combine
 from ..typing import Tensor
-from ._tiles import _rank
-from .list import _IDX_DTYPE, _IDX_MAX, NeighborList, _bucket_capacity
-
-if TYPE_CHECKING:
-    from ..io.structure import Structure
+from . import _native
+from ._pair_filter import _IDX_DTYPE, _IDX_MAX
+from .list import NeighborList, _bucket_capacity
 
 __all__ = ["TriangleChunk", "Triangles"]
+
+_PAD_KEY = torch.iinfo(torch.int64).max
+"""Sentinel key stored in padding entries of :attr:`Triangles.key`."""
 
 
 class TriangleChunk(NamedTuple):
@@ -260,12 +265,38 @@ class Triangles(Node):
             capacity=capacity,
         )
 
-        index = cls(
-            pairs=pytree.tree_map(lambda t: t[0], nbl) if stacked else nbl,
-            **_row(fields, 0),
+        return cls._from_fields(
+            fields,
+            pairs=nbl,
             capacity=capacity,
             n_point=n_point,
             periodic=shift is not None,
+            stacked=stacked,
+        )
+
+    @classmethod
+    def _from_fields(
+        cls,
+        fields: dict[str, Tensor],
+        *,
+        pairs: NeighborList | None,
+        capacity: int,
+        n_point: int,
+        periodic: bool,
+        stacked: bool,
+    ) -> Triangles:
+        """Build a single or stacked :class:`Triangles` from `_index` fields."""
+        first_pairs = (
+            pytree.tree_map(lambda t: t[0], pairs)
+            if stacked and pairs is not None
+            else pairs
+        )
+        index = cls(
+            pairs=first_pairs,
+            **_row(fields, 0),
+            capacity=capacity,
+            n_point=n_point,
+            periodic=periodic,
         )
         if not stacked:
             return index
@@ -274,8 +305,9 @@ class Triangles(Node):
         # those of all systems: constructing the stack directly would check
         # it against the shapes of the index of one system.
         leaves = {f".{name}": value for name, value in fields.items()}
-        for path, leaf in pytree.tree_flatten_with_path(nbl)[0]:
-            leaves[".pairs" + pytree.keystr(path)] = leaf
+        if pairs is not None:
+            for path, leaf in pytree.tree_flatten_with_path(pairs)[0]:
+                leaves[".pairs" + pytree.keystr(path)] = leaf
         return combine(leaves, index)
 
     @classmethod
@@ -288,12 +320,19 @@ class Triangles(Node):
         *,
         n_point: int,
         capacity: int | None = None,
+        n_slot: int | None = None,
+        system: Tensor | None = None,
+        n_system: int = 1,
     ) -> Triangles:
         """
         The index of the triangles of bare pairs ``(idx_i, idx_j, shift)``,
         each stored once (see :class:`~tad_mctc.neighbor.list.NeighborList`),
         e.g. of clusters of atoms rather than of atoms. :attr:`slot` then
-        numbers the given pairs.
+        numbers the given pairs (of each system).
+
+        The entries beyond the pairs are padding, as those of a list's
+        empty slots: slot, centre and other zero, never a side of a
+        candidate.
 
         Parameters
         ----------
@@ -302,54 +341,104 @@ class Triangles(Node):
         shift : Tensor | None
             The image shift of each pair, ``(n, 3)``, ``None`` without.
         n_point : int
-            The number of points.
+            The number of points (of each system).
         capacity : int | None, optional
             See :meth:`build`.
+        n_slot : int | None, optional
+            The number of entries (of every system), at least that of the
+            pairs, fixed, e.g. to keep the shapes over a molecular
+            dynamics. Defaults to the number of pairs (of the system with
+            the most), rounded up as the capacity is.
+        system : Tensor | None, optional
+            The system of each pair, ``(n,)``, for the index of each system
+            of a batch, stacked along a leading dimension as :meth:`build`
+            gives them for stacked lists (for ``vmap``); the points of each
+            system are numbered from zero. ``None`` for one system.
+        n_system : int, optional
+            The number of systems, with `system`. Defaults to one.
 
         Returns
         -------
         Triangles
-            The index, without a list.
+            The index, or the stacked indices of the systems, without a
+            list.
 
         Raises
         ------
         TypeError
             If the points or shifts are not integers.
         ValueError
-            If a point is not in ``[0, n_point)``, or see :meth:`build`.
+            If a point is not in ``[0, n_point)``, the pairs (of a system)
+            are more than `n_slot`, or see :meth:`build`.
         """
         _check_points(idx_i, idx_j, shift, n_point)
-        n = idx_i.shape[0]
+        stacked = system is not None
+        if system is None:
+            most = idx_i.shape[0]
+            system = torch.zeros(most, dtype=torch.long, device=idx_i.device)
+            slot = torch.arange(most, device=idx_i.device)
+        else:
+            # by system, as the index stores them, in the given order within
+            # each, which the slots number
+            order = torch.argsort(system, stable=True)
+            idx_i, idx_j, system = idx_i[order], idx_j[order], system[order]
+            if shift is not None:
+                shift = shift[order]
+
+            counts = torch.bincount(system, minlength=n_system)
+            most = int(counts.max()) if counts.numel() else 0
+            slot = rank_in_groups(system, counts)
+
+        if n_slot is None:
+            n_slot = _bucket_capacity(most)
+        elif n_slot < most:
+            raise ValueError(
+                f"{most} pairs (of a system) do not fit into {n_slot} slots."
+            )
+
         fields, capacity = _index(
             idx_i,
             idx_j,
             shift,
-            slot=torch.arange(n, device=idx_i.device),
-            system=torch.zeros(n, dtype=torch.long, device=idx_i.device),
-            n_system=1,
+            slot=slot,
+            system=system,
+            n_system=n_system,
             n_point=n_point,
-            n_slot=n,
+            n_slot=n_slot,
             capacity=capacity,
         )
-        return cls(
+        return cls._from_fields(
+            fields,
             pairs=None,
-            **_row(fields, 0),
             capacity=capacity,
             n_point=n_point,
             periodic=shift is not None,
+            stacked=stacked,
         )
 
-    def chunk(self, start: int, size: int) -> TriangleChunk:
+    def chunk(
+        self, start: int, size: int, *, compact: bool = False
+    ) -> TriangleChunk:
         """
         The candidates ``start`` to ``start + size``, fixed in shape: tensor
         algebra on the index, which survives ``vmap`` and
         ``torch.compile(fullgraph=True)``. Those beyond the real candidates,
-        also beyond :attr:`capacity`, are not `valid`.
+        also beyond :attr:`capacity`, are not `valid`. On a CPU, the native
+        extension decodes them if :func:`._native.is_available` is true
+        (including under ``vmap`` and ``torch.compile``), value for value the
+        same.
 
         Parameters
         ----------
         start, size : int
             The first candidate and the number of candidates.
+        compact : bool, optional
+            Only the triangles among the candidates, all `valid`, in the
+            order of the candidates. Their number depends on the data, so
+            eagerly only, not under ``vmap`` or ``torch.compile``. On a
+            CPU, the native extension decodes them if it is requested and
+            loads (see :mod:`tad_mctc.neighbor._native`), with the same
+            result. Defaults to ``False``.
 
         Returns
         -------
@@ -367,55 +456,82 @@ class Triangles(Node):
                 f"A chunk needs a non-negative 'start' and 'size', not "
                 f"{start} and {size}."
             )
+
         n_entry = self.slot.shape[-1]
         if n_entry == 0 and size > 0:
             raise ValueError(
                 "An index without entries has no candidates: only an empty "
                 "chunk."
             )
-        last = max(n_entry - 1, 0)
 
-        flat = torch.arange(start, start + size, device=self.first.device)
-        valid = flat < self.first[-1]
+        c, j, k, a, b, s, valid = decode_candidates(
+            *self._raw_fields(),
+            n_point=self.n_point,
+            start=start,
+            size=size,
+            compact=compact,
+        )
+        if valid is None:
+            valid = torch.ones_like(c, dtype=torch.bool)
+        return TriangleChunk(c, j, k, a, b, s, valid)
 
-        # The entry whose candidates hold `flat`: the last one starting at
-        # or before it. Entries without candidates start where the next one
-        # does, and `right=True` passes them.
-        a = torch.searchsorted(self.first, flat, right=True) - 1
-        a = a.clamp(0, last)
-        b = (a + 1 + flat - self.first.index_select(0, a)).clamp(0, last)
-
-        idx_c = self.centre.index_select(0, a).long()
-        idx_j = self.other.index_select(0, a).long()
-        idx_k = self.other.index_select(0, b).long()
-
-        # The closing side, from `j` to `k`: the entries of a centre are
-        # sorted by their other point, so `(j, S_j) < (k, S_k)`, and the
-        # side is already from its smaller point, with the shift
-        # `S_k - S_j`, by the linearity of the codes.
-        key = _key(
-            idx_j,
-            idx_k,
-            (
-                self.code.index_select(0, b) - self.code.index_select(0, a)
-                if self.periodic
-                else None
-            ),
-            self.n_point,
+    def _raw_fields(
+        self,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor, Tensor]:
+        """Raw index tensors ``(first, centre, other, code, key, base)``
+        with ``code`` set to ``None`` for non-periodic indices."""
+        return (
+            self.first,
+            self.centre,
+            self.other,
+            self.code if self.periodic else None,
+            self.key,
             self.base,
         )
-        jk = torch.searchsorted(self.key, key).clamp(0, last)
-        found = self.key.index_select(0, jk) == key
 
-        return TriangleChunk(
-            idx_c=idx_c,
-            idx_j=idx_j,
-            idx_k=idx_k,
-            side_cj=a,
-            side_ck=b,
-            side_jk=jk,
-            valid=valid & found,
+    @functools.cached_property
+    def _n_code(self) -> int:
+        """Shift-code radix ``base ** 3`` (``1`` for non-periodic indices)."""
+        return int(self.base.item()) ** 3 if self.periodic else 1
+
+    def _kernel_args(
+        self,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor, int, int]:
+        """Unpacked index arguments for native CPU and CUDA Triton kernels."""
+        return (
+            self.first,
+            self.centre,
+            self.other,
+            self.code if self.periodic else None,
+            self.key,
+            self.n_point,
+            self._n_code,
         )
+
+    @functools.cached_property
+    def centre_offsets(self) -> tuple[Tensor, int]:
+        """
+        CSR offsets ``(n_point + 1,)`` of the real entries per centre
+        (padding entries excluded) and the maximum real degree per centre.
+
+        Computed lazily on first access and cached on this index; copies
+        created by :meth:`to`, :meth:`replace`, or pytree unflattening
+        recompute from their own tensors.
+        """
+        if self.centre.dim() != 1:
+            raise ValueError(
+                "centre_offsets is only defined for a single Triangles index, "
+                f"not a stacked one of shape {tuple(self.centre.shape)}."
+            )
+        real = self.key != _PAD_KEY
+        owner = torch.where(real, self.centre.long(), self.n_point)
+        points = torch.arange(
+            self.n_point + 1, device=owner.device, dtype=owner.dtype
+        )
+        begin = torch.searchsorted(owner, points)
+        counts = begin[1:] - begin[:-1]
+        most = int(counts.max().item()) if counts.numel() > 0 else 0
+        return begin, most
 
     def check_compatible(self, structure: Structure, cutoff: float) -> None:
         """
@@ -439,6 +555,120 @@ class Triangles(Node):
         return self.pairs
 
 
+def _decode_candidates_torch(
+    first: Tensor,
+    centre: Tensor,
+    other: Tensor,
+    code: Tensor | None,
+    key: Tensor,
+    base: Tensor,
+    *,
+    n_point: int,
+    start: int,
+    size: int,
+    compact: bool = False,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
+    """Pure-PyTorch candidate decoding (fixed-shape or compacted)."""
+    last = max(centre.shape[-1] - 1, 0)
+    flat = torch.arange(start, start + size, device=first.device)
+    valid = flat < first[-1]
+    # The entry whose candidates hold `flat`: the last one starting at or
+    # before it. Entries without candidates start where the next one does,
+    # and `right=True` passes them.
+    a = (torch.searchsorted(first, flat, right=True) - 1).clamp(0, last)
+    b = (a + 1 + flat - first.index_select(0, a)).clamp(0, last)
+    j = other.index_select(0, a).long()
+    k = other.index_select(0, b).long()
+    # The closing side, from `j` to `k`: entries of a centre are sorted by
+    # their other point, so `(j, S_j) < (k, S_k)`, and the side is already
+    # from its smaller point with shift `S_k - S_j`, by linearity of codes.
+    shift = (
+        code.index_select(0, b) - code.index_select(0, a)
+        if code is not None
+        else None
+    )
+    want = _key(j, k, shift, n_point, base)
+    s = torch.searchsorted(key, want).clamp(0, last)
+    valid = valid & (key.index_select(0, s) == want)
+    if compact:
+        keep = valid.nonzero().squeeze(-1)
+        a = a.index_select(0, keep)
+        b = b.index_select(0, keep)
+        s = s.index_select(0, keep)
+        c = centre.index_select(0, a).long()
+        j = j.index_select(0, keep)
+        k = k.index_select(0, keep)
+        return c, j, k, a, b, s, None
+    c = centre.index_select(0, a).long()
+    return c, j, k, a, b, s, valid
+
+
+def decode_candidates(
+    first: Tensor,
+    centre: Tensor,
+    other: Tensor,
+    code: Tensor | None,
+    key: Tensor,
+    base: Tensor,
+    *,
+    n_point: int,
+    start: int,
+    size: int,
+    compact: bool = False,
+    use_native: bool | None = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
+    """
+    Decode candidate triangles ``start`` to ``start + size`` from raw
+    :class:`Triangles` index tensors.
+
+    With ``compact=True``, returns only valid triangles with ``valid=None``
+    (data-dependent length, eager only). With ``compact=False``, returns all
+    ``size`` candidates and their boolean ``valid`` mask (fixed shape, safe
+    under ``vmap`` and ``torch.compile``). Uses the native CPU extension when
+    available.
+    """
+    native_ok = (
+        first.device.type == "cpu" and _native.is_available()
+        if use_native is None
+        else use_native
+    )
+    if native_ok:
+        if compact:
+            native = _native.triangles_native(
+                first,
+                centre,
+                other,
+                code,
+                key,
+                base,
+                n_point=n_point,
+                start=start,
+                size=size,
+            )
+            if native is not None:
+                c, j, k, a, b, s = native
+                return c, j, k, a, b, s, None
+        else:
+            rows, valid = _native.triangle_candidates(
+                first, centre, other, code, key, base, n_point, start, size
+            )
+            c, j, k, a, b, s = rows.unbind(0)
+            return c, j, k, a, b, s, valid
+
+    return _decode_candidates_torch(
+        first,
+        centre,
+        other,
+        code,
+        key,
+        base,
+        n_point=n_point,
+        start=start,
+        size=size,
+        compact=compact,
+    )
+
+
 def _check_points(
     idx_i: Tensor, idx_j: Tensor, shift: Tensor | None, n_point: int
 ) -> None:
@@ -452,8 +682,10 @@ def _check_points(
             or values.dtype == torch.bool
         ):
             raise TypeError(f"'{name}' must be integers, not {values.dtype}.")
+
     if idx_i.numel() == 0:
         return
+
     ends = (idx_i.min(), idx_j.min(), idx_i.max(), idx_j.max())
     low_i, low_j, high_i, high_j = torch.stack(ends).tolist()
     if min(low_i, low_j) < 0 or max(high_i, high_j) >= n_point:
@@ -556,7 +788,7 @@ def _index(
     # degree `d` pairs with the `d - 1 - a` entries after it.
     group = system * n_point + centre
     degree = torch.bincount(group, minlength=n_system * n_point)
-    count = degree[group] - 1 - _rank(group, degree)
+    count = degree[group] - 1 - rank_in_groups(group, degree)
 
     # The entries of each system, from the first, padded to `n_slot`. For
     # one system, they already are in order, from the first.
@@ -568,7 +800,9 @@ def _index(
             return torch.cat([values, rest])[None]
 
     else:
-        rank = _rank(system, torch.bincount(system, minlength=n_system))
+        rank = rank_in_groups(
+            system, torch.bincount(system, minlength=n_system)
+        )
 
         def padded(values: Tensor, fill: int) -> Tensor:
             out = values.new_full((n_system, n_slot), fill)
@@ -596,7 +830,7 @@ def _index(
             if code is not None
             else idx_i.new_zeros(1, 1).expand(n_system, n_slot)
         ),
-        "key": padded(key, torch.iinfo(torch.long).max),
+        "key": padded(key, _PAD_KEY),
         "first": first,
         "base": torch.full((n_system,), base, device=device),
     }

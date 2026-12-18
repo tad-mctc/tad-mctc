@@ -47,11 +47,9 @@ from typing import Any, Literal
 
 import torch
 
-from ...autograd._function import vmap_to_front
-from ...autograd.nested import nested_jvp
-from ...tools.compile import is_compiling, reject_forward_mode
+from ...autograd._function import CustomFunction, vmap_to_front
 from ...typing import Tensor
-from .result import require_real
+from ._common import require_real
 
 __all__ = ["dense_solve"]
 
@@ -77,12 +75,14 @@ def _sym(a: Tensor) -> Tensor:
     return 0.5 * (a + a.mT)
 
 
-class _DenseSolveReverse(torch.autograd.Function):
+class _DenseSolve(CustomFunction):
     """
     ``A X = B`` (or ``A^T X = B``) from the LU or Cholesky factors of ``A``
     (``pivots`` is ``None`` for Cholesky). The matrix ``A`` is an input for
     the derivatives only.
     """
+
+    compile_name = "dense_solve"
 
     @staticmethod
     def forward(
@@ -97,16 +97,19 @@ class _DenseSolveReverse(torch.autograd.Function):
     @staticmethod
     def setup_context(ctx: Any, inputs: Any, output: Tensor) -> None:
         a, _, factor, pivots, transpose = inputs
+        ctx.set_materialize_grads(False)
         ctx.transpose = transpose
         # The output, not a recomputed solution, so that higher derivatives
         # see its dependence on the inputs.
-        ctx.save_for_backward(a, output, factor, pivots)
-        ctx.save_for_forward(a, output, factor, pivots)
+        CustomFunction.save(ctx, a, output, factor, pivots)
 
     @staticmethod
-    def backward(ctx: Any, grad: Tensor) -> tuple[Tensor | None, ...]:
-        a, x, factor, pivots = ctx.saved_tensors
-        adjoint = _apply(a, grad, factor, pivots, not ctx.transpose)
+    def backward(ctx: Any, grad: Tensor | None) -> tuple[Tensor | None, ...]:
+        if grad is None:
+            return None, None, None, None, None
+
+        a, x, factor, pivots = CustomFunction.saved(ctx)
+        adjoint = _DenseSolve.apply(a, grad, factor, pivots, not ctx.transpose)
         grad_a = None
         if ctx.needs_input_grad[0]:
             grad_a = -(x @ adjoint.mT if ctx.transpose else adjoint @ x.mT)
@@ -114,6 +117,30 @@ class _DenseSolveReverse(torch.autograd.Function):
                 # symmetric matrix: only symmetric perturbations
                 grad_a = _sym(grad_a)
         return grad_a, adjoint, None, None, None
+
+    @staticmethod
+    def jvp(
+        ctx: Any,
+        a_dot: Tensor | None,
+        b_dot: Tensor | None,
+        factor_dot: None,
+        pivots_dot: None,
+        transpose_dot: None,
+    ) -> Tensor:
+        del factor_dot, pivots_dot, transpose_dot
+        a, x, factor, pivots = CustomFunction.saved(ctx)
+        if a_dot is None and b_dot is None:
+            return torch.zeros_like(x)
+
+        rhs: Tensor | None = None if b_dot is None else b_dot.expand_as(x)
+        if a_dot is not None:
+            if pivots is None:
+                a_dot = _sym(a_dot)
+            term = (a_dot.mT if ctx.transpose else a_dot) @ x
+            rhs = -term if rhs is None else rhs - term
+
+        assert rhs is not None
+        return _DenseSolve.apply(a, rhs, factor, pivots, ctx.transpose)
 
     @staticmethod
     def vmap(
@@ -132,47 +159,7 @@ class _DenseSolveReverse(torch.autograd.Function):
         if pivots is not None:
             pivots = vmap_to_front(pivots, in_dims[3], size)
 
-        return _apply(a, b, factor, pivots, transpose), 0
-
-
-class _DenseSolve(_DenseSolveReverse):
-    """Adds the forward-mode rule (not supported by Dynamo)."""
-
-    @staticmethod
-    @nested_jvp
-    def jvp(
-        ctx: Any,
-        a_dot: Tensor | None,
-        b_dot: Tensor | None,
-        factor_dot: None,
-        pivots_dot: None,
-        transpose_dot: None,
-    ) -> Tensor:
-        a, x, factor, pivots = ctx.saved_tensors
-        rhs = torch.zeros_like(x) if b_dot is None else b_dot.expand_as(x)
-        # PyTorch passes zeros for a missing tangent; `None` is defensive
-        if a_dot is not None:  # pragma: no branch
-            if pivots is None:
-                a_dot = _sym(a_dot)
-            rhs = rhs - (a_dot.mT if ctx.transpose else a_dot) @ x
-        return _apply(a, rhs, factor, pivots, ctx.transpose)
-
-
-def _apply(
-    a: Tensor,
-    b: Tensor,
-    factor: Tensor,
-    pivots: Tensor | None,
-    transpose: bool,
-) -> Tensor:
-    if is_compiling():  # pragma: no cover - Dynamo-traced
-        reject_forward_mode("dense_solve", a, b)
-        # Dynamo drops derivatives of graph inputs that reach a Function
-        # unused by its `forward`; a view avoids it (see `implicit_solve`).
-        return _DenseSolveReverse.apply(
-            a.view_as(a), b, factor, pivots, transpose
-        )
-    return _DenseSolve.apply(a, b, factor, pivots, transpose)
+        return _DenseSolve.apply(a, b, factor, pivots, transpose), 0
 
 
 def dense_solve(a: Tensor, b: Tensor, method: Method = "lu") -> Tensor:
@@ -256,5 +243,5 @@ def dense_solve(a: Tensor, b: Tensor, method: Method = "lu") -> Tensor:
         else:
             factor = torch.linalg.cholesky(a.detach())
 
-    x = _apply(a, b, factor, pivots, False)
+    x = _DenseSolve.apply(a, b, factor, pivots, False)
     return x.squeeze(-1) if vector else x

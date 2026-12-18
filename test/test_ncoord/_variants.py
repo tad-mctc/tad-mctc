@@ -33,15 +33,17 @@ from __future__ import annotations
 from typing import NamedTuple
 
 from tad_mctc import ncoord
+from tad_mctc.ncoord import PRESETS
 from tad_mctc.ncoord.common import CNModel
 
-PRESETS: dict[str, CNModel] = {
-    name: obj
-    for name, obj in sorted(vars(ncoord).items())
+_DISCOVERED_PRESETS = {
+    name
+    for name, obj in vars(ncoord).items()
     if not name.startswith("_") and isinstance(obj, CNModel)
 }
-"""Every public :class:`~tad_mctc.ncoord.common.CNModel` preset exported by
-:mod:`tad_mctc.ncoord`, keyed by its public name."""
+assert (
+    set(PRESETS) == _DISCOVERED_PRESETS
+), f"tad_mctc.ncoord.PRESETS out of sync: {set(PRESETS) ^ _DISCOVERED_PRESETS}"
 
 
 class Variant(NamedTuple):
@@ -72,8 +74,8 @@ _REF_OVERRIDES: dict[str, CNModel] = {
 }
 
 # Single-precision absolute tolerances for variants whose counting function
-# or EN weighting compounds more `float32` roundoff than `pytest.approx`'s
-# default `1e-6` relative tolerance (see `test_reference._assert_close`).
+# or EN weighting compounds more `float32` roundoff than the `1e-6` relative
+# tolerance in `test_reference._assert_close`.
 _FLOAT_ABS_TOLS: dict[str, float] = {
     "cn_gfn2": 1e-5,
     "cn_eeq_en": 1e-5,

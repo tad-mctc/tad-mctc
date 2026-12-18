@@ -19,12 +19,24 @@ Tools
 -----
 
 Collection of tools for:
-- caching
-- memory
 - compile (introspection of the ``torch.compile`` tracing state)
 - testing (`pytest` helpers; not imported here, since `pytest` is optional)
 """
 
-from .caching import *
-from .compile import *
-from .memory import *
+from .compile import (
+    compile_fullgraph,
+    get_compile_backend,
+    has_cxx_compiler,
+    is_compile_supported,
+    is_compiling,
+    reject_forward_mode,
+)
+
+__all__ = [
+    "compile_fullgraph",
+    "get_compile_backend",
+    "has_cxx_compiler",
+    "is_compile_supported",
+    "is_compiling",
+    "reject_forward_mode",
+]

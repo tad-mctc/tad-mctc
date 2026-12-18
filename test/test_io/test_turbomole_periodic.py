@@ -136,8 +136,8 @@ def test_read_periodic_cell_triclinic_frac() -> None:
 
     assert (ref_numbers == numbers).all()
     assert (periodic == torch.tensor([True, True, True])).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_periodic_cell_angs() -> None:
@@ -168,10 +168,12 @@ def test_read_periodic_cell_angs() -> None:
 
     assert (numbers == torch.tensor([14])).all()
     assert (periodic == torch.tensor([True, True, True])).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
     # cartesian coordinate at the origin stays at the origin regardless of
     # the cell -- only fractional coordinates go through the lattice
-    assert pytest.approx(torch.zeros(1, 3, **dd).cpu()) == positions.cpu()
+    torch.testing.assert_close(
+        positions, torch.zeros(1, 3, **dd), atol=1e-12, rtol=1e-6
+    )
 
 
 def test_read_periodic_cell_2d_slab() -> None:
@@ -201,7 +203,7 @@ def test_read_periodic_cell_2d_slab() -> None:
 
     assert (numbers == torch.tensor([6])).all()
     assert (periodic == torch.tensor([True, True, False])).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
 
 
 def test_read_periodic_cell_1d_wire() -> None:
@@ -230,7 +232,7 @@ def test_read_periodic_cell_1d_wire() -> None:
 
     assert (numbers == torch.tensor([6])).all()
     assert (periodic == torch.tensor([True, False, False])).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
 
 
 def test_read_valid2_cell_1d_bohr_real() -> None:
@@ -330,7 +332,7 @@ def test_read_valid3_cell_2d_angs() -> None:
     assert numbers.shape[0] == 4
     assert len(torch.unique(numbers)) == 1
     assert (periodic == torch.tensor([True, True, False])).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
 
 
 def test_read_valid4_cell_before_coord() -> None:
@@ -362,7 +364,7 @@ def test_read_valid4_cell_before_coord() -> None:
     assert numbers.shape[0] == 2
     assert len(torch.unique(numbers)) == 1
     assert (periodic == torch.tensor([True, True, True])).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
 
 
 def test_read_valid6_cell_hexagonal() -> None:
@@ -395,7 +397,7 @@ def test_read_valid6_cell_hexagonal() -> None:
     assert numbers.shape[0] == 4
     assert len(torch.unique(numbers)) == 4
     assert (periodic == torch.tensor([True, True, True])).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
 
 
 def test_read_valid10_cell_before_periodic_before_coord() -> None:
@@ -477,8 +479,10 @@ def test_read_periodic_lattice_cartesian() -> None:
 
     assert (numbers == torch.tensor([6])).all()
     assert (periodic == torch.tensor([True, True, True])).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(torch.zeros(1, 3, **dd).cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(
+        positions, torch.zeros(1, 3, **dd), atol=1e-12, rtol=1e-6
+    )
 
 
 def test_read_periodic_lattice_frac() -> None:
@@ -504,8 +508,8 @@ def test_read_periodic_lattice_frac() -> None:
     ref_lattice = torch.eye(3, **dd) * 4.0
     ref_positions = torch.tensor([[1.0, 1.0, 1.0]], **dd)
 
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_valid5_lattice_triangular_angs() -> None:
@@ -556,8 +560,8 @@ def test_read_valid5_lattice_triangular_angs() -> None:
     assert numbers.shape[0] == 3
     assert len(torch.unique(numbers)) == 2
     assert (periodic == torch.tensor([True, True, True])).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_valid11_lattice_2d_two_vectors() -> None:
@@ -598,7 +602,7 @@ def test_read_valid11_lattice_2d_two_vectors() -> None:
     assert numbers.shape[0] == 8
     assert len(torch.unique(numbers)) == 2
     assert (periodic == torch.tensor([True, True, False])).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize(

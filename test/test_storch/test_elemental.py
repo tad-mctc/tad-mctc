@@ -41,13 +41,21 @@ def test_sqrt_fail(dtype: torch.dtype) -> None:
     with pytest.raises(ValueError):
         storch.safe_sqrt(torch.tensor([-1, 2, 3], **dd), eps=-2)
 
+    with pytest.raises(ValueError):
+        storch.safe_sqrt(torch.tensor([1, 2, 3], **dd), eps=float("nan"))
+
+    with pytest.raises(ValueError):
+        storch.safe_sqrt(
+            torch.tensor([1, 2, 3], **dd), eps=torch.tensor([1e-6, -1e-6], **dd)
+        )
+
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
 def test_sqrt_torch_compile_fullgraph_default_eps() -> None:
     """
-    Representative case: with the default ``eps`` (built internally via
-    ``get_eps``), ``torch.compile(fullgraph=True)`` must be able to trace
+    Representative case: with the default ``eps`` (resolved from
+    ``torch.finfo``), ``torch.compile(fullgraph=True)`` must be able to trace
     ``storch.safe_sqrt`` without graph breaks. A domain check such as
     ``if eps < 0.0:`` reads a tensor's value at trace time, which Dynamo
     rejects as data-dependent control flow under ``fullgraph=True``, so it
@@ -63,7 +71,9 @@ def test_sqrt_torch_compile_fullgraph_default_eps() -> None:
     eager_value = f(x)
     compiled_value = compiled(x)
 
-    assert pytest.approx(eager_value.cpu()) == compiled_value.cpu()
+    torch.testing.assert_close(
+        compiled_value, eager_value, atol=1e-12, rtol=1e-6
+    )
 
 
 @requires_compile
@@ -429,6 +439,13 @@ def test_reciprocal(dtype: torch.dtype) -> None:
 
     out = storch.safe_reciprocal(x, eps=torch.tensor(torch.finfo(dtype).eps))
     assert (torch.isnan(out) == False).all()
+
+    # Nonzero entries must be exact (unperturbed by eps); zero maps to 1/eps.
+    z = torch.tensor([0.0, 2.0, -4.0], **dd)
+    out_z = storch.safe_reciprocal(z, eps=0.5)
+    torch.testing.assert_close(
+        out_z, torch.tensor([2.0, 0.5, -0.25], **dd), atol=0.0, rtol=0.0
+    )
 
 
 # `torch.pow` with a scalar and with a tensor exponent can differ in the last

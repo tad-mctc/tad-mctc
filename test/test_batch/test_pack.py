@@ -202,3 +202,12 @@ def test_pack_grad() -> None:
 
     grad_is_safe = dgradcheck(proxy, tensors, raise_exception=False)
     assert grad_is_safe, "Gradient stability test"
+
+
+def test_pack_single_tensor_return_mask() -> None:
+    """``pack(tensor, return_mask=True)`` honours its tuple return contract."""
+    t = torch.tensor([1.0, 2.0, 3.0], device=DEVICE)
+    packed, mask = pack(t, return_mask=True)
+    assert torch.equal(packed, t)
+    assert mask.dtype == torch.bool
+    assert torch.equal(mask, torch.ones_like(t, dtype=torch.bool))

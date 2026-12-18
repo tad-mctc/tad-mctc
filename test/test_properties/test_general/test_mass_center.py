@@ -39,7 +39,7 @@ def test_single(dtype: torch.dtype) -> None:
     ref = torch.tensor([2.0 / 3, 0.0, 0.0], **dd)
 
     com = general.center_of_mass(masses, positions)
-    assert pytest.approx(ref.cpu()) == com.cpu()
+    torch.testing.assert_close(com, ref, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -58,7 +58,7 @@ def test_batch(dtype: torch.dtype) -> None:
     ref = torch.tensor([[2.0 / 3, 0.0, 0.0], [0.0, 1.0 / 3, 0.0]], **dd)
 
     com = general.center_of_mass(masses, positions)
-    assert pytest.approx(ref.cpu()) == com.cpu()
+    torch.testing.assert_close(com, ref, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -71,4 +71,4 @@ def test_zero(dtype: torch.dtype) -> None:
     ref = torch.tensor([1.0, 0.0, 0.0], **dd)
 
     com = general.center_of_mass(masses, positions)
-    assert pytest.approx(ref.cpu()) == com.cpu()
+    torch.testing.assert_close(com, ref, atol=1e-12, rtol=1e-6)

@@ -125,8 +125,8 @@ def test_read_rejects_unknown_reader_option(
 
 @pytest.mark.parametrize("name,ftype", FIXTURES)
 def test_read_accepts_every_reader_option(name: str, ftype: str | None) -> None:
-    """The reader options pass, also when the padding check never
-    reads them."""
+    """The shared padding options pass for every format, also when the
+    padding check never reads them."""
     structure = read.read(
         FILES / name,
         ftype=ftype,
@@ -135,9 +135,41 @@ def test_read_accepts_every_reader_option(name: str, ftype: str | None) -> None:
         raise_padding_warning=False,
         shift_for_last=False,
         shift_value=1.0,
-        batch_agnostic=False,
     )
     assert structure.numbers.ndim == 1
+
+
+def test_batch_agnostic_accepted_by_xyz() -> None:
+    """``batch_agnostic`` is supported by the XYZ reader."""
+    structure = read.read(FILES / "mol.xyz", batch_agnostic=True)
+    assert structure.numbers.ndim == 2
+    assert structure.numbers.shape[0] == 1
+
+
+@pytest.mark.parametrize(
+    "name,ftype",
+    [item for item in FIXTURES if item != ("mol.xyz", None)],
+)
+def test_batch_agnostic_rejected_by_non_xyz_readers(
+    name: str, ftype: str | None
+) -> None:
+    """Non-XYZ formats reject ``batch_agnostic`` instead of silently
+    ignoring it."""
+    with pytest.raises(TypeError, match="batch_agnostic"):
+        read.read(FILES / name, ftype=ftype, batch_agnostic=True)
+
+
+def test_read_structure_forwards_reader_kwargs() -> None:
+    """``read_structure`` forwards reader options (such as padding controls)
+    through to ``read``."""
+    structure = read.read_structure(
+        FILES / "atom.xyz",
+        raise_padding_warning=False,
+        shift_for_last=True,
+        shift_value=1.0,
+    )
+    assert structure.positions.shape == (1, 3)
+    assert float(structure.positions[0, 0]) == pytest.approx(1.0)
 
 
 def test_checks_run_without_asserts(tmp_path: Path) -> None:
@@ -154,6 +186,43 @@ def test_checks_run_without_asserts(tmp_path: Path) -> None:
     )
     result = subprocess.run(
         [sys.executable, "-O", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_io_format_parsers_are_loaded_lazily() -> None:
+    """Importing ``tad_mctc`` and ``tad_mctc.io.read`` must not eagerly pull
+    in unused format parsers or writers."""
+    script = (
+        "import sys\n"
+        "import tad_mctc\n"
+        "from tad_mctc.io import read, write\n"
+        "eager = [\n"
+        "    m for m in (\n"
+        "        'tad_mctc.io.read.aims',\n"
+        "        'tad_mctc.io.read.cjson',\n"
+        "        'tad_mctc.io.read.ctfile',\n"
+        "        'tad_mctc.io.read.gaussian',\n"
+        "        'tad_mctc.io.read.genformat',\n"
+        "        'tad_mctc.io.read.json',\n"
+        "        'tad_mctc.io.read.pdbfile',\n"
+        "        'tad_mctc.io.read.pymatgen',\n"
+        "        'tad_mctc.io.read.qchem',\n"
+        "        'tad_mctc.io.read.qcschema',\n"
+        "        'tad_mctc.io.read.turbomole',\n"
+        "        'tad_mctc.io.read.vasp',\n"
+        "        'tad_mctc.io.read.xyz',\n"
+        "        'tad_mctc.io.write.turbomole',\n"
+        "        'tad_mctc.io.write.xyz',\n"
+        "    ) if m in sys.modules\n"
+        "]\n"
+        "assert not eager, f'Eagerly loaded format modules: {eager}'\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
         capture_output=True,
         text=True,
         check=False,

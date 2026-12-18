@@ -49,33 +49,13 @@ import numpy as np
 import torch
 
 from ...batch import pack
-from ...convert import symbol_to_number
 from ...exceptions import EmptyFileError, FormatErrorXYZ
 from ...typing import DD, Tensor
 from ...units import length
 from ..structure import Structure
-from ._finalize import finalize_geometry, resolve_dd
+from ._finalize import finalize_geometry, finalize_structure, resolve_dd
+from ._parse import parse_symbol
 from .frompath import create_path_reader
-
-
-def _resolve_xyz_symbol(symbol: str) -> int:
-    """
-    Resolve one XYZ first-column token to an atomic number the way
-    mctc-lib's ``read_xyz`` does: the quirky ``symbol_to_number`` lookup
-    (digit-stripping, decorations, D/T) first, falling back to parsing the
-    token as a raw atomic number if that fails (mctc-lib's
-    ``test_valid5_xyz``, e.g. "8"/"1" instead of "O"/"H").
-    """
-    number = symbol_to_number(symbol)
-    if number is not None:
-        return number
-    try:
-        return int(symbol)
-    except ValueError:
-        raise FormatErrorXYZ(
-            f"Could not map symbol {symbol!r} to an atomic number."
-        ) from None
-
 
 __all__ = ["read_xyz", "read_xyz_qm9"]
 
@@ -426,12 +406,7 @@ def _parse_extxyz_atom(
 
     if header.species_col:
         assert symbol is not None
-        number = symbol_to_number(symbol)
-        if number is None:
-            raise FormatErrorXYZ(
-                f"Cannot map symbol {symbol!r} to an atomic number in "
-                f"'{fileobj}'."
-            )
+        number = parse_symbol(symbol, fileobj, FormatErrorXYZ)
     else:
         if atomic_number is None or atomic_number <= 0:
             raise FormatErrorXYZ(
@@ -482,7 +457,12 @@ def _parse_atom_block(
     # of distinct symbols, not once per atom.
     unique_symbols, inverse = np.unique(data["symbol"], return_inverse=True)
     z_per_unique = np.array(
-        [_resolve_xyz_symbol(str(s)) for s in unique_symbols],
+        [
+            parse_symbol(
+                str(s), fileobj, FormatErrorXYZ, allow_atomic_number=True
+            )
+            for s in unique_symbols
+        ],
         dtype=np.int64,
     )
     numbers = z_per_unique[inverse]
@@ -495,6 +475,8 @@ def read_xyz_fileobj(
     device: torch.device | None = None,
     dtype: torch.dtype | None = None,
     dtype_int: torch.dtype = torch.long,
+    *,
+    batch_agnostic: bool = False,
     **kwargs: Any,
 ) -> Structure:
     """
@@ -514,6 +496,10 @@ def read_xyz_fileobj(
         Floating point data type of the tensor. Defaults to `None`.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    batch_agnostic : bool, optional
+        If ``True`` and the file contains a single non-periodic frame, add a
+        leading batch dimension of size 1 so single-frame and multi-frame
+        structures have uniform rank. Defaults to ``False``.
 
     Returns
     -------
@@ -625,7 +611,7 @@ def read_xyz_fileobj(
                 periodic=frame_periodic,
             )
 
-        if kwargs.get("batch_agnostic", False):
+        if batch_agnostic:
             return Structure(numbers=n.unsqueeze(0), positions=p.unsqueeze(0))
 
         return Structure(numbers=n, positions=p)
@@ -686,13 +672,17 @@ def read_xyz_qm9_fileobj(
         coords.append([float(x.replace("*^", "e")) for x in line[1:4]])
 
     numbers = torch.tensor(
-        [_resolve_xyz_symbol(symbol) for symbol in symbols], **ddi
+        [
+            parse_symbol(
+                symbol, fileobj, FormatErrorXYZ, allow_atomic_number=True
+            )
+            for symbol in symbols
+        ],
+        **ddi,
     )
     positions = torch.tensor(coords, **dd) * length.AA2AU
 
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-
-    return Structure(numbers=numbers, positions=positions)
+    return finalize_structure(numbers, positions, fileobj, **kwargs)
 
 
 read_xyz_qm9 = create_path_reader(read_xyz_qm9_fileobj)

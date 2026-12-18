@@ -33,7 +33,7 @@ from typing import Any, Literal
 
 import torch
 
-from ..autograd.nested import nested_jvp
+from ..autograd._function import CustomFunction
 from ..convert import symmetrize
 from ..typing import Callable, Tensor
 
@@ -92,7 +92,7 @@ def estimate_minmax(amat: Tensor) -> tuple[Tensor, Tensor]:
     )
 
 
-def _broadened_gaps(w: Tensor, bf: Tensor, bm: str | None) -> Tensor:
+def _broadened_gaps(w: Tensor, bf: Tensor | float, bm: str | None) -> Tensor:
     """
     The ``F`` matrix of the eigen-decomposition derivatives,
     ``F_ij = h(w_j - w_i)`` for ``i != j`` and ``0`` on the diagonal, where
@@ -123,57 +123,25 @@ def _broadened_gaps(w: Tensor, bf: Tensor, bm: str | None) -> Tensor:
     return torch.where(diag, torch.zeros_like(h), h)
 
 
-class SymEigBroadBase(torch.autograd.Function):
+class _SymEigBroad(CustomFunction):
     r"""
-    Solves standard eigenvalue problems for real symmetric matrices,
-    suitable for solving multiple systems with batch processing where
-    the first dimension iterates over instances of the batch.
-
-    This function can apply conditional or Lorentzian broadening to the
-    eigenvalues during the backwards pass to increase gradient stability.
-
-    Parameters
-    ----------
-    a : array_like
-        A real symmetric matrix whose eigenvalues & eigenvectors will be computed.
-    method : {'cond', 'lorn'}, optional
-        Broadening method to use. 'cond' refers to conditional broadening,
-        'lorn' to Lorentzian broadening. Default is 'cond'.
-    factor : Tensor | float, optional
-        Degree of broadening (broadening factor). Default is 1E-12.
-
-    Returns
-    -------
-    w : ndarray
-        The eigenvalues, in ascending order.
-    v : ndarray
-        The eigenvectors.
+    Real symmetric eigen-decomposition with conditional or Lorentzian
+    eigenvalue broadening in its backward and forward-mode derivatives.
 
     Notes
     -----
-    Results from backward passes through eigen-decomposition operations
-    tend to suffer from numerical stability issues, especially when operating
-    on systems with degenerate eigenvalues. Applying eigenvalue broadening
-    increases stability but introduces small errors in the gradients. The
-    extent of broadening correlates with the stability improvement and the
-    error magnitude.
-
-    Two broadening methods are implemented: Conditional broadening as
-    described by Seeger [MS2019]_, and Lorentzian as detailed by Liao [LH2019]_.
-    The forward pass uses `torch.symeig` to calculate eigenvalues and eigenvectors.
     The gradient is calculated as:
 
-    .. math:: \bar{A} = U (\bar{\Lambda} + sym(F \circ (U^t \bar{U}))) U^T
+    .. math:: \bar{A} = U (\bar{\Lambda} + \operatorname{sym}(F \circ (U^T \bar{U}))) U^T
 
-    where :math:`\bar{\Lambda}` is the diagonal matrix of the eigenvalue gradients,
-    :math:`\circ` denotes the Hadamard product, and `sym` is the symmetrisation
-    operator. F is defined as :math:`F_{i, j} = \frac{I_{i \ne j}}{h(\lambda_i - \lambda_j)}`
-    with `h` being a function specific to the chosen broadening method.
-
-    Conditional broadening applies only when necessary, limiting gradient errors
-    to systems that would otherwise yield NaNs. Lorentzian broadening affects all
-    systems regardless of necessity. Without broadening, the backward pass
-    resembles a standard eigen-solver.
+    where :math:`\bar{\Lambda}` is the diagonal matrix of eigenvalue gradients,
+    :math:`\circ` is the Hadamard product, and
+    :math:`F_{i,j} = \frac{I_{i \ne j}}{h(\lambda_i - \lambda_j)}`.
+    :meth:`jvp` uses the same broadened :math:`F` so forward and reverse mode
+    agree, and :class:`CustomFunction` wraps it for nested forward-mode
+    transforms and routes ``torch.compile`` through a reverse-only twin (while
+    rejecting compiled forward mode, which would otherwise differentiate
+    unbroadened ``torch.linalg.eigh``).
 
     References
     ----------
@@ -184,105 +152,9 @@ class SymEigBroadBase(torch.autograd.Function):
                 Differentiable Programming Tensor Networks. Physical
                 Review X, 9(3).
     .. [Lapack] www.netlib.org/lapack/lug/node54.html (Accessed 21/04/2023)
-
     """
 
-    KNOWN_METHODS = list(_KNOWN_METHODS)
-
-    @staticmethod
-    def backward(  # pyright: ignore[reportIncompatibleMethodOverride]
-        ctx: Any,
-        w_bar: Tensor,
-        v_bar: Tensor,
-    ) -> tuple[Tensor, None, None]:
-        """
-        Evaluates gradients of the eigen decomposition operation.
-
-        This method evaluates the gradients of the matrix from which the
-        eigenvalues and eigenvectors were originally computed during the
-        forward pass.
-
-        Parameters
-        ----------
-        ctx : Any
-            Context object containing information for backward computation.
-        w_bar : Tensor
-            Gradients associated with the eigenvalues.
-        v_bar : Tensor
-            Gradients associated with the eigenvectors.
-
-        Returns
-        -------
-        tuple[Tensor, None, None]
-            A tuple containing the gradient of the input matrix and two None
-            placeholders for method and factor, which do not require gradients.
-            The first element (gradient of the input matrix) is of type Tensor,
-            while the other two elements are None.
-
-        Notes
-        -----
-        This method should only be called by PyTorch's automatic differentiation
-        mechanism. The ctx parameter provides saved tensors from the forward
-        pass that are necessary for computing the gradients.
-
-        For a more detailed description of the gradient computation, refer to
-        the class docstring.
-        """
-        # Equation to variable legend
-        #   w <- λ
-        #   v <- U
-
-        # __Preamble__
-        # Retrieve eigenvalues (w) and eigenvectors (v) from ctx
-        w: Tensor = ctx.saved_tensors[0]
-        v: Tensor = ctx.saved_tensors[1]
-
-        # Retrieve, the broadening factor and convert to a tensor entity
-        if not isinstance(ctx.bf, Tensor):
-            bf = torch.tensor(ctx.bf, dtype=ctx.dtype, device=ctx.device)
-        else:
-            bf = ctx.bf
-
-        # Retrieve the broadening method
-        bm = ctx.bm
-
-        # Form the eigenvalue gradients into diagonal matrix
-        lambda_bar = w_bar.diag_embed()
-
-        # F_ij = h(w_j - w_i), zero on the diagonal; `h` is odd, so F is
-        # antisymmetric.
-        F = _broadened_gaps(w, bf, bm)
-
-        # Construct the gradient following the equation in the doc-string.
-        temp = symmetrize(F * (v.transpose(-2, -1) @ v_bar), force=True)
-        a_bar = v @ (lambda_bar + temp) @ v.transpose(-2, -1)
-
-        # Return the gradient. PyTorch expects a gradient for each parameter
-        # (method, bf) hence two extra Nones are returned
-        return a_bar, None, None
-
-
-class _SymEigBroad_V2(SymEigBroadBase):
-    """
-    Calculate the eigenvalues and eigenvectors of a symmetric matrix with a
-    custom autograd function that defines a separate `forward()` and
-    `setup_context()` function (PyTorch >= 2.0.0).
-
-    More details can be found in the docstring of the Base class that also
-    implements the common backward logic.
-
-    ``generate_vmap_rule`` makes the function usable under
-    ``torch.func.vmap`` (``forward`` and ``backward`` only use batchable
-    tensor operations), and :meth:`jvp` provides forward-mode derivatives
-    for ``torch.func.jvp``/``jacfwd``. Both are built from differentiable
-    operations on the saved eigenpairs, so higher-order derivatives
-    (``hessian``, ``jacrev(jacrev)``, ``jacfwd(jacfwd)``) go through them as
-    well; :func:`~tad_mctc.autograd.nested_jvp` makes :meth:`jvp` visible to
-    enclosing forward-mode transforms. A third forward-mode level
-    (``jacfwd(jacfwd(jacfwd))``) raises, use reverse mode for the outer
-    derivatives instead.
-    """
-
+    compile_name = "eighb"
     generate_vmap_rule = True
 
     @staticmethod
@@ -291,142 +163,50 @@ class _SymEigBroad_V2(SymEigBroadBase):
         method: str = "cond",
         factor: Tensor | float = 1e-12,
     ) -> tuple[Tensor, Tensor]:
-        """
-        Calculate the eigenvalues and eigenvectors of a symmetric matrix.
-
-        This method computes the eigenvalues and eigenvectors of a real
-        symmetric matrix using the `torch.linalg.eigh` function. It allows for
-        applying broadening methods to the eigenvalues.
-
-        Parameters
-        ----------
-        a : Tensor
-            A real symmetric matrix whose eigenvalues and eigenvectors will be
-            computed.
-        method : str, optional
-            The broadening method to be used. Available options are:
-            - 'cond' for conditional broadening.
-            - 'lorn' for Lorentzian broadening.
-            Default is 'cond'.
-        factor : float, optional
-            The degree of broadening (broadening factor). Default is 1E-12.
-
-        Returns
-        -------
-        tuple of Tensor
-            A tuple containing two tensors. The first tensor (`w`) is the
-            eigenvalues in ascending order. The second tensor (`v`) is the
-            eigenvectors of the matrix.
-
-        Notes
-        -----
-        The `ctx` argument is used internally by PyTorch to pass data from the
-        `forward` method to the `backward` method. This is not normally part of
-        the function signature in user-facing documentation.
-
-        Warnings
-        --------
-        The `factor` should not be a `torch.tensor` entity. Both `method` and
-        `factor` parameters must be passed as positional arguments, not keyword
-        arguments.
-        """
-        # The method is validated in `eighb`, before `apply`.
-        # Compute eigen-values & vectors
+        # Return a plain tuple rather than `return_types.linalg_eigh` for
+        # PyTorch's generated vmap rule under nested forward mode.
         w, v = torch.linalg.eigh(a)
-
-        # Return the eigenvalues and eigenvectors
         return w, v
 
     @staticmethod
     def setup_context(
         ctx: Any, inputs: tuple[Any, ...], output: tuple[Tensor, Tensor]
     ) -> None:
-        """
-        Sets up the context for backward computation in a PyTorch autograd
-        function.
-
-        This method is used to save necessary tensors and other information
-        from the forward pass to be used in the backward pass for gradient
-        computation.
-
-        Parameters
-        ----------
-        ctx : Any
-            The context object used to store information for backward
-            computation.
-        inputs : tuple
-            A tuple containing inputs to the forward method. It should include
-            the matrix `a`, the broadening method `method`, and the broadening
-            factor `factor`.
-        output : tuple of Tensor
-            A tuple containing the outputs from the forward pass, which are the
-            eigenvalues and eigenvectors of the matrix.
-
-        Notes
-        -----
-        This method is specific to PyTorch's autograd mechanism and is not
-        intended to be called directly by users. It is automatically invoked
-        during the forward pass of a custom autograd function.
-        """
-        a: Tensor = inputs[0]
-        method: str = inputs[1]
-        factor: Tensor | float = inputs[2]
-
+        _, method, factor = inputs
         w, v = output
-
-        # Save tensors that will be needed in the backward and jvp passes
-        ctx.save_for_backward(w, v)
-        ctx.save_for_forward(w, v)
-
-        # Save the broadening factor and the selected broadening method.
-        ctx.bf, ctx.bm = factor, method
-
-        # Store dtype/device to prevent dtype/device mixing
-        ctx.dtype, ctx.device = a.dtype, a.device
+        CustomFunction.save(ctx, w, v, factor)
+        ctx.bm = method
 
     @staticmethod
-    @nested_jvp
-    def jvp(  # pyright: ignore[reportIncompatibleMethodOverride]
+    def _unpack(ctx: Any) -> tuple[Tensor, Tensor]:
+        w, v, factor = CustomFunction.saved(ctx)
+        return v, _broadened_gaps(w, factor, ctx.bm)
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        w_bar: Tensor,
+        v_bar: Tensor,
+    ) -> tuple[Tensor, None, None]:
+        v, F = _SymEigBroad._unpack(ctx)
+        lambda_bar = w_bar.diag_embed()
+        # F_ij = h(w_j - w_i), zero on the diagonal; `h` is odd, so F is
+        # antisymmetric.
+        temp = symmetrize(F * (v.transpose(-2, -1) @ v_bar), force=True)
+        a_bar = v @ (lambda_bar + temp) @ v.transpose(-2, -1)
+        return a_bar, None, None
+
+    @staticmethod
+    def jvp(
         ctx: Any,
         a_dot: Tensor,
         method_dot: None,
         factor_dot: None,
     ) -> tuple[Tensor, Tensor]:
-        """
-        Forward-mode derivative of the eigen-decomposition.
-
-        With ``P = U^T sym(dA) U``, the tangents are ``dw = diag(P)`` and
-        ``dU = U (F o P)``, using the same broadened ``F`` as
-        :meth:`backward` so that forward- and reverse-mode agree. As in the
-        backward pass, the input tangent is symmetrized first.
-
-        Parameters
-        ----------
-        ctx : Any
-            Context object holding the eigenpairs saved in
-            :meth:`setup_context`.
-        a_dot : Tensor
-            Tangent of the input matrix.
-        method_dot, factor_dot : None
-            Tangents of the non-differentiable arguments.
-
-        Returns
-        -------
-        tuple[Tensor, Tensor]
-            Tangents of the eigenvalues and of the eigenvectors.
-        """
-        w: Tensor = ctx.saved_tensors[0]
-        v: Tensor = ctx.saved_tensors[1]
-
-        if not isinstance(ctx.bf, Tensor):
-            bf = torch.tensor(ctx.bf, dtype=ctx.dtype, device=ctx.device)
-        else:
-            bf = ctx.bf
-
-        a_dot = 0.5 * (a_dot + a_dot.transpose(-2, -1))
+        """Forward-mode derivative using the same broadened ``F`` as ``backward``."""
+        v, F = _SymEigBroad._unpack(ctx)
+        a_dot = symmetrize(a_dot, force=True)
         p = v.transpose(-2, -1) @ a_dot @ v
-
-        F = _broadened_gaps(w, bf, ctx.bm)
         return torch.diagonal(p, dim1=-2, dim2=-1), v @ (F * p)
 
 
@@ -475,42 +255,24 @@ def _eig_sort_out(
     """
     val = 0 if ghost else 1
 
-    # Create a mask that is True when an eigen value is zero/one
-    mask = torch.eq(w, val)
-    # and its associated eigen vector is a column of a identity matrix:
-    # i.e. all values are 1 or 0 and there is only a single 1. This will
-    # just all zeros if columns are not one-hot.
-    is_one = torch.eq(v, 1)  # <- precompute
-    mask &= torch.all(torch.eq(v, 0) | is_one, dim=1)
-    mask &= torch.sum(is_one, dim=1) <= 1  # <- Only a single "1" at most.
+    # A ghost/auxiliary mode has eigenvalue `val` and a one-hot eigenvector
+    # column (entries in {0, 1} with at most a single 1 along the vector axis).
+    is_one = v == 1
+    mask = (
+        (w == val) & ((v == 0) | is_one).all(dim=-2) & (is_one.sum(dim=-2) <= 1)
+    )
 
     # Convert any auxiliary eigenvalues into ghosts
     if not ghost:
-        w = w - mask.type(w.dtype)
+        w = w - mask.to(w.dtype)
 
-    # Pull out the indices of the true & ghost entries and cat them together
-    # so that the ghost entries are at the end.
-    # noinspection PyTypeChecker
-    indices = torch.cat(
-        (torch.stack(torch.where(~mask)), torch.stack(torch.where(mask))),
-        dim=-1,
-    )
+    # Stable sort moves masked (1) entries after unmasked (0) entries across
+    # arbitrary batch shapes without data-dependent `torch.where` indexing,
+    # keeping `vmap` and `torch.compile(fullgraph=True)` compatible.
+    order = torch.argsort(mask.to(torch.int8), dim=-1, stable=True)
+    w = w.gather(-1, order)
+    v = v.gather(-1, order.unsqueeze(-2).expand_as(v))
 
-    # argsort fixes the batch order and stops eigen-values accidentally being
-    # mixed between different systems. The sort must be stable, i.e. respect
-    # any order already present in the data. Unlike numpy's, torch's stable
-    # sort also works on tensors wrapped by `torch.func` transforms.
-    sorter = torch.argsort(indices[0], stable=True)
-
-    # Apply sorter to indices; use a tuple to make 1D & 2D cases compatible
-    sorted_indices = tuple(indices[..., sorter])
-
-    # Fix the order of the eigen values and eigen vectors.
-    w = w[sorted_indices].reshape(w.shape)
-    # Reshaping is needed to allow sorted_indices to be used for 2D & 3D
-    v = v.transpose(-1, -2)[sorted_indices].reshape(v.shape).transpose(-1, -2)
-
-    # Return the eigenvalues and eigenvectors
     return w, v
 
 
@@ -716,8 +478,12 @@ def eighb(
         )
 
     # Initial setup to make function calls easier to deal with
-    # If smearing use `_SymEigBroad_V2` otherwise use torch.linalg.eigh
-    func: Callable = _SymEigBroad_V2.apply if broadening_method is not None else torch.linalg.eigh  # type: ignore[type-arg]
+    # If broadening is selected, use `_SymEigBroad`; otherwise `torch.linalg.eigh`.
+    func: Callable[..., tuple[Tensor, Tensor]] = (
+        _SymEigBroad.apply
+        if broadening_method is not None
+        else torch.linalg.eigh
+    )
 
     # Set up for the arguments
     args = (broadening_method, factor) if broadening_method is not None else ()

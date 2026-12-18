@@ -68,6 +68,11 @@ tensor([[2.6886, 2.6886, 2.6314, 2.6314, 0.8595, 0.9231, 0.8605, 0.8605, 0.8595,
 >>> torch.set_printoptions(profile="default")
 """
 
+from __future__ import annotations
+
+from collections.abc import Mapping
+from types import MappingProxyType
+
 from .common import *
 from .count import *
 from .d3 import *
@@ -75,3 +80,19 @@ from .d4 import *
 from .eeq import *
 from .eeqbc import *
 from .gfn2 import *
+
+PRESETS: Mapping[str, CNModel] = MappingProxyType(
+    {
+        "cn_d3": cn_d3,
+        "cn_d4": cn_d4,
+        "cn_eeq": cn_eeq,
+        "cn_eeq_en": cn_eeq_en,
+        "cn_eeqbc2025": cn_eeqbc2025,
+        "cn_eeqbc2025_en": cn_eeqbc2025_en,
+        "cn_eeqbc_gxtb": cn_eeqbc_gxtb,
+        "cn_eeqbc_gxtb_en": cn_eeqbc_gxtb_en,
+        "cn_gfn2": cn_gfn2,
+    }
+)
+"""Canonical read-only registry of all built-in :class:`CNModel` presets,
+keyed by their public name."""

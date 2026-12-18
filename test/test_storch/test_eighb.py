@@ -628,6 +628,32 @@ def test_eig_sort_out_auxiliary() -> None:
     torch.testing.assert_close(v_out, v_ref)
 
 
+def test_eighb_aux_false_sort_out_2d_and_vmap() -> None:
+    """``eighb(..., aux=False, sort_out=True)`` sorts ghosts on 2D and under ``vmap``."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+
+    a_2d = torch.diag(torch.tensor([-2.0, 3.0, 0.0], **dd))
+    w_2d, _ = storch.linalg.eighb(a_2d, aux=False, sort_out=True)
+    torch.testing.assert_close(w_2d, torch.tensor([-2.0, 3.0, 0.0], **dd))
+
+    a_batch = torch.stack(
+        [
+            a_2d,
+            torch.diag(torch.tensor([0.0, -1.0, 4.0], **dd)),
+        ]
+    )
+
+    def solve_no_aux(m: torch.Tensor) -> torch.Tensor:
+        return storch.linalg.eighb(m, aux=False, sort_out=True)[0]
+
+    w_vmapped = torch.func.vmap(solve_no_aux)(a_batch)
+    w_batched, _ = storch.linalg.eighb(a_batch, aux=False, sort_out=True)
+    torch.testing.assert_close(w_vmapped, w_batched)
+    torch.testing.assert_close(
+        w_batched[1], torch.tensor([-1.0, 4.0, 0.0], **dd)
+    )
+
+
 def test_eighb_no_sort_out() -> None:
     """Without `sort_out`, the eigenvalues are returned as computed."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}

@@ -41,30 +41,35 @@ atoms: dict[str, dict[str, torch.Tensor]] = {
         "numbers": symbol_to_number(["H"]),
         "positions": torch.tensor(
             [[0.00000000000000, 0.00000000000000, 0.00000000000000]],
+            dtype=torch.double,
         ),
     },
     "He": {
         "numbers": symbol_to_number(["He"]),
         "positions": torch.tensor(
             [[0.00000000000000, 0.00000000000000, 0.00000000000000]],
+            dtype=torch.double,
         ),
     },
     "C": {
         "numbers": symbol_to_number(["C"]),
         "positions": torch.tensor(
             [[0.00000000000000, 0.00000000000000, 0.00000000000000]],
+            dtype=torch.double,
         ),
     },
     "S": {
         "numbers": symbol_to_number(["S"]),
         "positions": torch.tensor(
             [[0.00000000000000, 0.00000000000000, 0.00000000000000]],
+            dtype=torch.double,
         ),
     },
     "Rn": {
         "numbers": symbol_to_number(["Rn"]),
         "positions": torch.tensor(
             [[0.00000000000000, 0.00000000000000, 0.00000000000000]],
+            dtype=torch.double,
         ),
     },
 }

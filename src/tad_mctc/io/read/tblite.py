@@ -27,7 +27,7 @@ from typing import IO, Any
 
 import torch
 
-from ...typing import DD, Tensor, get_default_dtype
+from ...typing import DD, Tensor
 from .frompath import create_path_reader
 
 __all__ = ["read_tblite_engrad"]
@@ -70,7 +70,8 @@ def read_tblite_engrad_fileobj(
     device : :class:`torch.device` | None, optional
         Device to store the tensor on. Defaults to `None`.
     dtype : :class:`torch.dtype` | None, optional
-        Floating point data type of the tensor. Defaults to `None`.
+        Floating point data type of the tensor. Defaults to `None`
+        (``torch.double``).
 
     Returns
     -------
@@ -79,7 +80,7 @@ def read_tblite_engrad_fileobj(
     """
     dd: DD = {
         "device": device,
-        "dtype": dtype if dtype is not None else get_default_dtype(),
+        "dtype": dtype if dtype is not None else torch.double,
     }
 
     data = _read_tblite_gfn(fileobj)

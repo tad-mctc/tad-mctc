@@ -18,7 +18,7 @@
 Distance kernels: how to compute one tile pair's squared distances
 =====================================================================
 
-``_atom_pairs_within_thresholds`` (:mod:`.list`) needs the exact squared
+``filter_tile_pairs`` (:mod:`._pair_filter`) needs the exact squared
 distance between every atom of tile A and every atom of tile B, per
 candidate tile pair, and there is more than one way to compute that on a
 given device, dtype and tile width -- measured to matter by 3-12x on
@@ -85,9 +85,6 @@ from typing import Literal, NamedTuple
 
 import torch
 
-from .._version import __tversion__
-from ..autograd.checks import in_transform
-from ..tools import is_compiling
 from ..typing import Tensor
 
 try:  # pragma: no cover - exercised only with the optional `triton` extra
@@ -141,16 +138,8 @@ except ImportError:
 __all__ = [
     "DistanceKernel",
     "DistanceKernelName",
-    "active_lattice",
-    "gather_index",
-    "gather_index_dtype",
-    "gather_rows",
     "is_available",
-    "pair_distance_squared",
-    "pair_distance_squared_from_columns",
-    "position_columns",
     "select_kernel",
-    "split_lattice",
 ]
 
 DistanceKernelName = Literal["triton", "baddbmm", "broadcast"]
@@ -375,7 +364,6 @@ def select_kernel(
     device: torch.device,
     *,
     force: str | None = None,
-    kernels: list[DistanceKernel] | None = None,
 ) -> DistanceKernel:
     """
     Pick the distance kernel to use on this device.
@@ -388,11 +376,6 @@ def select_kernel(
         Skip priority selection and use the kernel with this
         :attr:`DistanceKernel.name` instead. ``None`` (default) selects
         the first applicable kernel in priority order.
-    kernels : list[DistanceKernel] | None, optional
-        The candidates to choose among, tried in list order. ``None``
-        (default) uses the real, production kernels in :data:`_KERNELS`;
-        a test passes its own list to check this function's selection
-        logic in isolation, with no GPU and no real tensor computation.
 
     Returns
     -------
@@ -402,17 +385,15 @@ def select_kernel(
     Raises
     ------
     ValueError
-        If ``force`` names a kernel that is not in ``kernels``, or that
-        is in ``kernels`` but reports itself not applicable for this
-        device -- never silently substituted for
-        another kernel.
+        If ``force`` names a kernel that is not in :data:`_KERNELS`, or
+        that is in :data:`_KERNELS` but reports itself not applicable for
+        this device -- never silently substituted for another kernel.
     RuntimeError
-        If no kernel in ``kernels`` is applicable and ``force`` is not
-        given. Unreachable with the real, default kernels (`"broadcast"`
-        is always applicable), so this only fires against a caller-
-        supplied ``kernels`` list that omits a universal fallback.
+        If no kernel in :data:`_KERNELS` is applicable and ``force`` is
+        not given. Unreachable with the default kernels (``"broadcast"``
+        is always applicable).
     """
-    candidates = _KERNELS if kernels is None else kernels
+    candidates = _KERNELS
 
     if force is not None:
         by_name = {kernel.name: kernel for kernel in candidates}
@@ -435,362 +416,6 @@ def select_kernel(
 
     raise RuntimeError(
         f"no distance kernel is applicable for device={device}; the "
-        "`kernels` list passed to `select_kernel` must end in an "
-        "unconditionally applicable fallback."
+        "`_KERNELS` registry must end in an unconditionally applicable "
+        "fallback."
     )
-
-
-def active_lattice(lattice: Tensor, periodic: Tensor) -> Tensor:
-    """
-    Zero inactive (non-periodic) lattice rows without multiplying by zero.
-
-    Uses ``torch.where`` rather than multiplication so placeholder or
-    non-finite inactive rows never leak ``0 * NaN`` values or gradients.
-
-    Parameters
-    ----------
-    lattice : Tensor
-        Lattice vectors as rows, shape ``(..., 3, 3)``.
-    periodic : Tensor
-        Boolean mask over the three lattice axes, shape ``(3,)`` or
-        ``(..., 3)``.
-
-    Returns
-    -------
-    Tensor
-        ``lattice`` with inactive rows replaced by zero.
-    """
-    return torch.where(periodic.unsqueeze(-1), lattice, 0.0)
-
-
-def split_lattice(
-    lattice: Tensor | None,
-    periodic: Tensor | None,
-) -> tuple[Tensor | None, Tensor | None]:
-    """
-    Sort a structure's lattice into the two forms that
-    :func:`pair_distance_squared` takes.
-
-    A single cell, however it is shaped -- ``(3, 3)`` or ``(1, 3, 3)`` --
-    is shared by every system of a batch, so it is returned as a
-    ``(3, 3)`` tensor and never gathered per pair. Only a lattice with
-    several cells is one cell per system.
-
-    Inactive lattice rows are zeroed via :func:`active_lattice` before
-    splitting so non-periodic axes never leak values or gradients through
-    :func:`pair_distance_squared`.
-
-    Parameters
-    ----------
-    lattice : Tensor | None
-        ``None`` for a molecule, else the cell(s), shape ``(3, 3)`` or
-        ``(..., 3, 3)``.
-    periodic : Tensor | None
-        Boolean mask over the three lattice axes, shape ``(3,)`` or
-        ``(..., 3)``. Required whenever ``lattice`` is not ``None``.
-
-    Returns
-    -------
-    tuple[Tensor | None, Tensor | None]
-        ``(shared_lattice, system_lattices)``: ``(3, 3)`` or ``None``, and
-        ``(n_systems, 3, 3)`` or ``None``. At most one is set.
-
-    Raises
-    ------
-    ValueError
-        ``lattice`` is given without a ``periodic`` mask.
-    """
-    if lattice is None:
-        return None, None
-
-    if periodic is None:
-        raise ValueError(
-            "`periodic` mask is required whenever `lattice` is provided."
-        )
-
-    cells = active_lattice(lattice, periodic).reshape(-1, 3, 3)
-    if cells.shape[0] == 1:
-        return cells[0], None
-
-    return None, cells
-
-
-# Whether the backward pass of `index_select` and `index_add` (and the
-# batching rules of `vmap`, `jacrev` and `jacfwd`) accept an `int32` index.
-# Before PyTorch 2.8 they thread it through `gather`, which raises
-# `gather(): Expected dtype int64 for index`. A plain Python constant, read
-# when a consumer runs, so it never becomes part of a traced graph.
-_INT32_INDEX_BACKWARD = __tversion__ >= "2.8.0"
-
-
-# `torch.compile(torch.func.jacrev(f))` returns wrong gradients (every output
-# row is the sum of the rows, not the row of its own input) for an `f` that
-# calls `Tensor.index_select`, on PyTorch 2.5 to 2.13 (2.14 is correct). Plain
-# `torch.compile`, eager `jacrev` and `jacfwd` are fine, and so is `table[idx]`.
-# Read when a consumer runs, like `_INT32_INDEX_BACKWARD`.
-_COMPILED_INDEX_SELECT_JACREV_BUG = __tversion__ < "2.14.0"
-
-
-def gather_rows(table: Tensor, index: Tensor) -> Tensor:
-    """
-    ``table.index_select(0, index)``, except while ``torch.compile`` traces
-    on PyTorch before 2.14, where it is ``table[index]``.
-
-    Compiled ``jacrev`` of an ``index_select`` is wrong there (the cause is
-    in PyTorch, not here), and ``table[index]`` is not. ``index_select`` is
-    kept everywhere else: on CUDA the backward pass of advanced indexing
-    sorts all indices, and on CPU its gather is several times slower.
-
-    Parameters
-    ----------
-    table : Tensor
-        The values to gather from, indexed along dimension 0.
-    index : Tensor
-        One-dimensional indices, as :func:`gather_index` returns them.
-
-    Returns
-    -------
-    Tensor
-        ``(len(index), *table.shape[1:])``.
-    """
-    if _COMPILED_INDEX_SELECT_JACREV_BUG and is_compiling():
-        return table[index]
-    return table.index_select(0, index)
-
-
-def gather_index_dtype() -> torch.dtype:
-    """Index dtype accepted by every gather and its backward pass."""
-    return torch.int32 if _INT32_INDEX_BACKWARD else torch.int64
-
-
-def gather_index(index: Tensor) -> Tensor:
-    """
-    A slice of a neighbour list's (``int32``) atom indices, in a dtype
-    that every index operation and its backward pass accept.
-
-    On PyTorch 2.8 and later this is ``index`` itself: an ``int32`` slice
-    of a list is a view, so autograd keeps it for the backward pass
-    without a copy. Before 2.8 it is ``index.long()``, a new ``int64``
-    tensor. ``.long()`` is always correct; this only avoids the copy where
-    PyTorch allows it. Call it on a chunk, never on a whole list.
-
-    Parameters
-    ----------
-    index : Tensor
-        Atom indices, ``int32`` or ``int64``.
-
-    Returns
-    -------
-    Tensor
-        ``index`` itself, or an ``int64`` copy on PyTorch before 2.8.
-    """
-    if _INT32_INDEX_BACKWARD:
-        return index
-    return index.long()
-
-
-def position_columns(positions: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-    """
-    The ``x``, ``y`` and ``z`` columns of ``(..., n, 3)`` positions, each
-    a contiguous ``(..., n)`` tensor, for
-    :func:`pair_distance_squared_from_columns`.
-
-    Split once per evaluation, not per chunk: the backward pass of the
-    split then runs once, however many chunks gather from the columns.
-
-    Parameters
-    ----------
-    positions : Tensor
-        Cartesian coordinates, ``(..., n, 3)``.
-
-    Returns
-    -------
-    tuple[Tensor, Tensor, Tensor]
-        The three columns, ``(..., n)`` each.
-    """
-    x, y, z = (column.contiguous() for column in positions.unbind(-1))
-    return x, y, z
-
-
-def pair_distance_squared(
-    idx_i: Tensor,
-    idx_j: Tensor,
-    shift: Tensor,
-    positions: Tensor,
-    *,
-    shared_lattice: Tensor | None,
-    system_lattices: Tensor | None,
-    atoms_per_system: int,
-) -> Tensor:
-    """
-    Squared distance from atom ``idx_i`` to the image of atom ``idx_j``
-    at ``shift``, for each pair of a :class:`.list.NeighborList` (or a
-    chunk of one).
-
-    Unlike the tile-pair kernels above, this operates on pairs already
-    picked out by a built neighbour list, not on a tile search; it is a
-    consumer-side helper shared by :mod:`.ncoord.common` and
-    :mod:`.io.checks.structure`, not by :mod:`.list` itself. It is public
-    (``tad_mctc.neighbor.pair_distance_squared``) for the same reason, for
-    other consumers of a neighbour list.
-
-    It splits ``positions`` into columns on every call. A consumer that
-    walks a list in chunks splits them once with :func:`position_columns`
-    and calls :func:`pair_distance_squared_from_columns` per chunk.
-
-    Parameters
-    ----------
-    idx_i, idx_j : Tensor
-        ``(n_pairs,)``, atom indices into ``positions``, ``int32`` (as a
-        list stores them) or ``int64``.
-    shift : Tensor
-        ``(n_pairs, 3)``, integer lattice translation of atom ``idx_j``.
-    positions : Tensor
-        ``(total_atoms, 3)``, Cartesian coordinates of the flattened
-        batch, numbered like the list (``b * atoms_per_system + i``).
-    shared_lattice : Tensor | None
-        One ``(3, 3)`` cell used by every pair, or ``None``.
-    system_lattices : Tensor | None
-        One cell per system, ``(n_systems, 3, 3)``, or ``None``. At most
-        one of the two lattices is set; neither is for a molecule.
-    atoms_per_system : int
-        Atoms per system, so that atom ``k`` belongs to system
-        ``k // atoms_per_system``.
-
-    Returns
-    -------
-    Tensor
-        ``(n_pairs,)``, squared pair distances.
-    """
-    return pair_distance_squared_from_columns(
-        idx_i,
-        idx_j,
-        shift,
-        position_columns(positions),
-        shared_lattice=shared_lattice,
-        system_lattices=system_lattices,
-        atoms_per_system=atoms_per_system,
-    )
-
-
-def pair_distance_squared_from_columns(
-    idx_i: Tensor,
-    idx_j: Tensor,
-    shift: Tensor,
-    columns: tuple[Tensor, Tensor, Tensor],
-    *,
-    shared_lattice: Tensor | None,
-    system_lattices: Tensor | None,
-    atoms_per_system: int,
-) -> Tensor:
-    """
-    :func:`pair_distance_squared` from positions already split into
-    columns by :func:`position_columns`.
-
-    Each coordinate is gathered from its own ``(total_atoms,)`` column,
-    not as rows of a ``(total_atoms, 3)`` table. On CPU, PyTorch runs the
-    backward pass of a gather from a table with rows through
-    ``index_add`` for an ``int32`` index, about 4x slower than the
-    ``scatter_add`` it uses for an ``int64`` one (122 vs 32 ns per pair,
-    PyTorch 2.14); the backward pass of a gather from a single column is
-    equally fast for both, and faster than either.
-
-    Gathers use :func:`gather_rows`: ``index_select``, not ``column[idx]``
-    (on CUDA the backward pass of advanced indexing sorts all indices, and
-    on CPU its gather is several times slower), except under
-    ``torch.compile`` before PyTorch 2.14, which miscompiles the ``jacrev``
-    of an ``index_select``.
-
-    Parameters
-    ----------
-    idx_i, idx_j, shift
-        As for :func:`pair_distance_squared`.
-    columns : tuple[Tensor, Tensor, Tensor]
-        ``x``, ``y`` and ``z`` of every atom, ``(total_atoms,)`` each.
-    shared_lattice, system_lattices, atoms_per_system
-        As for :func:`pair_distance_squared`.
-
-    Returns
-    -------
-    Tensor
-        ``(n_pairs,)``, squared pair distances.
-    """
-    # A no-op on PyTorch 2.8 and later; before, it widens the chunk (or the
-    # real entries) it is handed, never a whole stored list.
-    idx_i = gather_index(idx_i)
-    idx_j = gather_index(idx_j)
-
-    # Reuse freshly gathered chunk buffers in place during eager execution
-    # outside transforms; `torch.compile` fuses out-of-place ops on its own,
-    # and functorch / forward-AD can fail or alias on in-place ops.
-    in_place = not in_transform()
-    if in_place:
-        x, y, z = (
-            gather_rows(column, idx_j).sub_(gather_rows(column, idx_i))
-            for column in columns
-        )
-    else:
-        x, y, z = (
-            gather_rows(column, idx_j) - gather_rows(column, idx_i)
-            for column in columns
-        )
-
-    # The translation of each pair's lattice shift, one column at a time:
-    # `sum_m shift[m] * cell[m, k]` for k = x, y, z. A `(n, 3) @ (3, 3)`
-    # product (per system, a batch of `(1, 3) @ (3, 3)`) writes an `(n, 3)`
-    # temporary that is then read through stride-3 slices; chained `addcmul`
-    # avoids intermediate products while keeping full differentiability in
-    # `lattice`.
-    entry: Callable[[int, int], Tensor] | None = None
-    if shared_lattice is not None:
-        # One `(3, 3)` cell for every pair: nine scalars.
-        def _shared_entry(m: int, k: int) -> Tensor:
-            return shared_lattice[m, k]
-
-        entry = _shared_entry
-    elif system_lattices is not None:
-        # Each pair takes the cell of its own system: nine `(n,)` columns.
-        # `idx_i` already has a gather-safe integer dtype; truncating division
-        # preserves it without copying on PyTorch >= 2.8.
-        system = torch.div(idx_i, atoms_per_system, rounding_mode="trunc")
-        lattice_cols = system_lattices.permute(1, 2, 0).contiguous()
-
-        def _system_entry(m: int, k: int) -> Tensor:
-            return gather_rows(lattice_cols[m, k], system)
-
-        entry = _system_entry
-
-    if entry is not None:
-        shift_0, shift_1, shift_2 = (
-            step.to(x.dtype) for step in shift.unbind(-1)
-        )
-        if in_place:
-            for axis, diff in enumerate((x, y, z)):
-                diff.addcmul_(shift_0, entry(0, axis))
-                diff.addcmul_(shift_1, entry(1, axis))
-                diff.addcmul_(shift_2, entry(2, axis))
-        else:
-            translated = []
-            for axis, diff in enumerate((x, y, z)):
-                diff = torch.addcmul(diff, shift_0, entry(0, axis))
-                diff = torch.addcmul(diff, shift_1, entry(1, axis))
-                diff = torch.addcmul(diff, shift_2, entry(2, axis))
-                translated.append(diff)
-
-            x, y, z = translated
-
-    # Written out over the three components: `(difference**2).sum(-1)` is a
-    # reduction over an axis of length 3, which PyTorch evaluates ~10x slower
-    # than the same sum of three columns (0.54 ms vs 5.8 ms for 131k float64
-    # pairs on CPU), and dominated the sparse coordination number.
-    if in_place:
-        # `x.mul_(x)` overwrites `x`, which autograd saves for `d(x^2)/dx =
-        # 2x`, so it only runs under `no_grad`. With grad enabled, accumulate
-        # into a fresh `x * x` buffer (`addcmul_` backward is slower on CPU
-        # than `add_(y * y)`).
-        if not torch.is_grad_enabled():
-            return x.mul_(x).addcmul_(y, y).addcmul_(z, z)
-
-        return (x * x).add_(y * y).add_(z * z)
-
-    return x * x + y * y + z * z

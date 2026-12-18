@@ -46,8 +46,6 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from ....typing import get_default_dtype
-
 __all__ = ["glu_ala"]
 
 _DATA_PATH = Path(__file__).parent / "data.npz"
@@ -81,7 +79,7 @@ class _GluAlaRecords(Mapping[str, dict[str, Tensor]]):
         # package small; convert to the library's usual types.
         return {
             "numbers": torch.from_numpy(numbers.astype(np.int64)),
-            "positions": torch.from_numpy(positions).to(get_default_dtype()),
+            "positions": torch.from_numpy(positions).to(torch.double),
         }
 
     def __iter__(self) -> Iterator[str]:

@@ -75,7 +75,7 @@ In particular, the _tad-mctc_ library provides:
 
 - safeops (autograd-safe implementations of common functions)
 
-- typing (base class for tensor-like behavior of arbitrary classes)
+- typing (PyTorch type aliases and Python-version compatibility shims)
 
 - units
 
@@ -133,18 +133,40 @@ pip install .
 ```
 
 An optional, OpenMP-parallel C++ extension accelerates the CPU neighbour
-list for very large systems. It is opt-in; by default, the neighbour search
-runs in pure Python and nothing is compiled. Set `TAD_MCTC_NATIVE=1` to
-compile it just-in-time on first use (a C++ compiler with OpenMP is
-needed), or set `TAD_MCTC_BUILD_NATIVE=1` before `pip install .` to build
-it ahead of time instead, so no run pays that one-off compile cost; such an
-install uses the extension without `TAD_MCTC_NATIVE`. The extension is
-built against the installed torch, so turn off pip's isolated build
+list for very large systems, the decoding of the triangles of a list for
+a three-body term (`Triangles.chunk`, also under `torch.compile`), and the
+sum of the Axilrod-Teller-Muto term over them, with a damping
+`1 / (1 + b z z z)` such as D3's and D4's or none
+(`tad_mctc.neighbor.atm.atm_energy`, forward and backward). It is
+opt-in; by default, all of them run in pure Python and nothing is
+compiled. Set `TAD_MCTC_NATIVE=1` to compile it just-in-time on first
+use (a C++ compiler with OpenMP and the C++ standard of the installed
+torch is needed, C++20 from torch 2.13 on; name it with `CXX`, e.g.
+`CXX=g++-13`, if the default `c++` is older), or set
+`TAD_MCTC_BUILD_NATIVE=1` before `pip install .` to build it ahead of
+time instead, so no run pays that one-off compile cost; such an install
+uses the extension without `TAD_MCTC_NATIVE`. The extension is built
+against the installed torch, so turn off pip's isolated build
 environment:
 
 ```sh
 TAD_MCTC_BUILD_NATIVE=1 pip install --no-build-isolation .
 ```
+
+On a CUDA device, the neighbour search and the Axilrod-Teller-Muto sum
+use Triton kernels where `triton` is installed (it comes with the CUDA
+wheels of PyTorch): the exact pair filter writes each list once, into its
+final buffer, and `atm_energy` walks the triangles without storing them,
+also for the forces. Without `triton` (or with deterministic algorithms,
+for `atm_energy`), they fall back to PyTorch.
+
+These fast kernels cover energies and forces. Everything else goes through
+`tad_mctc.neighbor.trisum.triangle_sum`, which sums any three-body formula
+(e.g. ATM with another damping) over the triangles of a list: it is
+differentiable to any order, in reverse and forward mode, under `vmap`
+(also over the stacked systems of a batch) and `torch.compile` (energies
+and forces), and its memory does not grow with the number of triangles,
+so that higher derivatives, as for fitting to forces, stay affordable.
 
 The following dependencies are required
 

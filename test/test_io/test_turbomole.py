@@ -90,6 +90,22 @@ def test_write_fail() -> None:
             write.write_turbomole(filepath, numbers, positions)
 
 
+def test_write_turbomole_rejects_batched_and_padding(tmp_path: Path) -> None:
+    """Turbomole writer enforces unbatched shapes and rejects residual zero
+    padding."""
+    numbers = torch.tensor([[8, 1, 1], [8, 1, 1]], device=DEVICE)
+    positions = torch.zeros(2, 3, 3, device=DEVICE)
+    with pytest.raises(RuntimeError):
+        write.write_turbomole(tmp_path / "batched.coord", numbers, positions)
+
+    padded_numbers = torch.tensor([8, 1, 0], device=DEVICE)
+    padded_positions = torch.zeros(3, 3, device=DEVICE)
+    with pytest.raises(StructureError):
+        write.write_turbomole(
+            tmp_path / "padded.coord", padded_numbers, padded_positions
+        )
+
+
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
 @pytest.mark.parametrize("collection,record", _SAMPLE_SOURCES)
 @pytest.mark.parametrize("extra", [True, False])
@@ -119,7 +135,7 @@ def test_write_and_read(
     assert read_numbers.dtype == numbers.dtype
     assert read_numbers.shape == numbers.shape
     assert (read_numbers == numbers).all()
-    assert pytest.approx(positions.cpu()) == read_positions.cpu()
+    torch.testing.assert_close(read_positions, positions, atol=1e-12, rtol=1e-6)
 
 
 def prepend_to_file(file_path: PathLike, text_to_prepend: str) -> None:
@@ -313,4 +329,4 @@ def test_read_turbomole_energy(dtype: torch.dtype, file: str) -> None:
     assert isinstance(e, torch.Tensor)
 
     ref = torch.tensor(-291.856093690170, **dd)
-    assert pytest.approx(ref.cpu()) == e.cpu()
+    torch.testing.assert_close(e, ref, atol=1e-12, rtol=1e-6)

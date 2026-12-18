@@ -87,5 +87,14 @@ def test_read_tblite_engrad(dtype: torch.dtype, file: str) -> None:
         **dd
     )
 
-    assert pytest.approx(ref_e.cpu()) == energies.cpu()
-    assert pytest.approx(ref_g.cpu()) == gradients.cpu()
+    torch.testing.assert_close(energies, ref_e, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(gradients, ref_g, atol=1e-12, rtol=1e-6)
+
+
+def test_read_tblite_engrad_defaults_to_float64() -> None:
+    """Omitting ``dtype`` reads tblite energies and gradients in float64."""
+    p = Path(__file__).parent.resolve() / "output" / "tblite.json"
+    energies, gradients = read.read_tblite_engrad(p, device=DEVICE)
+
+    assert energies.dtype == torch.double
+    assert gradients.dtype == torch.double

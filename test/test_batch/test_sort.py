@@ -23,7 +23,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from tad_mctc.batch import pack, pargsort, psort
+from tad_mctc.batch import pack, pargsort, psort, rank_in_groups
 from tad_mctc.convert import normalize_device
 
 from ..conftest import DEVICE
@@ -84,3 +84,20 @@ def test_pargsort() -> None:
     pred = pargsort(t)
     check_1 = (pred == ref).all()
     assert check_1, "Values were incorrectly sorted"
+
+
+def test_rank_in_groups() -> None:
+    """Rank entries within each contiguous sorted group, including empty gaps."""
+    group = torch.tensor([0, 0, 0, 2, 2, 4], device=DEVICE)
+    counts = torch.bincount(group)
+    ranks = rank_in_groups(group, counts)
+    expected = torch.tensor([0, 1, 2, 0, 1, 0], device=DEVICE)
+    assert torch.equal(ranks, expected)
+
+    empty = torch.empty(0, dtype=torch.long, device=DEVICE)
+    assert (
+        rank_in_groups(
+            empty, torch.zeros(3, dtype=torch.long, device=DEVICE)
+        ).numel()
+        == 0
+    )

@@ -59,6 +59,7 @@ import math
 
 import torch
 
+from ..batch.sorting import rank_in_groups
 from ..typing import Tensor
 
 __all__ = ["Tiles", "tile_pairs"]
@@ -207,10 +208,10 @@ class Tiles:
             may never cross, even if honouring it means exceeding the
             ``tile``-derived ``max_cells`` budget. ``None`` (default)
             applies no bound. A batched search
-            (:func:`tad_mctc.neighbor.list._tiles_of_separated_systems`)
+            (:func:`tad_mctc.neighbor._search._tiles_of_separated_systems`)
             passes the guaranteed minimum gap between two adjacent systems
             (at least ``2 * search_cutoff``, see
-            :func:`~tad_mctc.neighbor.list._separate_systems`) along the one
+            :func:`~tad_mctc.neighbor._search._separate_systems`) along the one
             axis the systems are shifted along, so that the coarsening loop
             can never widen a bin enough to merge atoms from two systems
             into it. An axis with no bound should carry ``float("inf")``.
@@ -353,7 +354,7 @@ class Tiles:
         group_counts = torch.bincount(group_id_sorted, minlength=ngroups)
 
         # Cut tiles within each group, not across bin or primary boundaries.
-        rank_in_group = _rank(group_id_sorted, group_counts)
+        rank_in_group = rank_in_groups(group_id_sorted, group_counts)
         ntile_per_group = (group_counts + tile - 1) // tile
         tile_start = torch.cat(
             [ntile_per_group.new_zeros(1), torch.cumsum(ntile_per_group, dim=0)]
@@ -427,17 +428,7 @@ def _ragged_runs(lengths: Tensor) -> tuple[Tensor, Tensor]:
         run of each entry, and its position within that run.
     """
     owner = torch.repeat_interleave(lengths)
-    return owner, _rank(owner, lengths)
-
-
-def _rank(owner: Tensor, lengths: Tensor) -> Tensor:
-    """
-    The position of each entry within its run, for entries sorted by their
-    run `owner`, run ``r`` being ``lengths[r]`` entries long: as
-    :func:`_ragged_runs`, from an `owner` at hand.
-    """
-    run_start = torch.cumsum(lengths, dim=0) - lengths
-    return torch.arange(owner.shape[0], device=owner.device) - run_start[owner]
+    return owner, rank_in_groups(owner, lengths)
 
 
 def _is_forward(shifts: Tensor) -> Tensor:
@@ -446,7 +437,7 @@ def _is_forward(shifts: Tensor) -> Tensor:
     or points *forward*: its first non-zero component is positive.
 
     For every non-zero shift ``n``, exactly one of ``n`` and ``-n`` is
-    forward. :func:`.list._ghost_pool` relies on this to find every bond once,
+    forward. :func:`._search._ghost_pool` relies on this to find every bond once,
     and :func:`tile_pairs` to find every tile pair once.
     """
     x, y, z = shifts.unbind(-1)

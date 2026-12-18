@@ -31,7 +31,7 @@ than as bound methods.
 
 `Structure` is a validating, immutable container, matching s-dftd3's own
 Python binding (`dftd3.interface.Structure`): construction runs
-`io.checks.structure.structure_check` and raises on a malformed field, and
+:func:`structure_check` and raises on a malformed field, and
 the instance cannot be mutated afterwards -- `.to()`/`.type()` return a
 new instance instead (conversion runs no checks).
 
@@ -86,6 +86,8 @@ from ..tree import Node, child
 
 __all__ = ["Structure", "pack_structures"]
 
+_ALLOWED_INDEX_DTYPES = (torch.int16, torch.int32, torch.int64)
+
 
 def dimension_check(
     x: Any,
@@ -106,8 +108,8 @@ def dimension_check(
 
     Returns
     -------
-    None | NoReturn
-        Returns ``None`` if the tensor has the correct number of dimensions.
+    bool
+        Returns ``True`` if the tensor has the correct number of dimensions.
 
     Raises
     ------
@@ -153,6 +155,8 @@ def structure_check(
     periodic: Tensor | None = None,
     bonds: Tensor | None = None,
     bond_orders: Tensor | None = None,
+    *,
+    allow_batched: bool = True,
 ) -> bool | NoReturn:
     """
     Check a :class:`~tad_mctc.io.structure.Structure`'s tensors for consistent
@@ -185,6 +189,9 @@ def structure_check(
         meaningful alongside ``bonds`` -- giving one without the other is
         an error, since a bond order without the atom pair it belongs to
         is meaningless.
+    allow_batched : bool, optional
+        Whether a leading batch dimension is permitted. Set to ``False`` to
+        enforce strictly unbatched tensor ranks. Defaults to ``True``.
 
     Returns
     -------
@@ -195,24 +202,34 @@ def structure_check(
     ------
     RuntimeError
         A tensor has the wrong number of dimensions or an inconsistent
-        shape, ``bond_orders`` is given without ``bonds``, or
-        ``periodic`` without ``lattice``.
+        shape, ``positions`` does not have size 3 along its last axis,
+        ``bond_orders`` is given without ``bonds``, or ``periodic`` without
+        ``lattice``.
     DtypeError
         ``numbers``, ``periodic`` or ``bonds`` has the wrong dtype.
     DeviceError
         The tensors do not all live on the same device.
     """
-    dimension_check(numbers, min_ndim=1, max_ndim=2)
-    dimension_check(positions, min_ndim=2, max_ndim=3)
+    batch_dim = 1 if allow_batched else 0
+
+    dimension_check(numbers, min_ndim=1, max_ndim=1 + batch_dim)
+    dimension_check(positions, min_ndim=2, max_ndim=2 + batch_dim)
+
+    if positions.shape[-1] != 3:
+        raise RuntimeError(
+            "The last dimension of the position tensor must represent the "
+            "Cartesian directions (size 3), but shape is "
+            f"'{tuple(positions.shape)}'."
+        )
 
     if charge is not None:
-        dimension_check(charge, min_ndim=0, max_ndim=1)
+        dimension_check(charge, min_ndim=0, max_ndim=batch_dim)
 
     if uhf is not None:
-        dimension_check(uhf, min_ndim=0, max_ndim=1)
+        dimension_check(uhf, min_ndim=0, max_ndim=batch_dim)
 
     if lattice is not None:
-        dimension_check(lattice, min_ndim=2, max_ndim=3)
+        dimension_check(lattice, min_ndim=2, max_ndim=2 + batch_dim)
         if tuple(lattice.shape[-2:]) != (3, 3):
             raise RuntimeError(
                 "Lattice vectors must be given as a '(..., 3, 3)' tensor, "
@@ -220,7 +237,7 @@ def structure_check(
             )
 
     if periodic is not None:
-        dimension_check(periodic, min_ndim=1, max_ndim=2)
+        dimension_check(periodic, min_ndim=1, max_ndim=1 + batch_dim)
         if periodic.shape[-1] != 3:
             raise RuntimeError(
                 "Periodicity mask must be given as a '(..., 3)' tensor, "
@@ -253,35 +270,33 @@ def structure_check(
         )
 
     if bonds is not None:
-        dimension_check(bonds, min_ndim=2, max_ndim=3)
+        dimension_check(bonds, min_ndim=2, max_ndim=2 + batch_dim)
         if bonds.shape[-1] != 2:
             raise RuntimeError(
                 "Bonds must be given as a '(..., nbond, 2)' tensor of "
                 f"atom-index pairs, but shape is '{tuple(bonds.shape)}'."
             )
 
-        allowed_bond_dtypes = (torch.long, torch.int16, torch.int32)
-        if bonds.dtype not in allowed_bond_dtypes:
+        if bonds.dtype not in _ALLOWED_INDEX_DTYPES:
             raise DtypeError(
                 "Dtype of bond indices must be one of the following to "
                 f"allow indexing: "
-                f"'{', '.join(str(x) for x in allowed_bond_dtypes)}', but "
+                f"'{', '.join(str(x) for x in _ALLOWED_INDEX_DTYPES)}', but "
                 f"is '{bonds.dtype}'."
             )
 
         if bond_orders is not None:
-            dimension_check(bond_orders, min_ndim=1, max_ndim=2)
+            dimension_check(bond_orders, min_ndim=1, max_ndim=1 + batch_dim)
             if bond_orders.shape[-1] != bonds.shape[-2]:
                 raise RuntimeError(
                     f"Number of bond orders ({bond_orders.shape[-1]}) does "
                     f"not match the number of bonds ({bonds.shape[-2]})."
                 )
 
-    allowed_dtypes = (torch.long, torch.int16, torch.int32, torch.int64)
-    if numbers.dtype not in allowed_dtypes:
+    if numbers.dtype not in _ALLOWED_INDEX_DTYPES:
         raise DtypeError(
             "Dtype of atomic numbers must be one of the following to allow "
-            f"indexing: '{', '.join(str(x) for x in allowed_dtypes)}', "
+            f"indexing: '{', '.join(str(x) for x in _ALLOWED_INDEX_DTYPES)}', "
             f"but is '{numbers.dtype}'"
         )
 

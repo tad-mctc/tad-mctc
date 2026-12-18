@@ -43,7 +43,7 @@ from tad_mctc.storch.linsolve import (
     dense_solve,
     require_convergence,
 )
-from tad_mctc.storch.linsolve.krylov import projected_cg
+from tad_mctc.storch.linsolve.constrained import projected_cg
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
@@ -472,6 +472,16 @@ def test_invalid_shapes() -> None:
 
     with pytest.raises(DtypeError):
         constrained_solve(matvec, b, c.to(torch.int64), d, a)
+
+    # Direct `projected_cg` validates inputs as well.
+    with pytest.raises(ValueError, match="constraint matrix"):
+        projected_cg(matvec, b, c[..., :-1], d, a)
+
+    with pytest.raises(ValueError, match="iteration limit"):
+        projected_cg(matvec, b, c, d, a, maxiter=-1)
+
+    with pytest.raises(DtypeError):
+        projected_cg(matvec, b, c.to(torch.int64), d, a)
 
 
 ########################################################################

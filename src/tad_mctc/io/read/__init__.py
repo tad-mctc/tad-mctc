@@ -41,20 +41,118 @@ Example
 tensor([8, 1, 1])
 """
 
-from .aims import *
-from .cjson import *
-from .ctfile import *
-from .dotfiles import *
-from .gaussian import *
-from .genformat import *
-from .json import *
-from .orca import *
-from .pdbfile import *
-from .pymatgen import *
-from .qchem import *
-from .qcschema import *
-from .reader import *
-from .tblite import *
-from .turbomole import *
-from .vasp import *
-from .xyz import *
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from . import (
+        aims,
+        cjson,
+        ctfile,
+        dotfiles,
+        frompath,
+        gaussian,
+        genformat,
+        json,
+        orca,
+        pdbfile,
+        pymatgen,
+        qchem,
+        qcschema,
+        reader,
+        tblite,
+        turbomole,
+        vasp,
+        xyz,
+    )
+    from .aims import read_aims
+    from .cjson import read_cjson
+    from .ctfile import read_molfile, read_sdf
+    from .dotfiles import read_chrg, read_spin, read_uhf
+    from .gaussian import read_gaussian
+    from .genformat import read_genformat
+    from .json import read_json
+    from .orca import read_orca_engrad
+    from .pdbfile import read_pdb
+    from .pymatgen import read_pymatgen
+    from .qchem import read_qchem
+    from .qcschema import read_qcschema
+    from .reader import read, read_from_fileobj, read_structure
+    from .tblite import read_tblite_engrad
+    from .turbomole import read_coord, read_turbomole, read_turbomole_energy
+    from .vasp import read_poscar
+    from .xyz import read_xyz, read_xyz_qm9
+
+_EXPORTS: dict[str, str] = {
+    "read": ".reader",
+    "read_aims": ".aims",
+    "read_chrg": ".dotfiles",
+    "read_cjson": ".cjson",
+    "read_coord": ".turbomole",
+    "read_from_fileobj": ".reader",
+    "read_gaussian": ".gaussian",
+    "read_genformat": ".genformat",
+    "read_json": ".json",
+    "read_molfile": ".ctfile",
+    "read_orca_engrad": ".orca",
+    "read_pdb": ".pdbfile",
+    "read_poscar": ".vasp",
+    "read_pymatgen": ".pymatgen",
+    "read_qchem": ".qchem",
+    "read_qcschema": ".qcschema",
+    "read_sdf": ".ctfile",
+    "read_spin": ".dotfiles",
+    "read_structure": ".reader",
+    "read_tblite_engrad": ".tblite",
+    "read_turbomole": ".turbomole",
+    "read_turbomole_energy": ".turbomole",
+    "read_uhf": ".dotfiles",
+    "read_xyz": ".xyz",
+    "read_xyz_qm9": ".xyz",
+}
+
+_SUBMODULES: frozenset[str] = frozenset(
+    {
+        "aims",
+        "cjson",
+        "ctfile",
+        "dotfiles",
+        "frompath",
+        "gaussian",
+        "genformat",
+        "json",
+        "orca",
+        "pdbfile",
+        "pymatgen",
+        "qchem",
+        "qcschema",
+        "reader",
+        "tblite",
+        "turbomole",
+        "vasp",
+        "xyz",
+    }
+)
+
+__all__ = sorted(_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily load format readers so importing ``tad_mctc.io.read`` only loads
+    the requested format parser."""
+    module_name = _EXPORTS.get(name)
+    if module_name is not None:
+        value = getattr(importlib.import_module(module_name, __name__), name)
+        globals()[name] = value
+        return value
+    if name in _SUBMODULES:
+        module = importlib.import_module(f".{name}", __name__)
+        globals()[name] = module
+        return module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_EXPORTS) | _SUBMODULES)

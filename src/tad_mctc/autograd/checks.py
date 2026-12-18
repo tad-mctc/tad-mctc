@@ -37,12 +37,9 @@ tensor are not concrete either, so callers that skip data-dependent checks
 
 from __future__ import annotations
 
-from typing import Any
-
-import torch
-
 from ..tools.compile import is_compiling
 from ..typing import Tensor
+from . import _runtime
 
 __all__ = [
     "in_transform",
@@ -70,11 +67,7 @@ def in_transform() -> bool:
     if is_compiling():
         return True
 
-    ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
-    return (
-        ft.peek_interpreter_stack() is not None
-        or torch.autograd.forward_ad._current_level >= 0
-    )
+    return _runtime.has_functorch_stack() or _runtime.has_eager_forward_ad()
 
 
 def is_vmapped(x: Tensor) -> bool:
@@ -110,12 +103,11 @@ def is_vmapped(x: Tensor) -> bool:
     if is_compiling():
         return True
 
-    ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
-    while ft.is_functorch_wrapped_tensor(x):
-        if ft.is_batchedtensor(x):
+    while _runtime.is_wrapped(x):
+        if _runtime.is_batched(x):
             return True
 
-        x = ft.get_unwrapped(x)
+        x = _runtime.unwrap_one(x)
 
     return False
 
@@ -141,8 +133,7 @@ def is_functorch_tensor(x: Tensor) -> bool:
     if is_compiling():
         return True
 
-    ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
-    return ft.is_functorch_wrapped_tensor(x)
+    return _runtime.is_wrapped(x)
 
 
 def is_active_transform(x: Tensor) -> bool:
@@ -181,46 +172,32 @@ def is_active_transform(x: Tensor) -> bool:
     if is_compiling():
         return True
 
-    ft = torch._C._functorch  # pyright: ignore[reportAttributeAccessIssue]
     cur = x
-    popped: list[Any] = []
-    try:
-        while ft.is_functorch_wrapped_tensor(cur):
+    with _runtime.TransformStackGuard(pop_on_enter=False) as stack:
+        while _runtime.is_wrapped(cur):
             # Non-grad-tracking wrappers (e.g. `vmap` `BatchedTensor` or
             # `functionalize`) are treated as active transforms.
-            if not ft.is_gradtrackingtensor(cur):
+            if not _runtime.is_grad_tracking(cur):
                 return True
 
             # Pop higher dynamic layers down to `level` so outer transforms
             # do not intercept `requires_grad` or `unpack_dual` on `cur`.
-            level = ft.maybe_get_level(cur)
-            top = ft.peek_interpreter_stack()
-            while top is not None and top.level() > level:
-                popped.append(ft.pop_dynamic_layer_stack())
-                top = ft.peek_interpreter_stack()
+            top = stack.pop_above(_runtime.wrapper_level(cur))
 
             if cur.requires_grad:
                 return True
 
-            if (
-                top is not None
-                and top.key() == ft.TransformType.Jvp
-                and torch.autograd.forward_ad.unpack_dual(cur).tangent
-                is not None
-            ):
+            if _runtime.is_jvp_interpreter(
+                top
+            ) and _runtime.has_forward_dual_tangent(cur):
                 return True
 
-            cur = ft.get_unwrapped(cur)
+            cur = _runtime.unwrap_one(cur)
 
         if not (cur.is_floating_point() or cur.is_complex()):
             return False
 
         # Pop remaining functorch layers so eager forward-mode duals are read
         # cleanly without dispatching `aten::_unpack_dual` through `vmap`.
-        while ft.peek_interpreter_stack() is not None:
-            popped.append(ft.pop_dynamic_layer_stack())
-
-        return torch.autograd.forward_ad.unpack_dual(cur).tangent is not None
-    finally:
-        for layer in reversed(popped):
-            ft.push_dynamic_layer_stack(layer)
+        stack.pop_above(None)
+        return _runtime.has_forward_dual_tangent(cur)

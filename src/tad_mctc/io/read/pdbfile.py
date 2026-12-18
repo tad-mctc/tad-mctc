@@ -36,9 +36,9 @@ mctc-lib sums into ``struc%charge`` -- unlike Gaussian's/Q-Chem's embedded
 charge/multiplicity, mctc-lib's own parsing of this field can never fail
 (a missing/malformed charge silently defaults to 0, no error raised), so
 there is no validation to faithfully replicate here. Like those other
-formats' embedded charge, the value is not propagated: this reader's
-tuple API carries no charge field, and ``Structure.charge`` comes from a
-separate ``.CHRG`` sidecar file (see ``tad_mctc.io.read.dotfiles``).
+formats' embedded charge, the value is not propagated: ``Structure.charge``
+comes from a separate ``.CHRG`` sidecar file via
+:func:`tad_mctc.io.read.read_structure` (see ``tad_mctc.io.read.dotfiles``).
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ from ...convert import symbol_to_number
 from ...exceptions import FormatErrorPDB
 from ...units import length
 from ..structure import Structure
-from ._finalize import finalize_geometry, resolve_dd
+from ._finalize import finalize_structure, resolve_dd
 from .frompath import create_path_reader
 
 __all__ = ["read_pdb"]
@@ -163,9 +163,7 @@ def read_pdb_fileobj(
     numbers = torch.tensor(numbers_list, **ddi)
     positions = torch.tensor(coords, **dd) * length.AA2AU
 
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-
-    return Structure(numbers=numbers, positions=positions)
+    return finalize_structure(numbers, positions, fileobj, **kwargs)
 
 
 read_pdb = create_path_reader(read_pdb_fileobj)

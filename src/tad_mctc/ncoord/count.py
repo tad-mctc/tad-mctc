@@ -28,18 +28,27 @@ the Grimme group. This includes the following counting functions:
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import torch
 
 from .. import storch
 from ..tree import Node, child
-from ..typing import Tensor
+from ..typing import Callable, Tensor
 from . import defaults
 
 __all__ = [
+    "CountingFunction",
     "ErfCount",
     "ExpCount",
     "GFN2Count",
 ]
+
+CountingFunction = Callable[[Tensor, Tensor], Tensor]
+"""
+Signature every counting callable (``ExpCount``, ``ErfCount``, ``GFN2Count``,
+or a custom function) satisfies: ``(r, r0) -> Tensor``.
+"""
 
 
 class ExpCount(Node):
@@ -101,6 +110,8 @@ class ErfCount(Node):
         ``1.0``.
     """
 
+    _POST_SCALE: ClassVar[float] = 0.5
+
     kcn: Tensor | float | int = child(default=defaults.KCN_D4)
     norm_exp: Tensor | float | int = child(default=1.0)
 
@@ -121,6 +132,18 @@ class ErfCount(Node):
 
         return torch.where(valid, alpha, 0.0)
 
+    @staticmethod
+    def _unscaled_from_alpha(r: Tensor, r0: Tensor, alpha: Tensor) -> Tensor:
+        """
+        Evaluate ``1 + erf(alpha * (r - r0))`` (twice the count), shared
+        between dense :meth:`__call__` and the sparse species-pair LUT path
+        which defers multiplying by :attr:`_POST_SCALE` until after summing.
+        """
+        # `torch.special.ndtr` would fold `0.5 * (1 + erf(...))` into one
+        # call, but its CPU kernel is slower than `erf` (2.07s vs 1.32s on a
+        # 188M-element float32 array), so `erf` stays.
+        return 1.0 + torch.erf(alpha * (r - r0))
+
     def __call__(self, r: Tensor, r0: Tensor) -> Tensor:
         """
         Evaluate the error-function counting function.
@@ -137,12 +160,9 @@ class ErfCount(Node):
         Tensor
             Count of coordination number contribution.
         """
-        alpha = self._alpha(r0)
-
-        # `torch.special.ndtr` would fold `0.5 * (1 + erf(...))` into one
-        # call, but its CPU kernel is slower than `erf` (2.07s vs 1.32s on a
-        # 188M-element float32 array), so `erf` stays.
-        return 0.5 * (1.0 + torch.erf(alpha * (r - r0)))
+        return self._POST_SCALE * self._unscaled_from_alpha(
+            r, r0, self._alpha(r0)
+        )
 
 
 class GFN2Count(Node):

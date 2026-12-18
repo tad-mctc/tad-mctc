@@ -133,6 +133,38 @@ def test_construction_runs_structure_check() -> None:
         )
 
 
+def test_construction_rejects_non_cartesian_positions() -> None:
+    """`Structure` enforces ``positions.shape[-1] == 3`` on construction."""
+    numbers, _ = _water()
+    with pytest.raises(RuntimeError, match="Cartesian"):
+        Structure(
+            numbers=numbers, positions=torch.zeros((3, 2), dtype=torch.double)
+        )
+
+
+def test_io_lazy_submodules_and_direct_neighbor_import() -> None:
+    """`tad_mctc.io` resolves its submodules lazily without breaking attribute
+    access, and `neighbor` modules import `Structure` directly at runtime."""
+    import tad_mctc.io as mctc_io
+    from tad_mctc.neighbor import (
+        images,
+        pairs,
+        radii,
+        triangles,
+    )
+    from tad_mctc.neighbor import list as nblist
+
+    for name in ("checks", "read", "structure", "write"):
+        assert name in dir(mctc_io)
+        assert getattr(mctc_io, name) is not None
+
+    with pytest.raises(AttributeError):
+        _ = mctc_io.nonexistent_submodule  # type: ignore[attr-defined]
+
+    for mod in (images, nblist, pairs, radii, triangles):
+        assert mod.Structure is Structure
+
+
 def test_at_most_one_batch_dimension() -> None:
     """A batch has one leading dimension; the constructor rejects two, and
     the neighbour search rejects the structure that stacking batches

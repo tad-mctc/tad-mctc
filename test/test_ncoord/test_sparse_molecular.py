@@ -56,13 +56,14 @@ from tad_mctc.ncoord import (
 )
 from tad_mctc.ncoord.common import (
     NeighborListMode,
-    _build_pair_table,
+    PairWeightFunction,
     _DirectPairWeight,
+    _PairTable,
     _PairWeightLUT,
 )
 from tad_mctc.ncoord.count import ErfCount, ExpCount
 from tad_mctc.neighbor.list import build_neighborlist
-from tad_mctc.typing import DD, Callable, PairWeightFunction, Tensor
+from tad_mctc.typing import DD, Callable, Tensor
 
 from ..conftest import DEVICE
 from ..utils import hydrogens, jacrev, load_structure, set_chunk_size
@@ -406,7 +407,7 @@ def test_sparse_pair_weight_lut_dispatch(
     rcov = radii.COV_D3(**dd)
     en = eneg.PAULING(**dd)
 
-    table = _build_pair_table(
+    table = _PairTable.build(
         mol.numbers,
         rcov=rcov,
         en=en,
@@ -425,7 +426,7 @@ def test_sparse_erf_subclass_bypasses_alpha_lut() -> None:
     en = eneg.PAULING(**dd)
 
     sub_count = _ErfSubclassCount()
-    sub_table = _build_pair_table(
+    sub_table = _PairTable.build(
         mol.numbers,
         rcov=rcov,
         en=en,
@@ -562,9 +563,11 @@ def f_sparse(
 
 def test_value_matches_dense() -> None:
     """Sanity check before differentiating anything."""
-    assert (
-        pytest.approx(f_dense(POSITIONS).item(), abs=1e-12)
-        == f_sparse(POSITIONS).item()
+    torch.testing.assert_close(
+        f_sparse(POSITIONS).item(),
+        f_dense(POSITIONS).item(),
+        atol=1e-12,
+        rtol=0.0,
     )
 
 

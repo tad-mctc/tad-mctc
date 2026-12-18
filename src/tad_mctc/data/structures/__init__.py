@@ -111,7 +111,7 @@ def get_structure(
         parameter names.
     dtype : torch.dtype | None, optional
         Floating dtype for the structure's floating-point fields. ``None``
-        keeps the default dtype.
+        keeps ``torch.double``.
     charge : Tensor | float | None, optional
         Total charge, replacing the record's own. ``None`` (default) keeps
         the record's charge (absent means neutral).
@@ -163,7 +163,7 @@ def get_structures(
         Device to move the structures to. ``None`` keeps the default device.
     dtype : torch.dtype | None, optional
         Floating dtype for the structures' floating-point fields. ``None``
-        keeps the default dtype.
+        keeps ``torch.double``.
     charge : Tensor | float | Sequence[Tensor | float | None] | None, optional
         Total charges. A scalar is used for every structure, a sequence (or
         1D tensor) gives one charge per structure. ``None`` (default) keeps

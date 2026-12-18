@@ -18,21 +18,24 @@
 Command line interface: timing
 ==============================
 
-Wall times of the steps of a run, reported live and as a final table.
+Wall times of the steps of a run, reported live to an optional stream and
+rendered as an aligned summary table.
 """
 
 from __future__ import annotations
 
 import contextlib
+import sys
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
+from typing import TextIO
 
 import torch
 
-__all__ = ["Timings"]
+__all__ = ["Timings", "print_timings"]
 
-# Default column width of live step labels; a longer label only shifts its
-# own line unless the caller passes a larger `label_width`.
+# Initial column width of live step labels; widens dynamically if a longer
+# label arrives.
 _LABEL_WIDTH = 28
 
 
@@ -57,30 +60,46 @@ def _synchronize_cuda() -> None:
 
 class Timings:
     """
-    Reports each step live -- a "label ..." line as it starts, overwritten
-    in place with the elapsed time once it finishes, so a run stuck on a
-    slow step is visible immediately rather than only after the whole
-    command completes -- and also collects the wall times so they can be
-    reported together as one aligned table at the end.
+    Collects wall times of named computation stages and optionally prints
+    each stage live to ``stream`` as it runs.
 
-    When disabled, :meth:`stage` does nothing and :meth:`report` prints
-    nothing.
+    When ``enabled=False``, :meth:`stage` is a no-op and records nothing.
+    When ``enabled=True`` and ``stream`` is ``None``, stages are recorded
+    silently without live progress output.
     """
 
-    def __init__(self, enabled: bool, label_width: int = _LABEL_WIDTH) -> None:
+    def __init__(
+        self,
+        enabled: bool,
+        *,
+        stream: TextIO | None = None,
+        label_width: int = _LABEL_WIDTH,
+    ) -> None:
         self.enabled = enabled
+        self._stream = stream
         self._label_width = label_width
         self._entries: list[tuple[str, float]] = []
 
+    @property
+    def entries(self) -> tuple[tuple[str, float], ...]:
+        """Recorded ``(label, seconds)`` stage timings in execution order."""
+        return tuple(self._entries)
+
     @contextlib.contextmanager
     def stage(self, label: str) -> Generator[None, None, None]:
-        """Time the ``with`` block under ``label``, reporting it live."""
+        """Time the ``with`` block under ``label``."""
         if not self.enabled:
             yield
             return
 
-        running = f"  {label:<{self._label_width}} ..."
-        print(running, end="", flush=True)
+        if len(label) > self._label_width:
+            self._label_width = len(label)
+        width = self._label_width
+
+        if self._stream is not None:
+            print(
+                f"  {label:<{width}} ...", end="", flush=True, file=self._stream
+            )
         _synchronize_cuda()
         start = time.perf_counter()
 
@@ -90,32 +109,44 @@ class Timings:
         elapsed = time.perf_counter() - start
         self._entries.append((label, elapsed))
 
-        duration = _format_duration(elapsed)
-        done = (
-            f"  {label:<{self._label_width}} ... done "
-            f"({duration:>{_DURATION_WIDTH}})"
-        )
-        print(f"\r{done}")
+        if self._stream is not None:
+            duration = _format_duration(elapsed)
+            done = (
+                f"  {label:<{width}} ... done ({duration:>{_DURATION_WIDTH}})"
+            )
+            print(f"\r{done}", file=self._stream)
 
-    def report(self) -> None:
+    def report(self, stream: TextIO | None = None) -> None:
         """Print the recorded steps as an aligned table, with a total row."""
         if not self.enabled or not self._entries:
             return
+        print_timings(self._entries, stream=stream)
 
-        total = sum(elapsed for _, elapsed in self._entries)
-        width = max(len(label) for label, _ in self._entries)
 
-        print()
-        print("Timing")
-        print("------")
-        for label, elapsed in self._entries:
-            share = 100 * elapsed / total if total > 0 else 0.0
-            print(
-                f"  {label:<{width}}  "
-                f"{_format_duration(elapsed):>{_DURATION_WIDTH}}  "
-                f"{share:5.1f} %"
-            )
+def print_timings(
+    entries: Sequence[tuple[str, float]], stream: TextIO | None = None
+) -> None:
+    """Print ``(label, seconds)`` entries as an aligned table with a total row."""
+    if not entries:
+        return
+
+    out = sys.stdout if stream is None else stream
+    total = sum(elapsed for _, elapsed in entries)
+    width = max(len(label) for label, _ in entries)
+
+    print(file=out)
+    print("Timing", file=out)
+    print("------", file=out)
+    for label, elapsed in entries:
+        share = 100 * elapsed / total if total > 0 else 0.0
         print(
-            f"  {'total':<{width}}  "
-            f"{_format_duration(total):>{_DURATION_WIDTH}}  100.0 %"
+            f"  {label:<{width}}  "
+            f"{_format_duration(elapsed):>{_DURATION_WIDTH}}  "
+            f"{share:5.1f} %",
+            file=out,
         )
+    print(
+        f"  {'total':<{width}}  "
+        f"{_format_duration(total):>{_DURATION_WIDTH}}  100.0 %",
+        file=out,
+    )
