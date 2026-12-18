@@ -243,7 +243,7 @@ import time
 import warnings
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+from typing import Any, Literal, NamedTuple, Protocol
 
 import torch
 
@@ -251,9 +251,6 @@ from ..autograd.checks import is_vmapped
 from ..autograd.unwrap import outside_transforms
 from ..typing import Tensor
 from . import _native_flags
-
-if TYPE_CHECKING:
-    from .triangles import Triangles
 
 __all__ = [
     "BuildInfo",
@@ -880,6 +877,15 @@ def _(
     return (torch.stack(rows), torch.stack(valid)), (0, 0)
 
 
+class _TriangleKernelInput(Protocol):
+    """Triangle index surface needed by :class:`_NativeATM`."""
+
+    def _kernel_args(
+        self,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor, int, int]:
+        """Return unpacked index tensors and sizes for the native kernel."""
+
+
 class _NativeATM:
     """CPU OpenMP ATM kernel adapter backed by the native C++ extension."""
 
@@ -887,7 +893,11 @@ class _NativeATM:
         self._module = module
 
     def forward(
-        self, triangles: Triangles, factors: Tensor, *, damped: bool
+        self,
+        triangles: _TriangleKernelInput,
+        factors: Tensor,
+        *,
+        damped: bool,
     ) -> Tensor:
         energy: Tensor = self._module.atm_cpu(
             *triangles._kernel_args(), factors, damped
@@ -895,7 +905,11 @@ class _NativeATM:
         return energy
 
     def fused(
-        self, triangles: Triangles, factors: Tensor, *, damped: bool
+        self,
+        triangles: _TriangleKernelInput,
+        factors: Tensor,
+        *,
+        damped: bool,
     ) -> tuple[Tensor, Tensor]:
         energy, ones = self._module.atm_fused_cpu(
             *triangles._kernel_args(), factors, damped
@@ -904,7 +918,7 @@ class _NativeATM:
 
     def backward(
         self,
-        triangles: Triangles,
+        triangles: _TriangleKernelInput,
         factors: Tensor,
         grad: Tensor,
         *,

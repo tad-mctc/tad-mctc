@@ -149,6 +149,7 @@ def test_valid1_qcschema() -> None:
             [0.0, 1.4941, 1.0274],
         ],
         device=DEVICE,
+        dtype=torch.double,
     )
     torch.testing.assert_close(positions, ref, atol=1e-12, rtol=1e-6)
 
@@ -542,6 +543,7 @@ def test_extras1_qcschema() -> None:
             ],
         ],
         device=DEVICE,
+        dtype=torch.double,
     )
     assert lattice.shape == (3, 3)
     torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)

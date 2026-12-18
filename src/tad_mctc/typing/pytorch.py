@@ -56,7 +56,10 @@ def get_default_device() -> torch.device:
     torch.device
         PyTorch `device` type.
     """
-    return torch.get_default_device()
+    # `torch.get_default_device()` ignores `with torch.device(...)` on
+    # PyTorch < 2.8, fails after `torch.set_default_device(None)` on
+    # PyTorch < 2.9, and is unsupported under `torch.compile(fullgraph=True)`.
+    return torch.empty(0).device
 
 
 def get_default_dtype() -> torch.dtype:

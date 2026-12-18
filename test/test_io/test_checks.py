@@ -75,28 +75,49 @@ def test_coldfusion_cutoff_smaller_than_threshold() -> None:
         checks.coldfusion_check(close, threshold=5.0, cutoff=0.1)
 
 
-def test_coldfusion_sparse_cutoff_smaller_than_threshold(
+def test_coldfusion_tiny_molecule_uses_broadcast_kernel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # as above, through the neighbour list a large molecule would use
-    monkeypatch.setattr(checks.structure, "_COLDFUSION_DENSE_MAX_ATOMS", 0)
-    close = _molecule([1, 2], [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    """Tiny non-periodic molecules use ``distance_kernel="broadcast"`` so
+    checking them never loads or compiles the native extension."""
+    from tad_mctc import neighbor
 
-    with pytest.raises(StructureError):
-        checks.coldfusion_check(close, threshold=5.0, cutoff=0.1)
+    seen: list[str | None] = []
+    real_build = neighbor.build_neighborlist
 
+    def spy(structure: Structure, cutoff: float, **kwargs: object) -> object:
+        seen.append(kwargs.get("distance_kernel"))  # type: ignore[arg-type]
+        return real_build(structure, cutoff, **kwargs)  # type: ignore[arg-type]
 
-def test_coldfusion_small_molecule_builds_no_neighbor_list(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # a small molecule is compared densely, so reading one never loads
-    # (or compiles) the native neighbour-list extension
-    def fail(*args: object) -> None:
-        raise AssertionError("the neighbour list was built")
-
-    monkeypatch.setattr(checks.structure, "_coldfusion_check_sparse", fail)
+    monkeypatch.setattr(neighbor, "build_neighborlist", spy)
     close = _molecule([1, 2], [[0.0, 0.0, 0.0], [0.0, 0.0, 0.1]])
 
+    assert not checks.coldfusion_uses_native(close)
+    with pytest.raises(StructureError):
+        checks.coldfusion_check(close)
+
+    assert seen == ["broadcast"]
+
+
+def test_coldfusion_float32_far_from_origin() -> None:
+    """The neighbour-list check stays translation-invariant in float32 far from
+    the origin, where mm-based ``cdist`` would suffer catastrophic cancellation.
+    """
+    shift = 1.0e5
+    apart = Structure(
+        numbers=torch.tensor([1, 1]),
+        positions=torch.tensor(
+            [[shift, 0.0, 0.0], [shift + 2.0, 0.0, 0.0]], dtype=torch.float32
+        ),
+    )
+    assert checks.coldfusion_check(apart)
+
+    close = Structure(
+        numbers=torch.tensor([1, 1]),
+        positions=torch.tensor(
+            [[shift, 0.0, 0.0], [shift + 0.1, 0.0, 0.0]], dtype=torch.float32
+        ),
+    )
     with pytest.raises(StructureError):
         checks.coldfusion_check(close)
 
@@ -127,23 +148,11 @@ def test_coldfusion_sparse_ignores_zero_padding_clash() -> None:
     assert checks.coldfusion_check(padded)
 
 
-def test_coldfusion_sparse_ignores_zero_padding_clash_in_list(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # as above, through the neighbour list a large molecule would use
-    monkeypatch.setattr(checks.structure, "_COLDFUSION_DENSE_MAX_ATOMS", 0)
-    padded = _molecule(
-        [1, 8, 0], [[0.0, 0.0, 0.0], [0.0, 0.0, 1.5], [0.0, 0.0, 0.0]]
-    )
-    assert checks.coldfusion_check(padded)
-
-
 def test_coldfusion_sparse_moderate_scale() -> None:
-    # a molecule large enough to be checked through a non-trivial
-    # neighbour-list build
+    # a molecule large enough to use automatic kernel dispatch
     torch.manual_seed(0)
     nat = 1500
-    assert nat > checks.structure._COLDFUSION_DENSE_MAX_ATOMS
+    assert nat > checks.structure._COLDFUSION_BROADCAST_MAX_ATOMS
     numbers = torch.ones(nat, dtype=torch.long)
 
     # Jittered grid, 2.5 Bohr apart: random positions at this density would
@@ -152,9 +161,9 @@ def test_coldfusion_sparse_moderate_scale() -> None:
     grid = torch.cartesian_prod(axis, axis, axis)[:nat]
     jitter = 0.5 * (torch.rand((nat, 3), dtype=torch.double) - 0.5)
     positions = 2.5 * grid + jitter
-    assert checks.coldfusion_check(
-        Structure(numbers=numbers, positions=positions)
-    )
+    structure = Structure(numbers=numbers, positions=positions)
+    assert checks.coldfusion_uses_native(structure)
+    assert checks.coldfusion_check(structure)
 
     positions[1] = positions[0]
     with pytest.raises(StructureError):
@@ -240,7 +249,7 @@ def test_coldfusion_large_batch_of_small_molecules_is_sparse(
     positions = torch.zeros(frames, atoms, 3, dtype=torch.double)
     positions[..., 0] = 2.0 * torch.arange(atoms, dtype=torch.double)
     ok = Structure(numbers=numbers, positions=positions)
-    assert checks.coldfusion_uses_neighborlist(ok)
+    assert checks.coldfusion_uses_native(ok)
 
     def fail(*args: object, **kwargs: object) -> None:
         raise AssertionError("the dense all-pairs matrix was built")

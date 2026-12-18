@@ -291,7 +291,8 @@ def test_valid1_xyz() -> None:
                 [-0.1633508, -1.0289346, -1.2401808],
                 [0.4914771, -0.3248733, -1.0784838],
                 [-0.5400907, -0.8496512, -2.1052499],
-            ]
+            ],
+            dtype=torch.double,
         )
         * length.AA2AU
     )
@@ -437,7 +438,8 @@ def test_valid4_xyz_trajectory() -> None:
                     [0.4914771, -0.3248733, -1.0784838],
                     [-0.5400907, -0.8496512, -2.1052499],
                 ],
-            ]
+            ],
+            dtype=torch.double,
         )
         * length.AA2AU
     )
@@ -607,9 +609,13 @@ def test_valid6_extxyz_forces_column_before_species() -> None:
     lattice, periodic = structure.lattice, structure.periodic
     assert lattice is not None and periodic is not None
 
-    ref_lattice = torch.diag(torch.tensor([5.0, 6.0, 7.0])) * length.AA2AU
+    ref_lattice = (
+        torch.diag(torch.tensor([5.0, 6.0, 7.0], dtype=torch.double))
+        * length.AA2AU
+    )
     ref_positions = (
-        torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]) * length.AA2AU
+        torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.double)
+        * length.AA2AU
     )
 
     assert numbers.shape == (2,)
@@ -637,7 +643,8 @@ def test_valid7_extxyz_z_column_bracket_pbc_all_false() -> None:
     numbers, positions = structure.numbers, structure.positions
 
     ref_positions = (
-        torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]) * length.AA2AU
+        torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.double)
+        * length.AA2AU
     )
     assert numbers.shape == (2,)
     assert (numbers == torch.tensor([1, 8])).all()
@@ -840,7 +847,10 @@ def test_extxyz_lattice_three_values_is_diagonal() -> None:
     assert (numbers == torch.tensor([1])).all()
     assert positions.shape == (1, 3)
     assert periodic is not None and periodic.all()
-    ref_lattice = torch.diag(torch.tensor([1.0, 2.0, 3.0])) * length.AA2AU
+    ref_lattice = (
+        torch.diag(torch.tensor([1.0, 2.0, 3.0], dtype=torch.double))
+        * length.AA2AU
+    )
     torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
 
 

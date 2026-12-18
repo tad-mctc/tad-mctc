@@ -33,16 +33,16 @@ from typing import Any, Literal, TextIO
 
 import torch
 
-from ..io.checks import coldfusion_check, coldfusion_uses_neighborlist
+from ..io.checks import coldfusion_check, coldfusion_uses_native
 from ..io.read import read_structure
 from ..io.structure import Structure
 from ..ncoord.common import CNModel, NeighborListMode
-from ..neighbor import NativeBuildInfo, native_build_info, native_is_available
+from ..neighbor import native_build_info, native_is_available
 from ..neighbor.images import build_periodic_shifts
 from ..neighbor.list import NeighborList, build_neighborlist
 from ..typing import Tensor
 from ._args import CN_MODELS, DTYPES, build_parser
-from ._output import render_report
+from ._output import RunReport, render_report
 from ._timing import _LABEL_WIDTH, Timings
 
 __all__ = ["RunConfig", "RunReport", "main", "parse_config", "run"]
@@ -64,19 +64,6 @@ class RunConfig:
     cuda: bool = False
     omp: int | None = None
     source_label: str | None = None
-
-
-@dataclass(frozen=True)
-class RunReport:
-    """Structured result of :func:`run`, decoupled from text formatting."""
-
-    source: str
-    cn_name: str
-    structure: Structure
-    cn: Tensor | None = None
-    neighborlist: NeighborList | None = None
-    native_build: NativeBuildInfo | None = None
-    timings: tuple[tuple[str, float], ...] = ()
 
 
 def _cn_stage_label(config: RunConfig) -> str:
@@ -255,11 +242,11 @@ def run(config: RunConfig, *, live_stream: TextIO | None = None) -> RunReport:
 
         # A neighbour search on the CPU runs through the native extension if it
         # is requested, and so does the optional check on the structure just
-        # read, unless it is a small molecule compared densely. Loading the
-        # extension can mean compiling it, so it is timed separately rather
-        # than folded into whichever search runs first.
-        checks_with_native = config.coldfusion_check and (
-            coldfusion_uses_neighborlist(structure)
+        # read, unless it is a tiny molecule checked with the broadcast kernel.
+        # Loading the extension can mean compiling it, so it is timed
+        # separately rather than folded into whichever search runs first.
+        checks_with_native = config.coldfusion_check and coldfusion_uses_native(
+            structure
         )
         uses_native = checks_with_native or (
             not config.cuda and config.neighbor == "sparse"

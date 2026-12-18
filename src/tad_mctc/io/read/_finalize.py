@@ -31,7 +31,7 @@ from typing import IO, Any
 
 import torch
 
-from ...typing import DD, Tensor, get_default_dtype
+from ...typing import DD, Tensor
 from ..checks.structure import content_checks, deflatable_check
 from ..structure import Structure, structure_check
 
@@ -59,7 +59,7 @@ def resolve_dd(
     device : :class:`torch.device` | None
         Device to store the tensors on.
     dtype : :class:`torch.dtype` | None
-        Floating point data type. ``None`` resolves to PyTorch's default.
+        Floating point data type. ``None`` resolves to ``torch.double``.
     dtype_int : :class:`torch.dtype`
         Integer data type.
 
@@ -70,7 +70,7 @@ def resolve_dd(
     """
     dd: DD = {
         "device": device,
-        "dtype": dtype if dtype is not None else get_default_dtype(),
+        "dtype": dtype if dtype is not None else torch.double,
     }
     ddi: DD = {"device": device, "dtype": dtype_int}
     return dd, ddi

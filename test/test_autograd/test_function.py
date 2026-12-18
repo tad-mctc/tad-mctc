@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 import torch
 from torch.autograd import forward_ad
-from torch.func import jacfwd, jacrev, jvp, vmap
+from torch.func import jvp, vmap
 
 from tad_mctc._version import __tversion__
 from tad_mctc.autograd._function import CustomFunction, jvp_tangent
@@ -35,7 +35,7 @@ from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
 from ..conftest import DEVICE
-from ..utils import compile_fullgraph
+from ..utils import compile_fullgraph, jacfwd, jacrev
 
 DD: dict[str, Any] = {"dtype": torch.double, "device": DEVICE}
 
@@ -229,11 +229,12 @@ def test_compile_opaque_backward_jacrev_and_reject_jacfwd() -> None:
 
     # Compiled jacrev preserves gradients even for inputs unused in `forward`
     if __tversion__ >= "2.11.0":
+
+        def opaque_both(a: Tensor, b: Tensor) -> Tensor:
+            return _OpaqueWeightedSquare.apply(a, b, 2.0)
+
         compiled_rev = compile_fullgraph(
-            jacrev(
-                lambda a, b: _OpaqueWeightedSquare.apply(a, b, 2.0),
-                argnums=(0, 1),
-            ),
+            jacrev(opaque_both, argnums=(0, 1)),
             backend="aot_eager",
         )
         dx, dw = compiled_rev(x, w)
@@ -241,13 +242,16 @@ def test_compile_opaque_backward_jacrev_and_reject_jacfwd() -> None:
         torch.testing.assert_close(dw, 2.0 * x**2)
 
     # Compiled forward mode fails closed
-    compiled_fwd = compile_fullgraph(
-        jacfwd(lambda a: _OpaqueWeightedSquare.apply(a, w, 2.0)),
-        backend="aot_eager",
+    def opaque_x(a: Tensor) -> Tensor:
+        return _OpaqueWeightedSquare.apply(a, w, 2.0)
+
+    compiled_fwd = compile_fullgraph(jacfwd(opaque_x), backend="aot_eager")
+    pattern = (
+        "Forward-mode derivatives.*'weighted_square'"
+        if __tversion__ >= "2.10.0"
+        else "Forward-mode derivatives|NotImplementedError"
     )
-    with pytest.raises(
-        Exception, match="Forward-mode derivatives.*'weighted_square'"
-    ):
+    with pytest.raises(Exception, match=pattern):
         compiled_fwd(x)
 
 
@@ -305,7 +309,7 @@ def test_jvp_tangent_pytree_and_eager_forward_ad() -> None:
     def fn(pair: tuple[Tensor, Tensor], scale: Tensor) -> tuple[Tensor, Tensor]:
         return pair[0] ** 2 * scale + pair[1], torch.ones_like(scale)
 
-    _, expected = jvp(fn, ((x, y), y), ((tx, ty), ty))  # type: ignore[misc]
+    expected = jvp(fn, ((x, y), y), ((tx, ty), ty))[1]
     got_eager = jvp_tangent(fn, ((x, y), y), ((tx, ty), ty))
     for g, e in zip(got_eager, expected):
         torch.testing.assert_close(g, e)

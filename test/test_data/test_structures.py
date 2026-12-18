@@ -95,6 +95,20 @@ def test_get_structure_record_is_scoped_to_its_collection() -> None:
         get_structure("x23", "diamond")
 
 
+def test_get_structure_defaults_to_float64_across_collections() -> None:
+    """Floating-point structure fields default to float64 across collections."""
+    for collection, record in (
+        ("other", "H"),
+        ("other", "diamond"),
+        ("x23", "acetic"),
+        ("glu_ala", "0001"),
+    ):
+        structure = get_structure(collection, record)
+        assert structure.positions.dtype == torch.double
+        if structure.lattice is not None:
+            assert structure.lattice.dtype == torch.double
+
+
 def test_get_structure_moves_to_device_and_dtype() -> None:
     structure = get_structure("other", "diamond", dtype=torch.float32)
 

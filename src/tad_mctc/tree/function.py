@@ -198,6 +198,26 @@ class NodeFunction:
         return CustomFunction.saved(ctx)
 
 
+class _BackwardContext:
+    """
+    Read-through view of an autograd ``ctx`` with structured
+    ``needs_input_grad``.
+
+    PyTorch 2.13's Dynamo ``AutogradFunctionContextVariable`` reads
+    ``ctx.needs_input_grad`` from an internal slot rather than mutated
+    attributes, ignoring ``ctx.needs_input_grad = ...``. Wrapping ``ctx``
+    exposes the structured flags while forwarding ``saved_tensors``,
+    ``_tad_saved``, and arbitrary user attributes.
+    """
+
+    def __init__(self, ctx: Any, needs_input_grad: Any) -> None:
+        self._ctx = ctx
+        self.needs_input_grad = needs_input_grad
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._ctx, name)
+
+
 def _defines(cls: type[NodeFunction], name: str) -> bool:
     """Whether a subclass overrides the method `name`"""
     return getattr(cls, name) is not getattr(NodeFunction, name)
@@ -229,8 +249,10 @@ def _flat_function(cls: type[NodeFunction]) -> type[CustomFunction]:
     def backward(ctx: Any, *grad_outputs: Any) -> tuple[Any, ...]:
         spec = ctx.node_function_spec
         flags = list(ctx.needs_input_grad[1:])
-        ctx.needs_input_grad = pytree.tree_unflatten(flags, spec)
-        grads = cls.backward(ctx, *grad_outputs)
+        needs_input_grad = pytree.tree_unflatten(flags, spec)
+        grads = cls.backward(
+            _BackwardContext(ctx, needs_input_grad), *grad_outputs
+        )
         if not isinstance(grads, tuple):
             grads = (grads,)
         return (None, *_leaf_gradients(cls, grads, spec))

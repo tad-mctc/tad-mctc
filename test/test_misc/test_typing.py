@@ -20,17 +20,41 @@ Test PyTorch default helpers and public surface of ``tad_mctc.typing``.
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from tad_mctc import typing as mctc_typing
+from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import get_default_device, get_default_dtype
+
+from ..utils import compile_fullgraph
 
 
 def test_default_device_tracks_torch_default() -> None:
-    """``get_default_device`` mirrors ``torch.get_default_device``."""
-    assert get_default_device() == torch.get_default_device()
+    """``get_default_device`` tracks the active default device context."""
+    default = torch.get_default_device()
+    assert get_default_device() == default
     with torch.device("meta"):
         assert get_default_device() == torch.device("meta")
+        with torch.device("cpu"):
+            assert get_default_device() == torch.device("cpu")
+
+        assert get_default_device() == torch.device("meta")
+
+    assert get_default_device() == default
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_default_device_under_compile() -> None:
+    """``get_default_device`` traces cleanly under ``torch.compile``."""
+
+    def add_zeros(x: torch.Tensor) -> torch.Tensor:
+        return x + torch.zeros_like(x, device=get_default_device())
+
+    x = torch.ones(2, device=get_default_device())
+    compiled = compile_fullgraph(add_zeros)
+    torch.testing.assert_close(compiled(x), x)
 
 
 def test_default_dtype_tracks_torch_default() -> None:

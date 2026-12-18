@@ -346,12 +346,15 @@ def _poscar_reference() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
                 [0.5, 0.5, 0.0],
                 [0.0, 0.5, 0.5],
                 [0.5, 0.0, 0.5],
-            ]
+            ],
+            dtype=torch.double,
         )
         * 3.7
         * length.AA2AU
     )
-    frac = torch.tensor([[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]])
+    frac = torch.tensor(
+        [[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]], dtype=torch.double
+    )
     ref_positions = frac @ ref_lattice
     return ref_numbers, ref_positions, ref_lattice
 
@@ -440,9 +443,9 @@ def test_read_aims_dispatch_by_filename(ftype: str | None) -> None:
     numbers, positions = result.numbers, result.positions
 
     assert (numbers == torch.tensor([6, 1])).all()
-    ref_positions = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]) * (
-        length.AA2AU
-    )
+    ref_positions = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=torch.double
+    ) * (length.AA2AU)
     torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
@@ -540,7 +543,9 @@ def test_read_structure_chrg_uhf_sidecars() -> None:
         structure = read.read_structure(filepath)
 
     assert isinstance(structure, Structure)
+    assert structure.positions.dtype == torch.double
     assert structure.charge is not None
+    assert structure.charge.dtype == torch.double
     assert structure.charge.item() == 1
     assert structure.uhf is not None
     assert structure.uhf.item() == 2

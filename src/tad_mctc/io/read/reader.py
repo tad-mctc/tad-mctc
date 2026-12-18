@@ -57,7 +57,8 @@ def read_from_fileobj(
     device : :class:`torch.device` | None, optional
         Device to store the tensor on. Defaults to ``None``.
     dtype : :class:`torch.dtype` | None, optional
-        Floating point data type of the tensor. Defaults to ``None``.
+        Floating point data type of the tensor. Defaults to ``None``
+        (``torch.double``).
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to ``torch.long``.
     **kwargs : Any
@@ -111,7 +112,8 @@ def read(
     device : :class:`torch.device` | None, optional
         Device to store the tensor on. Defaults to ``None``.
     dtype : :class:`torch.dtype` | None, optional
-        Floating point data type of the tensor. Defaults to ``None``.
+        Floating point data type of the tensor. Defaults to ``None``
+        (``torch.double``).
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to ``torch.long``.
     check_coldfusion : bool, optional
@@ -183,7 +185,8 @@ def read_structure(
     device : :class:`torch.device` | None, optional
         Device to store the tensors on. Defaults to ``None``.
     dtype : :class:`torch.dtype` | None, optional
-        Floating point data type of the tensors. Defaults to ``None``.
+        Floating point data type of the tensors. Defaults to ``None``
+        (``torch.double``).
     dtype_int : :class:`torch.dtype`, optional
         Integer data type of the tensors. Defaults to ``torch.long``.
     check_coldfusion : bool, optional
@@ -214,7 +217,7 @@ def read_structure(
         **kwargs,
     )
 
-    charge = read_chrg(filepath, device=device, dtype=dtype)
+    charge = read_chrg(filepath, device=device, dtype=structure.positions.dtype)
     uhf = read_uhf(filepath, device=device, dtype=dtype_int)
     # `uhf` counts unpaired electrons, so it stays an integer tensor
     # (matching the mstore mirror's `torch.tensor(1)`-style records),

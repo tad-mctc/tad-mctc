@@ -74,9 +74,10 @@ _TENSOR = object()
 """Placeholder for a tensor leaf saved by :meth:`CustomFunction.save`."""
 
 
-def _noop_setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+def _noop_setup_context(  # pylint: disable=unused-argument
+    ctx: Any, inputs: tuple[Any, ...], output: Any
+) -> None:
     """Default ``setup_context`` so PyTorch always uses modern ``forward``."""
-    del ctx, inputs, output
 
 
 def _needs_ctx_strip(fn: Callable[..., Any]) -> bool:

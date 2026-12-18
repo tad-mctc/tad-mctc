@@ -101,11 +101,13 @@ class ATMBackend(Protocol):
 
     def forward(
         self, triangles: Triangles, factors: Tensor, *, damped: bool
-    ) -> Tensor: ...
+    ) -> Tensor:
+        """Compute per-point ATM energies."""
 
     def fused(
         self, triangles: Triangles, factors: Tensor, *, damped: bool
-    ) -> tuple[Tensor, Tensor]: ...
+    ) -> tuple[Tensor, Tensor]:
+        """Compute per-point ATM energies and unit-weight backward sums."""
 
     def backward(
         self,
@@ -114,9 +116,11 @@ class ATMBackend(Protocol):
         grad: Tensor,
         *,
         damped: bool,
-    ) -> Tensor: ...
+    ) -> Tensor:
+        """Compute per-entry backward sums for point weights ``grad``."""
 
-    def can_fuse(self) -> bool: ...
+    def can_fuse(self) -> bool:
+        """Return whether the fused forward-and-backward pass may be used."""
 
 
 def _select_backend(

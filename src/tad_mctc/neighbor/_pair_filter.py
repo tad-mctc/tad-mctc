@@ -160,9 +160,8 @@ class StageHook(Protocol):
     """Context manager factory entered around one labelled step of a
     neighbour-list build (see :func:`.list.build_neighborlists`)."""
 
-    def __call__(
-        self, label: str
-    ) -> contextlib.AbstractContextManager[object]: ...
+    def __call__(self, label: str) -> contextlib.AbstractContextManager[object]:
+        """Return a context manager wrapping build stage ``label``."""
 
 
 def _no_stage_hook(label: str) -> contextlib.AbstractContextManager[None]:
@@ -327,7 +326,8 @@ class PairFilter(Protocol):
         shift: Tensor | None,
         max_block: int,
         stage: StageHook,
-    ) -> list[_Pairs]: ...
+    ) -> list[_Pairs]:
+        """Filter candidate tile pairs within each threshold in ``thresholds``."""
 
 
 class _NativePairFilter:

@@ -18,14 +18,15 @@
 Command line interface: output
 ==============================
 
-Rendering functions that format a :class:`~.RunReport` (or individual
+:class:`RunReport` and rendering functions that format it (or individual
 sections of it) to a ``TextIO`` stream.
 """
 
 from __future__ import annotations
 
 import sys
-from typing import TYPE_CHECKING, TextIO
+from dataclasses import dataclass
+from typing import TextIO
 
 import torch
 
@@ -38,16 +39,27 @@ from ..properties.general import sum_formula
 from ..typing import Tensor
 from ._timing import print_timings
 
-if TYPE_CHECKING:
-    from ._main import RunReport
-
 __all__ = [
+    "RunReport",
     "print_native_build",
     "print_neighborlist",
     "print_results",
     "print_system_info",
     "render_report",
 ]
+
+
+@dataclass(frozen=True)
+class RunReport:
+    """Structured result of :func:`~._main.run`, decoupled from text formatting."""
+
+    source: str
+    cn_name: str
+    structure: Structure
+    cn: Tensor | None = None
+    neighborlist: NeighborList | None = None
+    native_build: NativeBuildInfo | None = None
+    timings: tuple[tuple[str, float], ...] = ()
 
 
 def _format_integers(values: Tensor) -> str:
@@ -191,7 +203,7 @@ def print_neighborlist(
 
 
 def render_report(report: RunReport, stream: TextIO | None = None) -> None:
-    """Render all sections of a :class:`~.RunReport` to ``stream``."""
+    """Render all sections of a :class:`RunReport` to ``stream``."""
     print_system_info(report.source, report.structure, stream=stream)
     if report.native_build is not None:
         print_native_build(report.native_build, stream=stream)

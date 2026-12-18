@@ -117,9 +117,9 @@ def test_dense_run_does_not_load_the_native_extension(tmp_path: Path) -> None:
 def test_coldfusion_check_of_a_small_molecule_does_not_load_the_native_extension(
     tmp_path: Path,
 ) -> None:
-    """A small molecule is checked by comparing all its pairs, so a dense
-    run with the check still leaves the extension alone. The check is its
-    own timed step."""
+    """A tiny molecule is checked with ``distance_kernel="broadcast"``, so a
+    dense run with the check still leaves the native extension alone. The
+    check is its own timed step."""
     structure = tmp_path / "water.xyz"
     structure.write_text(_WATER)
 
