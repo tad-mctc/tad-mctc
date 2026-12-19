@@ -30,7 +30,9 @@ from __future__ import annotations
 from typing import Literal, overload
 
 import torch
+import torch.nn.functional as F
 
+from ..autograd.checks import in_transform
 from ..typing import Size, Tensor, TensorOrTensors
 
 __all__ = ["pack"]
@@ -138,19 +140,49 @@ def pack(
     _dtype = tensors[0].dtype
 
     # Identify the maximum size, if one was not specified.
-    if size is None:
-        size = [
-            int(x)
-            for x in torch.tensor([i.shape for i in tensors]).max(0).values
-        ]
+    target_size = (
+        [max(sizes) for sizes in zip(*(t.shape for t in tensors))]
+        if size is None
+        else list(size)
+    )
+
+    if in_transform() or any(t.requires_grad for t in tensors):
+        padded_items: list[Tensor] = []
+        for source in tensors:
+            pad = [
+                p
+                for n, s in zip(reversed(target_size), reversed(source.shape))
+                for p in (0, n - s)
+            ]
+            padded_items.append(
+                F.pad(source, pad, value=value) if any(pad) else source
+            )
+        padded = torch.stack(padded_items, dim=axis)
+
+        if return_mask is False:
+            return padded
+
+        mask = torch.full(
+            (_count, *target_size), False, dtype=torch.bool, device=_device
+        )
+        for n, source in enumerate(tensors):
+            mask[(n, *(slice(0, s) for s in source.shape))] = True
+        if axis != 0:
+            norm_axis = mask.dim() + axis if axis < 0 else axis
+            order = list(range(1, mask.dim()))
+            order.insert(norm_axis, 0)
+            mask = mask.permute(order)
+        return padded, mask
 
     # Tensor to pack into, filled with padding value
-    padded = torch.full((_count, *size), value, dtype=_dtype, device=_device)
+    padded = torch.full(
+        (_count, *target_size), value, dtype=_dtype, device=_device
+    )
 
     # Generate the mask if requested.
     if return_mask is True:
         mask = torch.full(
-            (_count, *size), False, dtype=torch.bool, device=_device
+            (_count, *target_size), False, dtype=torch.bool, device=_device
         )
 
     # Loop over & pack "tensors" into "padded". A proxy index "n" must be used

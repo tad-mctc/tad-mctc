@@ -80,8 +80,15 @@ class TransformStackGuard:
 
     def pop_above(self, level: int | None = None) -> Any:
         """Pop layers strictly above ``level`` (all layers if ``None``) and
-        return the new top interpreter, or ``None`` if the stack is empty."""
+        return the new top interpreter, or ``None`` if the stack is empty.
+
+        Negative levels (``-1`` for unwrapped tensors, ``-2`` for dead
+        wrappers) do not correspond to an active dynamic layer and leave the
+        stack untouched.
+        """
         top = _ft.peek_interpreter_stack()
+        if level is not None and level < 0:
+            return top
         while top is not None and (level is None or top.level() > level):
             if self._popped is None:
                 self._popped = []
@@ -144,9 +151,20 @@ def is_grad_tracking(x: Tensor) -> bool:
     return bool(_ft.is_gradtrackingtensor(x))
 
 
+def is_zerotensor(x: Tensor) -> bool:
+    """Whether ``x`` is a PyTorch symbolic ``ZeroTensor``."""
+    return bool(x._is_zerotensor())  # pylint: disable=protected-access
+
+
 def unwrap_one(x: Tensor) -> Tensor:
     """Peel one ``torch.func`` wrapper layer off ``x``."""
     return _ft.get_unwrapped(x)
+
+
+def unwrap_if_dead(x: Tensor) -> Tensor:
+    """Strip outermost dead ``torch.func`` wrappers (e.g. from an exited
+    ``vjp`` whose pullback runs under an enclosing transform)."""
+    return _ft.unwrap_if_dead(x)
 
 
 def wrapper_level(x: Tensor) -> int:
@@ -205,7 +223,7 @@ def lowered_jvp(interpreter: Any) -> Generator[int, None, None]:
 def unwrap_for_grad(value: Tensor, level: int) -> Tensor:
     """Unwrap ``value`` from the functorch grad/jvp layer at ``level``."""
     return _ft._unwrap_for_grad(
-        value, level
+        _ft.unwrap_if_dead(value), level
     )  # pylint: disable=protected-access
 
 

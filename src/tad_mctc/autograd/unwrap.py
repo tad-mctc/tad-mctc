@@ -127,7 +127,7 @@ def unwrap_primal(x: Tensor) -> Tensor:
     if is_compiling():
         return x.detach()
 
-    cur = x
+    cur = _runtime.unwrap_if_dead(x)
     while _runtime.is_grad_tracking(cur):
         cur = _runtime.unwrap_one(cur)
 

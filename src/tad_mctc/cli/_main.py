@@ -45,7 +45,14 @@ from ._args import CN_MODELS, DTYPES, build_parser
 from ._output import RunReport, render_report
 from ._timing import _LABEL_WIDTH, Timings
 
-__all__ = ["RunConfig", "RunReport", "main", "parse_config", "run"]
+__all__ = [
+    "RunConfig",
+    "RunReport",
+    "main",
+    "parse_config",
+    "run",
+    "torch_threads",
+]
 
 
 @dataclass(frozen=True)
@@ -162,7 +169,7 @@ def _evaluate_cn(
 
 
 @contextlib.contextmanager
-def _torch_threads(n_threads: int | None) -> Generator[None, None, None]:
+def torch_threads(n_threads: int | None) -> Generator[None, None, None]:
     """Run the ``with`` block with ``n_threads`` intra-op threads, then
     restore the previous count."""
     if n_threads is None:
@@ -175,6 +182,9 @@ def _torch_threads(n_threads: int | None) -> Generator[None, None, None]:
         yield
     finally:
         torch.set_num_threads(previous)
+
+
+_torch_threads = torch_threads
 
 
 def parse_config(argv: list[str] | None = None) -> RunConfig:
@@ -221,7 +231,7 @@ def run(config: RunConfig, *, live_stream: TextIO | None = None) -> RunReport:
         label_width=_initial_label_width(config),
     )
 
-    with _torch_threads(config.omp):
+    with torch_threads(config.omp):
         if isinstance(config.structure, Structure):
             structure = config.structure
             source = (

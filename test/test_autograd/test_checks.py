@@ -289,3 +289,280 @@ def test_is_active_transform_functionalize() -> None:
 
     torch.func.functionalize(fn)(torch.tensor([1.0, 2.0], dtype=torch.double))
     assert seen == [True]
+
+
+def test_is_active_transform_dead_wrappers_from_vjp() -> None:
+    """
+    Dead grad-tracking wrappers (``level == -2``) left on saved tensors when a
+    ``torch.func.vjp`` pullback executes must not hide enclosing transforms
+    (``jacfwd``, ``jacrev``, ``vmap``, eager ``forward_ad``), whether the dead
+    wrapper is outermost or nested beneath a live wrapper.
+    """
+    p = torch.tensor([2.0], dtype=torch.double)
+    a = torch.tensor([3.0], dtype=torch.double)
+    c = torch.tensor([5.0], dtype=torch.double)
+    seen: dict[str, tuple[bool, bool]] = {}
+    saved_dead: list[torch.Tensor] = []
+
+    def make_probe(
+        tag: str, capture: bool = False
+    ) -> type[torch.autograd.Function]:
+        class Probe(torch.autograd.Function):
+            generate_vmap_rule = True
+
+            @staticmethod
+            def forward(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                return (x * x * y).sum()
+
+            @staticmethod
+            def setup_context(
+                ctx: Any, inputs: tuple[torch.Tensor, ...], output: torch.Tensor
+            ) -> None:
+                del output
+                ctx.save_for_backward(*inputs)
+                ctx.save_for_forward(*inputs)
+
+            @staticmethod
+            def jvp(
+                ctx: Any, dx: torch.Tensor | None, dy: torch.Tensor | None
+            ) -> torch.Tensor:
+                x, y = ctx.saved_tensors
+                out = torch.zeros((), dtype=x.dtype)
+                if dx is not None:
+                    out = out + (2.0 * x * y * dx).sum()
+                if dy is not None:
+                    out = out + (x * x * dy).sum()
+                return out
+
+            @staticmethod
+            def backward(
+                ctx: Any, grad_out: torch.Tensor
+            ) -> tuple[torch.Tensor, None]:
+                x, y = ctx.saved_tensors
+                if capture:
+                    saved_dead.append(y)
+                seen[tag] = (
+                    checks.is_active_transform(y),
+                    checks.is_vmapped(y),
+                )
+                return grad_out * 2.0 * x * y, None
+
+        return Probe
+
+    one = torch.ones((), dtype=torch.double)
+
+    # Plain eager vjp: dead wrapper over plain tensor -> False
+    P = make_probe("eager_plain")
+    _, pb = torch.func.vjp(lambda x: P.apply(x, a), p)
+    pb(one)
+
+    # Eager forward_ad dual outside vjp -> True
+    P = make_probe("eager_dual")
+    with torch.autograd.forward_ad.dual_level():
+        dual_a = torch.autograd.forward_ad.make_dual(a, torch.ones_like(a))
+        _, pb = torch.func.vjp(lambda x: P.apply(x, dual_a), p)
+        pb(one)
+
+    # jacfwd(vjp) on differentiated vs constant argument
+    P_diff = make_probe("jacfwd_diff", capture=True)
+    P_const = make_probe("jacfwd_const")
+
+    def fn_jacfwd(a_: torch.Tensor, c_: torch.Tensor) -> torch.Tensor:
+        _, pb_d = torch.func.vjp(lambda x: P_diff.apply(x, a_), p)
+        _, pb_c = torch.func.vjp(lambda x: P_const.apply(x, c_), p)
+        out_d = pb_d(one)[0]
+        out_c = pb_c(one)[0]
+        # Nest the captured dead wrapper beneath a live non-diff jacrev layer.
+        y_dead = saved_dead[-1]
+
+        def inner_rev(q: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            seen["nested_live_over_dead"] = (
+                checks.is_active_transform(y),
+                checks.is_vmapped(y),
+            )
+            return (q * y).sum()
+
+        torch.func.jacrev(inner_rev, argnums=0)(p, y_dead)
+        return out_d + out_c
+
+    torch.func.jacfwd(fn_jacfwd, argnums=0)(a, c)
+
+    # jacrev(vjp) on differentiated vs constant argument
+    P_rd = make_probe("jacrev_diff")
+    P_rc = make_probe("jacrev_const")
+
+    def fn_jacrev(a_: torch.Tensor, c_: torch.Tensor) -> torch.Tensor:
+        _, pb_d = torch.func.vjp(lambda x: P_rd.apply(x, a_), p)
+        _, pb_c = torch.func.vjp(lambda x: P_rc.apply(x, c_), p)
+        return pb_d(one)[0] + pb_c(one)[0]
+
+    torch.func.jacrev(fn_jacrev, argnums=0)(a, c)
+
+    # vmap(vjp) on mapped vs unmapped argument
+    P_vm = make_probe("vmap_mapped")
+    P_vu = make_probe("vmap_unmapped")
+
+    def fn_vmap(a_: torch.Tensor, c_: torch.Tensor) -> torch.Tensor:
+        _, pb_m = torch.func.vjp(lambda x: P_vm.apply(x, a_), p)
+        _, pb_u = torch.func.vjp(lambda x: P_vu.apply(x, c_), p)
+        return pb_m(one)[0] + pb_u(one)[0]
+
+    torch.func.vmap(fn_vmap, in_dims=(0, None))(a.expand(2, 1), c)
+
+    assert seen == {
+        "eager_plain": (False, False),
+        "eager_dual": (True, False),
+        "jacfwd_diff": (True, False),
+        "jacfwd_const": (False, False),
+        "nested_live_over_dead": (True, False),
+        "jacrev_diff": (True, False),
+        "jacrev_const": (False, False),
+        "vmap_mapped": (True, True),
+        "vmap_unmapped": (False, False),
+    }
+
+
+def test_tracks_derivatives_and_inputs() -> None:
+    """`tracks_derivatives` and `inputs_track_derivatives` across AD modes."""
+    plain = torch.tensor([1.0, 2.0], dtype=torch.double)
+    req = plain.clone().requires_grad_(True)
+    ints = torch.tensor([1, 2])
+
+    assert checks.tracks_derivatives(plain) is False
+    assert checks.tracks_derivatives(ints) is False
+    assert checks.tracks_derivatives(req) is True
+    assert checks.inputs_track_derivatives(plain, ints) is False
+    assert checks.inputs_track_derivatives((plain, {"a": req})) is True
+    assert checks.inputs_track_derivatives(plain, req) is True
+
+    with torch.no_grad():
+        assert checks.tracks_derivatives(req) is False
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(
+                plain, torch.ones_like(plain)
+            )
+            assert checks.tracks_derivatives(dual) is True
+            assert checks.tracks_derivatives(plain) is False
+
+    # Pure no-grad vmap must return False (unlike is_active_transform).
+    seen_vmap: list[bool] = []
+    torch.func.vmap(
+        lambda x: (seen_vmap.append(checks.tracks_derivatives(x)), x)[1]
+    )(torch.ones(2, 3, dtype=torch.double))
+    assert seen_vmap == [False]
+
+    # Eager requires_grad=True masked inside torch.func.grad -> True.
+    seen_masked: list[bool] = []
+
+    def fn_masked(p: torch.Tensor) -> torch.Tensor:
+        seen_masked.append(checks.tracks_derivatives(req))
+        return (p * req).sum()
+
+    torch.func.grad(fn_masked)(plain)
+    assert seen_masked == [True]
+
+    # Nested jacfwd(grad): differentiated outer arg -> True, const -> False.
+    seen_nested: dict[str, bool] = {}
+
+    def fn_inner(
+        p: torch.Tensor, a: torch.Tensor, c: torch.Tensor
+    ) -> torch.Tensor:
+        seen_nested["p"] = checks.tracks_derivatives(p)
+        seen_nested["a"] = checks.tracks_derivatives(a)
+        seen_nested["c"] = checks.tracks_derivatives(c)
+        return (p * a * c).sum()
+
+    torch.func.jacfwd(
+        lambda a, c: torch.func.grad(fn_inner, argnums=0)(plain, a, c),
+        argnums=0,
+    )(plain, plain)
+    assert seen_nested == {"p": True, "a": True, "c": False}
+
+    # Dead wrapper from exited vjp under enclosing jacfwd -> True.
+    seen_dead: list[bool] = []
+
+    class Probe(torch.autograd.Function):
+        generate_vmap_rule = True
+
+        @staticmethod
+        def forward(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            return (x * y).sum()
+
+        @staticmethod
+        def setup_context(
+            ctx: Any, inputs: tuple[torch.Tensor, ...], output: torch.Tensor
+        ) -> None:
+            del output
+            ctx.save_for_backward(*inputs)
+            ctx.save_for_forward(*inputs)
+
+        @staticmethod
+        def jvp(
+            ctx: Any, dx: torch.Tensor | None, dy: torch.Tensor | None
+        ) -> torch.Tensor:
+            x, y = ctx.saved_tensors
+            out = torch.zeros((), dtype=x.dtype)
+            if dx is not None:
+                out = out + (dx * y).sum()
+            if dy is not None:
+                out = out + (x * dy).sum()
+            return out
+
+        @staticmethod
+        def backward(
+            ctx: Any, grad_out: torch.Tensor
+        ) -> tuple[torch.Tensor, None]:
+            _, y = ctx.saved_tensors
+            seen_dead.append(checks.tracks_derivatives(y))
+            return grad_out * y, None
+
+    one = torch.ones((), dtype=torch.double)
+    torch.func.jacfwd(
+        lambda a: torch.func.vjp(lambda x: Probe.apply(x, a), plain)[1](one)[0]
+    )(plain)
+    assert seen_dead == [True]
+
+
+def test_is_zerotensor_and_public_exports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`is_zerotensor` detects symbolic ZeroTensors and is compile-safe."""
+    from tad_mctc import autograd
+
+    for name in (
+        "CustomFunction",
+        "inputs_track_derivatives",
+        "is_zerotensor",
+        "tracks_derivatives",
+        "vmap_to_front",
+    ):
+        assert hasattr(autograd, name)
+
+    plain = torch.zeros((2, 3), dtype=torch.double)
+    zero = (
+        torch.ops.aten._efficientzerotensor(  # pylint: disable=protected-access
+            (2, 3), dtype=torch.double
+        )
+    )
+    assert checks.is_zerotensor(plain) is False
+    assert checks.is_zerotensor(zero) is True
+
+    monkeypatch.setattr(checks, "is_compiling", lambda: True)
+    assert checks.is_zerotensor(zero) is False
+    assert checks.tracks_derivatives(plain) is True
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_tracks_derivatives_and_zerotensor_under_compile() -> None:
+    """`tracks_derivatives` and `is_zerotensor` trace cleanly under compile."""
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        bonus = (1.0 if checks.tracks_derivatives(x) else 0.0) + (
+            2.0 if checks.is_zerotensor(x) else 0.0
+        )
+        return x + bonus
+
+    x = torch.zeros(3)
+    assert torch.equal(compile_fullgraph(fn)(x), torch.ones(3))
+    assert torch.equal(fn(x), torch.zeros(3))

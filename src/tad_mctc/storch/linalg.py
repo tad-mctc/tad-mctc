@@ -276,6 +276,35 @@ def _eig_sort_out(
     return w, v
 
 
+def _trailing_zero_mask(mat: Tensor) -> Tensor:
+    """
+    Boolean mask of contiguous trailing all-zero rows and columns.
+
+    Only a contiguous suffix of all-zero rows/columns can come from
+    :func:`tad_mctc.batch.pack` zero-padding. Interior exact-zero rows and
+    columns (e.g. decoupled coordinates of a linear molecule) stay ``False``
+    so they are solved directly as genuine zero eigenvalues.
+    """
+    is_zero = torch.eq(mat, 0)
+    zero_rc = torch.all(is_zero, dim=-1) & torch.all(is_zero, dim=-2)
+    nonzero_from_right = (~zero_rc).to(torch.int64).flip(-1).cumsum(dim=-1)
+    return nonzero_from_right.flip(-1) == 0
+
+
+def _aux_shift(mat: Tensor) -> Tensor:
+    """
+    Auxiliary diagonal value strictly above every eigenvalue of ``mat``.
+
+    Adds a positive margin above the Gershgorin upper bound so shifted
+    zero-padding modes never collide with the real spectrum (avoiding
+    degenerate eigenvector mixing at the largest eigenvalue). Detached so
+    gradients do not flow through the arbitrary shift value.
+    """
+    gmax = estimate_minmax(mat)[-1].detach()
+    margin = torch.clamp(gmax.abs(), min=1.0)
+    return (gmax + margin).unsqueeze(-1)
+
+
 def inv_cholesky_factor(b: Tensor, is_posdef: bool = False) -> Tensor:
     """
     Inverse of the lower Cholesky factor of a positive definite matrix.
@@ -305,8 +334,7 @@ def inv_cholesky_factor(b: Tensor, is_posdef: bool = False) -> Tensor:
     deadlocks (pytorch/pytorch#142815).
     """
     if is_posdef is False:
-        is_zero = torch.eq(b, 0)
-        mask = torch.all(is_zero, dim=-1) & torch.all(is_zero, dim=-2)
+        mask = _trailing_zero_mask(b)
         b = b + torch.diag_embed(mask.type(b.dtype))
 
     l = torch.linalg.cholesky(b)
@@ -378,7 +406,8 @@ def eighb(
         generalised eigenvalue problem with the Cholesky scheme. As the
         metric is often fixed while `a` changes (e.g. the overlap in an SCF),
         this avoids refactorising and reinverting it on every call. Mutually
-        exclusive with `b`. With `aux`, zero-padding is detected from `a`.
+        exclusive with `b`. With `aux`, zero-padding is detected from the
+        orthogonalised matrix.
 
     Returns
     -------
@@ -488,10 +517,6 @@ def eighb(
     # Set up for the arguments
     args = (broadening_method, factor) if broadening_method is not None else ()
 
-    if aux:
-        is_zero = torch.eq(a, 0)
-        mask = torch.all(is_zero, dim=-1) & torch.all(is_zero, dim=-2)
-
     if l_inv is not None:
         if b is not None:
             raise ValueError("Pass either `b` or `l_inv`, not both.")
@@ -499,10 +524,10 @@ def eighb(
             raise ValueError("`l_inv` is only supported by the 'chol' scheme.")
 
     if b is None and l_inv is None:  # For standard eigenvalue problem
-        if aux and mask is not None:
-            # Convert from zero-padding to padding with largest eigenvalue estimate
-            shift = estimate_minmax(a)[-1].unsqueeze(-1)
-            a = a + torch.diag_embed(shift * mask)
+        if aux:
+            # Shift trailing zero-padding strictly above the real spectrum
+            mask = _trailing_zero_mask(a)
+            a = a + torch.diag_embed(_aux_shift(a) * mask)
 
         w, v = func(a, *args)  # Call the required eigen-solver
 
@@ -513,12 +538,11 @@ def eighb(
         # the diagonals of padding columns/rows are therefore set to 1.
 
         if b is not None and is_posdef is False:
-            # Create a mask which is True wherever a column/row pair is 0-valued
-            is_zero = torch.eq(b, 0)
-            mask = torch.all(is_zero, dim=-1) & torch.all(is_zero, dim=-2)
+            # Mask contiguous trailing zero-padded rows/columns of `b`
+            mask = _trailing_zero_mask(b)
 
             # Set the diagonals at these locations to 1
-            b = b + torch.diag_embed(mask.type(a.dtype))
+            b = b + torch.diag_embed(mask.type(b.dtype))
 
         # For Cholesky decomposition scheme
         if scheme == "chol":
@@ -534,10 +558,12 @@ def eighb(
             # To obtain C, perform the reduction operation C = L^{-1}AL^{-T}
             c = l_inv @ a @ l_inv_t
 
-            if aux and mask is not None:
-                # Convert from zero-padding to padding with largest eigenvalue estimate
-                shift = estimate_minmax(c)[-1].unsqueeze(-1)
-                c = c + torch.diag_embed(shift * mask)
+            if aux:
+                if mask is None:
+                    mask = _trailing_zero_mask(c)
+
+                # Shift trailing zero-padding strictly above the real spectrum
+                c = c + torch.diag_embed(_aux_shift(c) * mask)
 
             # The eigenvalues of Az = λBz are the same as Cy = λy; hence:
             w, v_ = func(c, *args)
@@ -563,10 +589,12 @@ def eighb(
             # A' (a_prime) can then be constructed as: A' = B^{-1/2} A B^{-1/2}
             a_prime = b_so @ a @ b_so
 
-            if aux and mask is not None:
-                # Convert from zero-padding to padding with largest eigenvalue estimate
-                shift = estimate_minmax(a_prime)[-1].unsqueeze(-1)
-                a_prime = a_prime + torch.diag_embed(shift * mask)
+            if aux:
+                if mask is None:
+                    mask = _trailing_zero_mask(a_prime)
+
+                # Shift trailing zero-padding strictly above the real spectrum
+                a_prime = a_prime + torch.diag_embed(_aux_shift(a_prime) * mask)
 
             # Decompose the now orthogonalised A' matrix
             w, v_prime = func(a_prime, *args)

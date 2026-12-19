@@ -28,7 +28,7 @@ import pytest
 import torch
 
 from tad_mctc.convert import normalize_device
-from tad_mctc.data import en, hardness, mass, radii, zeff
+from tad_mctc.data import en, hardness, mass, r4r2, radii, zeff
 from tad_mctc.data.table import (
     _TABLE_CACHE,
     TableFunction,
@@ -201,6 +201,8 @@ _ALL_TABLES: list[tuple[_BuiltinTable, torch.dtype, str]] = [
     (en.EEQBC2025_EN, torch.double, "eeqbc2025_en"),
     (hardness.GAM, torch.double, "gam"),
     (mass.ATOMIC_MASS, torch.double, "atomic_mass"),
+    (r4r2.R4_OVER_R2, torch.double, "r4_over_r2"),
+    (r4r2.R4R2, torch.double, "r4r2"),
     (radii.ATOMIC_RADII, torch.double, "atomic_radii"),
     (radii.COV_D3, torch.double, "cov_d3"),
     (radii.EEQBC2025_COV_RADII, torch.double, "eeqbc2025_radii"),

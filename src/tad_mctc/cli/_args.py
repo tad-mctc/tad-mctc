@@ -30,7 +30,7 @@ import torch
 from ..ncoord import PRESETS
 from ..ncoord.common import CNModel
 
-__all__ = ["CN_MODELS", "DTYPES", "build_parser"]
+__all__ = ["CN_MODELS", "DTYPES", "build_parser", "positive_int"]
 
 CN_MODELS: dict[str, CNModel] = {
     name.removeprefix("cn_"): model
@@ -58,7 +58,7 @@ extension" section of the output lists the flags of the build in use.
 """
 
 
-def _positive_int(value: str) -> int:
+def positive_int(value: str) -> int:
     """An ``argparse`` type for a count that must be at least one, so a
     bad value is reported as a usage error instead of a traceback from
     wherever it is first used."""
@@ -69,6 +69,9 @@ def _positive_int(value: str) -> int:
     if number < 1:
         raise argparse.ArgumentTypeError(f"must be at least 1, got {number}")
     return number
+
+
+_positive_int = positive_int
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -181,7 +184,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--omp",
-        type=_positive_int,
+        type=positive_int,
         default=None,
         metavar="N",
         help=(

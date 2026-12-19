@@ -33,16 +33,37 @@ timer (:mod:`._timing`), the printed sections (:mod:`._output`) and the
 execution entry points (:mod:`._main`).
 """
 
-from ._args import CN_MODELS
-from ._main import RunConfig, RunReport, main, parse_config, run
-from ._output import render_report
+from ._args import CN_MODELS, DTYPES, positive_int
+from ._main import (
+    RunConfig,
+    RunReport,
+    main,
+    parse_config,
+    run,
+    torch_threads,
+)
+from ._output import (
+    describe_atom,
+    print_native_build,
+    print_system_info,
+    render_report,
+)
+from ._timing import Timings, print_timings
 
 __all__ = [
     "CN_MODELS",
+    "DTYPES",
     "RunConfig",
     "RunReport",
+    "Timings",
+    "describe_atom",
     "main",
     "parse_config",
+    "positive_int",
+    "print_native_build",
+    "print_system_info",
+    "print_timings",
     "render_report",
     "run",
+    "torch_threads",
 ]

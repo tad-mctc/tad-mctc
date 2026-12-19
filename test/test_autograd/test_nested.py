@@ -189,3 +189,82 @@ def test_forward_ad() -> None:
     torch.testing.assert_close(
         tangent.item(), 3 * x0.item() ** 2 * c0.item(), atol=1e-12, rtol=1e-6
     )
+
+
+def test_nested_jvp_with_dead_wrapper_from_vjp() -> None:
+    """
+    A `@nested_jvp` rule whose saved tensor or context attribute carries a dead
+    grad-tracking wrapper (``level == -2`` from an exited `vjp`) lowers cleanly
+    without triggering PyTorch's `_unwrap_for_grad` internal assertion failure.
+    """
+    cube = _cube(nested_jvp, vmap_rule=True)
+    one = torch.ones((), dtype=torch.double)
+    captured: list[Tensor] = []
+
+    class GrabDead(torch.autograd.Function):
+        generate_vmap_rule = True
+
+        @staticmethod
+        def forward(x: Tensor, c: Tensor) -> Tensor:
+            return (x * c).sum()
+
+        @staticmethod
+        def setup_context(ctx: Any, inputs: Any, output: Any) -> None:
+            del output
+            ctx.save_for_forward(*inputs)
+            ctx.save_for_backward(*inputs)
+
+        @staticmethod
+        def jvp(ctx: Any, dx: Tensor | None, dc: Tensor | None) -> Tensor:
+            x, c = ctx.saved_tensors
+            out = torch.zeros((), dtype=x.dtype)
+            if dx is not None:
+                out = out + (dx * c).sum()
+            if dc is not None:
+                out = out + (x * dc).sum()
+            return out
+
+        @staticmethod
+        def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor, None]:
+            x, c = ctx.saved_tensors
+            captured.append(c)
+            # Call @nested_jvp Cube directly on the dead-wrapped tensor `c`,
+            # plus a custom Function storing `c` as a ctx attribute.
+            return grad_out * cube(x, c), None
+
+    class WithDeadCtxAttr(torch.autograd.Function):
+        generate_vmap_rule = True
+
+        @staticmethod
+        def forward(x: Tensor, c: Tensor) -> Tensor:
+            return x * c
+
+        @staticmethod
+        def setup_context(ctx: Any, inputs: Any, output: Any) -> None:
+            del output
+            x, c = inputs
+            ctx.save_for_forward(x)
+            ctx.dead_c = c
+
+        @staticmethod
+        @nested_jvp
+        def jvp(ctx: Any, dx: Tensor | None, dc: Tensor | None) -> Tensor:
+            (x,) = ctx.saved_tensors
+            c = ctx.dead_c
+            out = torch.zeros_like(x)
+            if dx is not None:
+                out = out + dx * c
+            if dc is not None:
+                out = out + x * dc
+            return out
+
+    def fn(x: Tensor, c: Tensor) -> Tensor:
+        _, pb = torch.func.vjp(lambda z: GrabDead.apply(z, c), x)
+        res = pb(one)[0]
+        # Pass the dead-wrapped `c` directly into a @nested_jvp Function that
+        # saves it as a context attribute (exercising `_LoweredContext._unwrap`).
+        return res + WithDeadCtxAttr.apply(x, captured[-1])
+
+    mixed = jacfwd(jacfwd(fn, argnums=0), argnums=1)(x0, c0)
+    expected = 3.0 * x0.item() ** 2 + 1.0
+    torch.testing.assert_close(mixed.item(), expected, atol=1e-12, rtol=1e-6)

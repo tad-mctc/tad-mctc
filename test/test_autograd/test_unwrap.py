@@ -321,3 +321,76 @@ def test_private_functorch_confined_to_runtime_adapter() -> None:
                 offenders.append(f"{path.relative_to(pkg_root)}:{node.lineno}")
 
     assert offenders == [], f"Private transform internals leaked: {offenders}"
+
+
+def test_dead_wrappers_unwrap_and_stack_guard() -> None:
+    """
+    `unwrap_primal`, `unwrap_all`, `outside_transforms`, and
+    `TransformStackGuard.pop_above` handle dead grad-tracking wrappers
+    (``level == -2``) cleanly without popping active outer layers.
+    """
+    p = torch.tensor([2.0], dtype=torch.double)
+    a = torch.tensor([[3.0], [4.0]], dtype=torch.double)
+    one = torch.ones((), dtype=torch.double)
+    seen: list[tuple[bool, bool, bool, bool]] = []
+
+    class Probe(torch.autograd.Function):
+        generate_vmap_rule = True
+
+        @staticmethod
+        def forward(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            return (x * y).sum()
+
+        @staticmethod
+        def setup_context(
+            ctx: Any, inputs: tuple[torch.Tensor, ...], output: torch.Tensor
+        ) -> None:
+            del output
+            ctx.save_for_backward(*inputs)
+            ctx.save_for_forward(*inputs)
+
+        @staticmethod
+        def jvp(
+            ctx: Any, dx: torch.Tensor | None, dy: torch.Tensor | None
+        ) -> torch.Tensor:
+            x, y = ctx.saved_tensors
+            out = torch.zeros((), dtype=x.dtype)
+            if dx is not None:
+                out = out + (dx * y).sum()
+            if dy is not None:
+                out = out + (x * dy).sum()
+            return out
+
+        @staticmethod
+        def backward(
+            ctx: Any, grad_out: torch.Tensor
+        ) -> tuple[torch.Tensor, None]:
+            x, y = ctx.saved_tensors
+            assert ft.maybe_get_level(y) == -2
+            # Negative level must not pop live outer layers.
+            with runtime.TransformStackGuard(pop_on_enter=False) as stack:
+                top_before = ft.peek_interpreter_stack()
+                top_after = stack.pop_above(-2)
+                assert top_before is not None and top_after is not None
+                assert top_before.level() == top_after.level()
+
+            up = unwrap_primal(y)
+            ua = unwrap_all(y)
+            with outside_transforms(y, all_layers=True) as uo:
+                seen.append(
+                    (
+                        ft.is_batchedtensor(up),
+                        ft.is_gradtrackingtensor(up),
+                        ft.is_functorch_wrapped_tensor(ua),
+                        ft.is_functorch_wrapped_tensor(uo),
+                    )
+                )
+            return grad_out * y, None
+
+    def fn(batch: torch.Tensor) -> torch.Tensor:
+        return vmap(
+            lambda y: torch.func.vjp(lambda x: Probe.apply(x, y), p)[1](one)[0]
+        )(batch)
+
+    jacfwd(fn)(a)
+    assert seen == [(True, False, False, False)]

@@ -31,6 +31,7 @@ Hessian (reverse-over-reverse, which needs no forward-mode rules) or
 ``vmap`` over it for a batch.
 """
 
+from ._function import CustomFunction, vmap_to_front
 from .attach import *
 from .checks import *
 from .gradcheck import *

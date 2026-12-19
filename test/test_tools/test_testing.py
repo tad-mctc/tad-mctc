@@ -34,3 +34,32 @@ def test_package_does_not_import_pytest() -> None:
         "assert 'tad_mctc.tools.testing' not in sys.modules\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_public_testing_and_cli_exports() -> None:
+    """Public testing and CLI helpers are exported from their packages."""
+    from tad_mctc import cli
+    from tad_mctc.tools import testing
+
+    for name in (
+        "COMPILE_UNSUPPORTED_REASON",
+        "add_common_options",
+        "configure_common_pytest",
+        "fixture_reset_dynamo",
+        "requires_compile",
+        "seed_rng",
+        "skip_missing_cuda",
+    ):
+        assert hasattr(testing, name)
+
+    for name in (
+        "DTYPES",
+        "Timings",
+        "describe_atom",
+        "positive_int",
+        "print_native_build",
+        "print_system_info",
+        "print_timings",
+        "torch_threads",
+    ):
+        assert hasattr(cli, name)

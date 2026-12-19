@@ -55,6 +55,7 @@ from ..typing import Tensor
 __all__ = [
     "ActiveCell",
     "active_lattice",
+    "active_metric",
     "reciprocal_lattice",
     "reduce_basis",
     "wrap_to_central_cell",

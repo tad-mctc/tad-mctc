@@ -41,6 +41,7 @@ from ._timing import print_timings
 
 __all__ = [
     "RunReport",
+    "describe_atom",
     "print_native_build",
     "print_neighborlist",
     "print_results",
@@ -100,7 +101,7 @@ def print_system_info(
     )
 
 
-def _describe_atom(numbers: Tensor, index: Tensor) -> str:
+def describe_atom(numbers: Tensor, index: Tensor) -> str:
     """Name the atom at ``index``, ``(frame, atom)`` for a batch, one-based
     as in the structure file."""
     position = index.tolist()
@@ -109,6 +110,9 @@ def _describe_atom(numbers: Tensor, index: Tensor) -> str:
         return f"atom {position[0] + 1} {symbol}"
     frame, atom = position
     return f"frame {frame + 1}, atom {atom + 1} {symbol}"
+
+
+_describe_atom = describe_atom
 
 
 def print_native_build(
@@ -174,12 +178,12 @@ def print_results(
     print(f"  std       {real_cn.std(correction=0).item():.6f}", file=out)
     print(
         f"  min       {real_cn[imin].item():.6f}  "
-        f"({_describe_atom(structure.numbers, real_index[imin])})",
+        f"({describe_atom(structure.numbers, real_index[imin])})",
         file=out,
     )
     print(
         f"  max       {real_cn[imax].item():.6f}  "
-        f"({_describe_atom(structure.numbers, real_index[imax])})",
+        f"({describe_atom(structure.numbers, real_index[imax])})",
         file=out,
     )
 

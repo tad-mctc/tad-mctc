@@ -29,6 +29,7 @@ import numpy as np
 import torch
 from numpy.typing import DTypeLike, NDArray
 
+from ..autograd.checks import is_zerotensor
 from ..autograd.unwrap import outside_transforms
 from ..typing import Tensor, get_default_dtype
 
@@ -99,8 +100,16 @@ def tensor_to_numpy(x: Tensor, dtype: DTypeLike | None = None) -> NDArray[Any]:
         Converted numpy array.
     """
     with outside_transforms(x) as primal:
+        if is_zerotensor(primal):
+            np_dtype = (
+                np.dtype(dtype)
+                if dtype is not None
+                else torch.empty((), dtype=primal.dtype).numpy().dtype
+            )
+            return np.zeros(tuple(primal.shape), dtype=np_dtype)
+
         on_cpu = primal.device.type == "cpu"
-        arr: NDArray[Any] = primal.cpu().numpy()
+        arr: NDArray[Any] = primal.cpu().numpy(force=True)
 
     if dtype is None:
         return arr.copy() if on_cpu else arr

@@ -329,10 +329,18 @@ def VDW_D3(
 
 def _read_vdw_rad_pairwise() -> Tensor:
     """
-    Read the reference VDW radii file, on the CPU in double precision.
+    Read the reference pairwise VDW radii file (``Z = 0..103``) on the CPU in
+    double precision and extend it to ``Z = 0..118`` (shape ``(119, 119)``),
+    matching ``mctc-lib``'s ``mctc_data_vdwrad::get_vdw_rad_num``.
 
-    Regenerated with the following script whenever the Angstrom source or
-    `length.AA2AU` changes:
+    Entries with ``1 <= Z_i, Z_j <= 103`` are preserved verbatim from
+    ``vdw-pairwise.pt``. For pairs involving super-heavy elements
+    (``104 <= Z <= 118``), the pairwise radius is the sum of atomic van-der-Waals
+    radii, using ``0.5 * table[Z, Z]`` for ``Z <= 103`` and
+    ``1.45 * (0.75 * COV_D3[Z])`` for ``Z > 103``.
+
+    Regenerating the ``Z = 0..103`` base file whenever the Angstrom source or
+    ``length.AA2AU`` changes:
 
     .. code-block:: python
 
@@ -357,16 +365,35 @@ def _read_vdw_rad_pairwise() -> Tensor:
     Returns
     -------
     Tensor
-        Pair-wise VDW radii, shape ``(104, 104)``.
+        Pair-wise VDW radii, shape ``(119, 119)``.
     """
     path = Path(__file__).parent / "vdw-pairwise.pt"
-    return torch.load(path, map_location="cpu", weights_only=True)
+    base = torch.load(path, map_location="cpu", weights_only=True)
+
+    max_base = base.shape[0] - 1  # 103
+    n_elem = len(_COV_D3)  # 119 (Z = 0..118)
+    numbers = torch.arange(n_elem, dtype=torch.long)
+    z_clamped = torch.clamp(numbers, min=0, max=max_base)
+
+    # For Z > 103, mctc-lib uses cov2vdw * get_covalent_rad(Z), where
+    # get_covalent_rad(Z) = 0.75 * COV_D3[Z] (unscaled covalent radius in Bohr).
+    cov_rad = torch.tensor(_COV_D3, dtype=torch.float64) * 0.75
+    diag_vdw = 0.5 * torch.diagonal(base)
+    atomic_vdw = torch.where(
+        numbers <= max_base, diag_vdw[z_clamped], 1.45 * cov_rad
+    )
+
+    table = atomic_vdw.unsqueeze(-1) + atomic_vdw.unsqueeze(-2)
+    table[0, :] = 0.0
+    table[:, 0] = 0.0
+    table[: max_base + 1, : max_base + 1] = base
+    return table
 
 
-# Read once at import, not on first use: file I/O is not traceable, so a
-# lazily filled cache would make a cold first call fail under
+# Read and extend once at import, not on first use: file I/O is not traceable,
+# so a lazily filled cache would make a cold first call fail under
 # `torch.compile(fullgraph=True)` (and `torch.load` has no vmap/functorch
-# story). The table is 104x104.
+# story). The table is 119x119.
 _VDW_PAIRWISE_TABLE = _read_vdw_rad_pairwise()
 
 
@@ -375,7 +402,9 @@ def VDW_PAIRWISE(
     dtype: torch.dtype | None = torch.double,
 ) -> Tensor:
     """
-    Pair-wise Van-der-Waals radii, as a ``(104, 104)`` tensor loaded from the
-    packaged data file. Returns a fresh copy the caller may modify.
+    Pair-wise Van-der-Waals radii for ``Z = 0..118`` as a ``(119, 119)`` tensor
+    (``Z = 0..103`` loaded from the packaged data file and ``Z = 104..118``
+    extended via ``mctc-lib``'s covalent-radius rule). Returns a fresh copy the
+    caller may modify.
     """
     return build_table(_VDW_PAIRWISE_TABLE, device=device, dtype=dtype)

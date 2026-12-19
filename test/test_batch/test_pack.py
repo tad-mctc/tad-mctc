@@ -211,3 +211,53 @@ def test_pack_single_tensor_return_mask() -> None:
     assert torch.equal(packed, t)
     assert mask.dtype == torch.bool
     assert torch.equal(mask, torch.ones_like(t, dtype=torch.bool))
+
+
+def test_pack_under_torch_func_transforms() -> None:
+    """`pack` composes cleanly with `jacrev`, `jacfwd`, and `vmap`."""
+    from torch.func import jacfwd, jacrev, vmap
+
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    a = torch.tensor([[1.0, 2.0], [3.0, 4.0]], **dd)
+    b = torch.tensor(
+        [[5.0, 6.0, 7.0], [8.0, 9.0, 10.0], [11.0, 12.0, 13.0]], **dd
+    )
+
+    def fn(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        packed, mask = pack([x, y], return_mask=True)
+        return (packed.pow(2) * mask).sum()
+
+    jr = jacrev(fn, argnums=(0, 1))(a, b)
+    jf = jacfwd(fn, argnums=(0, 1))(a, b)
+    torch.testing.assert_close(jr[0], 2.0 * a)
+    torch.testing.assert_close(jr[1], 2.0 * b)
+    torch.testing.assert_close(jf[0], jr[0])
+    torch.testing.assert_close(jf[1], jr[1])
+
+    # Batched via vmap, including non-zero axis
+    ab = torch.stack([a, 2.0 * a])
+    bb = torch.stack([b, 3.0 * b])
+    vmapped = vmap(lambda x, y: pack([x, y], axis=-1))(ab, bb)
+    looped = torch.stack([pack([x, y], axis=-1) for x, y in zip(ab, bb)])
+    torch.testing.assert_close(vmapped, looped)
+
+
+def test_pack_under_compile() -> None:
+    """`pack` traces cleanly under `torch.compile(fullgraph=True)`."""
+    from tad_mctc.tools.compile import is_compile_supported
+
+    if not is_compile_supported():
+        pytest.skip("torch.compile not supported")
+
+    from ..utils import compile_fullgraph
+
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    a = torch.tensor([1.0, 2.0], **dd)
+    b = torch.tensor([3.0, 4.0, 5.0], **dd)
+
+    def fn(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        return pack([x, y], value=-1.0)
+
+    torch._dynamo.reset()  # pylint: disable=protected-access
+    out = compile_fullgraph(fn)(a, b)
+    torch.testing.assert_close(out, fn(a, b))

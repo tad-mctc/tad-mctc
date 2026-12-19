@@ -68,14 +68,17 @@ is the identity on the detached solution (as dxtb's implicit SCF root).
 
   Forward mode inside compiled code (``torch.compile(jacfwd(f))``) raises:
   Dynamo would ignore the ``jvp`` rule and return wrong tangents, see
-  :func:`~tad_mctc.tools.reject_forward_mode`. Transforms of a compiled
-  function (``jacrev(torch.compile(f))``, ``jacfwd(...)``) and double
-  backward raise in Dynamo or AOTAutograd. **Higher derivatives inside
+  :func:`~tad_mctc.tools.reject_forward_mode`. **Higher derivatives of
   compiled code are not supported** and cannot be rejected reliably: a
   nested derivative of a Function misses the dependence of its
-  ``backward`` on saved intermediate tensors, so from PyTorch 2.11 on,
-  ``torch.compile(jacrev(jacrev(f)))`` is silently wrong (earlier versions
-  raise). Take higher derivatives in eager mode.
+  ``backward`` on saved tensors. From PyTorch 2.11 on,
+  ``torch.compile(jacrev(jacrev(f)))`` is silently wrong with every backend
+  (earlier versions raise). With AOTAutograd backends, transforms of a
+  compiled function (``jacrev(torch.compile(f))``) and double backward
+  raise. With the ``"eager"`` backend, double backward is silently wrong
+  (PyTorch 2.7 to 2.14), and so are nested transforms of a compiled
+  function (``jacrev(jacrev(torch.compile(f)))``, from PyTorch 2.11 on;
+  first order is exact). Take higher derivatives in eager mode.
   Inputs of the compiled function are passed through a view, without which
   ``jacrev`` inside compiled code returns zero gradients for them.
 """

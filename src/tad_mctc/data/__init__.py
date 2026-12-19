@@ -37,6 +37,7 @@ from .getters import *
 from .hardness import *
 from .mass import *
 from .pse import *
+from .r4r2 import *
 from .radii import *
 from .table import *
 from .zeff import *

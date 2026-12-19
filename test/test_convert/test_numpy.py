@@ -208,3 +208,18 @@ def test_torch_to_np_vmap() -> None:
 
     with pytest.raises(RuntimeError):
         vmap(read_batched)(batch)
+
+
+def test_torch_to_np_zerotensor() -> None:
+    """Convert a PyTorch symbolic ZeroTensor to a writable numpy zero array."""
+    zero = (
+        torch.ops.aten._efficientzerotensor(  # pylint: disable=protected-access
+            (2, 3), dtype=torch.double
+        )
+    )
+    arr = convert.tensor_to_numpy(zero)
+    assert arr.shape == (2, 3)
+    assert arr.dtype == np.float64
+    np.testing.assert_array_equal(arr, np.zeros((2, 3), dtype=np.float64))
+    arr[0, 0] = 1.0
+    assert arr[0, 0] == 1.0

@@ -52,15 +52,15 @@ from ..math import squared_norm
 from ..neighbor import (
     NeighborListMode,
     PairGeometry,
-    active_lattice,
     gather_index_dtype,
     gather_rows,
     sum_over_neighborlist,
 )
 from ..neighbor.images import (
+    PeriodicImages,
     PeriodicShifts,
     build_periodic_shifts,
-    wrap_to_central_cell,
+    periodic_images,
 )
 from ..neighbor.list import NeighborList
 from ..tools import is_compiling
@@ -397,65 +397,12 @@ def _molecular_images(numbers: Tensor, positions: Tensor) -> _Images:
     return _Images(positions, None, valid)
 
 
-def _periodic_images(
-    numbers: Tensor,
-    positions: Tensor,
-    lattice: Tensor,
-    shifts: Tensor,
-    periodic: Tensor,
-) -> _Images:
-    """
-    The images of a cell, one per entry of ``shifts``.
-
-    Differentiable in ``positions`` and ``lattice``: the fold into the
-    central cell only adds integer cell offsets.
-
-    Parameters
-    ----------
-    numbers : Tensor
-        Atomic numbers, shape ``(..., nat)``. ``0`` marks batch padding.
-    positions : Tensor
-        Cartesian coordinates, shape ``(..., nat, 3)``.
-    lattice : Tensor
-        Lattice vectors as rows, shape ``(..., 3, 3)``, in Bohr.
-    shifts : Tensor
-        Integer lattice translations, shape ``(n_shift, 3)``, shared by
-        every system in ``(...)``, never batched itself.
-    periodic : Tensor
-        Boolean mask, shape ``(3,)`` or ``(..., 3)``, which axes are
-        periodic **per system**. Always each system's own mask, never a
-        shared table's (possibly batch-wide) one: folding or translating
-        along an axis that is not periodic for a system changes that
-        system's physics.
-
-    Returns
-    -------
-    _Images
-        The folded positions, the image translations and the valid pairs.
-    """
-    # `shifts` only covers a cutoff sphere anchored at the primary cell
-    # (see `build_periodic_shifts`), so it is only valid once every atom
-    # lies inside that cell, the invariant mctc-lib's own
-    # `wrap_to_central_cell` establishes. The wrapped positions are the
-    # caller's `positions` plus whole-cell offsets, so they stay
-    # differentiable in `positions` and `lattice`.
-    folded_positions, _ = wrap_to_central_cell(
-        positions, lattice, periodic
-    )  # (..., nat, 3)
-
-    # (..., n_shift, 3): mask inactive lattice rows so open axes never enter
-    # translations or receive gradients in mixed-periodicity batches.
-    translations = shifts.to(positions.dtype) @ active_lattice(
-        lattice, periodic
-    )
-
-    valid = _periodic_valid_pairs(numbers, shifts, periodic)
-    return _Images(folded_positions, translations, valid)
+_periodic_images = periodic_images
 
 
 def _dense_images(
     structure: Structure, shifts: PeriodicShifts | None, *, cutoff: float
-) -> _Images:
+) -> _Images | PeriodicImages:
     """
     The images for :func:`_cn_dense`: a molecule's own atoms, or a cell's
     images over ``shifts``, built here if not given.
@@ -469,7 +416,7 @@ def _dense_images(
         shifts = build_periodic_shifts(
             structure.lattice, structure.periodic, cutoff
         )
-    return _periodic_images(
+    return periodic_images(
         structure.numbers,
         structure.positions,
         structure.lattice,
@@ -480,7 +427,7 @@ def _dense_images(
 
 def _cn_dense(
     numbers: Tensor,
-    images: _Images,
+    images: _Images | PeriodicImages,
     *,
     rcov: Tensor,
     en: Tensor | None,
@@ -575,55 +522,6 @@ def _cn_dense(
         counts = pair_weight(en_i, en_j) * counts
 
     return counts.sum(dim=-1)
-
-
-def _periodic_valid_pairs(
-    numbers: Tensor, shifts: Tensor, periodic: Tensor
-) -> Tensor:
-    """
-    Which ``(i, j, shift)`` entries of the pair grid :func:`_cn_dense` sums
-    over are real pairs: both atoms real, not an atom with itself at the zero
-    shift, and no translation along an axis the system is not periodic
-    along.
-
-    An atom with its own image at a non-zero shift is a real pair. The
-    self-pair test can use the raw ``shifts`` because for ``i == j`` the
-    wrap's cell offsets cancel.
-
-    Parameters
-    ----------
-    numbers : Tensor
-        Atomic numbers, shape ``(..., nat)``. ``0`` marks batch padding.
-    shifts : Tensor
-        Integer lattice translations, shape ``(n_shift, 3)``.
-    periodic : Tensor
-        Periodic axes of each system, shape ``(3,)`` or ``(..., 3)``.
-
-    Returns
-    -------
-    Tensor
-        Boolean mask, shape ``(..., nat, nat, n_shift)``.
-    """
-    both_real = real_pairs(numbers, mask_diagonal=False)  # (..., nat, nat)
-    both_real = both_real.unsqueeze(-1)  # (..., nat, nat, 1)
-
-    is_same_atom = torch.eye(
-        numbers.shape[-1], dtype=torch.bool, device=numbers.device
-    )
-    is_zero_shift = (shifts == 0).all(-1)  # (n_shift,)
-    # (nat, nat, n_shift), shared by every system of a batch
-    is_self_at_zero_shift = is_same_atom.unsqueeze(-1) & is_zero_shift
-
-    # A batch shares one shift table, which may translate along an axis
-    # that is periodic for another system but not for this one. Such an
-    # image does not exist, and the cutoff check alone does not remove
-    # it: a non-periodic axis may carry a short placeholder lattice
-    # vector, so its images can land well inside the cutoff.
-    moves_along_open_axis = (shifts != 0) & ~periodic.unsqueeze(-2)
-    is_real_image = ~moves_along_open_axis.any(-1)  # (..., n_shift)
-    is_real_image = is_real_image[..., None, None, :]  # (..., 1, 1, n_shift)
-
-    return both_real & ~is_self_at_zero_shift & is_real_image
 
 
 def _materialize_lut(table: Tensor) -> Tensor:
