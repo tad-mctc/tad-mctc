@@ -23,10 +23,10 @@ from __future__ import annotations
 import pytest
 import torch
 
-from tad_mctc.tools.testing import fixture_reset_dynamo  # noqa: F401
-from tad_mctc.tools.testing import (
+from tad_mctc.tools.testing import (  # noqa: F401
     add_common_options,
     configure_common_pytest,
+    fixture_reset_dynamo,
     seed_rng,
     skip_missing_cuda,
 )

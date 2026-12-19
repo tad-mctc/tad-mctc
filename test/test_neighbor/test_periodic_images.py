@@ -30,10 +30,10 @@ from tad_mctc.neighbor import (
     active_lattice,
     active_metric,
     build_periodic_shifts,
+    periodic_images,
 )
 from tad_mctc.neighbor import cell as cell_mod
 from tad_mctc.neighbor import images as images_mod
-from tad_mctc.neighbor import periodic_images
 
 from ..conftest import DEVICE
 
