@@ -41,7 +41,7 @@ def test_get_structure_looks_up_real_records(record: str) -> None:
     assert structure.numbers.shape[-1] > 0
     assert structure.numbers.dtype == torch.long
     assert structure.positions.shape == structure.numbers.shape + (3,)
-    assert structure.positions.dtype == torch.double
+    assert structure.positions.dtype == torch.float64
 
 
 def test_get_structure_smallest_matches_known_atom_count() -> None:

@@ -34,6 +34,7 @@ from tad_mctc.data.table import (
     TableFunction,
     lookup_table,
     resolve_table,
+    table_max_z,
 )
 
 from ..conftest import DEVICE
@@ -300,3 +301,43 @@ def test_lookup_table_caches_and_supports_tensor_and_2d() -> None:
         got_2d,
         raw_2d.to(numbers.device)[numbers.unsqueeze(-1), numbers.unsqueeze(-2)],
     )
+
+    # Multi-column row gather with `pairwise=False`.
+    multi = torch.arange(30, dtype=torch.float64).reshape(10, 3)
+    got_multi = lookup_table(multi, numbers, pairwise=False)
+    assert got_multi.shape == (3, 3)
+    assert torch.equal(got_multi, multi.to(numbers.device)[numbers])
+
+
+def test_table_max_z_and_bounds_check() -> None:
+    """``table_max_z`` reports domain ceilings and ``lookup_table`` rejects
+    out-of-range or negative atomic numbers explicitly."""
+    assert table_max_z(hardness.GAM) == 103
+    assert table_max_z(mass.ATOMIC_MASS) == 86
+    assert table_max_z(radii.VDW_D3) == 94
+
+    for bad in (104, -1):
+        with pytest.raises(IndexError, match="GAM"):
+            lookup_table(
+                hardness.GAM,
+                torch.tensor([bad], dtype=torch.long, device=DEVICE),
+            )
+
+
+def test_lookup_table_and_bond_length_on_meta_device() -> None:
+    """``lookup_table`` and ``guess_bond_length`` skip eager host-sync bounds
+    checks on ``meta`` tensors."""
+    from tad_mctc.properties.bond import guess_bond_length
+
+    meta_nums = torch.empty(4, dtype=torch.long, device="meta")
+    meta_cn = torch.empty(4, dtype=torch.double, device="meta")
+
+    rcov = lookup_table(radii.COV_D3, meta_nums)
+    assert rcov.device.type == "meta"
+    assert rcov.shape == (4,)
+    assert rcov.dtype == torch.double
+
+    bl = guess_bond_length(meta_nums, meta_cn)
+    assert bl.device.type == "meta"
+    assert bl.shape == (4, 4)
+    assert bl.dtype == torch.double

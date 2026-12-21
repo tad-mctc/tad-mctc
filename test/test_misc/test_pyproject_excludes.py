@@ -64,14 +64,16 @@ def _sample_path(omit_entry: str) -> str:
 def test_coverage_omit_matches_documented_set() -> None:
     """
     Ground truth check: `[tool.coverage.run].omit` must still be exactly
-    `data/structures/*` and `units/*`. The mypy/pyright tests below compare
-    against this list, so pin it down explicitly.
+    `data/structures/mstore/*`, `data/structures/other/*`, and `units/*`. The
+    mypy/pyright tests below compare against this list, so pin it down
+    explicitly.
     """
     data = _load_pyproject()
     omit = set(data["tool"]["coverage"]["run"]["omit"])
 
     documented = {
-        "./src/tad_mctc/data/structures/*",
+        "./src/tad_mctc/data/structures/mstore/*",
+        "./src/tad_mctc/data/structures/other/*",
         "./src/tad_mctc/units/*",
     }
     assert omit == documented

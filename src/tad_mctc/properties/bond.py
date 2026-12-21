@@ -69,8 +69,9 @@ import torch
 
 from .. import storch
 from ..batch import real_pairs
-from ..data.table import build_table, resolve_table
-from ..ncoord import CountingFunction, ErfCount, defaults
+from ..data.table import build_table, lookup_table
+from ..ncoord import defaults
+from ..ncoord.count import CountingFunction, ErfCount
 from ..typing import Tensor
 
 __all__ = ["guess_bond_length", "guess_bond_order"]
@@ -375,34 +376,16 @@ _P1: tuple[float, ...] = tuple(_P1_BY_ROW[row] for row in _PERIOD_ROW)
 _P2: tuple[float, ...] = tuple(_P2_BY_ROW[row] for row in _PERIOD_ROW)
 
 
-def _en_table(
+_BOND_PARAMS: tuple[tuple[float, float, float, float, float], ...] = tuple(
+    zip(_R0, _EN, _CF, _P1, _P2)
+)
+
+
+def _bond_params_table(
     *, device: torch.device | None = None, dtype: torch.dtype = torch.double
 ) -> Tensor:
-    return build_table(_EN, device=device, dtype=dtype)
-
-
-def _r0_table(
-    *, device: torch.device | None = None, dtype: torch.dtype = torch.double
-) -> Tensor:
-    return build_table(_R0, device=device, dtype=dtype)
-
-
-def _cf_table(
-    *, device: torch.device | None = None, dtype: torch.dtype = torch.double
-) -> Tensor:
-    return build_table(_CF, device=device, dtype=dtype)
-
-
-def _p1_table(
-    *, device: torch.device | None = None, dtype: torch.dtype = torch.double
-) -> Tensor:
-    return build_table(_P1, device=device, dtype=dtype)
-
-
-def _p2_table(
-    *, device: torch.device | None = None, dtype: torch.dtype = torch.double
-) -> Tensor:
-    return build_table(_P2, device=device, dtype=dtype)
+    """Packed ``(87, 5)`` GFN-FF bond-length parameter table ``(r0, en, cf, p1, p2)``."""
+    return build_table(_BOND_PARAMS, device=device, dtype=dtype)
 
 
 def guess_bond_length(numbers: Tensor, cn: Tensor) -> Tensor:
@@ -426,7 +409,9 @@ def guess_bond_length(numbers: Tensor, cn: Tensor) -> Tensor:
     >>> import torch
     >>> from tad_mctc.properties.bond import guess_bond_length
     >>> numbers = torch.tensor([6, 8, 7, 1, 1, 1])
-    >>> cn = torch.tensor([3.0059586, 1.0318390, 3.0268824, 1.0061584, 1.0036336, 0.9989871])
+    >>> cn = torch.tensor(
+    ...     [3.0059586, 1.0318390, 3.0268824, 1.0061584, 1.0036336, 0.9989871]
+    ... )
     >>> print(guess_bond_length(numbers, cn))
     tensor([[2.5983, 2.2588, 2.5871, 1.9833, 1.9828, 1.9820],
             [2.2588, 2.1631, 2.2855, 1.5542, 1.5538, 1.5531],
@@ -435,12 +420,13 @@ def guess_bond_length(numbers: Tensor, cn: Tensor) -> Tensor:
             [1.9828, 1.5538, 1.8897, 1.4746, 1.4741, 1.4733],
             [1.9820, 1.5531, 1.8890, 1.4737, 1.4733, 1.4724]])
     """
-    idx = numbers.to(device=cn.device)
-    r0 = resolve_table(_r0_table, cn)[idx]
-    en = resolve_table(_en_table, cn)[idx]
-    cf = resolve_table(_cf_table, cn)[idx]
-    p1 = resolve_table(_p1_table, cn)[idx]
-    p2 = resolve_table(_p2_table, cn)[idx]
+    r0, en, cf, p1, p2 = lookup_table(
+        _bond_params_table,
+        numbers,
+        device=cn.device,
+        dtype=cn.dtype,
+        pairwise=False,
+    ).unbind(-1)
 
     ratom = r0 + cf * cn
     ediff = torch.abs(en.unsqueeze(-1) - en.unsqueeze(-2))

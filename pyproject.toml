@@ -44,7 +44,8 @@ warn_redundant_casts = true
 warn_unreachable = true
 warn_unused_ignores = true
 exclude = '''(?x)
-  ^src/tad_mctc/data/structures/
+  ^src/tad_mctc/data/structures/mstore/
+  | ^src/tad_mctc/data/structures/other/
   | ^src/tad_mctc/units/
   | ^test/conftest.py$
   | ^build/
@@ -74,7 +75,8 @@ exclude = [
   "**/node_modules",
   "**/.venv*",
   "**/.*",
-  "src/tad_mctc/data/structures",
+  "src/tad_mctc/data/structures/mstore",
+  "src/tad_mctc/data/structures/other",
   "src/tad_mctc/units",
   "test/conftest.py",
   "examples",
@@ -94,7 +96,8 @@ reportPrivateImportUsage = false
 plugins = ["covdefaults"]
 source = ["./src"]
 omit = [
-  "./src/tad_mctc/data/structures/*",
+  "./src/tad_mctc/data/structures/mstore/*",
+  "./src/tad_mctc/data/structures/other/*",
   "./src/tad_mctc/units/*",
 ]
 

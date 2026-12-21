@@ -1,4 +1,4 @@
-# This file is part of tad-dftd4.
+# This file is part of tad-mctc.
 #
 # SPDX-Identifier: Apache-2.0
 # Copyright (C) 2024 Grimme Group
@@ -137,22 +137,7 @@ _GAM: tuple[float, ...] = (
     0.35320000,  # Fm
     0.36820000,  # Md
     0.39630000,  # No
-    0.40140000,  # Lr
-    0.00000000,  # Rf
-    0.00000000,  # Db
-    0.00000000,  # Sg
-    0.00000000,  # Bh
-    0.00000000,  # Hs
-    0.00000000,  # Mt
-    0.00000000,  # Ds
-    0.00000000,  # Rg
-    0.00000000,  # Cn
-    0.00000000,  # Nh
-    0.00000000,  # Fl
-    0.00000000,  # Lv
-    0.00000000,  # Mc
-    0.00000000,  # Ts
-    0.00000000,  # Og
+    0.40140000,  # Lr (max_z = 103; no DFT-D4 parameters beyond Lr)
 )
 
 

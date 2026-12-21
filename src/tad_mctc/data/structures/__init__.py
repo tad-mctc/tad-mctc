@@ -111,7 +111,8 @@ def get_structure(
         parameter names.
     dtype : torch.dtype | None, optional
         Floating dtype for the structure's floating-point fields. ``None``
-        keeps ``torch.double``.
+        keeps the canonical ``torch.float64`` base dtype shared by all
+        collections.
     charge : Tensor | float | None, optional
         Total charge, replacing the record's own. ``None`` (default) keeps
         the record's charge (absent means neutral).
@@ -131,7 +132,12 @@ def get_structure(
     fields = _lookup_or_raise(
         records, record, "record", context=f"collection '{collection}'"
     )
-    structure = Structure(**fields).to(device=device, dtype=dtype)
+    # Clone every tensor so callers never alias module-global record storage.
+    cloned: dict[str, Tensor] = {
+        key: value.clone() for key, value in fields.items()
+    }
+
+    structure = Structure(**cloned).to(device=device, dtype=dtype)
     if charge is None:
         return structure
 
@@ -163,7 +169,7 @@ def get_structures(
         Device to move the structures to. ``None`` keeps the default device.
     dtype : torch.dtype | None, optional
         Floating dtype for the structures' floating-point fields. ``None``
-        keeps ``torch.double``.
+        keeps the default dtype.
     charge : Tensor | float | Sequence[Tensor | float | None] | None, optional
         Total charges. A scalar is used for every structure, a sequence (or
         1D tensor) gives one charge per structure. ``None`` (default) keeps

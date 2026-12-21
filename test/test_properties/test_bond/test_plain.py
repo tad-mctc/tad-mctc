@@ -195,3 +195,8 @@ def test_guess_bond_length_preserves_float64_precision() -> None:
     torch.testing.assert_close(
         got[0, 1].item(), expected_hc, atol=1e-14, rtol=1e-14
     )
+
+    with pytest.raises(IndexError, match="0..86"):
+        guess_bond_length(
+            torch.tensor([87], device=DEVICE), torch.tensor([1.0], **dd)
+        )

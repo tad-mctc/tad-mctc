@@ -28,16 +28,17 @@ from __future__ import annotations
 
 import weakref
 from collections.abc import Callable, Sequence
-from typing import Protocol, TypeVar
+from typing import Any, Protocol, TypeVar
 
 import torch
 
+from ..autograd.checks import in_transform
 from ..autograd.unwrap import unwrap_primal, without_transforms
 from ..convert.pytorch import normalize_device
 from ..tools import is_compiling
 from ..typing import Tensor
 
-__all__ = ["TableFunction", "lookup_table", "resolve_table"]
+__all__ = ["TableFunction", "lookup_table", "resolve_table", "table_max_z"]
 
 _F = TypeVar("_F")
 
@@ -96,7 +97,7 @@ def _default_dtype(table: Tensor | TableFunction) -> torch.dtype:
 
 
 def build_table(
-    values: Sequence[float] | Sequence[int] | Tensor,
+    values: Sequence[Any] | Tensor,
     *,
     device: torch.device | str | None = None,
     dtype: torch.dtype | None = None,
@@ -183,16 +184,65 @@ def resolve_table(table: Tensor | TableFunction, like: Tensor) -> Tensor:
     return _resolve_cached(table, like.device, like.dtype)
 
 
+def table_max_z(table: Tensor | TableFunction) -> int:
+    """
+    Return the highest atomic number supported by ``table``.
+
+    Parameters
+    ----------
+    table : Tensor | TableFunction
+        Per-element, pairwise, or multi-column table indexed by atomic number
+        along axis 0.
+
+    Returns
+    -------
+    int
+        Maximum valid atomic number (``table.shape[0] - 1``).
+    """
+    if isinstance(table, Tensor):
+        return int(table.shape[0]) - 1
+
+    resolved = _resolve_cached(
+        table, torch.device("cpu"), _default_dtype(table)
+    )
+    return int(resolved.shape[0]) - 1
+
+
+def _check_table_bounds(
+    resolved: Tensor, numbers: Tensor, table: Tensor | TableFunction
+) -> None:
+    """Validate ``0 <= numbers <= max_z`` eagerly (skipped under transforms,
+    ``torch.compile``, and on ``meta`` tensors to avoid host syncs)."""
+    if (
+        is_compiling()
+        or in_transform()
+        or numbers.numel() == 0
+        or numbers.device.type == "meta"
+    ):
+        return
+
+    max_z = int(resolved.shape[0]) - 1
+    lo = int(numbers.min().item())
+    hi = int(numbers.max().item())
+    if lo < 0 or hi > max_z:
+        name = getattr(table, "__name__", "table")
+        raise IndexError(
+            f"Atomic numbers [{lo}..{hi}] out of bounds for {name} "
+            f"(supported range: 0..{max_z})."
+        )
+
+
 def lookup_table(
     table: Tensor | TableFunction,
     numbers: Tensor,
     *,
     device: torch.device | str | None = None,
     dtype: torch.dtype | None = None,
+    pairwise: bool | None = None,
 ) -> Tensor:
     """
-    Look up atomic constants for ``numbers`` from a cached per-element (1D) or
-    pairwise (2D) table.
+    Look up atomic constants for ``numbers`` from a cached per-element (1D),
+    pairwise (2D), or multi-column ``(max_z + 1, K)`` table.
 
     Resolves ``table`` through the shared process-wide table cache on
     ``numbers.device`` (unless ``device`` is given explicitly) and ``dtype``
@@ -205,9 +255,10 @@ def lookup_table(
     Parameters
     ----------
     table : Tensor | TableFunction
-        Per-element 1D table of shape ``(max_z + 1,)`` or pairwise 2D table of
-        shape ``(max_z + 1, max_z + 1)``, or a :class:`TableFunction` building
-        one.
+        Per-element 1D table of shape ``(max_z + 1,)``, pairwise 2D table of
+        shape ``(max_z + 1, max_z + 1)``, or multi-column table of shape
+        ``(max_z + 1, K)`` (with ``pairwise=False``), or a
+        :class:`TableFunction` building one.
     numbers : Tensor
         Atomic numbers of shape ``(..., nat)``.
     device : torch.device | str | None, optional
@@ -215,12 +266,23 @@ def lookup_table(
     dtype : torch.dtype | None, optional
         Target dtype for the table values. Defaults to the table's own dtype
         (or ``torch.double`` for untagged callables).
+    pairwise : bool | None, optional
+        Whether a 2D table is indexed pairwise as ``table[Z_i, Z_j]``.
+        ``None`` (default) treats 2D tables as pairwise and 1D tables as
+        per-element; pass ``False`` to gather rows from a multi-column
+        ``(max_z + 1, K)`` table.
 
     Returns
     -------
     Tensor
-        Gathered atomic constants of shape ``(..., nat)`` for a 1D table or
-        ``(..., nat, nat)`` for a 2D pairwise table.
+        Gathered atomic constants of shape ``(..., nat)``, ``(..., nat, nat)``,
+        or ``(..., nat, K)``.
+
+    Raises
+    ------
+    IndexError
+        In eager mode outside transforms, if any entry in ``numbers`` is
+        negative or exceeds the table's supported ``max_z``.
     """
     target_device = (
         numbers.device if device is None else normalize_device(device)
@@ -228,6 +290,9 @@ def lookup_table(
     target_dtype = _default_dtype(table) if dtype is None else dtype
     resolved = _resolve_cached(table, target_device, target_dtype)
     idx = numbers.to(device=target_device)
-    if resolved.ndim == 2:
+    _check_table_bounds(resolved, idx, table)
+
+    is_pairwise = resolved.ndim == 2 if pairwise is None else pairwise
+    if is_pairwise:
         return resolved[idx.unsqueeze(-1), idx.unsqueeze(-2)]
     return resolved[idx]

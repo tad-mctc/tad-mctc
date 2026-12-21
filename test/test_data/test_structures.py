@@ -168,3 +168,106 @@ def test_get_structures_rejects_charge_count_mismatch() -> None:
     sources = [("mb16_43", "LiH"), ("mb16_43", "SiH4")]
     with pytest.raises(ValueError, match="2 structures"):
         get_structures(sources, charge=[0.0])
+
+
+def test_structures_lazy_unaliased_and_order_independent() -> None:
+    """``data.structures`` loads dataset modules lazily, returns unaliased
+    copies, and packs mixed collections in canonical ``float64`` regardless
+    of input order."""
+    import subprocess
+    import sys
+
+    script = (
+        "import sys, tad_mctc.data.structures\n"
+        "for mod in (\n"
+        "    'tad_mctc.data.structures.mstore.polyalanine',\n"
+        "    'tad_mctc.data.structures.other.molecules',\n"
+        "):\n"
+        "    assert mod not in sys.modules, f'Eagerly imported: {mod}'\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+    # Mutating one returned structure must not alias the stored record.
+    first = get_structure("other", "HLi")
+    orig = first.positions.clone()
+    first.positions.zero_()
+    assert torch.equal(get_structure("other", "HLi").positions, orig)
+
+    # Mixed single-atom and molecule collections share canonical float64.
+    fwd = get_structures([("other", "H"), ("other", "HLi")])
+    rev = get_structures([("other", "HLi"), ("other", "H")])
+    assert fwd.positions.dtype == torch.float64
+    assert rev.positions.dtype == torch.float64
+    torch.testing.assert_close(fwd.positions[1], rev.positions[0])
+
+
+def test_mstore_lazy_attr_not_shadowed_by_get_structure() -> None:
+    """Dataset attributes on ``mstore`` stay lazy and always resolve to dicts
+    across all import orders (direct access, ``get_structure``, and direct
+    submodule imports)."""
+    import subprocess
+    import sys
+
+    cases = [
+        # Bare package import stays lazy and direct attr returns dict.
+        (
+            "import sys\n"
+            "import tad_mctc.data.structures.mstore as mstore\n"
+            "assert 'tad_mctc.data.structures.mstore.x23' not in sys.modules\n"
+            "assert isinstance(mstore.x23, dict), type(mstore.x23)\n"
+            "assert 'acetic' in mstore.x23\n"
+        ),
+        # `get_structure` before `mstore.x23` / `from ...mstore import x23`.
+        (
+            "from tad_mctc.data.structures import get_structure\n"
+            "import tad_mctc.data.structures.mstore as mstore\n"
+            "get_structure('x23', 'acetic')\n"
+            "assert isinstance(mstore.x23, dict), type(mstore.x23)\n"
+            "assert 'acetic' in mstore.x23\n"
+            "from tad_mctc.data.structures.mstore import x23\n"
+            "assert isinstance(x23, dict), type(x23)\n"
+        ),
+        # Direct submodule imports before accessing `mstore.<dataset>`.
+        (
+            "from tad_mctc.data.structures.mstore.x23 import x23 as direct_x23\n"
+            "import tad_mctc.data.structures.mstore.amino20x4\n"
+            "import tad_mctc.data.structures.mstore as mstore\n"
+            "from tad_mctc.data.structures.mstore import x23\n"
+            "assert isinstance(mstore.x23, dict), type(mstore.x23)\n"
+            "assert mstore.x23 is direct_x23\n"
+            "assert x23 is direct_x23\n"
+            "assert isinstance(mstore.amino20x4, dict), type(mstore.amino20x4)\n"
+            "assert 'tad_mctc.data.structures.mstore.ice10' not in __import__('sys').modules\n"
+        ),
+    ]
+    for script in cases:
+        res = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+
+
+def test_structure_normalizes_mstore_integer_charge() -> None:
+    """``Structure(**mstore.il16['008A'])`` normalizes the record's integer
+    ``charge`` to ``positions.dtype`` so ``.to(dtype=...)`` converts it too."""
+    from tad_mctc.data.structures.mstore import il16
+
+    record = {k: v.clone() for k, v in il16["008A"].items()}
+    assert not record["charge"].is_floating_point()
+
+    structure = Structure(**record)
+    assert structure.charge is not None
+    assert structure.charge.dtype == structure.positions.dtype == torch.float64
+
+    f32 = structure.to(dtype=torch.float32)
+    assert f32.charge is not None
+    assert f32.charge.dtype == torch.float32

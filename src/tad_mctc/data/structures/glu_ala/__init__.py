@@ -40,7 +40,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Dict
 
 import numpy as np
 import torch
@@ -76,10 +75,10 @@ class _GluAlaRecords(Mapping[str, dict[str, Tensor]]):
             raise KeyError(record) from None
 
         # `data.npz` stores compact dtypes (uint8, float32) to keep the
-        # package small; convert to the library's usual types.
+        # package small; convert to the canonical structure base dtypes.
         return {
             "numbers": torch.from_numpy(numbers.astype(np.int64)),
-            "positions": torch.from_numpy(positions).to(torch.double),
+            "positions": torch.from_numpy(positions).to(dtype=torch.float64),
         }
 
     def __iter__(self) -> Iterator[str]:
