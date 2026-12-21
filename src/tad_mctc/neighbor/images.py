@@ -60,7 +60,6 @@ tensor([2, 2, 2])
 from __future__ import annotations
 
 import functools
-import math
 from typing import NamedTuple
 
 import torch
@@ -71,10 +70,10 @@ from ..batch import real_pairs
 from ..io.structure import Structure
 from ..tree import Node, child, context
 from ..typing import Tensor
-from ._tiles import _integer_box
 from .cell import (
-    _MAX_SHIFTS,
     ActiveCell,
+    _check_shift_count,
+    _integer_box,
     active_lattice,
     check_cutoff,
     reduce_basis,
@@ -91,24 +90,6 @@ __all__ = [
     "reduce_basis",
     "wrap_to_central_cell",
 ]
-
-
-def _check_shift_count(rep: tuple[int, int, int]) -> None:
-    """Reject invalid or overflowing per-axis lattice repetition counts."""
-    if len(rep) != 3 or any(
-        isinstance(r, bool) or not isinstance(r, int) or r < 0 for r in rep
-    ):
-        raise ValueError(
-            "Lattice repetition counts must be three non-negative integers, "
-            f"got {rep!r}."
-        )
-
-    n_shifts = math.prod(2 * r + 1 for r in rep)
-    if n_shifts > _MAX_SHIFTS:
-        raise ValueError(
-            f"Number of lattice shifts ({n_shifts}) for repetitions {rep} "
-            f"exceeds the integer range ({_MAX_SHIFTS})."
-        )
 
 
 class PeriodicShifts(Node):

@@ -30,15 +30,19 @@ from tad_mctc.batch import real_atoms
 from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.ncoord import cn_d3
-from tad_mctc.neighbor._pair_filter import _Pairs
+from tad_mctc.neighbor._index import convert_broadcast_child
+from tad_mctc.neighbor._pair_filter import _join_pairs, _Padding, _Pairs
 from tad_mctc.neighbor._search import (
     _ghost_pool,
     _ghost_shift_in_original_coordinates,
     _split_cells_by_pair_budget,
     _tile_screen_cutoff,
 )
-from tad_mctc.neighbor._tiles import _is_forward
-from tad_mctc.neighbor.cell import ActiveCell, wrap_to_central_cell
+from tad_mctc.neighbor.cell import (
+    ActiveCell,
+    _is_forward,
+    wrap_to_central_cell,
+)
 from tad_mctc.neighbor.images import (
     build_periodic_shifts,
     count_image_rings,
@@ -49,6 +53,9 @@ from tad_mctc.neighbor.list import (
     build_neighborlist,
     build_neighborlists,
 )
+from tad_mctc.neighbor.tile_triangles import TileTriangles
+from tad_mctc.neighbor.triangles import Triangles
+from tad_mctc.tree import Node, stack
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
@@ -279,19 +286,129 @@ def test_padding_atoms_of_a_single_structure_have_no_pairs() -> None:
 
 
 def test_to_keeps_integer_and_boolean_slots() -> None:
-    """`NeighborList.to()` must move every field to the requested device,
-    but never cast `idx_i`/`idx_j` away from `int32`, `shift` away from
-    `int16`, or `mask` away from `bool` -- those are index data, not
-    floating-point physics (`Node.to()` only casts floating-point leaves)."""
+    """`NeighborList.to()` / `type()` cast floating-point leaves only, keep
+    index/mask dtypes intact, and return `self` on no-op."""
     positions = torch.randn(10, 3, dtype=torch.float64)
     nbl = build_neighborlist(hydrogens(positions), cutoff=3.0, tile=4)
 
-    moved = nbl.to(dtype=torch.float32)
+    assert nbl.to() is nbl
+    assert nbl.to(dtype=torch.float64) is nbl
 
-    assert moved.idx_i.dtype == torch.int32
-    assert moved.idx_j.dtype == torch.int32
-    assert moved.shift.dtype == torch.int16
-    assert moved.mask.dtype == torch.bool
+    for moved in (nbl.to(dtype=torch.float32), nbl.type(torch.float32)):
+        assert moved.dtype == torch.float32
+        assert moved.idx_i.dtype == torch.int32
+        assert moved.idx_j.dtype == torch.int32
+        assert moved.shift.dtype == torch.int16
+        assert moved.mask.dtype == torch.bool
+
+
+def test_to_device_preserves_zero_stride_molecular_views() -> None:
+    """Moving a molecular index to another device preserves zero-stride
+    broadcast storage for `NeighborList.shift`, `TileTriangles.tp_shift`/
+    `tp_code`, and `Triangles.code`."""
+    torch.manual_seed(0)
+    structure = hydrogens(torch.randn(16, 3, dtype=torch.double) * 2.0)
+    nbl = build_neighborlist(structure, cutoff=4.0, tile=4)
+    tiles = TileTriangles.build(structure, cutoff=4.0)
+    tri = Triangles.build(nbl)
+
+    meta_nbl = nbl.to(device="meta")
+    assert meta_nbl.shift.device.type == "meta"
+    assert meta_nbl.shift.shape == nbl.shift.shape
+    assert meta_nbl.shift.stride(0) == 0
+    assert meta_nbl.shift.untyped_storage().nbytes() == 6
+
+    meta_tiles = tiles.to(device="meta")
+    assert meta_tiles.tp_shift.device.type == "meta"
+    assert meta_tiles.tp_shift.shape == tiles.tp_shift.shape
+    assert meta_tiles.tp_shift.stride(0) == 0
+    assert meta_tiles.tp_shift.untyped_storage().nbytes() == 6
+    assert meta_tiles.tp_code.shape == tiles.tp_code.shape
+    assert meta_tiles.tp_code.stride(0) == 0
+    assert meta_tiles.tp_code.untyped_storage().nbytes() == 8
+
+    meta_tri = tri.to(device="meta")
+    assert meta_tri.code.device.type == "meta"
+    assert meta_tri.code.shape == tri.code.shape
+    assert meta_tri.code.stride(0) == 0
+    assert meta_tri.code.untyped_storage().nbytes() == 8
+
+
+def test_convert_broadcast_child_unindexed_cuda_vs_cuda1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unindexed ``'cuda'`` resolves to ``current_device()`` in
+    ``convert_broadcast_child`` so moving from ``cuda:1`` preserves zero-stride
+    broadcasting instead of falling through to ``Node._convert_child``."""
+    torch.manual_seed(0)
+    structure = hydrogens(torch.randn(8, 3, dtype=torch.double) * 2.0)
+    nbl = build_neighborlist(structure, cutoff=4.0, tile=4)
+
+    class _FakeCudaTensor(torch.Tensor):
+        _fake_device: torch.device
+
+        @staticmethod
+        def __new__(
+            cls, data: Tensor, fake_device: torch.device
+        ) -> _FakeCudaTensor:
+            out = torch.Tensor._make_subclass(cls, data)
+            out._fake_device = fake_device
+            return out
+
+        @property
+        def device(self) -> torch.device:  # type: ignore[override]
+            return self._fake_device
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    zeros_calls: list[tuple[tuple[int, ...], torch.dtype, torch.device]] = []
+    real_zeros = torch.zeros
+
+    def fake_zeros(
+        size: tuple[int, ...],
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> Tensor:
+        zeros_calls.append((tuple(size), dtype, torch.device(device)))
+        return real_zeros(size, dtype=dtype, device="cpu")
+
+    monkeypatch.setattr(torch, "zeros", fake_zeros)
+
+    fallback_calls: list[str] = []
+    monkeypatch.setattr(
+        Node,
+        "_convert_child",
+        staticmethod(
+            lambda _node, name, val, _dev, _dt: (
+                fallback_calls.append(name),
+                val,
+            )[1]
+        ),
+    )
+
+    base = real_zeros((3,), dtype=torch.int16).expand(8, 3)
+
+    # `cuda:1` -> `"cuda"` (`current_device() == 0`): must re-create zero-stride
+    # broadcast view on `cuda:0`, NOT fall through to `Node._convert_child`.
+    val_cuda1 = _FakeCudaTensor(base, torch.device("cuda", 1))
+    moved = convert_broadcast_child(
+        nbl, "shift", val_cuda1, "cuda", None, zero_trailing=(3,)
+    )
+    assert moved.shape == (8, 3)
+    assert moved.stride() == (0, 1)
+    assert zeros_calls == [((3,), torch.int16, torch.device("cuda", 0))]
+    assert fallback_calls == []
+
+    # `cuda:0` -> `"cuda"` (`current_device() == 0`): same device, delegates.
+    val_cuda0 = _FakeCudaTensor(base, torch.device("cuda", 0))
+    same = convert_broadcast_child(
+        nbl, "shift", val_cuda0, "cuda", None, zero_trailing=(3,)
+    )
+    assert same is val_cuda0
+    assert len(zeros_calls) == 1
+    assert fallback_calls == ["shift"]
 
 
 def test_undersized_capacity_sets_overflow_without_raising() -> None:
@@ -385,97 +502,264 @@ def test_min_capacity_rejects_wrong_length() -> None:
         build_neighborlists(structure, (4.0, 6.0), min_capacity=(100,))
 
 
-def test_stale_with_zero_skin_is_always_true() -> None:
-    """With `skin == 0.0`, `stale` always returns `True`."""
-    torch.manual_seed(2)
-    positions = torch.randn(20, 3) * 5.0
-
-    nbl = build_neighborlist(hydrogens(positions), cutoff=3.0, tile=8, skin=0.0)
-    assert bool(nbl.stale(hydrogens(positions)))
+_SNAPSHOT_INDEX_KINDS = ("list", "tiles")
 
 
-def test_build_real_mask_must_be_bool() -> None:
-    """A non-boolean `build_real_mask` is rejected on construction."""
+def _build_snapshot_index(
+    kind: str, structure: Structure, cutoff: float, *, skin: float = 0.0
+) -> NeighborList | TileTriangles:
+    if kind == "list":
+        return build_neighborlist(structure, cutoff, tile=8, skin=skin)
+    return TileTriangles.build(structure, cutoff, skin=skin)
+
+
+@pytest.mark.parametrize("kind", _SNAPSHOT_INDEX_KINDS)
+def test_build_snapshot_validation_rejects_malformed_fields(kind: str) -> None:
+    """`NeighborList` and `TileTriangles` validate their build-snapshot and
+    index dtypes on construction / `replace`."""
     positions = torch.rand(5, 3, dtype=torch.double)
-    nbl = build_neighborlist(hydrogens(positions), cutoff=3.0, tile=8)
+    index = _build_snapshot_index(kind, hydrogens(positions), cutoff=3.0)
 
     with pytest.raises(ValueError, match="dtype `bool`"):
-        nbl.replace(build_real_mask=torch.ones(5, dtype=torch.long))
-
-
-def test_build_real_mask_must_match_numbers_shape() -> None:
-    """A `build_real_mask` of the wrong shape is rejected on construction."""
-    positions = torch.rand(5, 3, dtype=torch.double)
-    nbl = build_neighborlist(hydrogens(positions), cutoff=3.0, tile=8)
-
+        index.replace(build_real_mask=torch.ones(5, dtype=torch.long))
     with pytest.raises(ValueError, match="shape does not match"):
-        nbl.replace(build_real_mask=torch.ones(4, dtype=torch.bool))
+        index.replace(build_real_mask=torch.ones(4, dtype=torch.bool))
+    with pytest.raises(ValueError, match="periodic"):
+        index.replace(periodic=True)
+    with pytest.raises(ValueError, match="numbers_shape"):
+        index.replace(numbers_shape=(4,))
+    with pytest.raises(ValueError, match="periodic_axes"):
+        index.replace(periodic_axes=torch.ones(3, dtype=torch.long))
+
+    if isinstance(index, TileTriangles):
+        with pytest.raises(ValueError, match="int32"):
+            index.replace(tp_a=index.tp_a.long())
+        with pytest.raises(ValueError, match="int16"):
+            index.replace(tp_shift=index.tp_shift.long())
+        with pytest.raises(ValueError, match="bool"):
+            index.replace(pair_mask=index.pair_mask.long())
 
 
-def test_stale_with_different_atom_count_is_true() -> None:
-    """A structure with another number of atoms than at build time is
-    stale, without comparing any positions."""
-    positions = torch.rand(6, 3, dtype=torch.double)
-    nbl = build_neighborlist(hydrogens(positions), cutoff=3.0, tile=8, skin=2.0)
-
-    assert bool(nbl.stale(hydrogens(positions[:5])))
-
-
-def test_stale_sees_padding_change() -> None:
-    """Turning a real atom into padding at the same position makes the
-    list stale, although nothing moved."""
-    positions = torch.rand(6, 3, dtype=torch.double)
-    nbl = build_neighborlist(hydrogens(positions), cutoff=3.0, tile=8, skin=2.0)
-
-    padded = hydrogens(positions)
-    numbers = padded.numbers.clone()
-    numbers[-1] = 0
-    assert bool(nbl.stale(padded.replace(numbers=numbers)))
-
-
-def test_stale_under_vmap_skips_the_padding_comparison() -> None:
-    """Under `vmap` the real-atom mask is a wrapped tensor whose values
-    cannot be read, so only the drift is compared."""
-    positions = torch.rand(6, 3, dtype=torch.double)
-    structure = hydrogens(positions)
-    nbl = build_neighborlist(structure, cutoff=3.0, tile=8, skin=2.0)
-
-    batch = structure.numbers.unsqueeze(0).expand(2, -1).clone()
-    result = torch.func.vmap(
-        lambda numbers: nbl.stale(structure.replace(numbers=numbers))
-    )(batch)
-
-    assert not result.any()
-
-
-def test_stale_reacts_to_drift_past_half_the_skin() -> None:
-    """Drift past `skin / 2` must rebuild; drift under it must not."""
+@pytest.mark.parametrize("kind", _SNAPSHOT_INDEX_KINDS)
+def test_molecular_stale_contract(kind: str) -> None:
+    """Shared molecular `stale` contract: zero skin, empty structure with skin,
+    atom-count/padding change, drift, in-place mutation, cross-device, and
+    `vmap`."""
     torch.manual_seed(3)
-    positions = torch.randn(20, 3) * 5.0
-
-    nbl = build_neighborlist(hydrogens(positions), cutoff=3.0, tile=8, skin=2.0)
-
-    tiny_drift = positions.clone()
-    tiny_drift[0, 0] += 1e-6
-    assert not bool(nbl.stale(hydrogens(tiny_drift)))
-
-    large_drift = positions.clone()
-    large_drift[0, 0] += 100.0
-    assert bool(nbl.stale(hydrogens(large_drift)))
-
-
-def test_stale_sees_positions_changed_in_place() -> None:
-    """An MD loop typically updates positions in place. The list must
-    compare against its own copy of the build-time positions, not against
-    the caller's tensor, or it could never go stale."""
-    torch.manual_seed(3)
-    positions = torch.randn(20, 3) * 5.0
-
+    positions = torch.randn(10, 3, dtype=torch.double) * 4.0
     structure = hydrogens(positions)
-    nbl = build_neighborlist(structure, cutoff=3.0, tile=8, skin=2.0)
 
+    # Zero skin is always stale; empty structure with positive skin is fresh.
+    assert bool(
+        _build_snapshot_index(kind, structure, 3.0, skin=0.0).stale(structure)
+    )
+    empty = hydrogens(torch.empty((0, 3), dtype=torch.double))
+    assert not bool(
+        _build_snapshot_index(kind, empty, 3.0, skin=1.0).stale(empty)
+    )
+
+    index = _build_snapshot_index(kind, structure, 3.0, skin=2.0)
+    assert bool(index.stale(hydrogens(positions[:5])))
+
+    padded_nums = structure.numbers.clone()
+    padded_nums[-1] = 0
+    assert bool(index.stale(structure.replace(numbers=padded_nums)))
+
+    tiny = positions.clone()
+    tiny[0, 0] += 1e-6
+    assert not bool(index.stale(hydrogens(tiny)))
+
+    large = positions.clone()
+    large[0, 0] += 100.0
+    assert bool(index.stale(hydrogens(large)))
+
+    # Cross-device check (CPU index vs meta structure) does not crash.
+    meta_stale = index.stale(structure.to(device="meta"))
+    assert meta_stale.device.type == "meta"
+
+    # Under `vmap`, real-atom mask changes are detected per lane.
+    def is_stale_for_numbers(nums: Tensor) -> Tensor:
+        return index.stale(structure.replace(numbers=nums))
+
+    vmapped = torch.func.vmap(is_stale_for_numbers)(
+        torch.stack([structure.numbers, padded_nums])
+    )
+    assert vmapped.tolist() == [False, True]
+
+    # In-place position mutation must not alias `build_positions`.
     structure.positions[0, 0] += 100.0
-    assert bool(nbl.stale(structure))
+    assert bool(index.stale(structure))
+
+    # Passing a periodic structure to a molecular index raises `ValueError`.
+    periodic_struct = hydrogens(
+        positions, lattice=10.0 * torch.eye(3, dtype=torch.double)
+    )
+    with pytest.raises(ValueError, match="molecular"):
+        index.stale(periodic_struct)
+
+
+@pytest.mark.parametrize("kind", _SNAPSHOT_INDEX_KINDS)
+def test_stale_nan_real_and_padded_atoms(kind: str) -> None:
+    """Padded `NaN` atoms are ignored by `stale`, while real `NaN` atoms are stale."""
+    positions = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        dtype=torch.double,
+    )
+    structure = Structure(numbers=torch.tensor([6, 6, 0]), positions=positions)
+    index = _build_snapshot_index(kind, structure, 5.0, skin=1.0)
+
+    # Padded atom becomes NaN while real atoms stay within skin -> fresh.
+    pad_nan_fresh = positions.clone()
+    pad_nan_fresh[2, 0] = float("nan")
+    assert not bool(index.stale(structure.replace(positions=pad_nan_fresh)))
+
+    # Padded atom is NaN while a real atom drifts past skin/2 -> stale.
+    pad_nan_drifted = pad_nan_fresh.clone()
+    pad_nan_drifted[0, 0] = 100.0
+    assert bool(index.stale(structure.replace(positions=pad_nan_drifted)))
+
+    # Real atom becomes NaN -> stale (never silently fresh).
+    real_nan = positions.clone()
+    real_nan[0, 0] = float("nan")
+    assert bool(index.stale(structure.replace(positions=real_nan)))
+
+
+@pytest.mark.parametrize("kind", _SNAPSHOT_INDEX_KINDS)
+def test_vmap_vmapped_index_with_shared_structure_stale(kind: str) -> None:
+    """`vmap` over a stacked `NeighborList`/`TileTriangles` with shared
+    (unmapped) `structure.numbers` / `structure.periodic` works for both
+    `stale` and `check_compatible`, and detects real-mask changes."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    pos0 = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.5, 0.5, 0.8],
+            [0.0, 0.0, 0.0],
+        ],
+        **dd,
+    )
+    nums = torch.tensor([6, 6, 6, 6, 6, 0], device=DEVICE)
+
+    # Molecular: shared `numbers`, vmapped `positions` + vmapped index.
+    mol = Structure(numbers=nums, positions=pos0)
+    idx0 = _build_snapshot_index(kind, mol, 4.0, skin=1.0)
+    idx1 = _build_snapshot_index(kind, mol, 4.0, skin=1.0)
+    stacked_idx = stack([idx0, idx1])
+
+    pos_fresh = pos0 + 0.05
+    pos_drifted = pos0.clone()
+    pos_drifted[0, 0] = 2.0
+    pos_batch = torch.stack([pos_fresh, pos_drifted])
+
+    stale = torch.func.vmap(
+        lambda pos, idx: idx.stale(mol.replace(positions=pos))
+    )(pos_batch, stacked_idx)
+    assert stale.tolist() == [False, True]
+
+    def check_mol(pos: Tensor, idx: NeighborList | TileTriangles) -> Tensor:
+        idx.check_compatible(mol.replace(positions=pos), 4.0)
+        return pos
+
+    torch.func.vmap(check_mol)(pos_batch, stacked_idx)
+
+    # Padding/real-mask change inside `vmap` is detected rather than ignored.
+    nums_changed = torch.tensor([6, 6, 6, 6, 0, 0], device=DEVICE)
+    nums_batch = torch.stack([nums, nums_changed])
+    mask_stale = torch.func.vmap(
+        lambda n, idx: idx.stale(mol.replace(numbers=n))
+    )(nums_batch, stacked_idx)
+    assert mask_stale.tolist() == [False, True]
+
+    # Periodic: shared `numbers` and `periodic`, vmapped `positions` + index.
+    lat = torch.eye(3, **dd) * 8.0
+    per = torch.tensor([True, True, True], device=DEVICE)
+    cell = Structure(numbers=nums, positions=pos0, lattice=lat, periodic=per)
+    c_idx0 = _build_snapshot_index(kind, cell, 4.0, skin=1.0)
+    c_idx1 = _build_snapshot_index(kind, cell, 4.0, skin=1.0)
+    c_stacked = stack([c_idx0, c_idx1])
+
+    c_stale = torch.func.vmap(
+        lambda pos, idx: idx.stale(cell.replace(positions=pos))
+    )(pos_batch, c_stacked)
+    assert c_stale.tolist() == [False, True]
+
+    def check_cell(pos: Tensor, idx: NeighborList | TileTriangles) -> Tensor:
+        idx.check_compatible(cell.replace(positions=pos), 4.0)
+        return pos
+
+    torch.func.vmap(check_cell)(pos_batch, c_stacked)
+
+
+@pytest.mark.parametrize("kind", _SNAPSHOT_INDEX_KINDS)
+def test_periodic_stale_contract(kind: str) -> None:
+    """Shared periodic `stale` contract: cell strain, in-place lattice and
+    periodic-axis mutation, missing lattice, axis toggle, batched changes,
+    cross-device, and `vmap`."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    pos = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.5, 0.2]], **dd)
+    slab_lat = torch.tensor(
+        [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]], **dd
+    )
+    bulk_lat = slab_lat.clone()
+    bulk_lat[2, 2] = 10.0
+    slab_per = torch.tensor([True, True, False], device=DEVICE)
+    bulk_per = torch.tensor([True, True, True], device=DEVICE)
+
+    bulk_lat_live = bulk_lat.clone()
+    bulk = hydrogens(pos, lattice=bulk_lat_live, periodic=bulk_per.clone())
+    idx_bulk = _build_snapshot_index(kind, bulk, 4.0, skin=1.0)
+    assert not bool(idx_bulk.stale(bulk))
+    assert bool(idx_bulk.stale(bulk.replace(lattice=1.05 * bulk_lat)))
+    assert bool(idx_bulk.stale(bulk.replace(periodic=slab_per)))
+    with pytest.raises(ValueError, match="periodic"):
+        idx_bulk.stale(hydrogens(pos))
+    assert idx_bulk.stale(bulk.to(device="meta")).device.type == "meta"
+
+    # In-place cell strain must not alias `build_lattice`.
+    bulk_lat_live *= 1.05
+    assert bool(idx_bulk.stale(bulk))
+
+    # Axis activation, in-place periodic mutation, and `vmap` over `periodic`.
+    slab = hydrogens(pos, lattice=slab_lat, periodic=slab_per.clone())
+    idx_slab = _build_snapshot_index(kind, slab, 4.0, skin=1.0)
+    assert not bool(idx_slab.stale(slab))
+    assert bool(idx_slab.stale(hydrogens(pos, bulk_lat, bulk_per)))
+    assert bool(idx_slab.stale(hydrogens(pos, slab_lat, bulk_per)))
+
+    def is_stale_for_mask(mask: Tensor) -> Tensor:
+        return idx_slab.stale(slab.replace(periodic=mask))
+
+    vmapped = torch.func.vmap(is_stale_for_mask)(
+        torch.stack([slab_per, bulk_per])
+    )
+    assert vmapped.tolist() == [False, True]
+
+    assert slab.periodic is not None
+    slab.periodic[2] = True
+    assert idx_slab.periodic_axes is not None
+    assert idx_slab.periodic_axes.tolist() == [True, True, False]
+    assert bool(idx_slab.stale(slab))
+
+    # Batched strain and per-member periodic-axis change.
+    batch = pack_structures(
+        [
+            hydrogens(pos, lattice=bulk_lat, periodic=bulk_per),
+            hydrogens(pos, lattice=slab_lat, periodic=slab_per),
+        ]
+    )
+    idx_batch = _build_snapshot_index(kind, batch, 4.0, skin=1.0)
+    assert not bool(idx_batch.stale(batch))
+    assert batch.lattice is not None and batch.periodic is not None
+    strained_lat = batch.lattice.clone()
+    strained_lat[1] *= 1.01
+    assert bool(idx_batch.stale(batch.replace(lattice=strained_lat)))
+    changed_per = batch.periodic.clone()
+    changed_per[1, 2] = True
+    assert bool(idx_batch.stale(batch.replace(periodic=changed_per)))
+    assert bool(idx_batch.stale(batch.replace(periodic=bulk_per)))
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -963,7 +1247,7 @@ def test_periodic_shift_beyond_its_dtype_names_unwrapped_positions() -> None:
     )
     positions[1, 0] += 40000 * edge
 
-    with pytest.raises(ValueError, match="wrap `positions`"):
+    with pytest.raises(ValueError, match=r"(?i)wrap `positions`"):
         build_neighborlist(
             hydrogens(positions, lattice=lattice, periodic=periodic), cutoff=3.0
         )
@@ -972,11 +1256,20 @@ def test_periodic_shift_beyond_its_dtype_names_unwrapped_positions() -> None:
 def test_shift_range_is_checked_only_for_the_pairs_kept() -> None:
     """A pair dropped by a too-small `capacity` is not stored, so a shift
     out of `NeighborList.shift`'s range on it must not raise and hide
-    `overflow`."""
+    `overflow`, and `_join_pairs` always emits `(capacity, 3)` `int16`."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    kept_pair = torch.tensor([0], dtype=torch.int32, device=DEVICE)
-    pairs = _Pairs(idx_i=kept_pair, idx_j=kept_pair + 1, n_found=2)
-    shift_raw = torch.tensor([[0, 0, 0], [40000, 0, 0]], device=DEVICE)
+    idx_i = torch.tensor([0, 0], dtype=torch.int32, device=DEVICE)
+    idx_j = torch.tensor([1, 1], dtype=torch.int32, device=DEVICE)
+    shift = torch.tensor([[0, 0, 0], [40000, 0, 0]], device=DEVICE)
+    pairs = _join_pairs(
+        [idx_i],
+        [idx_j],
+        _Padding(capacity=1, value=2, min_capacity=()),
+        idx_i.device,
+        fragments_shift=[shift],
+    )
+    assert pairs.shift is not None
+    assert pairs.shift.shape == (1, 3) and pairs.shift.dtype == torch.int16
 
     nbl = _neighbor_list(
         pairs,
@@ -985,7 +1278,6 @@ def test_shift_range_is_checked_only_for_the_pairs_kept() -> None:
         build_positions=torch.zeros(2, 3, **dd),
         build_real_mask=torch.ones(2, dtype=torch.bool, device=DEVICE),
         dd=dd,
-        shift_raw=shift_raw,
         lattice=10.0 * torch.eye(3, **dd),
         periodic_axes=torch.tensor([True, True, True], device=DEVICE),
     )
@@ -999,8 +1291,8 @@ def test_shift_at_both_ends_of_its_dtype_is_stored() -> None:
     compare each bound on its own rather than the magnitude."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     idx = torch.tensor([0, 0], dtype=torch.int32, device=DEVICE)
-    pairs = _Pairs(idx_i=idx, idx_j=idx + 1, n_found=2)
-    shift_raw = torch.tensor([[-32768, 0, 0], [0, 32767, 0]], device=DEVICE)
+    shift = torch.tensor([[-32768, 0, 0], [0, 32767, 0]], device=DEVICE)
+    pairs = _Pairs(idx_i=idx, idx_j=idx + 1, n_found=2, shift=shift)
 
     nbl = _neighbor_list(
         pairs,
@@ -1009,7 +1301,6 @@ def test_shift_at_both_ends_of_its_dtype_is_stored() -> None:
         build_positions=torch.zeros(2, 3, **dd),
         build_real_mask=torch.ones(2, dtype=torch.bool, device=DEVICE),
         dd=dd,
-        shift_raw=shift_raw,
         lattice=10.0 * torch.eye(3, **dd),
         periodic_axes=torch.tensor([True, True, True], device=DEVICE),
     )
@@ -1022,12 +1313,12 @@ def test_shift_just_beyond_either_end_of_its_dtype_raises() -> None:
     instead of wrapping around."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     idx = torch.tensor([0], dtype=torch.int32, device=DEVICE)
-    pairs = _Pairs(idx_i=idx, idx_j=idx + 1, n_found=1)
 
-    for shift_raw in (
+    for shift in (
         torch.tensor([[-32769, 0, 0]], device=DEVICE),
         torch.tensor([[0, 0, 32768]], device=DEVICE),
     ):
+        pairs = _Pairs(idx_i=idx, idx_j=idx + 1, n_found=1, shift=shift)
         with pytest.raises(ValueError, match="lies outside"):
             _neighbor_list(
                 pairs,
@@ -1036,7 +1327,6 @@ def test_shift_just_beyond_either_end_of_its_dtype_raises() -> None:
                 build_positions=torch.zeros(2, 3, **dd),
                 build_real_mask=torch.ones(2, dtype=torch.bool, device=DEVICE),
                 dd=dd,
-                shift_raw=shift_raw,
                 lattice=10.0 * torch.eye(3, **dd),
                 periodic_axes=torch.tensor([True, True, True], device=DEVICE),
             )
@@ -1286,65 +1576,6 @@ def test_neighborlist_has_no_public_lattice_attribute() -> None:
         tile=4,
     )
     assert not hasattr(nbl, "lattice")
-
-
-def test_stale_reacts_to_a_strained_cell() -> None:
-    """A strained cell changes every pair distance even when every atom
-    stays put in fractional coordinates, so `stale` must flag it; an
-    unchanged cell with unchanged positions must not."""
-    lattice = _CUBIC_CELL
-    periodic = torch.tensor([True, True, True])
-    fractional = torch.rand(6, 3, dtype=torch.double)
-    positions = fractional @ lattice
-
-    nbl = build_neighborlist(
-        hydrogens(positions, lattice=lattice, periodic=periodic),
-        cutoff=4.0,
-        tile=4,
-        skin=1.0,
-    )
-
-    assert not bool(nbl.stale(hydrogens(positions, lattice, periodic)))
-
-    strain = 1.05
-    strained_lattice = strain * lattice
-    strained_positions = fractional @ strained_lattice
-    strained = hydrogens(strained_positions, strained_lattice, periodic)
-    assert bool(nbl.stale(strained))
-
-
-def test_stale_sees_a_cell_strained_in_place() -> None:
-    """A cell optimiser may update the lattice in place. The list must
-    compare against its own copy of the build-time lattice, not against
-    the caller's tensor."""
-    lattice = _CUBIC_CELL.clone()
-    periodic = torch.tensor([True, True, True])
-    positions = torch.rand(6, 3, dtype=torch.double) @ lattice
-
-    structure = hydrogens(positions, lattice=lattice, periodic=periodic)
-    nbl = build_neighborlist(structure, cutoff=4.0, tile=4, skin=1.0)
-
-    lattice *= 1.05
-    assert bool(nbl.stale(structure))
-
-
-def test_stale_without_lattice_raises_for_a_periodic_list() -> None:
-    """A periodic list's staleness cannot be decided without the current
-    cell, so a `Structure` without a lattice must raise rather than
-    silently assume the build-time cell still applies."""
-    lattice = _CUBIC_CELL
-    periodic = torch.tensor([True, True, True])
-    positions = torch.rand(5, 3, dtype=torch.double) @ lattice
-
-    nbl = build_neighborlist(
-        hydrogens(positions, lattice=lattice, periodic=periodic),
-        cutoff=4.0,
-        tile=4,
-        skin=1.0,
-    )
-
-    with pytest.raises(ValueError, match="periodic"):
-        nbl.stale(hydrogens(positions))
 
 
 def test_negative_cutoff_raises() -> None:
@@ -2270,101 +2501,6 @@ def test_search_rejects_ring_and_shift_overflow() -> None:
         build_neighborlist(unit, cutoff=650.0)
 
 
-def test_batched_list_is_stale_only_for_the_batch_as_a_whole() -> None:
-    """Straining any member lattice marks a batched neighbor list stale."""
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    bulk = load_structure("other", "periodic_cubic", dd)
-    slab = bulk.replace(
-        periodic=torch.tensor([True, True, False], device=DEVICE)
-    )
-    batch = pack_structures([bulk, slab])
-    assert batch.lattice is not None
-
-    nbl = build_neighborlist(batch, cutoff=4.0, skin=1.0)
-    assert not bool(nbl.stale(batch))
-
-    strained_lattice = batch.lattice.clone()
-    strained_lattice[1] *= 1.01
-    assert bool(nbl.stale(batch.replace(lattice=strained_lattice)))
-
-
-def test_stale_detects_periodic_axis_toggle() -> None:
-    """Activating or deactivating any periodic axis invalidates the list."""
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    pos = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.5, 0.2]], **dd)
-    slab_lat = torch.tensor(
-        [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]], **dd
-    )
-    slab_per = torch.tensor([True, True, False], device=DEVICE)
-    slab = hydrogens(pos, lattice=slab_lat, periodic=slab_per)
-    nbl = build_neighborlist(slab, cutoff=4.0, skin=1.0)
-    assert not bool(nbl.stale(slab))
-
-    # Activating the open axis (with or without setting its lattice row).
-    bulk_per = torch.tensor([True, True, True], device=DEVICE)
-    bulk_lat = slab_lat.clone()
-    bulk_lat[2, 2] = 10.0
-    assert bool(nbl.stale(hydrogens(pos, lattice=bulk_lat, periodic=bulk_per)))
-    assert bool(nbl.stale(hydrogens(pos, lattice=slab_lat, periodic=bulk_per)))
-
-    # Deactivating a periodic axis also invalidates the list.
-    bulk = hydrogens(pos, lattice=bulk_lat, periodic=bulk_per)
-    nbl_bulk = build_neighborlist(bulk, cutoff=4.0, skin=1.0)
-    assert bool(nbl_bulk.stale(bulk.replace(periodic=slab_per)))
-
-
-def test_stale_detaches_build_periodic_axes() -> None:
-    """In-place mutation of caller `periodic` cannot alias `periodic_axes`."""
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    pos = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.5, 0.2]], **dd)
-    slab_lat = torch.tensor(
-        [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]], **dd
-    )
-    slab_per = torch.tensor([True, True, False], device=DEVICE)
-    slab = hydrogens(pos, lattice=slab_lat, periodic=slab_per)
-    nbl = build_neighborlist(slab, cutoff=4.0, skin=1.0)
-
-    slab_per[2] = True
-    assert nbl.periodic_axes is not None
-    assert nbl.periodic_axes.tolist() == [True, True, False]
-    assert bool(nbl.stale(slab))
-
-
-def test_stale_detects_batched_and_vmapped_periodic_changes() -> None:
-    """`stale` catches batched periodic-axis changes and works under `vmap`."""
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    pos = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.5, 0.2]], **dd)
-    slab_lat = torch.tensor(
-        [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]], **dd
-    )
-    bulk_lat = slab_lat.clone()
-    bulk_lat[2, 2] = 10.0
-    bulk_per = torch.tensor([True, True, True], device=DEVICE)
-    slab_per = torch.tensor([True, True, False], device=DEVICE)
-    bulk = hydrogens(pos, lattice=bulk_lat, periodic=bulk_per)
-    slab = hydrogens(pos, lattice=slab_lat, periodic=slab_per)
-
-    batch = pack_structures([bulk, slab])
-    bnbl = build_neighborlist(batch, cutoff=4.0, skin=1.0)
-    assert not bool(bnbl.stale(batch))
-
-    assert batch.periodic is not None
-    changed_per = batch.periodic.clone()
-    changed_per[1, 2] = True
-    assert bool(bnbl.stale(batch.replace(periodic=changed_per)))
-    assert bool(bnbl.stale(batch.replace(periodic=bulk_per)))
-
-    nbl = build_neighborlist(slab, cutoff=4.0, skin=1.0)
-
-    def is_stale_for_mask(mask: Tensor) -> Tensor:
-        return nbl.stale(slab.replace(periodic=mask))
-
-    vmapped = torch.func.vmap(is_stale_for_mask)(
-        torch.stack([slab_per, bulk_per])
-    )
-    assert vmapped.tolist() == [False, True]
-
-
 def test_ghost_pool_strongly_skewed_float32_boundary() -> None:
     """
     Adaptive Cartesian roundoff slack keeps a cutoff-boundary ghost in a
@@ -2420,24 +2556,3 @@ def test_ghost_pool_strongly_skewed_float32_boundary() -> None:
     ).to(shift.dtype)
     present = (owner == 1) & (shift == target_shift).all(-1)
     assert bool(present.any())
-
-
-def test_to_without_a_change_returns_the_list_itself() -> None:
-    """A copy to the device and dtype the list already has is not a copy."""
-    positions = torch.randn(10, 3, dtype=torch.float64)
-    nbl = build_neighborlist(hydrogens(positions), cutoff=3.0, tile=4)
-
-    assert nbl.to() is nbl
-    assert nbl.to(dtype=torch.float64) is nbl
-
-
-def test_type_changes_the_floating_dtype() -> None:
-    """`type` is `to(dtype=...)`: the floating slots follow, the index
-    slots stay."""
-    positions = torch.randn(10, 3, dtype=torch.float64)
-    nbl = build_neighborlist(hydrogens(positions), cutoff=3.0, tile=4)
-
-    converted = nbl.type(torch.float32)
-
-    assert converted.dtype == torch.float32
-    assert converted.idx_i.dtype == torch.int32

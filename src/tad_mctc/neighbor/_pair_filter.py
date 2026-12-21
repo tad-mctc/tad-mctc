@@ -24,18 +24,18 @@ pool to atom indices and image shifts and padding each output buffer to its
 capacity.
 
 All four filter backends sit behind one dispatch seam
-(:func:`filter_tile_pairs`):
+(:func:`filter_tile_pairs` / :func:`_select_pair_filter`):
 
-* ``"native"`` -- CPU OpenMP C++ extension (:mod:`._native`), fusing
-  filtering, ghost remapping, and padding in one pass.
-* ``"triton"`` -- CUDA fused Triton filter (:mod:`._triton_pairs`) when
-  applicable (float32/float64 and ``tile <= MAX_TILE``), falling back to
-  the chunked PyTorch filter with the Triton distance kernel
-  (:mod:`._distance_kernels`) otherwise.
-* ``"baddbmm"`` -- chunked PyTorch filter with CPU batched-matmul
-  squared distances.
-* ``"broadcast"`` -- chunked PyTorch filter with universal broadcast
-  squared distances.
+* ``"native"`` -- CPU OpenMP C++ extension (:mod:`._backends.native`), fusing
+  filtering, ghost remapping, and padding in one pass (``float32`` /
+  ``float64``).
+* ``"triton"`` -- CUDA fused Triton filter (:mod:`._backends.triton_pairs`), fusing
+  counting, prefix sum, ghost remapping, and padded writing in place
+  (``float32`` / ``float64`` and ``0 < tile <= MAX_TILE``).
+* ``"baddbmm"`` -- chunked PyTorch filter with CPU batched-matmul squared
+  distances (:func:`_baddbmm_distance_squared`).
+* ``"broadcast"`` -- chunked PyTorch filter with universal broadcast squared
+  distances (:func:`_broadcast_distance_squared`).
 
 Both molecular and periodic cell searches call :func:`filter_tile_pairs`
 through the same path, selecting the backend once per search.
@@ -43,131 +43,43 @@ through the same path, selecting the backend once per search.
 
 from __future__ import annotations
 
-import contextlib
-from typing import Any, Literal, NamedTuple, Protocol
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, NamedTuple, Protocol
 
 import torch
 
+from ..math import squared_norm
 from ..typing import Tensor
-from . import _distance_kernels, _native, _triton_pairs
-from ._distance_kernels import DistanceKernel, squared_threshold
+from ._backends import native as _native
+from ._backends import triton as _triton
+from ._index import (
+    _CAPACITY_BUCKET,
+    _IDX_DTYPE,
+    _SEARCH_KERNELS,
+    _SHIFT_DTYPE,
+    SearchKernelName,
+    StageHook,
+    _check_shift_range,
+    _no_stage_hook,
+    squared_threshold,
+)
 from ._tiles import Tiles
 
 __all__ = [
     "PairFilter",
-    "SearchKernelName",
-    "StageHook",
-    "_CAPACITY_BUCKET",
-    "_IDX_DTYPE",
-    "_IDX_MAX",
-    "_SHIFT_DTYPE",
     "_Padding",
     "_Pairs",
+    "_baddbmm_distance_squared",
+    "_broadcast_distance_squared",
     "_capacity_for",
-    "_check_index_range",
     "_ghost_pairs_to_atom_pairs",
     "_join_pairs",
-    "_no_stage_hook",
     "_select_pair_filter",
     "filter_tile_pairs",
 ]
 
-
-SearchKernelName = Literal["native", "triton", "baddbmm", "broadcast"]
-"""
-The kernels a neighbour-list build can be told to use with its
-``distance_kernel`` argument: the native CPU extension (see
-:mod:`._native`) or one of the distance kernels of the pure-Python path
-(:data:`._distance_kernels.DistanceKernelName`).
-"""
-
-_SEARCH_KERNELS: tuple[SearchKernelName, ...] = (
-    "native",
-    "triton",
-    "baddbmm",
-    "broadcast",
-)
-
-
-# Pair counts are rounded up to a multiple of this many slots, so that a
-# trajectory whose pair count wobbles from step to step reuses one
-# compiled graph instead of recompiling on every rebuild.
-_CAPACITY_BUCKET = 4096
-
-# Dtype in which `idx_i`/`idx_j` are *stored*: `int32`, 4 B per index
-# instead of 8, which takes a list from 17 to 9 bytes per capacity slot. An
-# atom index (the phantom `nat` included) stays far below 2**31 for any
-# system that fits in memory, while the number of pairs, which does not, is
-# only ever a tensor length, a slice bound or a native `int64_t`, never one
-# of these indices.
-#
-# A consumer slices a chunk and passes it through `gather_index` (see
-# `tad_mctc.neighbor.pairs.sum_over_neighborlist`) before any index use.
-# From PyTorch 2.8 that is the slice itself, a view, so autograd keeps it
-# for the backward pass at no cost. Before 2.8 (`setup.cfg` allows
-# `torch>=2.4`), the backward pass threads the indices through `gather`
-# (via `index_add`'s and `index_select`'s backward), which rejects a
-# narrower index (`RuntimeError: gather(): Expected dtype int64 for index`)
-# under `torch.autograd`, `jacrev` and `vmap`, so `gather_index` widens the
-# chunk to `int64`. That copy is kept until the backward pass, 16 bytes per
-# pair more than the views of an `int64` list were. Never widen the whole
-# list. On CPU, an `int32` gather from rows of a table, like `(n, 3)`
-# positions, has a much slower backward pass than an `int64` one, so the
-# consumers gather from columns instead (see
-# `pair_distance_squared_from_columns`). Every construction-side lookup table
-# (`owner`, `real_atom_index`) is `int32` too, because an index operation
-# returns the dtype of the table it reads, not of the index.
-_IDX_DTYPE = torch.int32
-
-# Largest value stored in `idx_i`/`idx_j`: the phantom index of padded slots,
-# which is the number of atoms of the (flattened) system, or of a periodic
-# search's ghost pool. A module constant, read at call time, so a test can
-# lower it to exercise the guard without a huge system.
-_IDX_MAX = torch.iinfo(_IDX_DTYPE).max
-
-# Dtype of `shift`. Never used as a `gather`/`index_add` index -- only
-# read and added into positions -- so it carries none of `_IDX_DTYPE`'s
-# `int64` constraint and can be as small as the values it holds allow.
-# A shift is relative to the caller's own, unwrapped positions, so it
-# counts the image rings the cutoff reaches *plus* how many cells apart
-# the two atoms are written. The second part grows without bound in an
-# unwrapped MD trajectory, where atoms diffuse through many cells, and
-# `torch.int8` (up to 127 cells) is too narrow for it. `torch.int16`
-# covers 32767 cells; `_neighbor_list` raises for anything beyond that
-# rather than truncating a shift silently.
-_SHIFT_DTYPE = torch.int16
-
-
-def _check_index_range(max_index: int, what: str = "atom") -> None:
-    """
-    Raise ``ValueError`` if ``max_index`` does not fit :data:`_IDX_DTYPE`.
-
-    ``max_index`` is the largest value that will be stored: the phantom
-    index of the padding, i.e. the (flattened, batched) atom count, or the
-    size of a periodic search's ghost pool. There is no ``int64`` fallback:
-    a system with more than ``2**31 - 1`` such entries would need far more
-    memory than its list.
-    """
-    if max_index > _IDX_MAX:
-        raise ValueError(
-            f"The largest {what} index of this neighbour list would be "
-            f"{max_index}, above the {_IDX_MAX} (int32 maximum) that "
-            "`idx_i`/`idx_j` can store."
-        )
-
-
-class StageHook(Protocol):
-    """Context manager factory entered around one labelled step of a
-    neighbour-list build (see :func:`.list.build_neighborlists`)."""
-
-    def __call__(self, label: str) -> contextlib.AbstractContextManager[object]:
-        """Return a context manager wrapping build stage ``label``."""
-
-
-def _no_stage_hook(label: str) -> contextlib.AbstractContextManager[None]:
-    """The default stage hook: runs each step as it is."""
-    del label
-    return contextlib.nullcontext()
+_DistanceFn = Callable[[Tensor, Tensor], Tensor]
 
 
 class _Padding(NamedTuple):
@@ -209,12 +121,40 @@ class _Pairs(NamedTuple):
     shift: Tensor | None = None
 
 
+class _PairFilterFn(Protocol):
+    """Plain callable interface behind :class:`PairFilter`."""
+
+    def __call__(
+        self,
+        tiles: Tiles,
+        tile_a: Tensor,
+        tile_b: Tensor,
+        positions: Tensor,
+        thresholds: tuple[float, ...],
+        *,
+        padding: _Padding | None,
+        owner: Tensor | None,
+        shift: Tensor | None,
+        max_block: int,
+        stage: StageHook,
+    ) -> list[_Pairs]:
+        """Filter candidate tile pairs within each threshold in ``thresholds``."""
+
+
+@dataclass(frozen=True)
+class PairFilter:
+    """Exact tile-pair distance filter with optional ghost remap and padding."""
+
+    name: SearchKernelName
+    run: _PairFilterFn
+
+
 def _capacity_for(n_found: int, capacity: int | None, minimum: int = 0) -> int:
     """
     Number of slots of a padded list that holds ``n_found`` pairs:
     ``capacity`` if fixed, otherwise ``n_found`` rounded up to a multiple
     of :data:`_CAPACITY_BUCKET`, but at least ``minimum``.
-    ``_native_pairs.cpp`` applies the same rule.
+    ``native_pairs.cpp`` applies the same rule.
     """
     if capacity is not None:
         return capacity
@@ -228,15 +168,17 @@ def _join_pairs(
     device: torch.device,
     *,
     index: int = 0,
-    shift: Tensor | None = None,
+    fragments_shift: list[Tensor] | None = None,
 ) -> _Pairs:
     """
     Concatenate fragments of a list's pairs into one :class:`_Pairs`, padded
     to its capacity if ``padding`` is given.
 
-    The padding is part of the same concatenation, so every pair is copied
-    once. Each fragment list is emptied as soon as it is joined, to lower
-    the peak memory of a large build.
+    When ``fragments_shift`` is provided, the kept shifts are range-checked,
+    narrowed to :data:`_SHIFT_DTYPE`, and zero-padded to ``(capacity, 3)`` in
+    one pass so :attr:`_Pairs.shift` always matches ``len(idx_i)``. Each
+    fragment list is emptied as soon as it is joined, to lower the peak memory
+    of a large build.
     """
     # `torch.cat` promotes mixed integer dtypes without a warning, which
     # would silently rebuild the whole list as `int64` and keep its peak.
@@ -248,6 +190,7 @@ def _join_pairs(
     empty = torch.zeros(0, dtype=_IDX_DTYPE, device=device)
 
     if padding is None:
+        capacity = n_found
         tail, n_kept = empty, n_found
     else:
         capacity = padding.capacity_for(index, n_found)
@@ -256,21 +199,25 @@ def _join_pairs(
             (capacity - n_kept,), padding.value, dtype=_IDX_DTYPE, device=device
         )
 
+    def _slice_kept(fragments: list[Tensor]) -> list[Tensor]:
+        if n_kept >= n_found:
+            return list(fragments)
+        kept: list[Tensor] = []
+        remaining = n_kept
+        for fragment in fragments:
+            if remaining <= 0:
+                break
+            size = int(fragment.shape[0])
+            kept.append(fragment[:remaining] if remaining < size else fragment)
+            remaining -= size
+        return kept
+
     def join(fragments: list[Tensor]) -> Tensor:
         if n_kept < n_found:
             # Truncated to a too-small fixed capacity, so there is no tail;
-            # slice fragments before `torch.cat` to avoid pinning oversized storage.
-            kept: list[Tensor] = [empty]
-            remaining = n_kept
-            for fragment in fragments:
-                if remaining <= 0:
-                    break
-                size = int(fragment.shape[0])
-                kept.append(
-                    fragment[:remaining] if remaining < size else fragment
-                )
-                remaining -= size
-            joined = torch.cat(kept)
+            # slice fragments before `torch.cat` to avoid pinning oversized
+            # storage.
+            joined = torch.cat([empty, *_slice_kept(fragments)])
         elif len(fragments) == 1 and tail.numel() == 0:
             joined = fragments.pop()
         else:
@@ -281,6 +228,36 @@ def _join_pairs(
 
     idx_i = join(fragments_i)
     idx_j = join(fragments_j)
+
+    shift: Tensor | None = None
+    if fragments_shift is not None:
+        kept_shifts = _slice_kept(fragments_shift)
+        fragments_shift.clear()
+        narrowed: list[Tensor] = []
+        for fragment in kept_shifts:
+            if fragment.shape[0] == 0:
+                continue
+            if fragment.dtype != _SHIFT_DTYPE:
+                _check_shift_range(fragment)
+                fragment = fragment.to(_SHIFT_DTYPE)
+            narrowed.append(fragment)
+
+        tail_len = capacity - n_kept
+        if len(narrowed) == 1 and tail_len == 0:
+            shift = narrowed[0]
+        else:
+            parts: list[Tensor] = [
+                torch.zeros((0, 3), dtype=_SHIFT_DTYPE, device=device),
+                *narrowed,
+            ]
+            if tail_len > 0:
+                parts.append(
+                    torch.zeros(
+                        (tail_len, 3), dtype=_SHIFT_DTYPE, device=device
+                    )
+                )
+            shift = torch.cat(parts)
+
     return _Pairs(idx_i, idx_j, n_found, shift=shift)
 
 
@@ -308,38 +285,53 @@ def _ghost_pairs_to_atom_pairs(
     return idx_i, idx_j, pair_shift
 
 
-class PairFilter(Protocol):
-    """Exact tile-pair distance filter with optional ghost remap and padding."""
+def _baddbmm_distance_squared(
+    positions_a: Tensor, positions_b: Tensor
+) -> Tensor:
+    """
+    ``|a - b|^2 = |a|^2 + |b|^2 - 2 a.b``, computed with one batched matmul
+    instead of materialising the ``(chunk, tile_width, tile_width, 3)``
+    broadcast difference tensor.
 
-    name: str
+    CPU-only: 3-12x faster at default ``tile_width=32`` across ``float32``
+    and ``float64``. Not extended to CUDA where the speedup reverses sign
+    depending on precision and tile width (and Triton covers ``fp32``/``fp64``
+    there). Only ever compared against ``threshold**2``, never square-rooted,
+    so tiny negative cancellation values for near-coincident points stay
+    within threshold.
+    """
+    # Measure positions from each tile pair's own first atom. Only relative
+    # positions matter, and this keeps `|a|` and `|b|` near the tile size,
+    # which `|a|^2 + |b|^2 - 2 a.b` needs at float32: far from the origin
+    # it cancels catastrophically and loses real pairs.
+    local_origin = positions_a[:, 0:1, :]
+    positions_a = positions_a - local_origin
+    positions_b = positions_b - local_origin
 
-    def __call__(
-        self,
-        tiles: Tiles,
-        tile_a: Tensor,
-        tile_b: Tensor,
-        positions: Tensor,
-        thresholds: tuple[float, ...],
-        *,
-        padding: _Padding | None,
-        owner: Tensor | None,
-        shift: Tensor | None,
-        max_block: int,
-        stage: StageHook,
-    ) -> list[_Pairs]:
-        """Filter candidate tile pairs within each threshold in ``thresholds``."""
+    squared_norm_a = squared_norm(positions_a)
+    squared_norm_b = squared_norm(positions_b)
+    squared_norm_sum = squared_norm_a.unsqueeze(2) + squared_norm_b.unsqueeze(1)
+    return torch.baddbmm(
+        squared_norm_sum,
+        positions_a,
+        positions_b.transpose(1, 2),
+        alpha=-2.0,
+        beta=1.0,
+    )
 
 
-class _NativePairFilter:
-    """CPU OpenMP C++ pair filter fusing distance test, ghost remap, and padding."""
+def _broadcast_distance_squared(
+    positions_a: Tensor, positions_b: Tensor
+) -> Tensor:
+    """Plain broadcast difference, squared and summed (universal fallback)."""
+    difference = positions_a.unsqueeze(2) - positions_b.unsqueeze(1)
+    return squared_norm(difference)
 
-    name = "native"
 
-    def __init__(self, module: Any) -> None:
-        self._module = module
+def _make_native_filter(module: Any) -> PairFilter:
+    """Build a :class:`PairFilter` backed by the loaded C++ native extension."""
 
-    def __call__(
-        self,
+    def _filter_native(
         tiles: Tiles,
         tile_a: Tensor,
         tile_b: Tensor,
@@ -360,7 +352,7 @@ class _NativePairFilter:
             squared_threshold(t, positions.dtype) for t in thresholds
         ]
         with stage("pair filter"):
-            native_result = self._module.atom_pairs_within_thresholds_cpu(
+            native_result = module.atom_pairs_within_thresholds_cpu(
                 tiles.index,
                 tiles.valid,
                 tile_a,
@@ -379,62 +371,138 @@ class _NativePairFilter:
             for idx_i, idx_j, pair_shift, n_found in native_result
         ]
 
+    return PairFilter("native", _filter_native)
 
-class _FusedTritonPairFilter:
+
+def _filter_triton(
+    tiles: Tiles,
+    tile_a: Tensor,
+    tile_b: Tensor,
+    positions: Tensor,
+    thresholds: tuple[float, ...],
+    *,
+    padding: _Padding | None,
+    owner: Tensor | None,
+    shift: Tensor | None,
+    max_block: int,
+    stage: StageHook,
+) -> list[_Pairs]:  # pragma: no cover - needs CUDA
     """CUDA fused Triton pair filter (count, prefix sum, write in place)."""
+    del max_block
+    dtype, device = positions.dtype, positions.device
+    thresholds_squared = torch.tensor(
+        [squared_threshold(t, dtype) for t in thresholds],
+        dtype=dtype,
+        device=device,
+    )
 
-    name = "triton"
+    with stage("pair filter"):
+        from ._backends import triton_pairs as _triton_pairs
 
-    def __call__(
-        self,
-        tiles: Tiles,
-        tile_a: Tensor,
-        tile_b: Tensor,
-        positions: Tensor,
-        thresholds: tuple[float, ...],
-        *,
-        padding: _Padding | None,
-        owner: Tensor | None,
-        shift: Tensor | None,
-        max_block: int,
-        stage: StageHook,
-    ) -> list[_Pairs]:  # pragma: no cover - needs CUDA
-        del max_block
-        dtype, device = positions.dtype, positions.device
-        thresholds_squared = torch.tensor(
-            [squared_threshold(t, dtype) for t in thresholds],
-            dtype=dtype,
-            device=device,
+        found = _triton_pairs.filter_pairs(
+            tiles.index,
+            tiles.valid,
+            tile_a,
+            tile_b,
+            positions,
+            thresholds_squared,
+            None if padding is None else padding.capacity_for,
+            padding.value if padding is not None else 0,
+            owner=owner,
+            shift=shift,
         )
-
-        with stage("pair filter"):
-            found = _triton_pairs.filter_pairs(
-                tiles.index,
-                tiles.valid,
-                tile_a,
-                tile_b,
-                positions,
-                thresholds_squared,
-                None if padding is None else padding.capacity_for,
-                padding.value if padding is not None else 0,
-                owner=owner,
-                shift=shift,
-            )
-        return [_Pairs(*item) for item in found]
+    return [_Pairs(*item) for item in found]
 
 
-_FUSED_TRITON_FILTER = _FusedTritonPairFilter()
+def _filter_chunks(
+    distance_fn: _DistanceFn,
+    tiles: Tiles,
+    tile_a: Tensor,
+    tile_b: Tensor,
+    positions: Tensor,
+    thresholds: tuple[float, ...],
+    *,
+    max_block: int,
+    padding: _Padding | None,
+) -> list[_Pairs]:
+    """Chunked PyTorch pair scan evaluated with `distance_fn`."""
+    tile_width = tiles.tile
+    pairs_per_tile_pair = tile_width * tile_width
+    chunk_size = max(1, max_block // pairs_per_tile_pair)
+
+    slot_index = torch.arange(tile_width, device=positions.device)
+    strict_upper_triangle = slot_index.view(-1, 1) < slot_index.view(1, -1)
+
+    # Distances are compared in the positions' dtype against each squared
+    # threshold (with slack) rounded once to that dtype, matching native C++.
+    thresholds_squared = [
+        torch.tensor(
+            squared_threshold(threshold, positions.dtype),
+            dtype=positions.dtype,
+            device=positions.device,
+        )
+        for threshold in thresholds
+    ]
+
+    collected_i: list[list[Tensor]] = [[] for _ in thresholds]
+    collected_j: list[list[Tensor]] = [[] for _ in thresholds]
+
+    # One chunk per call so its temporaries are freed on return rather than
+    # kept alive by loop variables into `_join_pairs`.
+    def filter_chunk(start: int) -> None:
+        chunk_a = tile_a[start : start + chunk_size]
+        chunk_b = tile_b[start : start + chunk_size]
+
+        atoms_a = tiles.index[chunk_a]  # (chunk, tile_width)
+        atoms_b = tiles.index[chunk_b]  # (chunk, tile_width)
+
+        positions_a = positions[atoms_a]  # (chunk, tile_width, 3)
+        positions_b = positions[atoms_b]  # (chunk, tile_width, 3)
+
+        distance_squared = distance_fn(positions_a, positions_b)
+
+        both_real = tiles.valid[chunk_a].unsqueeze(2) & tiles.valid[
+            chunk_b
+        ].unsqueeze(1)
+
+        # Within one tile paired with itself, take the strict upper triangle
+        # only (excludes self-pairs and duplicate (j, i)). Distinct tiles are
+        # disjoint and enumerated once by `tile_pairs`.
+        same_tile = (chunk_a == chunk_b).view(-1, 1, 1)
+        keep_shape = ~same_tile | strict_upper_triangle
+        candidate = both_real & keep_shape
+
+        for k, threshold_squared in enumerate(thresholds_squared):
+            keep = candidate & (distance_squared <= threshold_squared)
+            block_sel, row_sel, col_sel = keep.nonzero(as_tuple=True)
+            # Stored as `_IDX_DTYPE` from the start so `torch.cat` in
+            # `_join_pairs` never widens the list to `int64`.
+            collected_i[k].append(atoms_a[block_sel, row_sel].to(_IDX_DTYPE))
+            collected_j[k].append(atoms_b[block_sel, col_sel].to(_IDX_DTYPE))
+
+    for start in range(0, tile_a.shape[0], chunk_size):
+        filter_chunk(start)
+
+    return [
+        _join_pairs(
+            fragments_i,
+            fragments_j,
+            padding,
+            positions.device,
+            index=k,
+        )
+        for k, (fragments_i, fragments_j) in enumerate(
+            zip(collected_i, collected_j)
+        )
+    ]
 
 
-class _ChunkedPythonPairFilter:
-    """Chunked PyTorch pair filter backed by one :class:`DistanceKernel`."""
+def _make_chunked_filter(
+    name: SearchKernelName, distance_fn: _DistanceFn
+) -> PairFilter:
+    """Build a chunked PyTorch :class:`PairFilter` backed by `distance_fn`."""
 
-    def __init__(self, kernel: DistanceKernel) -> None:
-        self.name = kernel.name
-        self._kernel = kernel
-
-    def __call__(
-        self,
+    def _filter_chunked(
         tiles: Tiles,
         tile_a: Tensor,
         tile_b: Tensor,
@@ -448,15 +516,16 @@ class _ChunkedPythonPairFilter:
         stage: StageHook,
     ) -> list[_Pairs]:
         # When remapping a ghost pool afterwards, pad ghost pairs with a
-        # phantom ghost one past the pool so remapping writes the final
-        # padded slots in one pass.
+        # phantom ghost one past the pool so remapping writes final padded
+        # slots in one pass.
         filter_padding = (
             padding._replace(value=positions.shape[0])
             if owner is not None and padding is not None
             else padding
         )
         with stage("pair filter"):
-            raw_pairs = self._filter_chunks(
+            raw_pairs = _filter_chunks(
+                distance_fn,
                 tiles,
                 tile_a,
                 tile_b,
@@ -486,103 +555,19 @@ class _ChunkedPythonPairFilter:
                 )
             return remapped
 
-    def _filter_chunks(
-        self,
-        tiles: Tiles,
-        tile_a: Tensor,
-        tile_b: Tensor,
-        positions: Tensor,
-        thresholds: tuple[float, ...],
-        *,
-        max_block: int,
-        padding: _Padding | None,
-    ) -> list[_Pairs]:
-        tile_width = tiles.tile
-        pairs_per_tile_pair = tile_width * tile_width
-        chunk_size = max(1, max_block // pairs_per_tile_pair)
+    return PairFilter(name, _filter_chunked)
 
-        slot_index = torch.arange(tile_width, device=positions.device)
-        strict_upper_triangle = slot_index.view(-1, 1) < slot_index.view(1, -1)
 
-        # The distances are compared in the positions' dtype, against each
-        # squared threshold (with a few ulps of slack, so that the kernels
-        # agree on a pair right at it) rounded once to that dtype, exactly as
-        # the native path compares them.
-        thresholds_squared = [
-            torch.tensor(
-                squared_threshold(threshold, positions.dtype),
-                dtype=positions.dtype,
-                device=positions.device,
-            )
-            for threshold in thresholds
-        ]
-
-        collected_i: list[list[Tensor]] = [[] for _ in thresholds]
-        collected_j: list[list[Tensor]] = [[] for _ in thresholds]
-
-        # One chunk per call, so that its temporaries (the distance block,
-        # the masks and the `nonzero` indices, together several times the
-        # pairs it keeps) are freed on return rather than kept by the loop
-        # variables of the last chunk into `_join_pairs`.
-        def filter_chunk(start: int) -> None:
-            chunk_a = tile_a[start : start + chunk_size]
-            chunk_b = tile_b[start : start + chunk_size]
-
-            atoms_a = tiles.index[chunk_a]  # (chunk, tile_width)
-            atoms_b = tiles.index[chunk_b]  # (chunk, tile_width)
-
-            positions_a = positions[atoms_a]  # (chunk, tile_width, 3)
-            positions_b = positions[atoms_b]  # (chunk, tile_width, 3)
-
-            distance_squared = self._kernel.compute(positions_a, positions_b)
-
-            both_real = tiles.valid[chunk_a].unsqueeze(2) & tiles.valid[
-                chunk_b
-            ].unsqueeze(1)
-
-            # Within one tile paired with itself, take the strict upper
-            # triangle only: it excludes self-pairs and, since the two tiles
-            # are the same atom set, avoids listing both (i, j) and (j, i).
-            # Between two distinct tiles the full block is correct as is,
-            # since the two atom sets are disjoint and each unordered tile
-            # pair is enumerated exactly once by `tile_pairs`.
-            same_tile = (chunk_a == chunk_b).view(-1, 1, 1)
-            keep_shape = ~same_tile | strict_upper_triangle
-            candidate = both_real & keep_shape
-
-            for k, threshold_squared in enumerate(thresholds_squared):
-                keep = candidate & (distance_squared <= threshold_squared)
-                block_sel, row_sel, col_sel = keep.nonzero(as_tuple=True)
-                # Stored as `_IDX_DTYPE` from the start: `torch.cat` in
-                # `_join_pairs` would otherwise promote the whole list to
-                # `int64`.
-                collected_i[k].append(
-                    atoms_a[block_sel, row_sel].to(_IDX_DTYPE)
-                )
-                collected_j[k].append(
-                    atoms_b[block_sel, col_sel].to(_IDX_DTYPE)
-                )
-
-        for start in range(0, tile_a.shape[0], chunk_size):
-            filter_chunk(start)
-
-        return [
-            _join_pairs(
-                fragments_i,
-                fragments_j,
-                padding,
-                positions.device,
-                index=k,
-            )
-            for k, (fragments_i, fragments_j) in enumerate(
-                zip(collected_i, collected_j)
-            )
-        ]
+_TRITON_FILTER = PairFilter("triton", _filter_triton)
+_BADDBMM_FILTER = _make_chunked_filter("baddbmm", _baddbmm_distance_squared)
+_BROADCAST_FILTER = _make_chunked_filter(
+    "broadcast", _broadcast_distance_squared
+)
 
 
 def _try_select_native(
     positions: Tensor, *, selected: bool
-) -> _NativePairFilter | None:
+) -> PairFilter | None:
     """Return a native CPU pair filter when applicable and loaded, raise if
     explicitly selected and unavailable, else return ``None``."""
     applicable = (
@@ -601,7 +586,7 @@ def _try_select_native(
 
     module, info = _native.load(selected=selected)
     if module is not None:
-        return _NativePairFilter(module)
+        return _make_native_filter(module)
 
     if selected:
         raise ValueError(
@@ -623,12 +608,16 @@ def _select_pair_filter(
 
     Priority when ``distance_kernel`` is ``None``:
 
-    1. Native CPU OpenMP C++ extension (when requested/precompiled on CPU
-       for float32/float64).
-    2. Fused CUDA Triton filter (when :func:`._triton_pairs.applicable` holds).
-    3. Chunked PyTorch filter using the kernel chosen by
-       :func:`._distance_kernels.select_kernel` (unfused ``"triton"``,
-       ``"baddbmm"``, or ``"broadcast"``).
+    1. ``"native"`` -- CPU OpenMP C++ extension (when requested/precompiled on
+       CPU for float32/float64).
+    2. ``"triton"`` -- fused CUDA Triton filter (when
+       :func:`._backends.triton_pairs.applicable` holds).
+    3. ``"baddbmm"`` -- chunked PyTorch CPU batched-matmul filter.
+    4. ``"broadcast"`` -- universal chunked PyTorch broadcast fallback.
+
+    An explicit ``distance_kernel`` runs that exact backend or raises
+    ``ValueError`` if unknown or not applicable; it never silently substitutes
+    another kernel.
     """
     if distance_kernel is not None and distance_kernel not in _SEARCH_KERNELS:
         raise ValueError(
@@ -644,15 +633,32 @@ def _select_pair_filter(
             return native
         assert distance_kernel is None
 
-    if distance_kernel in (None, "triton") and _triton_pairs.applicable(
-        positions, tile_width
-    ):
-        return _FUSED_TRITON_FILTER
+    if distance_kernel in (None, "triton"):
+        if positions.device.type == "cuda" and _triton.is_available():
+            from ._backends import triton_pairs as _triton_pairs
 
-    kernel = _distance_kernels.select_kernel(
-        positions.device, force=distance_kernel
-    )
-    return _ChunkedPythonPairFilter(kernel)
+            if _triton_pairs.applicable(positions, tile_width):
+                return _TRITON_FILTER
+        if distance_kernel == "triton":
+            raise ValueError(
+                "distance_kernel='triton' requested, but is not applicable: "
+                "requires CUDA with `triton` (and Python C headers) installed, "
+                "float32 or float64 positions, and "
+                f"0 < tile <= {_triton.TRITON_MAX_TILE}; got "
+                f"device={positions.device}, dtype={positions.dtype}, "
+                f"tile={tile_width}."
+            )
+
+    if distance_kernel in (None, "baddbmm"):
+        if positions.device.type == "cpu":
+            return _BADDBMM_FILTER
+        if distance_kernel == "baddbmm":
+            raise ValueError(
+                "distance_kernel='baddbmm' requested, but is not applicable "
+                f"for device={positions.device} (CPU-only)."
+            )
+
+    return _BROADCAST_FILTER
 
 
 def filter_tile_pairs(
@@ -684,7 +690,7 @@ def filter_tile_pairs(
         raise ValueError("`owner` and `shift` must be passed together.")
 
     backend = _select_pair_filter(positions, tiles.tile, distance_kernel)
-    return backend(
+    return backend.run(
         tiles,
         tile_a,
         tile_b,

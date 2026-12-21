@@ -96,7 +96,7 @@ def opt_in_to_native(
     if request.node.get_closest_marker("native") is None:
         return
 
-    from tad_mctc.neighbor import _native
+    from tad_mctc.neighbor._backends import native as _native
 
     monkeypatch.setenv("TAD_MCTC_NATIVE", "1")
     if not _native.is_available():

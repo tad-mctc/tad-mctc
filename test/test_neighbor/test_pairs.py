@@ -22,6 +22,8 @@ batched cells, autograd, ``vmap``, and ``torch.compile(fullgraph=True)``.
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 import torch
 from torch.func import vmap
@@ -35,18 +37,28 @@ from tad_mctc.neighbor import (
     sum_over_neighborlist,
 )
 from tad_mctc.neighbor import pairs as pairs_module
+from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
 from ..utils import (
+    compile_fullgraph,
+    hydrogens,
     jacfwd,
     jacrev,
     load_batch,
     load_structure,
     run_compiled_or_skip,
+    set_chunk_size,
 )
 
 DD_DOUBLE: DD = {"device": DEVICE, "dtype": torch.double}
+SMALL_CHUNK = 37
+ONE_CHUNK = 2**40
+
+
+def _always_true() -> bool:
+    return True
 
 
 def _reference_r2(
@@ -79,29 +91,23 @@ def _batched_cells() -> Structure:
     )
 
 
-@pytest.mark.parametrize("kind", ["molecule", "cell", "batched_cells"])
-def test_pair_geometry_matches_reference(kind: str) -> None:
-    if kind == "molecule":
-        structure = load_structure("mb16_43", "01", DD_DOUBLE)
-    elif kind == "cell":
-        structure = load_structure("other", "periodic_triclinic", DD_DOUBLE)
-    else:
-        structure = _batched_cells()
-
-    nbl = build_neighborlist(structure, cutoff=6.0)
-    idx_i, idx_j, shift = nbl.real_entries()
-
-    geom = PairGeometry.from_structure(structure)
-    got = geom.distance_squared(idx_i, idx_j, shift)
-    ref = _reference_r2(structure, idx_i, idx_j, shift)
-    torch.testing.assert_close(got, ref, rtol=1e-13, atol=1e-13)
+def _exp_pair_energy(
+    geom: PairGeometry,
+    idx_i: Tensor,
+    idx_j: Tensor,
+    mask: Tensor,
+    shift: Tensor,
+) -> tuple[Tensor, Tensor]:
+    e = torch.where(
+        mask, torch.exp(-0.2 * geom.distance_squared(idx_i, idx_j, shift)), 0.0
+    )
+    return e, e
 
 
 @pytest.mark.parametrize("kind", ["molecule", "cell", "batched_cells"])
 def test_pair_geometry_with_phantom_and_sum(kind: str) -> None:
-    """`PairGeometry(pad_phantom=True)` + `sum_over_neighborlist` handles
-    padded slots (including phantom system cells), derivatives, and `compile`.
-    """
+    """`PairGeometry` (direct and `pad_phantom=True`) + `sum_over_neighborlist`
+    match reference across values, `jacrev`, `jacfwd`, `vmap`, and `compile`."""
     if kind == "molecule":
         structure = load_structure("mb16_43", "01", DD_DOUBLE)
     elif kind == "cell":
@@ -111,6 +117,15 @@ def test_pair_geometry_with_phantom_and_sum(kind: str) -> None:
 
     nbl = build_neighborlist(structure, cutoff=5.0)
     real_i, real_j, real_shift = nbl.real_entries()
+    torch.testing.assert_close(
+        PairGeometry.from_structure(structure).distance_squared(
+            real_i, real_j, real_shift
+        ),
+        _reference_r2(structure, real_i, real_j, real_shift),
+        rtol=1e-13,
+        atol=1e-13,
+    )
+
     total_atoms = structure.positions.reshape(-1, 3).shape[0]
 
     def energy_sparse(positions: Tensor) -> Tensor:
@@ -121,15 +136,8 @@ def test_pair_geometry_with_phantom_and_sum(kind: str) -> None:
             pad_phantom=True,
         )
 
-        def contrib(
-            idx_i: Tensor, idx_j: Tensor, mask: Tensor, shift: Tensor
-        ) -> tuple[Tensor, Tensor]:
-            r2 = geom.distance_squared(idx_i, idx_j, shift)
-            e = torch.where(mask, torch.exp(-0.2 * r2), 0.0)
-            return e, e
-
         return sum_over_neighborlist(
-            nbl, contrib, positions.reshape(-1, 3)
+            nbl, partial(_exp_pair_energy, geom), positions.reshape(-1, 3)
         ).reshape(structure.numbers.shape)
 
     def energy_ref(positions: Tensor) -> Tensor:
@@ -174,7 +182,7 @@ def test_pair_geometry_with_phantom_and_sum(kind: str) -> None:
 
 
 def test_pair_geometry_validation_and_reexport() -> None:
-    """Bad coordinate shapes raise; `ncoord.common` re-exports the same walk."""
+    """Bad coordinate shapes / modes raise; `ncoord.common` re-exports walk."""
     with pytest.raises(ValueError, match="positions"):
         PairGeometry.from_positions(torch.zeros(4, 2, **DD_DOUBLE))
     with pytest.raises(ValueError, match="periodic"):
@@ -182,6 +190,103 @@ def test_pair_geometry_validation_and_reexport() -> None:
             torch.zeros(4, 3, **DD_DOUBLE), lattice=torch.eye(3, **DD_DOUBLE)
         )
     assert ncoord_sum is sum_over_neighborlist
+
+    mol = load_structure("mb16_43", "SiH4", DD_DOUBLE)
+    nbl = build_neighborlist(mol, cutoff=5.0)
+
+    def one_per_pair(
+        idx_i: Tensor, idx_j: Tensor, mask: Tensor, shift: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        ones = mask.to(mol.positions.dtype)
+        return ones, ones
+
+    with pytest.raises(ValueError, match="mode"):
+        sum_over_neighborlist(
+            nbl, one_per_pair, mol.positions, mode="bogus"  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="positions"):
+        sum_over_neighborlist(nbl, one_per_pair, mol.positions.unsqueeze(0))
+    with pytest.raises(ValueError, match="positions"):
+        sum_over_neighborlist(nbl, one_per_pair, torch.zeros(5, 2, **DD_DOUBLE))
+
+
+@pytest.mark.parametrize("mode", ["graph", "recompute"])
+def test_sum_over_neighborlist_chunking_and_autograd(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Multi-chunk `sum_over_neighborlist` matches one chunk (value & grad) in
+    both `"graph"` and `"recompute"` modes."""
+    mol = load_structure("mb16_43", "01", DD_DOUBLE)
+    nbl = build_neighborlist(mol, cutoff=10.0)
+    w = torch.linspace(0.5, 1.5, mol.positions.shape[0], **DD_DOUBLE)
+
+    def eval_val_grad(chunk: int) -> tuple[Tensor, Tensor]:
+        set_chunk_size(monkeypatch, chunk)
+        pos = mol.positions.clone().requires_grad_(True)
+        geom = PairGeometry.from_positions(pos, pad_phantom=True)
+
+        out = sum_over_neighborlist(
+            nbl, partial(_exp_pair_energy, geom), pos, mode=mode  # type: ignore[arg-type]
+        )
+        (g,) = torch.autograd.grad((out * w).sum(), pos)
+        return out.detach(), g
+
+    v1, g1 = eval_val_grad(ONE_CHUNK)
+    v2, g2 = eval_val_grad(SMALL_CHUNK)
+    torch.testing.assert_close(v2, v1, atol=1e-12, rtol=0)
+    torch.testing.assert_close(g2, g1, atol=1e-12, rtol=0)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_sum_over_neighborlist_compile_uses_one_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under `torch.compile(fullgraph=True)`, `"graph"` fuses into 1 chunk."""
+    mol = load_structure("mb16_43", "01", DD_DOUBLE)
+    nbl = build_neighborlist(mol, cutoff=10.0)
+    set_chunk_size(monkeypatch, SMALL_CHUNK)
+    calls: list[int] = []
+
+    def fn(positions: Tensor) -> Tensor:
+        geom = PairGeometry.from_positions(positions, pad_phantom=True)
+
+        def contrib(
+            idx_i: Tensor, idx_j: Tensor, mask: Tensor, shift: Tensor
+        ) -> tuple[Tensor, Tensor]:
+            calls.append(1)
+            return _exp_pair_energy(geom, idx_i, idx_j, mask, shift)
+
+        return sum_over_neighborlist(nbl, contrib, positions)
+
+    compiled = compile_fullgraph(fn, backend="aot_eager")(mol.positions)
+    assert len(calls) == 1
+    torch.testing.assert_close(compiled, fn(mol.positions), atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("mode", ["graph", "recompute"])
+@pytest.mark.parametrize("kind", ["empty_pairs", "zero_atoms"])
+def test_sum_over_neighborlist_empty_preserves_zero_grad(
+    mode: str, kind: str
+) -> None:
+    """Zero-pair lists and 0-atom inputs stay attached with exact zero grad."""
+    pos0 = (
+        torch.tensor([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]], **DD_DOUBLE)
+        if kind == "empty_pairs"
+        else torch.empty(0, 3, **DD_DOUBLE)
+    )
+    nbl = build_neighborlist(hydrogens(pos0), cutoff=5.0)
+    assert nbl.idx_i.shape[0] == 0
+
+    pos = pos0.clone().requires_grad_(True)
+    geom = PairGeometry.from_positions(pos, pad_phantom=True)
+
+    out = sum_over_neighborlist(
+        nbl, partial(_exp_pair_energy, geom), pos, mode=mode  # type: ignore[arg-type]
+    )
+    (grad,) = torch.autograd.grad((out**2).sum(), pos)
+    assert out.shape == (pos0.shape[0],)
+    assert (out == 0).all() and (grad == 0).all()
 
 
 def test_pair_geometry_masks_inactive_nonfinite_lattice_rows() -> None:
@@ -338,28 +443,18 @@ def test_gather_rows_is_index_select_in_eager() -> None:
     assert torch.equal(gather_rows(table[:, 0], index), table[:, 0][index])
 
 
-def test_gather_rows_takes_the_indexing_path_while_compiling(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("has_bug", [True, False])
+def test_gather_rows_compiling_dispatch(
+    monkeypatch: pytest.MonkeyPatch, has_bug: bool
 ) -> None:
-    """The tracing-only branch runs eagerly here, since coverage cannot see
-    code that `torch.compile` traces."""
-    monkeypatch.setattr(pairs_module, "_COMPILED_INDEX_SELECT_JACREV_BUG", True)
-    monkeypatch.setattr(pairs_module, "is_compiling", lambda: True)
+    """Both tracing branches match eager values."""
+    monkeypatch.setattr(
+        pairs_module, "_COMPILED_INDEX_SELECT_JACREV_BUG", has_bug
+    )
+    monkeypatch.setattr(pairs_module, "is_compiling", _always_true)
     table = torch.arange(12.0, **DD_DOUBLE).reshape(4, 3)
     index = torch.tensor([3, 3, 0, 2], device=DEVICE)
     assert torch.equal(gather_rows(table, index), table[index])
-
-
-def test_gather_rows_keeps_index_select_where_the_bug_is_fixed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        pairs_module, "_COMPILED_INDEX_SELECT_JACREV_BUG", False
-    )
-    monkeypatch.setattr(pairs_module, "is_compiling", lambda: True)
-    table = torch.arange(12.0, **DD_DOUBLE).reshape(4, 3)
-    index = torch.tensor([3, 3, 0, 2], device=DEVICE)
-    assert torch.equal(gather_rows(table, index), table.index_select(0, index))
 
 
 def test_compiled_gather_rows_gradient() -> None:
@@ -375,3 +470,46 @@ def test_compiled_gather_rows_gradient() -> None:
     assert torch.equal(torch.func.jacrev(f)(x), expected)
     result = run_compiled_or_skip(torch.func.jacrev(f), x)
     assert torch.equal(result, expected)
+
+
+@pytest.mark.parametrize(
+    "threads,expected",
+    [
+        pytest.param(1, pairs_module._CHUNK_SIZE_CPU_PER_THREAD, id="t1"),
+        pytest.param(4, 4 * pairs_module._CHUNK_SIZE_CPU_PER_THREAD, id="t4"),
+        pytest.param(64, pairs_module._CHUNK_SIZE_CPU_MAX, id="t64-capped"),
+    ],
+)
+def test_chunk_size_scales_with_cpu_threads(
+    monkeypatch: pytest.MonkeyPatch, threads: int, expected: int
+) -> None:
+    """CPU chunk size scales with thread count, caps, and differs on meta."""
+    monkeypatch.setattr(torch, "get_num_threads", lambda: threads)
+    assert (
+        pairs_module._chunk_size(torch.empty(1, device="cpu"), capacity=100)
+        == expected
+    )
+    assert (
+        pairs_module._chunk_size(torch.empty(1, device="meta"), capacity=100)
+        == pairs_module._CHUNK_SIZE_GPU
+    )
+
+
+def test_chunk_size_under_compiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While compiling, ``"graph"`` takes one chunk and ``"recompute"`` falls
+    back to ``_CHUNK_SIZE_CPU_PER_THREAD`` without querying threads."""
+
+    def fail_if_called() -> int:
+        raise AssertionError("get_num_threads must not run while compiling")
+
+    monkeypatch.setattr(torch, "get_num_threads", fail_if_called)
+    monkeypatch.setattr(pairs_module, "is_compiling", _always_true)
+    cpu = torch.empty(1, device="cpu")
+    assert pairs_module._chunk_size(cpu, capacity=500, mode="graph") == 500
+    assert pairs_module._chunk_size(cpu, capacity=0, mode="graph") == 1
+    assert (
+        pairs_module._chunk_size(cpu, capacity=500, mode="recompute")
+        == pairs_module._CHUNK_SIZE_CPU_PER_THREAD
+    )

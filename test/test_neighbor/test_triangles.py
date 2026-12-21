@@ -31,13 +31,18 @@ import torch
 from torch.utils import _pytree as pytree
 
 from tad_mctc.io.structure import Structure, pack_structures
-from tad_mctc.neighbor import _native
+from tad_mctc.neighbor._backends import native as _native
 from tad_mctc.neighbor.list import (
     NeighborList,
     build_neighborlist,
     split_by_system,
 )
-from tad_mctc.neighbor.triangles import TriangleChunk, Triangles
+from tad_mctc.neighbor.triangles import (
+    TriangleChunk,
+    Triangles,
+    _triangle_candidates,
+    _triangles_native,
+)
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD, Tensor
 
@@ -867,7 +872,7 @@ def test_native_stacked_chunk_compiles(
 @pytest.mark.native
 @pytest.mark.parametrize("kind", ["molecules", "cells"])
 def test_native_triangle_candidates_vmap(kind: str) -> None:
-    """Eager ``vmap`` over :func:`_native.triangle_candidates` matches
+    """Eager ``vmap`` over :func:`_triangle_candidates` matches
     per-system decoding and handles empty batches."""
     assert _native.is_available()
     split = split_by_system(build_neighborlist(_stacked_batch(kind), 7.1))
@@ -882,7 +887,7 @@ def test_native_triangle_candidates_vmap(kind: str) -> None:
         key: Tensor,
         base: Tensor,
     ) -> tuple[Tensor, Tensor]:
-        return _native.triangle_candidates(
+        return _triangle_candidates(
             first, centre, other, code_i, key, base, stacked.n_point, 0, 8
         )
 
@@ -926,7 +931,7 @@ def test_non_cpu_device_skips_native() -> None:
     assert chunk.idx_c.shape == (4,)
 
     assert (
-        _native.triangles_native(
+        _triangles_native(
             meta.first,
             meta.centre,
             meta.other,

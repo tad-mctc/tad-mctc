@@ -18,7 +18,7 @@
 Neighbour search: compiler flags of the native extension
 ========================================================
 
-The compiler flags of the native CPU extension (:mod:`._native`), and the
+The compiler flags of the native CPU extension (:mod:`.native`), and the
 digest of its source, in one place for its two builds: the just-in-time
 build on first use and the ahead-of-time build of a
 ``TAD_MCTC_BUILD_NATIVE=1`` install. The
@@ -46,7 +46,7 @@ def cflags(extra: tuple[str, ...]) -> tuple[str, ...]:
     The compiler flags of a build with the ``extra`` flags added. They come
     before ``-fno-fast-math -ffp-contract=off``, so that they cannot turn
     fast math or floating-point contraction back on (see
-    ``_native_pairs.cpp`` for why both are off).
+    ``native_pairs.cpp`` for why both are off).
     """
     return (
         "-O3",
@@ -61,7 +61,7 @@ def source_digest(source: bytes) -> str:
     """
     Digest of the extension's source code ``source``. The ahead-of-time
     build compiles it into the module (as ``TAD_MCTC_SOURCE_DIGEST``), and
-    :mod:`._native` compares it with the digest of the installed source.
+    :mod:`.native` compares it with the digest of the installed source.
     Hexadecimal digits only, so that it is a single preprocessor token.
     """
     return hashlib.sha256(source).hexdigest()[:16]

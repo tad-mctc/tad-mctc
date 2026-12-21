@@ -39,9 +39,10 @@ pair of the list, too, which it finds by a binary search of the entries'
 keys.
 
 The number of triangles per atom grows as the sixth power of the cutoff (at
-a fixed density, in three dimensions), so they are never stored: the index is linear in the number of pairs, and a
-chunk of candidates is decoded from it as the consumer needs it, also again
-in the backward pass, inside a checkpoint.
+a fixed density, in three dimensions), so they are never stored: the index is
+linear in the number of pairs, and a chunk of candidates is decoded from it
+as the consumer needs it, also again in the backward pass, inside a
+checkpoint.
 
 The index has a fixed shape as long as the list's capacity and the number
 of candidates, rounded up (or given, see :meth:`Triangles.build`), do not
@@ -72,14 +73,24 @@ from typing import Any, NamedTuple
 import torch
 from torch.utils import _pytree as pytree
 
+from ..autograd.checks import is_vmapped
+from ..autograd.unwrap import outside_transforms
 from ..batch.sorting import rank_in_groups
 from ..io.structure import Structure
 from ..tree import Node, child, context
 from ..tree.utils import combine
 from ..typing import Tensor
-from . import _native
-from ._pair_filter import _IDX_DTYPE, _IDX_MAX
-from .list import NeighborList, _bucket_capacity
+from ._backends import native as _native
+from ._index import (
+    _IDX_DTYPE,
+    _bucket_capacity,
+    _check_index_range,
+    _encode_shift,
+    _pair_key,
+    _shift_base,
+    convert_broadcast_child,
+)
+from .list import NeighborList
 
 __all__ = ["TriangleChunk", "Triangles"]
 
@@ -198,6 +209,11 @@ class Triangles(Node):
     capacity: int = context()
     n_point: int = context()
     periodic: bool = context()
+
+    @property
+    def entry_shape(self) -> tuple[int, ...]:
+        """Leading shape of per-entry pair tensors ``(n_entry,)``."""
+        return (int(self.slot.shape[-1]),)
 
     @classmethod
     @torch.no_grad()
@@ -424,7 +440,7 @@ class Triangles(Node):
         algebra on the index, which survives ``vmap`` and
         ``torch.compile(fullgraph=True)``. Those beyond the real candidates,
         also beyond :attr:`capacity`, are not `valid`. On a CPU, the native
-        extension decodes them if :func:`._native.is_available` is true
+        extension decodes them if :func:`._backends.native.is_available` is true
         (including under ``vmap`` and ``torch.compile``), value for value the
         same.
 
@@ -437,7 +453,7 @@ class Triangles(Node):
             order of the candidates. Their number depends on the data, so
             eagerly only, not under ``vmap`` or ``torch.compile``. On a
             CPU, the native extension decodes them if it is requested and
-            loads (see :mod:`tad_mctc.neighbor._native`), with the same
+            loads (see :mod:`tad_mctc.neighbor._backends.native`), with the same
             result. Defaults to ``False``.
 
         Returns
@@ -492,7 +508,9 @@ class Triangles(Node):
     @functools.cached_property
     def _n_code(self) -> int:
         """Shift-code radix ``base ** 3`` (``1`` for non-periodic indices)."""
-        return int(self.base.item()) ** 3 if self.periodic else 1
+        return _shift_code_count(
+            self.base, self.code if self.periodic else None
+        )
 
     def _kernel_args(
         self,
@@ -532,6 +550,31 @@ class Triangles(Node):
         counts = begin[1:] - begin[:-1]
         most = int(counts.max().item()) if counts.numel() > 0 else 0
         return begin, most
+
+    def _pair_weights(self, grad: Tensor) -> Tensor | None:
+        """Per-entry weights ``(n_entry,)`` when every pair's two endpoints
+        share one finite weight in `grad`, else ``None``."""
+        if self.centre.numel() == 0:
+            return grad.new_ones((0,))
+
+        weight = grad.index_select(0, self.centre)
+        other = grad.index_select(0, self.other)
+        if not bool(((weight == other) & torch.isfinite(weight)).all()):
+            return None
+
+        return weight
+
+    def _convert_child(
+        self,
+        name: str,
+        value: Any,
+        device: torch.device | str | None,
+        dtype: torch.dtype | None,
+    ) -> Any:
+        zero_trailing = () if (name == "code" and not self.periodic) else None
+        return convert_broadcast_child(
+            self, name, value, device, dtype, zero_trailing=zero_trailing
+        )
 
     def check_compatible(self, structure: Structure, cutoff: float) -> None:
         """
@@ -587,7 +630,7 @@ def _decode_candidates_torch(
         if code is not None
         else None
     )
-    want = _key(j, k, shift, n_point, base)
+    want = _pair_key(j, k, shift, n_point, base**3)
     s = torch.searchsorted(key, want).clamp(0, last)
     valid = valid & (key.index_select(0, s) == want)
     if compact:
@@ -601,6 +644,148 @@ def _decode_candidates_torch(
         return c, j, k, a, b, s, None
     c = centre.index_select(0, a).long()
     return c, j, k, a, b, s, valid
+
+
+def _shift_code_count(base: Tensor, code: Tensor | None) -> int:
+    """Number of distinct shift codes for ``code``, or ``1`` for a molecule."""
+    return int(base.item()) ** 3 if code is not None else 1
+
+
+def native_decode_available(first: Tensor) -> bool:
+    """Whether native CPU triangle decoding can run for ``first``."""
+    return first.device.type == "cpu" and _native.is_available()
+
+
+def _triangles_native(
+    first: Tensor,
+    centre: Tensor,
+    other: Tensor,
+    code: Tensor | None,
+    key: Tensor,
+    base: Tensor,
+    *,
+    n_point: int,
+    start: int,
+    size: int,
+) -> Tensor | None:
+    """Native OpenMP compact triangle decoding, or ``None`` to fall back to
+    PyTorch (off CPU, under ``vmap``, or when the extension is unavailable)."""
+    if first.device.type != "cpu" or is_vmapped(first):
+        return None
+
+    module, _ = _native.load()
+    if module is None:
+        return None
+
+    with outside_transforms((first, centre, other, code, key, base)) as (
+        plain_first,
+        plain_centre,
+        plain_other,
+        plain_code,
+        plain_key,
+        plain_base,
+    ):
+        n_code = _shift_code_count(plain_base, plain_code)
+        return module.triangles_cpu(
+            plain_first,
+            plain_centre,
+            plain_other,
+            plain_code,
+            plain_key,
+            n_point,
+            n_code,
+            start,
+            size,
+        )
+
+
+@torch.library.custom_op(
+    "tad_mctc::triangle_candidates",
+    mutates_args=(),
+    schema=(
+        "(Tensor first, Tensor centre, Tensor other, Tensor? code, "
+        "Tensor key, Tensor base, int n_point, int start, int size) "
+        "-> (Tensor, Tensor)"
+    ),
+)
+def _triangle_candidates(
+    first: Tensor,
+    centre: Tensor,
+    other: Tensor,
+    code: Tensor | None,
+    key: Tensor,
+    base: Tensor,
+    n_point: int,
+    start: int,
+    size: int,
+) -> tuple[Tensor, Tensor]:
+    """Fixed-shape native candidate decoding for ``vmap`` and ``torch.compile``."""
+    module, _ = _native.load()
+    assert module is not None, "checked by the caller"
+    return module.triangle_candidates_cpu(
+        first,
+        centre,
+        other,
+        code,
+        key,
+        n_point,
+        _shift_code_count(base, code),
+        start,
+        size,
+    )
+
+
+@_triangle_candidates.register_fake
+def _(
+    first: Tensor,
+    centre: Tensor,
+    other: Tensor,
+    code: Tensor | None,
+    key: Tensor,
+    base: Tensor,
+    n_point: int,
+    start: int,
+    size: int,
+) -> tuple[Tensor, Tensor]:
+    return first.new_empty((6, size)), first.new_empty(size, dtype=torch.bool)
+
+
+@_triangle_candidates.register_vmap
+def _(
+    info: Any,
+    in_dims: tuple[int | None, ...],
+    first: Tensor,
+    centre: Tensor,
+    other: Tensor,
+    code: Tensor | None,
+    key: Tensor,
+    base: Tensor,
+    n_point: int,
+    start: int,
+    size: int,
+) -> tuple[tuple[Tensor, Tensor], tuple[int, int]]:
+    if info.batch_size == 0:
+        return (
+            first.new_empty((0, 6, size)),
+            first.new_empty((0, size), dtype=torch.bool),
+        ), (0, 0)
+
+    def system(t: Tensor | None, dim: int | None, i: int) -> Tensor | None:
+        return t if t is None or dim is None else t.select(dim, i)
+
+    tensors = (first, centre, other, code, key, base)
+    rows, valid = zip(
+        *(
+            _triangle_candidates(
+                *(system(t, d, i) for t, d in zip(tensors, in_dims[:6])),
+                n_point,
+                start,
+                size,
+            )
+            for i in range(info.batch_size)
+        )
+    )
+    return (torch.stack(rows), torch.stack(valid)), (0, 0)
 
 
 def decode_candidates(
@@ -628,13 +813,11 @@ def decode_candidates(
     available.
     """
     native_ok = (
-        first.device.type == "cpu" and _native.is_available()
-        if use_native is None
-        else use_native
+        native_decode_available(first) if use_native is None else use_native
     )
     if native_ok:
         if compact:
-            native = _native.triangles_native(
+            native = _triangles_native(
                 first,
                 centre,
                 other,
@@ -649,7 +832,7 @@ def decode_candidates(
                 c, j, k, a, b, s = native
                 return c, j, k, a, b, s, None
         else:
-            rows, valid = _native.triangle_candidates(
+            rows, valid = _triangle_candidates(
                 first, centre, other, code, key, base, n_point, start, size
             )
             c, j, k, a, b, s = rows.unbind(0)
@@ -695,23 +878,6 @@ def _check_points(
         )
 
 
-def _key(
-    low: Tensor,
-    high: Tensor,
-    code: Tensor | None,
-    n_point: int,
-    base: Tensor | int,
-) -> Tensor:
-    """The key of the pairs from `low` to `high` with the shift `code`,
-    ``None`` for a molecule. Unique for codes of the `base` of the
-    index."""
-    key = low * n_point + high
-    if code is None:
-        return key
-    n_code = base**3
-    return key * n_code + (code + (n_code - 1) // 2)
-
-
 def _index(
     idx_i: Tensor,
     idx_j: Tensor,
@@ -748,16 +914,12 @@ def _index(
     if shift is not None:
         shift = shift.long()
         # Room for the difference of two shifts of the list.
-        base = 4 * int(shift.abs().max().item()) + 1 if n_pair else 1
-        code = (shift[:, 0] * base + shift[:, 1]) * base + shift[:, 2]
+        base = _shift_base(int(shift.abs().max().item())) if n_pair else 1
+        code = _encode_shift(shift, base)
 
     n_code = base**3
     span = n_point * n_point * n_code
-    if max(n_point, n_slot) > _IDX_MAX:
-        raise ValueError(
-            f"{n_point} points or {n_slot} slots cannot be numbered with "
-            "32-bit integers, as in the list."
-        )
+    _check_index_range(max(n_point, n_slot), "point/slot")
     if n_system * span >= 2**63:
         raise ValueError(
             f"The pairs of {n_point} atoms with shifts of up to "
@@ -776,7 +938,7 @@ def _index(
     other = torch.where(flip, idx_i, idx_j)
 
     # By system, then by key; the systems are already in order.
-    key = _key(centre, other, code, n_point, base)
+    key = _pair_key(centre, other, code, n_point, n_code)
     order = torch.argsort(system * span + key)
     key, centre, other, slot = (
         values[order] for values in (key, centre, other, slot)

@@ -21,7 +21,7 @@ Neighbour search: fused pair filter on the GPU
 The exact pair filter over candidate tile pairs (see
 :func:`tad_mctc.neighbor._pair_filter.filter_tile_pairs`) as two
 Triton kernels, the GPU counterpart of the native CPU filter
-(``_native_pairs.cpp``): a counting pass gives the number of pairs of every
+(``native_pairs.cpp``): a counting pass gives the number of pairs of every
 tile pair, a prefix sum over them the place of each tile pair's pairs in the
 output, and a writing pass computes the distances again and writes the pairs
 straight into the padded list.
@@ -52,22 +52,21 @@ from collections.abc import Callable
 
 import torch
 
-from ..typing import Tensor
-from ._distance_kernels import TRITON_AVAILABLE
+from ...typing import Tensor
+from . import triton as _triton
+from .triton import TRITON_DTYPES, TRITON_MAX_TILE
 
 __all__ = ["MAX_TILE", "applicable", "filter_pairs"]
 
 
-MAX_TILE = 64
+MAX_TILE = TRITON_MAX_TILE
 """The widest tile the kernels take: a program holds a square block of
 ``tile * tile`` candidates (rounded up to a power of two) in registers."""
-
-_DTYPES = (torch.float32, torch.float64)
 
 _WARPS = 4
 """Warps per program (one tile pair)."""
 
-if TRITON_AVAILABLE:  # pragma: no cover - needs CUDA and triton
+if _triton.is_available():  # pragma: no cover - needs CUDA and triton
     import triton
     import triton.language as tl
 
@@ -104,10 +103,8 @@ if TRITON_AVAILABLE:  # pragma: no cover - needs CUDA and triton
         pid = tl.program_id(0)
         if WRITE:
             cnt = tl.load(count_ptr + thr_index * n_tile_pair + pid)
-            base_off = tl.load(offset_ptr + pid)
-            run = (cnt > 0) & (base_off < capacity)
+            run = (cnt > 0) & (tl.load(offset_ptr + pid) < capacity)
         else:
-            base_off = 0
             run = True
 
         if run:
@@ -129,7 +126,7 @@ if TRITON_AVAILABLE:  # pragma: no cover - needs CUDA and triton
                 valid_ptr + tb * tile_width + offs, mask=in_tile, other=0
             )
 
-            # as in `_distance_kernels._pairwise_distance_squared_kernel`
+            # Direct coordinate subtraction in registers (no broadcast buffer).
             ax = tl.load(pos_ptr + ia * 3 + 0, mask=in_tile, other=0.0)
             ay = tl.load(pos_ptr + ia * 3 + 1, mask=in_tile, other=0.0)
             az = tl.load(pos_ptr + ia * 3 + 2, mask=in_tile, other=0.0)
@@ -148,6 +145,7 @@ if TRITON_AVAILABLE:  # pragma: no cover - needs CUDA and triton
             candidate = candidate & ((ta != tb) | (row < col))
 
             if WRITE:
+                base_off = tl.load(offset_ptr + pid)
                 thr = tl.load(thr_ptr + thr_index)
                 keep = candidate & (dist_sq <= thr)
                 flat = tl.reshape(keep.to(tl.int32), (BLOCK * BLOCK,))
@@ -203,10 +201,10 @@ def applicable(positions: Tensor, tile_width: int) -> bool:
     most :data:`MAX_TILE` atoms per tile.
     """
     return (
-        TRITON_AVAILABLE
-        and positions.device.type == "cuda"
-        and positions.dtype in _DTYPES
+        positions.device.type == "cuda"
+        and positions.dtype in TRITON_DTYPES
         and 0 < tile_width <= MAX_TILE
+        and _triton.is_available()
     )
 
 

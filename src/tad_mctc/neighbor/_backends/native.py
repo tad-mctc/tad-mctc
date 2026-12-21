@@ -18,7 +18,7 @@
 Neighbour search: optional native CPU acceleration
 ==================================================
 
-An OpenMP-parallel C++ implementation (:file:`_native_pairs.cpp`) of the
+An OpenMP-parallel C++ implementation (:file:`native_pairs.cpp`) of the
 per-candidate "filter down to exact atom pairs" step inside
 :func:`tad_mctc.neighbor._pair_filter.filter_tile_pairs`, opt-in and
 compiled lazily.
@@ -32,7 +32,7 @@ the Python-level loop dispatching one chunk at a time. mctc-lib's Fortran
 CSR neighbour list (``mctc-lib/src/mctc/csrlist/type.f90``,
 ``generate_hybrid``) avoids both: there is no filter-then-compact step,
 and a prefix sum over pair counts gives every writer its place in the
-output. :file:`_native_pairs.cpp` applies that idea to this library's own
+output. :file:`native_pairs.cpp` applies that idea to this library's own
 candidate structure (:class:`tad_mctc.neighbor._tiles.Tiles` and
 :func:`tad_mctc.neighbor._tiles.tile_pairs`) rather than mctc-lib's
 linked-cell grid: porting the grid too would replace a different,
@@ -40,7 +40,7 @@ already-measured front-end for no reason, so only the filter-and-compact
 body is replaced. Where mctc-lib's threads append to private buffers
 that are stitched together afterwards, the kernel here counts the pairs
 of every candidate tile pair first and then writes them straight into
-the output (see the comment at the top of :file:`_native_pairs.cpp`).
+the output (see the comment at the top of :file:`native_pairs.cpp`).
 
 Why it is opt-in, not a runtime dependency
 ------------------------------------------
@@ -56,7 +56,7 @@ of three ways:
   it), compiling it just-in-time if need be. A caller that selects it gets
   an error instead of the pure-Python path if it cannot be used.
 - ``TAD_MCTC_BUILD_NATIVE=1 pip install --no-build-isolation .`` builds
-  ``tad_mctc.neighbor._native_pairs_ext`` ahead of time, against the
+  ``tad_mctc.neighbor._backends._native_pairs_ext`` ahead of time, against the
   installed torch, as a normal compiled extension module installed
   alongside the package, via ``setup.py``'s ``ext_modules``/``cmdclass``.
   Building it is the request, so it is used without ``TAD_MCTC_NATIVE``.
@@ -82,7 +82,7 @@ build cache and every subsequent process just loads the cached ``.so``. On
 something rebuilt often (CI, an ephemeral container image), the pre-built
 module avoids that cost. :func:`load` tries importing it first.
 If it is not there, does not load, or was built from another source than
-the installed one (as after editing :file:`_native_pairs.cpp` in an
+the installed one (as after editing :file:`native_pairs.cpp` in an
 editable install), the JIT build replaces it with ``TAD_MCTC_NATIVE``, and
 the pure-Python path without.
 
@@ -111,7 +111,7 @@ build and to a ``TAD_MCTC_BUILD_NATIVE=1`` install; an already
 installed pre-built module is used as it is. Each set of flags gets its
 own JIT build, so runs with and without them do not recompile over each
 other. The added flags come before ``-fno-fast-math -ffp-contract=off``,
-which the kernel relies on (see :file:`_native_pairs.cpp`) and which they
+which the kernel relies on (see :file:`native_pairs.cpp`) and which they
 therefore cannot undo. A library built with ``-march=native`` crashes on
 an older CPU, and the JIT cache in ``~/.cache/torch_extensions`` may be
 shared between machines, for example through a cluster's home directory.
@@ -183,7 +183,7 @@ pairs, so this order is observable, not an internal detail:
 - Every threshold is compared against the same computed distance, so a
   pair within a smaller threshold is within every larger one too.
 - With ``padding``, the output has the capacity of ``_capacity_for`` in
-  :mod:`tad_mctc.neighbor.list`, the pairs first and the padding value
+  :mod:`tad_mctc.neighbor._pair_filter`, the pairs first and the padding value
   after them.
 
 ``test/test_neighbor/test_native.py`` checks this directly: build a
@@ -194,8 +194,9 @@ truncation path is exercised.
 Triangles
 ---------
 The extension also decodes the triangles of a triangle index, for
-:meth:`tad_mctc.neighbor.triangles.Triangles.chunk` with ``compact=True``
-(see :func:`triangles_native`). The Python path decodes every candidate
+:meth:`tad_mctc.neighbor.triangles.Triangles.chunk` with ``compact=True`` (see
+:func:`~tad_mctc.neighbor.triangles._triangles_native`). The Python path
+decodes every candidate
 and finds its closing side by a binary search over all keys, then keeps
 the triangles with ``nonzero``. The native op finds the closing sides of
 the candidates of one pair by a single binary search and a walk along the
@@ -207,8 +208,9 @@ differentiates exactly what it would on the Python path. It is used
 whenever the extension is requested and loads, for an index on the CPU.
 
 Without ``compact``, the same walk decodes all candidates of a chunk, the
-triangles and the others, value for value as the Python path does
-(:func:`triangle_candidates`): a fixed shape, so also under ``vmap`` and
+triangles and the others, value for value as the Python path does (see
+:func:`~tad_mctc.neighbor.triangles._triangle_candidates`): a fixed shape, so
+also under ``vmap`` and
 ``torch.compile``, which keeps it in its graph as a custom operator when
 :func:`is_available` is true at trace time.
 
@@ -243,33 +245,27 @@ import time
 import warnings
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
-from typing import Any, Literal, NamedTuple, Protocol
+from typing import Any, Literal, NamedTuple
 
 import torch
 
-from ..autograd.checks import is_vmapped
-from ..autograd.unwrap import outside_transforms
-from ..typing import Tensor
-from . import _native_flags
+from . import native_flags
 
 __all__ = [
     "BuildInfo",
     "SUPPORTED_DTYPES",
-    "atm_backend",
     "build_info",
     "is_available",
     "load",
     "reset_cache",
-    "triangle_candidates",
-    "triangles_native",
 ]
 
-_SOURCE_NAME = "_native_pairs.cpp"
+_SOURCE_NAME = "native_pairs.cpp"
 _SOURCE = os.path.join(os.path.dirname(__file__), _SOURCE_NAME)
 _PRECOMPILED = f"{__package__}._native_pairs_ext"
 
 # The positions' dtypes the kernel is compiled for, by its
-# `AT_DISPATCH_FLOATING_TYPES` in `_native_pairs.cpp`.
+# `AT_DISPATCH_FLOATING_TYPES` in `native_pairs.cpp`.
 SUPPORTED_DTYPES = (torch.float32, torch.float64)
 
 
@@ -468,7 +464,7 @@ class _NativeLoader:
     def source_digest(self) -> str | None:
         """Digest of the installed source, or ``None`` if unreadable."""
         data = self._probe.read_source()
-        return None if data is None else _native_flags.source_digest(data)
+        return None if data is None else native_flags.source_digest(data)
 
     def compiler(self) -> str | None:
         """Compiler named by ``CXX`` (resolved on ``PATH``), or ``None``."""
@@ -587,8 +583,8 @@ class _NativeLoader:
         compiler_path = self.compiler() or self._probe.which("c++")
         compiler = self.with_version(compiler_path)
         ninja = self.with_version(self._probe.which("ninja"))
-        extra = _native_flags.extra_cflags()
-        cflags = _native_flags.cflags(extra)
+        extra = native_flags.extra_cflags()
+        cflags = native_flags.cflags(extra)
         name = _jit_name(compiler, ninja, cflags)
 
         lock = self._probe.stale_lock(name)
@@ -651,7 +647,10 @@ class _NativeLoader:
                 stacklevel=3,
             )
             return None, BuildInfo(
-                "unavailable", cflags=cflags, error=_error_summary(error)
+                "unavailable",
+                cflags=cflags,
+                error=_error_summary(error),
+                compiler=compiler,
             )
 
         compiled_now = self._probe.getmtime(module.__file__) >= started
@@ -712,243 +711,3 @@ def build_info(selected: bool = False) -> BuildInfo:
     happened yet."""
     _, info = _LOADER.load(selected=selected)
     return info
-
-
-def triangles_native(
-    first: Tensor,
-    centre: Tensor,
-    other: Tensor,
-    code: Tensor | None,
-    key: Tensor,
-    base: Tensor,
-    *,
-    n_point: int,
-    start: int,
-    size: int,
-) -> Tensor | None:
-    """
-    Native (OpenMP, CPU-only) decoding of the triangles among the
-    candidates ``start`` to ``start + size`` of a triangle index, the
-    fields of :class:`~tad_mctc.neighbor.triangles.Triangles` (`code`
-    ``None`` for a molecule).
-
-    Returns
-    -------
-    Tensor | None
-        ``(6, n)``, ``torch.int64``: the atoms ``idx_c``, ``idx_j``,
-        ``idx_k`` and entries ``side_cj``, ``side_ck``, ``side_jk`` of
-        the `n` triangles, in the order of the candidates -- or ``None``
-        if the extension is not requested or did not load, the index is
-        not on the CPU, or execution is under ``vmap``; the caller then
-        decodes them in Python.
-    """
-    if first.device.type != "cpu" or is_vmapped(first):
-        return None
-
-    module = _load()
-    if module is None:
-        return None
-
-    with outside_transforms((first, centre, other, code, key, base)) as (
-        plain_first,
-        plain_centre,
-        plain_other,
-        plain_code,
-        plain_key,
-        plain_base,
-    ):
-        n_code = int(plain_base.item()) ** 3 if plain_code is not None else 1
-        return module.triangles_cpu(
-            plain_first,
-            plain_centre,
-            plain_other,
-            plain_code,
-            plain_key,
-            n_point,
-            n_code,
-            start,
-            size,
-        )
-
-
-@torch.library.custom_op(
-    "tad_mctc::triangle_candidates",
-    mutates_args=(),
-    schema=(
-        "(Tensor first, Tensor centre, Tensor other, Tensor? code, "
-        "Tensor key, Tensor base, int n_point, int start, int size) "
-        "-> (Tensor, Tensor)"
-    ),
-)
-def triangle_candidates(
-    first: Tensor,
-    centre: Tensor,
-    other: Tensor,
-    code: Tensor | None,
-    key: Tensor,
-    base: Tensor,
-    n_point: int,
-    start: int,
-    size: int,
-) -> tuple[Tensor, Tensor]:
-    """
-    Native (OpenMP, CPU-only) decoding of all candidates ``start`` to
-    ``start + size`` of a triangle index, the fields of
-    :class:`~tad_mctc.neighbor.triangles.Triangles` (`code` ``None`` for a
-    molecule): what :meth:`~tad_mctc.neighbor.triangles.Triangles.chunk`
-    computes without ``compact``, value for value. A custom operator, so
-    that ``vmap`` and ``torch.compile`` dispatch it directly once
-    :func:`is_available` is checked by the caller.
-
-    Returns
-    -------
-    tuple[Tensor, Tensor]
-        ``(6, size)``, ``torch.int64``: the atoms ``idx_c``, ``idx_j``,
-        ``idx_k`` and entries ``side_cj``, ``side_ck``, ``side_jk`` of the
-        candidates; and their ``valid``, ``(size,)``.
-    """
-    module = _load()
-    assert module is not None, "checked by the caller"
-    return module.triangle_candidates_cpu(
-        first,
-        centre,
-        other,
-        code,
-        key,
-        n_point,
-        int(base.item()) ** 3 if code is not None else 1,
-        start,
-        size,
-    )
-
-
-@triangle_candidates.register_fake
-def _(
-    first: Tensor,
-    centre: Tensor,
-    other: Tensor,
-    code: Tensor | None,
-    key: Tensor,
-    base: Tensor,
-    n_point: int,
-    start: int,
-    size: int,
-) -> tuple[Tensor, Tensor]:
-    return first.new_empty((6, size)), first.new_empty(size, dtype=torch.bool)
-
-
-@triangle_candidates.register_vmap
-def _(
-    info: Any,
-    in_dims: tuple[int | None, ...],
-    first: Tensor,
-    centre: Tensor,
-    other: Tensor,
-    code: Tensor | None,
-    key: Tensor,
-    base: Tensor,
-    n_point: int,
-    start: int,
-    size: int,
-) -> tuple[tuple[Tensor, Tensor], tuple[int, int]]:
-    # A stacked index (one per system, see `Triangles.build` on a stacked
-    # list), traced under `torch.compile`: each system's candidates in turn.
-    if info.batch_size == 0:
-        return (
-            first.new_empty((0, 6, size)),
-            first.new_empty((0, size), dtype=torch.bool),
-        ), (0, 0)
-
-    def system(t: Tensor | None, dim: int | None, i: int) -> Tensor | None:
-        return t if t is None or dim is None else t.select(dim, i)
-
-    tensors = (first, centre, other, code, key, base)
-    rows, valid = zip(
-        *(
-            triangle_candidates(
-                *(system(t, d, i) for t, d in zip(tensors, in_dims[:6])),
-                n_point,
-                start,
-                size,
-            )
-            for i in range(info.batch_size)
-        )
-    )
-    return (torch.stack(rows), torch.stack(valid)), (0, 0)
-
-
-class _TriangleKernelInput(Protocol):
-    """Triangle index surface needed by :class:`_NativeATM`."""
-
-    def _kernel_args(
-        self,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor, int, int]:
-        """Return unpacked index tensors and sizes for the native kernel."""
-
-
-class _NativeATM:
-    """CPU OpenMP ATM kernel adapter backed by the native C++ extension."""
-
-    def __init__(self, module: Any) -> None:
-        self._module = module
-
-    def forward(
-        self,
-        triangles: _TriangleKernelInput,
-        factors: Tensor,
-        *,
-        damped: bool,
-    ) -> Tensor:
-        energy: Tensor = self._module.atm_cpu(
-            *triangles._kernel_args(), factors, damped
-        )
-        return energy
-
-    def fused(
-        self,
-        triangles: _TriangleKernelInput,
-        factors: Tensor,
-        *,
-        damped: bool,
-    ) -> tuple[Tensor, Tensor]:
-        energy, ones = self._module.atm_fused_cpu(
-            *triangles._kernel_args(), factors, damped
-        )
-        return energy, ones
-
-    def backward(
-        self,
-        triangles: _TriangleKernelInput,
-        factors: Tensor,
-        grad: Tensor,
-        *,
-        damped: bool,
-    ) -> Tensor:
-        sums: Tensor = self._module.atm_backward_cpu(
-            *triangles._kernel_args(),
-            factors,
-            grad,
-            torch.are_deterministic_algorithms_enabled(),
-            damped,
-        )
-        return sums
-
-    def can_fuse(self) -> bool:
-        # Several threads add backward sums atomically; deterministically,
-        # backward runs on one thread while forward keeps its threads.
-        return (
-            not torch.are_deterministic_algorithms_enabled()
-        ) or torch.get_num_threads() == 1
-
-
-def atm_backend(
-    index: tuple[Tensor, ...], factors: tuple[Tensor, ...]
-) -> _NativeATM | None:
-    """CPU native ATM backend if applicable and loaded, else ``None``."""
-    if not all(t.device.type == "cpu" for t in (*index, *factors)):
-        return None
-    dtypes = {t.dtype for t in factors}
-    if len(dtypes) != 1 or not dtypes <= set(SUPPORTED_DTYPES):
-        return None
-    module = _load()
-    return None if module is None else _NativeATM(module)

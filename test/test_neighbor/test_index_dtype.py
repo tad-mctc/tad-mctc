@@ -36,19 +36,17 @@ from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.ncoord import cn_d3
 from tad_mctc.neighbor import (
     PairGeometry,
-    _native,
+    _index,
     gather_index,
     sum_over_neighborlist,
 )
 from tad_mctc.neighbor import pairs as pairs_module
-from tad_mctc.neighbor._pair_filter import (
-    _IDX_DTYPE,
-    _check_index_range,
-    _Padding,
-    filter_tile_pairs,
-)
+from tad_mctc.neighbor._backends import native as _native
+from tad_mctc.neighbor._index import _IDX_DTYPE, _check_index_range
+from tad_mctc.neighbor._pair_filter import _Padding, filter_tile_pairs
 from tad_mctc.neighbor._tiles import Tiles, tile_pairs
 from tad_mctc.neighbor.list import NeighborList, build_neighborlist
+from tad_mctc.neighbor.tile_triangles import TileTriangles
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
@@ -177,11 +175,11 @@ def test_transforms_match_int64_indices_exactly(
             return _pair_sum_from(source, st, p)
 
         if transform == "jacrev":
-            return jacrev(f)(st.positions)  # type: ignore[no-any-return]
+            return jacrev(f)(st.positions)
         if transform == "jacfwd":
-            return jacfwd(f)(st.positions)  # type: ignore[no-any-return]
+            return jacfwd(f)(st.positions)
         batch = torch.stack([st.positions, 1.01 * st.positions])
-        return torch.func.vmap(f)(batch)  # type: ignore[no-any-return]
+        return torch.func.vmap(f)(batch)
 
     _assert_same(run(nbl), run(view))
 
@@ -464,54 +462,32 @@ def test_check_index_range_is_a_pure_size_check() -> None:
         _check_index_range(2**40, "ghost pool")
 
 
-def test_a_build_beyond_the_index_range_raises(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The limit is lowered instead of allocating a huge system. The 16
-    atoms plus the phantom index exceed it."""
-    monkeypatch.setattr("tad_mctc.neighbor._pair_filter._IDX_MAX", 10)
+def test_index_range_guards_on_builds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lowering `_index._IDX_MAX` guards single, batched, and periodic builds
+    for both `NeighborList` and `TileTriangles`, while accepting exact fits."""
     st = _molecule()
-    assert st.numbers.shape[-1] > 10
+    n_mol = int(st.numbers.numel())
+    assert n_mol > 10
 
+    monkeypatch.setattr(_index, "_IDX_MAX", 10)
     with pytest.raises(ValueError, match="int32 maximum"):
         build_neighborlist(st, cutoff=6.0)
+    with pytest.raises(ValueError, match="int32 maximum"):
+        TileTriangles.build(st, cutoff=6.0)
 
-
-def test_a_batch_beyond_the_index_range_raises(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Each system fits, but the flattened batch (``b * nat + i``, plus
-    the phantom) does not."""
     batch = _molecule_batch()
-    nat = batch.numbers.shape[-1]
-    monkeypatch.setattr("tad_mctc.neighbor._pair_filter._IDX_MAX", 2 * nat)
-
+    monkeypatch.setattr(_index, "_IDX_MAX", 2 * batch.numbers.shape[-1])
     with pytest.raises(ValueError, match=str(batch.numbers.numel())):
         build_neighborlist(batch, cutoff=6.0)
 
-
-def test_a_ghost_pool_beyond_the_index_range_raises(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Few atoms, many images: the atom count passes, the ghost pool of the
-    periodic search does not."""
     cell = _cell()
-    n_atoms = int(cell.numbers.numel())
-    monkeypatch.setattr("tad_mctc.neighbor._pair_filter._IDX_MAX", n_atoms + 1)
-
+    monkeypatch.setattr(_index, "_IDX_MAX", int(cell.numbers.numel()) + 1)
     with pytest.raises(ValueError, match="ghost pool"):
         build_neighborlist(cell, cutoff=12.0)
 
-
-def test_the_limit_itself_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
-    st = _molecule()
-    monkeypatch.setattr(
-        "tad_mctc.neighbor._pair_filter._IDX_MAX", int(st.numbers.numel())
-    )
-
+    monkeypatch.setattr(_index, "_IDX_MAX", n_mol)
     nbl = build_neighborlist(st, cutoff=6.0)
-
-    assert int(nbl.idx_i.max()) == int(st.numbers.numel())
+    assert int(nbl.idx_i.max()) == n_mol
 
 
 @pytest.mark.native
@@ -586,7 +562,7 @@ def test_an_int64_list_beyond_the_range_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     built = build_neighborlist(_molecule(), cutoff=6.0)
-    monkeypatch.setattr("tad_mctc.neighbor._pair_filter._IDX_MAX", 5)
+    monkeypatch.setattr(_index, "_IDX_MAX", 5)
 
     with pytest.raises(ValueError, match="int32 maximum"):
         NeighborList.create(

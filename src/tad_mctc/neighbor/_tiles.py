@@ -61,6 +61,8 @@ import torch
 
 from ..batch.sorting import rank_in_groups
 from ..typing import Tensor
+from ._index import box_distance_squared
+from .cell import _integer_box, _is_forward
 
 __all__ = ["Tiles", "tile_pairs"]
 
@@ -431,49 +433,6 @@ def _ragged_runs(lengths: Tensor) -> tuple[Tensor, Tensor]:
     return owner, rank_in_groups(owner, lengths)
 
 
-def _is_forward(shifts: Tensor) -> Tensor:
-    """
-    Whether each integer image shift, shape ``(n, 3)``, is the zero shift
-    or points *forward*: its first non-zero component is positive.
-
-    For every non-zero shift ``n``, exactly one of ``n`` and ``-n`` is
-    forward. :func:`._search._ghost_pool` relies on this to find every bond once,
-    and :func:`tile_pairs` to find every tile pair once.
-    """
-    x, y, z = shifts.unbind(-1)
-    forward_x = x > 0
-    forward_y = (x == 0) & (y > 0)
-    forward_z_or_zero = (x == 0) & (y == 0) & (z >= 0)
-    return forward_x | forward_y | forward_z_or_zero
-
-
-def _integer_box(
-    half_widths: tuple[int, int, int],
-    *,
-    device: torch.device | None = None,
-) -> Tensor:
-    """
-    Every integer offset from ``-half_widths`` to ``half_widths`` per axis,
-    in row-major order (the first axis varies slowest).
-
-    Parameters
-    ----------
-    half_widths : tuple[int, int, int]
-        Three non-negative integers.
-    device : torch.device | None, optional
-        Device of the output. Defaults to ``None``.
-
-    Returns
-    -------
-    Tensor
-        Offsets, shape ``(prod(2 * half_widths + 1), 3)``.
-    """
-    axis_ranges = [
-        torch.arange(-width, width + 1, device=device) for width in half_widths
-    ]
-    return torch.cartesian_prod(*axis_ranges)
-
-
 def tile_pairs(
     tiles: Tiles, cutoff: float, anchors: Tensor | None = None
 ) -> tuple[Tensor, Tensor]:
@@ -603,9 +562,9 @@ def tile_pairs(
 
     # Exact bounding-box separation: the closest possible distance between
     # the two boxes along each axis, zero if they overlap on that axis.
-    gap = (tiles.lo[a] - tiles.hi[b]).clamp_min(0.0)
-    gap = gap + (tiles.lo[b] - tiles.hi[a]).clamp_min(0.0)
-    gap_squared = (gap * gap).sum(-1)
+    gap_squared = box_distance_squared(
+        tiles.lo[a], tiles.hi[a], tiles.lo[b], tiles.hi[b]
+    )
 
     keep_within_cutoff = gap_squared <= cutoff * cutoff
     return a[keep_within_cutoff], b[keep_within_cutoff]

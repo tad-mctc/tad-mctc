@@ -16,11 +16,11 @@
 # limitations under the License.
 """
 Test the optional native (OpenMP, CPU-only) neighbour-list filter
-(`tad_mctc.neighbor._native`) against the pure-Python path it stands in
+(`tad_mctc.neighbor._backends.native`) against the pure-Python path it stands in
 for, and that `build_neighborlist` picks it up transparently on CPU where
 it is available.
 
-See `tad_mctc.neighbor._native`'s module docstring for the exact-output
+See `tad_mctc.neighbor._backends.native`'s module docstring for the exact-output
 contract these tests check: same pairs, same order, for every threshold,
 including the truncation path a too-small `capacity` exercises.
 """
@@ -40,8 +40,9 @@ import torch
 import torch.utils.cpp_extension
 
 from tad_mctc.io.structure import pack_structures
-from tad_mctc.neighbor import _native, _native_flags
-from tad_mctc.neighbor._native import _NativeLoader, _Probe
+from tad_mctc.neighbor._backends import native as _native
+from tad_mctc.neighbor._backends import native_flags as _native_flags
+from tad_mctc.neighbor._backends.native import _NativeLoader, _Probe
 from tad_mctc.neighbor._pair_filter import _Padding, filter_tile_pairs
 from tad_mctc.neighbor._tiles import Tiles, tile_pairs
 from tad_mctc.neighbor.list import build_neighborlist, build_neighborlists
@@ -409,7 +410,7 @@ def test_a_precompiled_module_of_another_source_is_reported() -> None:
     assert module is fake_jit
     assert info.origin == "jit"
     assert info.error == (
-        "pre-built module: built from another _native_pairs.cpp"
+        "pre-built module: built from another native_pairs.cpp"
     )
 
 

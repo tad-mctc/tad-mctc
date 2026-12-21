@@ -16,9 +16,9 @@
 // limitations under the License.
 //
 // OpenMP-parallel equivalent of the per-candidate filter-and-compact body
-// in `tad_mctc.neighbor.list._atom_pairs_within_thresholds` (the
+// in `tad_mctc.neighbor._pair_filter.filter_tile_pairs` (the
 // `kernel.compute` -> `keep` -> `nonzero` -> two fancy-index gathers
-// sequence). See `_native.py`'s module docstring for why this exists, why
+// sequence). See `native.py`'s module docstring for why this exists, why
 // it is optional, and exactly what output it must reproduce.
 //
 // The search runs in two passes over the candidate tile pairs:
@@ -695,7 +695,7 @@ class NoSpinningAfterRegions {
 
 // Number of slots of a padded output holding `n_found` pairs: `capacity`
 // if fixed, otherwise `n_found` rounded up to a multiple of `bucket`, but
-// at least `minimum`. The same rule as `_capacity_for` in `list.py`.
+// at least `minimum`. The same rule as `_capacity_for` in `_pair_filter.py`.
 int64_t capacity_for(
   int64_t n_found,
   std::optional<int64_t> capacity,
@@ -1796,7 +1796,7 @@ std::tuple<torch::Tensor, torch::Tensor> atm_fused_cpu(
 }
 
 // Digest of this file, set by the ahead-of-time build in `setup.py` (see
-// `_native_flags.source_digest`), so that `_native.py` can tell whether the
+// `native_flags.source_digest`), so that `native.py` can tell whether the
 // module was built from the installed source. Empty in a just-in-time
 // build, which PyTorch recompiles whenever the source changes.
 #ifndef TAD_MCTC_SOURCE_DIGEST

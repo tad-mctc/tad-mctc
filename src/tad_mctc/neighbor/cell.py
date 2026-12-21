@@ -29,7 +29,8 @@ active Gram metric
 
 .. math::
 
-    G = A_{\\mathrm{act}} A_{\\mathrm{act}}^T + \\operatorname{diag}(\\neg \\text{periodic}),
+    G = A_{\\mathrm{act}} A_{\\mathrm{act}}^T
+        + \\operatorname{diag}(\\neg \\text{periodic}),
 
 which is symmetric positive definite iff the active rows are linearly
 independent.
@@ -81,11 +82,78 @@ _REDUCE_TOL = 1e-12
 
 
 def check_cutoff(cutoff: float, name: str = "cutoff") -> None:
-    """Reject boolean, non-finite, or negative distance radii."""
-    if isinstance(cutoff, bool) or not math.isfinite(cutoff) or cutoff < 0.0:
+    """Reject boolean, non-numeric, non-finite, or negative distance radii."""
+    if (
+        isinstance(cutoff, bool)
+        or not isinstance(cutoff, (int, float))
+        or not math.isfinite(cutoff)
+        or cutoff < 0.0
+    ):
         raise ValueError(
             f"`{name}` must be finite and non-negative, got {cutoff!r}."
         )
+
+
+def _check_shift_count(rep: tuple[int, int, int]) -> None:
+    """Reject invalid or overflowing per-axis lattice repetition counts."""
+    if len(rep) != 3 or any(
+        isinstance(r, bool) or not isinstance(r, int) or r < 0 for r in rep
+    ):
+        raise ValueError(
+            "Lattice repetition counts must be three non-negative integers, "
+            f"got {rep!r}."
+        )
+
+    n_shifts = math.prod(2 * r + 1 for r in rep)
+    if n_shifts > _MAX_SHIFTS:
+        raise ValueError(
+            f"Number of lattice shifts ({n_shifts}) for repetitions {rep} "
+            f"exceeds the integer range ({_MAX_SHIFTS})."
+        )
+
+
+def _is_forward(shifts: Tensor) -> Tensor:
+    """
+    Whether each integer image shift, shape ``(n, 3)``, is the zero shift
+    or points *forward*: its first non-zero component is positive.
+
+    For every non-zero shift ``n``, exactly one of ``n`` and ``-n`` is
+    forward. :func:`._search._ghost_pool` relies on this to find every bond
+    once, :func:`._tiles.tile_pairs` to find every tile pair once, and
+    :mod:`.tile_triangles` for canonical periodic self-tile shifts.
+    """
+    x, y, z = shifts.unbind(-1)
+    forward_x = x > 0
+    forward_y = (x == 0) & (y > 0)
+    forward_z_or_zero = (x == 0) & (y == 0) & (z >= 0)
+    return forward_x | forward_y | forward_z_or_zero
+
+
+def _integer_box(
+    half_widths: tuple[int, int, int],
+    *,
+    device: torch.device | None = None,
+) -> Tensor:
+    """
+    Every integer offset from ``-half_widths`` to ``half_widths`` per axis,
+    in row-major order (the first axis varies slowest).
+
+    Parameters
+    ----------
+    half_widths : tuple[int, int, int]
+        Three non-negative integers.
+    device : torch.device | None, optional
+        Device of the output. Defaults to ``None``.
+
+    Returns
+    -------
+    Tensor
+        Offsets, shape ``(prod(2 * half_widths + 1), 3)``.
+    """
+    axis_ranges = [
+        torch.arange(-width, width + 1, device=device) for width in half_widths
+    ]
+    return torch.cartesian_prod(*axis_ranges)
 
 
 def active_lattice(lattice: Tensor, periodic: Tensor) -> Tensor:

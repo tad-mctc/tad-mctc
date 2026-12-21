@@ -1,0 +1,475 @@
+# This file is part of tad-mctc.
+#
+# SPDX-Identifier: Apache-2.0
+# Copyright (C) 2024 Grimme Group
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""
+Neighbour search: shared index schema, shift coding, and build snapshots
+========================================================================
+
+Internal leaf helpers shared across :mod:`.list`, :mod:`.triangles`,
+:mod:`.tile_triangles`, :mod:`._search`, and :mod:`._pair_filter`:
+
+* Narrow integer storage schema (:data:`_IDX_DTYPE`, :data:`_IDX_MAX`,
+  :data:`_SHIFT_DTYPE`, derived bytes-per-slot, range guards, and build hook
+  types).
+* Canonical 64-bit shift and pair-key coding (:func:`_shift_base`,
+  :func:`_encode_shift`, :func:`_pair_key`).
+* Rank-agnostic zero-stride :meth:`~tad_mctc.tree.Node.to` conversion
+  (:func:`convert_broadcast_child`).
+* Build-snapshot validation, compatibility, and staleness helpers shared by
+  :class:`~tad_mctc.neighbor.list.NeighborList` and
+  :class:`~tad_mctc.neighbor.tile_triangles.TileTriangles`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+import torch
+
+from ..autograd.checks import is_active_transform
+from ..autograd.unwrap import outside_transforms
+from ..batch import real_atoms
+from ..convert.pytorch import normalize_device
+from ..math import squared_norm
+from ..tree import Node
+from ..typing import Tensor
+from .cell import check_cutoff
+
+if TYPE_CHECKING:
+    from ..io.structure import Structure
+
+__all__ = [
+    "SearchKernelName",
+    "StageHook",
+    "_BuildSnapshot",
+    "_CAPACITY_BUCKET",
+    "_IDX_DTYPE",
+    "_IDX_MAX",
+    "_MOLECULAR_BYTES_PER_SLOT",
+    "_PERIODIC_BYTES_PER_SLOT",
+    "_SEARCH_KERNELS",
+    "_SHIFT_DTYPE",
+    "_THRESHOLD_SLACK",
+    "_bucket_capacity",
+    "_check_index_range",
+    "_check_shift_range",
+    "_encode_shift",
+    "_no_stage_hook",
+    "_pair_key",
+    "_shift_base",
+    "box_distance_squared",
+    "check_snapshot_compatible",
+    "convert_broadcast_child",
+    "snapshot_stale",
+    "squared_threshold",
+    "validate_build_snapshot",
+]
+
+
+SearchKernelName = Literal["native", "triton", "baddbmm", "broadcast"]
+"""
+The kernels a neighbour-list build can be told to use with its
+``distance_kernel`` argument: the native CPU extension (``"native"``,
+see :mod:`._backends.native`), the fused CUDA Triton pair filter (``"triton"``,
+see :mod:`._backends.triton_pairs`), or the chunked PyTorch filters
+(``"baddbmm"`` and ``"broadcast"``, see :mod:`._pair_filter`).
+"""
+
+_SEARCH_KERNELS: tuple[SearchKernelName, ...] = (
+    "native",
+    "triton",
+    "baddbmm",
+    "broadcast",
+)
+
+# Pair counts are rounded up to a multiple of this many slots, so that a
+# trajectory whose pair count wobbles from step to step reuses one
+# compiled graph instead of recompiling on every rebuild.
+_CAPACITY_BUCKET = 4096
+
+# Dtype in which atom and pair indices are stored (`int32`, 4 B per index
+# instead of 8, taking a molecular list from 17 to 9 bytes per capacity slot).
+# Consumers widen slices lazily via `gather_index` on PyTorch < 2.8.
+_IDX_DTYPE = torch.int32
+
+# Largest value stored in `_IDX_DTYPE`: the phantom atom index (flattened atom
+# count) or periodic ghost-pool size. Read at call time by `_check_index_range`
+# so tests can lower it without allocating a huge system.
+_IDX_MAX = torch.iinfo(_IDX_DTYPE).max
+
+# Dtype of stored periodic image shifts (`int16`, covering [-32768, 32767]
+# cells). Checked by `_check_shift_range` before narrowing so unwrapped cells
+# never wrap silently.
+_SHIFT_DTYPE = torch.int16
+
+# Exact bytes per padded `NeighborList` capacity slot: `idx_i` + `idx_j` +
+# `mask`, plus 3 x `_SHIFT_DTYPE` for periodic lists (molecular lists store a
+# zero-stride single-row shift view).
+_MOLECULAR_BYTES_PER_SLOT = 2 * _IDX_DTYPE.itemsize + torch.bool.itemsize
+_PERIODIC_BYTES_PER_SLOT = _MOLECULAR_BYTES_PER_SLOT + 3 * _SHIFT_DTYPE.itemsize
+
+# Relative slack, in units of the machine epsilon of the positions' dtype,
+# on a squared distance threshold. Different distance kernels (the `baddbmm`
+# expansion, broadcast difference, Triton, native C++) round a pair right at
+# a threshold to either side; the slack makes all of them keep such a pair,
+# while consumers wanting an exact cutoff re-mask with their own distances.
+_THRESHOLD_SLACK: float = 8.0
+
+
+def squared_threshold(threshold: float, dtype: torch.dtype) -> float:
+    """
+    The squared `threshold` that a squared distance is compared against, with
+    a few ulps of slack (see :data:`_THRESHOLD_SLACK`) so that the result at a
+    tie does not depend on the distance kernel.
+    """
+    slack = _THRESHOLD_SLACK * torch.finfo(dtype).eps
+    return float(threshold) * float(threshold) * (1.0 + slack)
+
+
+@torch.no_grad()
+def box_distance_squared(
+    lo_a: Tensor, hi_a: Tensor, lo_b: Tensor, hi_b: Tensor
+) -> Tensor:
+    """Squared Euclidean separation between axis-aligned bounding boxes along
+    the trailing coordinate axis (zero when overlapping)."""
+    d_lo = (lo_a - hi_b).clamp_min_(0.0)
+    d_hi = (lo_b - hi_a).clamp_min_(0.0)
+    return squared_norm(d_lo.add_(d_hi))
+
+
+class StageHook(Protocol):
+    """Context manager factory entered around one labelled step of a
+    neighbour-list build (see :func:`.list.build_neighborlists`)."""
+
+    def __call__(self, label: str) -> contextlib.AbstractContextManager[object]:
+        """Return a context manager wrapping build stage ``label``."""
+
+
+def _no_stage_hook(label: str) -> contextlib.AbstractContextManager[None]:
+    """The default stage hook: runs each step as it is."""
+    del label
+    return contextlib.nullcontext()
+
+
+def _bucket_capacity(n: int) -> int:
+    """`n` rounded up to a sixteenth of its power of two, so that a count
+    that varies by a few percent between rebuilds keeps its capacity."""
+    step = max(1, 1 << max(0, n.bit_length() - 5))
+    return -(-n // step) * step
+
+
+def _check_index_range(max_index: int, what: str = "atom") -> None:
+    """
+    Raise ``ValueError`` if ``max_index`` does not fit :data:`_IDX_DTYPE`.
+
+    Reads :data:`_IDX_MAX` at call time so tests can exercise the guard
+    without allocating a billion-atom system.
+    """
+    if max_index > _IDX_MAX:
+        raise ValueError(
+            f"The largest {what} index of this index would be {max_index}, "
+            f"above the 32-bit int32 maximum ({_IDX_MAX}) that `{_IDX_DTYPE}` "
+            "can store."
+        )
+
+
+def _check_shift_range(
+    shifts: Tensor, what: str = "image shift"
+) -> tuple[int, int] | None:
+    """Raise ``ValueError`` unless every entry of `shifts` fits the signed
+    range of :data:`_SHIFT_DTYPE`. Returns ``(low, high)`` when evaluated,
+    else ``None`` (for empty or already-`_SHIFT_DTYPE` inputs)."""
+    if shifts.numel() == 0 or shifts.dtype == _SHIFT_DTYPE:
+        return None
+
+    shift_min = torch.iinfo(_SHIFT_DTYPE).min
+    shift_max = torch.iinfo(_SHIFT_DTYPE).max
+    # Both bounds are checked in one device sync because signed `int16` is
+    # asymmetric: `-32768` fits, `+32768` does not.
+    lowest, highest = torch.aminmax(shifts)
+    low, high = torch.stack((lowest, highest)).tolist()
+    if low < shift_min or high > shift_max:
+        bad = low if low < shift_min else high
+        raise ValueError(
+            f"Periodic {what} {bad} lies outside what `{_SHIFT_DTYPE}` "
+            f"(range [{shift_min}, {shift_max}]) can hold. Wrap `positions` "
+            "into the cell or check `lattice` and `cutoff`."
+        )
+
+    return int(low), int(high)
+
+
+def _shift_base(max_shift: int) -> int:
+    """Odd shift-code radix with room for the difference of two shifts."""
+    return 4 * max_shift + 1
+
+
+def _encode_shift(shift: Tensor, base: int) -> Tensor:
+    """Linear integer code ``(s0 * base + s1) * base + s2`` for ``(n, 3)``
+    integer shifts."""
+    return (shift[:, 0] * base + shift[:, 1]) * base + shift[:, 2]
+
+
+def _pair_key(
+    low: Tensor,
+    high: Tensor,
+    code: Tensor | None,
+    n_point: int,
+    n_code: Tensor | int,
+) -> Tensor:
+    """Unique canonical 64-bit key for pair ``(low, high, code)``."""
+    key = low * n_point + high
+    if code is None:
+        return key
+    return key * n_code + (code + (n_code - 1) // 2)
+
+
+def convert_broadcast_child(
+    node: Node,
+    name: str,
+    value: Any,
+    device: torch.device | str | None,
+    dtype: torch.dtype | None,
+    *,
+    zero_trailing: tuple[int, ...] | None = None,
+) -> Any:
+    """Convert one child field for :meth:`Node.to`, preserving zero-stride
+    broadcast storage on all-zero molecular shift/code fields.
+
+    When `zero_trailing` is provided, moving to another device creates a fresh
+    zero-stride view of shape ``value.shape`` directly (even if `value` was
+    previously materialized by ``torch.stack``).
+    """
+    if (
+        zero_trailing is not None
+        and isinstance(value, Tensor)
+        and device is not None
+    ):
+        target = normalize_device(device)
+        if target != value.device:
+            base_shape = zero_trailing if zero_trailing else (1,)
+            zero = torch.zeros(base_shape, dtype=value.dtype, device=target)
+            return zero.expand(value.shape)
+
+    return Node._convert_child(node, name, value, device, dtype)
+
+
+class _BuildSnapshot(Protocol):
+    """Read-only structural view of the 8 build-snapshot fields shared by
+    :class:`~tad_mctc.neighbor.list.NeighborList` and
+    :class:`~tad_mctc.neighbor.tile_triangles.TileTriangles`."""
+
+    @property
+    def build_positions(self) -> Tensor:
+        """Detached snapshot of atomic positions at build time."""
+
+    @property
+    def build_real_mask(self) -> Tensor:
+        """Detached boolean mask of real (non-padding) atoms at build time."""
+
+    @property
+    def build_lattice(self) -> Tensor | None:
+        """Detached snapshot of lattice vectors, or ``None`` if molecular."""
+
+    @property
+    def periodic_axes(self) -> Tensor | None:
+        """Boolean mask of periodic axes, or ``None`` if molecular."""
+
+    @property
+    def cutoff(self) -> float:
+        """Real-space cutoff radius the index was built for."""
+
+    @property
+    def skin(self) -> float:
+        """Extra Verlet skin radius searched beyond ``cutoff``."""
+
+    @property
+    def periodic(self) -> bool:
+        """Whether the index was built with periodic boundary conditions."""
+
+    @property
+    def numbers_shape(self) -> tuple[int, ...]:
+        """Shape of ``structure.numbers`` at build time."""
+
+
+def validate_build_snapshot(index: _BuildSnapshot, *, label: str) -> None:
+    """Validate structural invariants of the 8 build-snapshot fields."""
+    if index.periodic != (index.build_lattice is not None):
+        raise ValueError(
+            f"`periodic` is {index.periodic}, but `build_lattice` is "
+            f"{'set' if index.build_lattice is not None else 'None'}; "
+            f"`{label}` is periodic exactly if it was built with a lattice."
+        )
+
+    pos_atoms = tuple(index.build_positions.shape[:-1])
+    if index.numbers_shape != pos_atoms:
+        raise ValueError(
+            f"`numbers_shape` {index.numbers_shape} does not match "
+            f"`build_positions`, whose atoms have shape {pos_atoms}."
+        )
+
+    if index.build_real_mask.dtype != torch.bool:
+        raise ValueError("`build_real_mask` must have dtype `bool`.")
+
+    if tuple(index.build_real_mask.shape) != index.numbers_shape:
+        raise ValueError(
+            "`build_real_mask` shape does not match the atoms the index was "
+            "built for."
+        )
+
+    if (
+        index.periodic_axes is not None
+        and index.periodic_axes.dtype != torch.bool
+    ):
+        raise ValueError("`periodic_axes` must have dtype `bool`.")
+
+
+def check_snapshot_compatible(
+    index: _BuildSnapshot,
+    structure: Structure,
+    cutoff: float,
+    *,
+    label: str,
+    kind: str,
+) -> None:
+    """Raise ``ValueError`` unless `index`'s build snapshot is compatible with
+    `structure` and `cutoff`."""
+    if tuple(structure.numbers.shape) != index.numbers_shape:
+        raise ValueError(
+            f"`{label}` was built for atoms of shape {index.numbers_shape}, "
+            "but `structure.numbers` has shape "
+            f"{tuple(structure.numbers.shape)}; rebuild it from this "
+            "`Structure`."
+        )
+
+    real_mask = real_atoms(structure.numbers)
+    if not (
+        is_active_transform(real_mask)
+        or is_active_transform(index.build_real_mask)
+    ):
+        with outside_transforms((real_mask, index.build_real_mask)) as (
+            mask_val,
+            build_real_mask,
+        ):
+            build_real_mask = build_real_mask.to(mask_val.device)
+            if bool((mask_val != build_real_mask).any()):
+                raise ValueError(
+                    "`structure.numbers` has a different real-atom mask than "
+                    f"this `{label}`; rebuild it after changing padding."
+                )
+
+    if index.periodic and structure.lattice is None:
+        raise ValueError(
+            f"`{label}` was built with a lattice, but `structure.lattice` is "
+            "`None`; use the `Structure` it was built from."
+        )
+    if not index.periodic and structure.lattice is not None:
+        raise ValueError(
+            f"`structure.lattice` is set, but `{label}` is a molecular "
+            f"{kind} (built without a lattice); rebuild it from this "
+            "`Structure`."
+        )
+
+    check_cutoff(cutoff, "cutoff")
+    if index.cutoff < cutoff:
+        raise ValueError(
+            f"`{label}.cutoff` ({index.cutoff}) is smaller than the "
+            f"consumer's cutoff ({cutoff}); rebuild it with at least this "
+            "cutoff."
+        )
+
+    if not index.periodic:
+        return
+
+    periodic = structure.periodic
+    assert periodic is not None and index.periodic_axes is not None
+    if is_active_transform(periodic) or is_active_transform(
+        index.periodic_axes
+    ):
+        return
+
+    with outside_transforms((periodic, index.periodic_axes)) as (
+        periodic_val,
+        list_axes,
+    ):
+        list_axes = list_axes.to(periodic_val.device)
+        if bool((periodic_val != list_axes).any()):
+            raise ValueError(
+                f"`{label}.periodic_axes` ({list_axes.tolist()}) differ from "
+                f"the structure's periodic axes ({periodic_val.tolist()}); "
+                "rebuild it from this `Structure`."
+            )
+
+
+@torch.no_grad()
+def snapshot_stale(
+    index: _BuildSnapshot, structure: Structure, *, label: str
+) -> Tensor:
+    """Whether `index` should be rebuilt for `structure`."""
+    positions = structure.positions
+    if index.skin == 0.0:
+        return torch.tensor(True, device=positions.device)
+
+    real_mask = real_atoms(structure.numbers)
+    if tuple(real_mask.shape) != index.numbers_shape:
+        return torch.tensor(True, device=positions.device)
+
+    real_mask_dev = real_mask.to(positions.device)
+    real_mask_changed = (
+        real_mask_dev != index.build_real_mask.to(positions.device)
+    ).any()
+
+    displacement = positions - index.build_positions.to(positions.device)
+    displacement = torch.where(real_mask_dev.unsqueeze(-1), displacement, 0.0)
+    lattice_changed = torch.tensor(False, device=positions.device)
+
+    if index.periodic:
+        lattice = structure.lattice
+        if lattice is None:
+            raise ValueError(
+                f"`structure.lattice` is `None`, but `{label}` is periodic; "
+                "pass the current state of the `Structure` it was built from."
+            )
+
+        periodic = structure.periodic
+        assert (
+            periodic is not None
+            and index.periodic_axes is not None
+            and index.build_lattice is not None
+        ), "a periodic index always records its axes and lattice"
+
+        list_axes = index.periodic_axes.to(lattice.device)
+        periodic_changed = torch.any(periodic != list_axes)
+        active = list_axes.unsqueeze(-1)
+        build_lattice = index.build_lattice.to(lattice.device)
+        lattice_changed = periodic_changed | torch.any(
+            torch.where(active, lattice != build_lattice, False)
+        )
+    elif structure.lattice is not None:
+        raise ValueError(
+            f"`structure.lattice` is set, but `{label}` is molecular; "
+            "pass the current state of the `Structure` it was built from."
+        )
+
+    if displacement.numel() == 0:
+        drift = positions.new_zeros(())
+    else:
+        drift = displacement.norm(dim=-1).max()
+
+    # Negate `<=` rather than using `>` so non-finite real-atom drifts
+    # (`NaN`/`Inf`) evaluate to `True` (stale) instead of silently fresh.
+    return (~(drift <= index.skin / 2)) | lattice_changed | real_mask_changed

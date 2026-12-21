@@ -72,6 +72,20 @@ NeighborListMode = Literal["graph", "recompute"]
 backward; ``"recompute"`` checkpoints each chunk so memory stays bounded by one
 chunk."""
 
+_VALID_MODES: tuple[NeighborListMode, ...] = ("graph", "recompute")
+
+
+def validate_neighborlist_mode(mode: NeighborListMode) -> None:
+    """Raise ``ValueError`` unless ``mode`` is ``"graph"`` or ``"recompute"``."""
+    if mode not in _VALID_MODES:
+        raise ValueError(
+            "`mode` must be either 'graph' or 'recompute', got "
+            f"'{mode}'. 'recompute' checkpoints the pair loop and is not "
+            "compatible with `vmap`, which raises `RuntimeError: You "
+            "tried to vmap over _NoopSaveInputs`."
+        )
+
+
 # The sparse pair loop evaluates a neighbour list in chunks of this many pairs
 # (see `_chunk_size`). Unchunked, it materialises a dozen pair-sized
 # temporaries. On CPU, a buffer beyond glibc's 32 MiB mmap threshold is fresh
@@ -359,7 +373,7 @@ class PairGeometry:
         elif self.system_lattice_columns is not None:
             sys_cols = self.system_lattice_columns
             system = torch.div(
-                idx_i, self.atoms_per_system, rounding_mode="trunc"
+                idx_i, max(self.atoms_per_system, 1), rounding_mode="trunc"
             )
 
             def _system_entry(m: int, k: int) -> Tensor:
@@ -438,8 +452,9 @@ def sum_over_neighborlist(
         on PyTorch 2.8 and later, ``int64`` before.
     positions : Tensor
         Cartesian coordinates of the flattened batch, ``(total_atoms, 3)``.
-        Sets the device, the dtype and the chunk size, and ties the result
-        to the graph of the positions.
+        Sets the device, the dtype, ``total_atoms``, and the chunk size (the
+        guaranteed at-least-one chunk call to ``pair_contributions`` keeps
+        the result attached to the autograd graph on empty lists).
     mode : NeighborListMode, optional
         ``"graph"`` keeps every chunk's intermediates for the backward
         pass; ``"recompute"`` checkpoints each chunk and recomputes it
@@ -450,7 +465,20 @@ def sum_over_neighborlist(
     -------
     Tensor
         The per-atom sums, shape ``(total_atoms,)``.
+
+    Raises
+    ------
+    ValueError
+        If ``mode`` is unknown or ``positions`` does not have shape
+        ``(total_atoms, 3)``.
     """
+    validate_neighborlist_mode(mode)
+    if positions.ndim != 2 or positions.shape[-1] != 3:
+        raise ValueError(
+            "Expected flattened `positions` of shape `(total_atoms, 3)`, got "
+            f"{tuple(positions.shape)}."
+        )
+
     total_atoms = positions.shape[0]
 
     # `capacity` is a plain Python int (a tensor's shape is always static),
@@ -479,8 +507,9 @@ def sum_over_neighborlist(
         if mode == "recompute":
             # Recomputed in the backward pass instead of stored, so memory
             # stays at one chunk.
+            checkpoint_fn = torch.utils.checkpoint.checkpoint
             to_i, to_j = (
-                torch.utils.checkpoint.checkpoint(  # pyright: ignore[reportGeneralTypeIssues]
+                checkpoint_fn(  # pyright: ignore[reportGeneralTypeIssues]
                     pair_contributions,
                     chunk_i,
                     chunk_j,

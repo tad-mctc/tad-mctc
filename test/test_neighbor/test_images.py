@@ -294,7 +294,7 @@ def test_periodic_shifts_rejects_invalid_fields(
     """`PeriodicShifts` rejects malformed `shifts` or `periodic_axes`."""
     shifts = (
         torch.zeros(1, 3, dtype=torch.double, device=DEVICE)
-        if shifts_spec == "float"
+        if isinstance(shifts_spec, str)
         else torch.zeros(shifts_spec, dtype=torch.long, device=DEVICE)
     )
     periodic = torch.tensor(periodic_spec, device=DEVICE)
@@ -717,6 +717,13 @@ def test_check_compatible_skips_under_vmap() -> None:
         positions.unsqueeze(0), lat_small.unsqueeze(0), per_3d.unsqueeze(0)
     )
     assert torch.allclose(out, positions.square().sum().unsqueeze(0))
+
+    # `count_image_rings` rejects `vmap`-batched lattice via `outside_transforms`.
+    def rings_of_lat(lat: Tensor) -> Tensor:
+        return torch.tensor(count_image_rings(lat, per_3d, 8.0), device=DEVICE)
+
+    with pytest.raises(RuntimeError, match="vmap"):
+        vmap(rings_of_lat)(lat_small.unsqueeze(0))
 
 
 def test_wrap_subspace_batched_matches_vmap() -> None:

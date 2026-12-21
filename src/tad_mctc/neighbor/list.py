@@ -88,22 +88,29 @@ from typing import Any
 
 import torch
 
-from ..autograd.checks import is_functorch_tensor
 from ..autograd.unwrap import outside_transforms
-from ..batch import rank_in_groups, real_atoms
+from ..batch import rank_in_groups
 from ..io.structure import Structure
 from ..tree import Node, child, context
 from ..tree.utils import combine
 from ..typing import DD, Tensor
-from ._pair_filter import (
+from ._index import (
     _IDX_DTYPE,
+    _MOLECULAR_BYTES_PER_SLOT,
+    _PERIODIC_BYTES_PER_SLOT,
     _SHIFT_DTYPE,
     SearchKernelName,
     StageHook,
+    _bucket_capacity,
     _check_index_range,
+    _check_shift_range,
     _no_stage_hook,
-    _Pairs,
+    check_snapshot_compatible,
+    convert_broadcast_child,
+    snapshot_stale,
+    validate_build_snapshot,
 )
+from ._pair_filter import _Pairs
 from ._search import (
     _VMAP_BUILD_ERROR,
     _check_search_arguments,
@@ -151,7 +158,7 @@ class NeighborList(Node):
     Attributes
     ----------
     idx_i : Tensor
-        ``(capacity,)``, dtype :data:`._pair_filter._IDX_DTYPE`
+        ``(capacity,)``, dtype :data:`._index._IDX_DTYPE`
         (``torch.int32``), first atom of each pair. Padding is routed to
         the index one past the last atom (``nat``, or the flattened batch's
         atom count). Stored as ``int32`` to halve the memory of the list. A
@@ -161,10 +168,10 @@ class NeighborList(Node):
         indices there. ``.long()`` on the slice is always correct, but
         copies on every version. Never widen the whole list.
     idx_j : Tensor
-        ``(capacity,)``, dtype :data:`._pair_filter._IDX_DTYPE`, second
+        ``(capacity,)``, dtype :data:`._index._IDX_DTYPE`, second
         atom of each pair. Widened per slice like ``idx_i``.
     shift : Tensor
-        ``(capacity, 3)``, dtype :data:`._pair_filter._SHIFT_DTYPE`
+        ``(capacity, 3)``, dtype :data:`._index._SHIFT_DTYPE`
         (``torch.int16``), integer image shift. For a molecular list it is
         all zeros, stored as a zero-stride view of a single row (see
         :func:`_molecular_shift`), so it takes no memory per pair. Never
@@ -321,28 +328,7 @@ class NeighborList(Node):
         )
 
     def _validate(self) -> None:
-        if self.periodic != (self.build_lattice is not None):
-            raise ValueError(
-                f"`periodic` is {self.periodic}, but `build_lattice` is "
-                f"{'set' if self.build_lattice is not None else 'None'}; a "
-                "list is periodic exactly if it was built with a lattice."
-            )
-
-        if self.numbers_shape != tuple(self.build_positions.shape[:-1]):
-            raise ValueError(
-                f"`numbers_shape` {self.numbers_shape} does not match "
-                "`build_positions`, whose atoms have shape "
-                f"{tuple(self.build_positions.shape[:-1])}."
-            )
-
-        if self.build_real_mask.dtype != torch.bool:
-            raise ValueError("`build_real_mask` must have dtype `bool`.")
-
-        if tuple(self.build_real_mask.shape) != self.numbers_shape:
-            raise ValueError(
-                "`build_real_mask` shape does not match the atoms the "
-                "list was built for."
-            )
+        validate_build_snapshot(self, label="NeighborList")
 
         for name in ("idx_i", "idx_j"):
             dtype = getattr(self, name).dtype
@@ -367,18 +353,12 @@ class NeighborList(Node):
     ) -> Any:
         # Moving a zero-stride view copies it into a full tensor, so a
         # molecular list's shift is created anew on the target device.
-        if name == "shift" and not self.periodic and device is not None:
-            target = torch.device(device)
-            # "cuda" (no index) is the same device as "cuda:0"
-            same = target.type == value.device.type and (
-                target.index is None or target.index == value.device.index
-            )
-            if not same:
-                # zero-stride for any leading (batch) dimensions
-                zero = torch.zeros(3, dtype=value.dtype, device=target)
-                return zero.expand(value.shape)
-
-        return super()._convert_child(name, value, device, dtype)
+        zero_trailing = (
+            (3,) if (name == "shift" and not self.periodic) else None
+        )
+        return convert_broadcast_child(
+            self, name, value, device, dtype, zero_trailing=zero_trailing
+        )
 
     def check_compatible(self, structure: Structure, cutoff: float) -> None:
         """
@@ -391,11 +371,11 @@ class NeighborList(Node):
         into the central cell along every axis the list was built
         periodic along, so extra axes add images that do not exist.
 
-        The axis comparison reads the values of ``structure.periodic``,
-        so it is skipped under ``torch.compile``, ``vmap`` and ``jacrev``.
-        The real-atom mask comparison is skipped under the same transforms.
-        Call this once eagerly before transforming an evaluation. Every
-        other check reads plain Python values and always runs.
+        The axis and real-atom mask comparisons read tensor values, so they
+        are skipped when those tensors carry an active transform (such as
+        ``torch.compile`` or ``vmap``). Call this once eagerly before
+        transforming an evaluation. Every other check reads plain Python
+        values and always runs.
 
         Parameters
         ----------
@@ -409,73 +389,20 @@ class NeighborList(Node):
         ValueError
             ``structure.numbers`` has a different shape than at build
             time or a different real-atom mask; the list is periodic while
-            ``structure`` has no lattice,
-            or the reverse; ``self.cutoff`` is smaller than ``cutoff``;
-            ``self.overflow`` is ``True``; or the list's periodic axes
-            differ from ``structure.periodic``.
+            ``structure`` has no lattice, or the reverse; ``cutoff`` is
+            invalid or exceeds ``self.cutoff``; ``self.overflow`` is
+            ``True``; or the list's periodic axes differ from
+            ``structure.periodic``.
         """
-        if tuple(structure.numbers.shape) != self.numbers_shape:
-            raise ValueError(
-                f"`nbl` was built for atoms of shape {self.numbers_shape}, "
-                "but `structure.numbers` has shape "
-                f"{tuple(structure.numbers.shape)}; its indices would point "
-                "at the wrong atoms. Rebuild it from this `Structure`."
-            )
-
-        real_mask = real_atoms(structure.numbers)
-        if not is_functorch_tensor(real_mask):
-            build_real_mask = self.build_real_mask.to(real_mask.device)
-            if (real_mask != build_real_mask).any():
-                raise ValueError(
-                    "`structure.numbers` has a different real-atom mask "
-                    "than this neighbour list; rebuild it after changing "
-                    "padding."
-                )
-
-        if self.periodic and structure.lattice is None:
-            raise ValueError(
-                "`nbl` was built with a lattice, but `structure.lattice` is "
-                "`None`; use the `Structure` the list was built from."
-            )
-        if not self.periodic and structure.lattice is not None:
-            raise ValueError(
-                "`structure.lattice` is set, but `nbl` is a molecular list "
-                "(built without a lattice); rebuild it from this "
-                "`Structure`."
-            )
-
-        if self.cutoff < cutoff:
-            raise ValueError(
-                f"`nbl.cutoff` ({self.cutoff}) is smaller than the "
-                f"consumer's cutoff ({cutoff}); such a list is missing "
-                "pairs. Rebuild it with at least this cutoff."
-            )
-
+        check_snapshot_compatible(
+            self, structure, cutoff, label="nbl", kind="list"
+        )
         if self.overflow:
             raise ValueError(
                 "`nbl.overflow` is `True`: the explicit `capacity` it was "
                 "built with was too small to hold every real pair, so its "
                 "list is silently truncated. Rebuild it with a "
                 "larger `capacity`, or omit `capacity` to let it auto-size."
-            )
-
-        if not self.periodic:
-            return
-
-        # `Structure` fills in a mask whenever it has a lattice, and a
-        # periodic list always records its axes.
-        periodic = structure.periodic
-        assert periodic is not None and self.periodic_axes is not None
-        if is_functorch_tensor(periodic):
-            return
-
-        list_axes = self.periodic_axes.to(periodic.device)
-        if (periodic != list_axes).any():
-            raise ValueError(
-                f"`nbl.periodic_axes` ({list_axes.tolist()}) differ from "
-                f"the structure's periodic axes ({periodic.tolist()}); the "
-                "list would silently add or drop periodic images. Rebuild "
-                "it from this `Structure`."
             )
 
     @torch.no_grad()
@@ -505,62 +432,10 @@ class NeighborList(Node):
         Raises
         ------
         ValueError
-            The list is periodic and ``structure.lattice`` is ``None``.
+            The list is periodic and ``structure.lattice`` is ``None``, or
+            the list is molecular and ``structure.lattice`` is set.
         """
-        positions = structure.positions
-        if self.skin == 0.0:
-            return torch.tensor(True, device=positions.device)
-
-        real_mask = real_atoms(structure.numbers)
-        if tuple(real_mask.shape) != self.numbers_shape:
-            return torch.tensor(True, device=positions.device)
-
-        real_mask_changed = torch.tensor(False, device=positions.device)
-        if not is_functorch_tensor(real_mask):
-            build_real_mask = self.build_real_mask.to(real_mask.device)
-            real_mask_changed = (real_mask != build_real_mask).any()
-
-        displacement = positions - self.build_positions
-        lattice_changed = torch.tensor(False, device=positions.device)
-
-        if self.periodic:
-            lattice = structure.lattice
-            if lattice is None:
-                raise ValueError(
-                    "`structure.lattice` is `None`, but this neighbour list "
-                    "is periodic; pass the current state of the `Structure` "
-                    "it was built from."
-                )
-
-            periodic = structure.periodic
-            assert (
-                periodic is not None
-                and self.periodic_axes is not None
-                and self.build_lattice is not None
-            ), "a periodic list always records its axes and lattice"
-
-            # `displacement` is deliberately *not* wrapped to its minimum
-            # image: `shift` counts cells relative to the caller's own
-            # positions, so an atom re-wrapped into the cell (moved by a
-            # whole lattice vector) leaves every stored shift of its pairs
-            # off by that vector. The skin guarantee holds for the raw
-            # displacement a consumer actually sees, so re-wrapping costs
-            # one rebuild; a trajectory that never re-wraps its atoms
-            # keeps the full benefit of the skin.
-            # Conservative: any change to the periodic-axis mask or to an
-            # active cell vector counts as stale, since activating/changing
-            # periodicity or straining a cell alters the image topology and
-            # pair distances. Inactive rows are masked so placeholder or
-            # non-finite entries are ignored while periodicity is unchanged.
-            list_axes = self.periodic_axes.to(lattice.device)
-            periodic_changed = torch.any(periodic != list_axes)
-            active = list_axes.unsqueeze(-1)
-            lattice_changed = periodic_changed | torch.any(
-                torch.where(active, lattice != self.build_lattice, False)
-            )
-
-        drift = displacement.norm(dim=-1).max()
-        return (drift > self.skin / 2) | lattice_changed | real_mask_changed
+        return snapshot_stale(self, structure, label="nbl")
 
     def real_entries(self) -> tuple[Tensor, Tensor, Tensor]:
         """
@@ -573,7 +448,7 @@ class NeighborList(Node):
         -------
         tuple[Tensor, Tensor, Tensor]
             ``idx_i`` and ``idx_j``, both ``(n_real,)`` and in the stored
-            ``int32`` dtype (:data:`._pair_filter._IDX_DTYPE`; pass them
+            ``int32`` dtype (:data:`._index._IDX_DTYPE`; pass them
             through :func:`.gather_index` before indexing with them, see
             :class:`NeighborList`), and ``shift``,
             ``(n_real, 3)``. A molecular list's shift is again a zero-stride
@@ -611,17 +486,6 @@ def _stored_indices(idx: Tensor, name: str, build_positions: Tensor) -> Tensor:
     largest = max(n_flat, int(idx.max()) if idx.numel() > 0 else 0)
     _check_index_range(largest)
     return idx.to(_IDX_DTYPE)
-
-
-# Bytes per capacity slot: `idx_i` + `idx_j` (`_IDX_DTYPE`, 4 B each) and
-# `mask` (torch.bool, 1 B), plus `shift` (`_SHIFT_DTYPE`, 3 x 2 B) for a
-# periodic list only -- a molecular list's all-zero shift is a zero-stride
-# view (see `_molecular_shift`). Exact and independent of
-# `positions.dtype`, since none of these is a floating dtype. Kept in sync
-# with `_IDX_DTYPE`/`_SHIFT_DTYPE` by hand, so that they stay plain,
-# checkable constants.
-_MOLECULAR_BYTES_PER_SLOT = 9
-_PERIODIC_BYTES_PER_SLOT = 15
 
 
 def _molecular_shift(capacity: int, device: torch.device) -> Tensor:
@@ -705,23 +569,18 @@ def _neighbor_list(
     build_positions: Tensor,
     build_real_mask: Tensor,
     dd: DD,
-    shift_raw: Tensor | None = None,
     lattice: Tensor | None = None,
     periodic_axes: Tensor | None = None,
 ) -> NeighborList:
     """
     A :class:`NeighborList` from pairs already padded to their capacity.
 
-    ``shift_raw`` (defaulting to ``pairs.shift``) is the periodic image
-    shift per found pair, shape ``(n_found, 3)``, or already padded with
-    zero shifts to ``(capacity, 3)``; ``None`` (the molecular case) gives
-    all-zero shifts. ``lattice``, when given, is stored only as a detached
-    build-time snapshot for :meth:`NeighborList.stale`; consumers receive
-    it as a call-time argument instead (``tad_mctc.ncoord.common``).
+    ``pairs.shift``, when set, has shape ``(capacity, 3)`` (zero-padded for
+    inactive slots); ``None`` (the molecular case) gives all-zero shifts.
+    ``lattice``, when given, is stored only as a detached build-time snapshot
+    for :meth:`NeighborList.stale`; consumers receive it as a call-time
+    argument instead (``tad_mctc.ncoord.common``).
     """
-    if shift_raw is None:
-        shift_raw = pairs.shift
-
     # A build produces `_IDX_DTYPE` throughout. Not cast here on purpose:
     # that would hide a stage that built `int64` and keep its peak memory.
     assert pairs.idx_i.dtype == _IDX_DTYPE == pairs.idx_j.dtype, (
@@ -737,49 +596,23 @@ def _neighbor_list(
     # computed from this list.
     overflow = pairs.n_found > capacity
 
-    if shift_raw is not None and shift_raw.dtype != _SHIFT_DTYPE and npair > 0:
-        # A value outside `_SHIFT_DTYPE`'s range would be truncated
-        # silently by the assignment into `shift` below, turning a wrong
-        # image into a wrong distance with no error -- see `_SHIFT_DTYPE`
-        # for what the shift counts.
-        shift_min, shift_max = (
-            torch.iinfo(_SHIFT_DTYPE).min,
-            torch.iinfo(_SHIFT_DTYPE).max,
-        )
-        # Only the kept pairs are stored, so a discarded pair must not
-        # raise here and hide `overflow`. Both bounds are compared, since
-        # the range is asymmetric: `shift_min` fits, `-shift_min` does not.
-        # One `tolist` reads both, a single device sync.
-        lowest, highest = torch.aminmax(shift_raw[:npair])
-        lowest, highest = torch.stack((lowest, highest)).tolist()
-        if lowest < shift_min or highest > shift_max:
-            bad = lowest if lowest < shift_min else highest
-            raise ValueError(
-                f"Periodic image shift {bad} lies outside what "
-                f"`NeighborList.shift` ({_SHIFT_DTYPE}, range "
-                f"[{shift_min}, {shift_max}]) can hold. The shift counts "
-                "the cells between the two atoms of a pair as written in "
-                "`positions`, plus the image rings `cutoff` reaches: "
-                "either atoms are written that many cells apart (wrap "
-                "`positions` into the cell first) or `cutoff` is very "
-                "large relative to the cell (check `lattice`)."
-            )
-
     mask = torch.empty(capacity, dtype=torch.bool, device=dd["device"])
     mask[:npair] = True
     mask[npair:] = False
 
-    if shift_raw is None:
+    if pairs.shift is None:
         shift = _molecular_shift(capacity, pairs.idx_i.device)
-    elif shift_raw.shape[0] == capacity and shift_raw.dtype == _SHIFT_DTYPE:
-        # Already padded with zero shifts (or exactly full), in its final
-        # dtype.
-        shift = shift_raw
     else:
-        shift = torch.zeros(
-            capacity, 3, dtype=_SHIFT_DTYPE, device=pairs.idx_i.device
+        assert pairs.shift.shape == (capacity, 3), (
+            f"_Pairs.shift must have shape ({capacity}, 3), got "
+            f"{tuple(pairs.shift.shape)}"
         )
-        shift[:npair] = shift_raw[:npair]
+        if pairs.shift.dtype == _SHIFT_DTYPE:
+            shift = pairs.shift
+        else:
+            if npair > 0:
+                _check_shift_range(pairs.shift[:npair])
+            shift = pairs.shift.to(_SHIFT_DTYPE)
 
     return NeighborList.create(
         idx_i=pairs.idx_i,
@@ -869,18 +702,19 @@ def build_neighborlists(
         (default) for none.
     distance_kernel : SearchKernelName | None, optional
         Force the exact-distance filter to use one named kernel instead
-        of the automatic, device/dtype/tile-based choice: one of the
-        pure-Python path (``"triton"``, ``"baddbmm"`` or ``"broadcast"``,
-        see :func:`._distance_kernels.select_kernel`), e.g. to compare
-        kernels in a benchmark, or the native CPU extension
-        (``"native"``), which is then compiled on first use if need be,
-        without ``TAD_MCTC_NATIVE`` (see :mod:`._native`). ``None``
-        (default) is the automatic choice: the native extension if it is
-        requested by the environment or a pre-built module, else the
-        pure-Python path. Raises ``ValueError`` if the named kernel is
-        not applicable on this device/dtype, or the native extension is
-        disabled or does not load, rather than silently using a different
-        one.
+        of the automatic, device/dtype/tile-based choice: ``"native"``
+        (CPU C++ extension, compiled on first use if needed without
+        ``TAD_MCTC_NATIVE``; see :mod:`._backends.native`), ``"triton"`` (fused
+        CUDA Triton filter; see :mod:`._backends.triton_pairs`), or the chunked
+        PyTorch filters ``"baddbmm"`` (CPU) and ``"broadcast"`` (any
+        device; see :func:`._pair_filter._select_pair_filter`). ``None``
+        (default) is the automatic choice: ``"native"`` if requested by
+        the environment or pre-built, else ``"triton"`` on CUDA when
+        applicable, else ``"baddbmm"`` on CPU or ``"broadcast"``
+        otherwise. Raises ``ValueError`` if the named kernel is unknown
+        or not applicable for this device/dtype/tile width, or the native
+        extension is disabled or fails to load, rather than silently
+        substituting a different one.
     stage : StageHook, optional
         Context manager factory entered around each step of the build,
         labelled ``"tiles"``, ``"tile pairs"``, ``"pair filter"`` and so
@@ -1013,13 +847,6 @@ def build_neighborlist(
         stage=stage,
     )
     return neighbor_list
-
-
-def _bucket_capacity(n: int) -> int:
-    """`n` rounded up to a sixteenth of its power of two, so that a count
-    that varies by a few percent between rebuilds keeps its capacity."""
-    step = max(1, 1 << max(0, n.bit_length() - 5))
-    return -(-n // step) * step
 
 
 @torch.no_grad()

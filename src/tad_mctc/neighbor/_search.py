@@ -38,21 +38,22 @@ import torch
 from ..batch import real_atoms
 from ..io.structure import Structure
 from ..typing import Tensor
-from ._distance_kernels import squared_threshold
-from ._pair_filter import (
+from ._index import (
     _IDX_DTYPE,
     _SHIFT_DTYPE,
     SearchKernelName,
     StageHook,
     _check_index_range,
+    squared_threshold,
+)
+from ._pair_filter import (
     _join_pairs,
     _Padding,
     _Pairs,
     filter_tile_pairs,
 )
 from ._tiles import Tiles, tile_pairs
-from .cell import _MAX_SHIFTS, ActiveCell, check_cutoff
-from .images import _check_shift_count
+from .cell import _MAX_SHIFTS, ActiveCell, _check_shift_count, check_cutoff
 
 __all__ = [
     "_GHOST_SHELL_SLACK",
@@ -367,7 +368,7 @@ def _ghost_pool(
     """
     The ghost pool of one or more cells: every real atom at the zero shift
     followed by every non-zero forward image shift (see
-    :func:`._tiles._is_forward`) that can reach a primary-cell atom within
+    :func:`.cell._is_forward`) that can reach a primary-cell atom within
     ``cutoff``.
 
     A bond between atom ``i`` and image ``n`` of atom ``j`` is the same
@@ -712,7 +713,8 @@ def _search_single(
     distance_kernel: SearchKernelName | None,
     stage: StageHook,
 ) -> list[_Pairs]:
-    """Search a single-system structure and return padded :class:`_Pairs` per threshold."""
+    """Search a single-system structure and return padded :class:`_Pairs` per
+    threshold."""
     positions = structure.positions
     nat = positions.shape[0]
 
@@ -797,7 +799,7 @@ def _search_batched(
     # The indices stay in fragments, which `_join_pairs` joins with the
     # padding in a single copy.
     per_threshold_fragments: list[
-        tuple[list[Tensor], list[Tensor], Tensor | None]
+        tuple[list[Tensor], list[Tensor], list[Tensor] | None]
     ] = []
     if structure.lattice is None:
         system = torch.arange(n_systems, device=positions.device)
@@ -895,9 +897,7 @@ def _search_batched(
             # Only the fragment lists hold the pairs, so that joining them
             # frees each one.
             chunks.clear()
-            per_threshold_fragments.append(
-                (fragments_i, fragments_j, torch.cat(shifts))
-            )
+            per_threshold_fragments.append((fragments_i, fragments_j, shifts))
 
     with stage("pad to capacity"):
         return [
@@ -907,9 +907,9 @@ def _search_batched(
                 padding,
                 positions.device,
                 index=k,
-                shift=shift,
+                fragments_shift=shifts,
             )
-            for k, (fragments_i, fragments_j, shift) in enumerate(
+            for k, (fragments_i, fragments_j, shifts) in enumerate(
                 per_threshold_fragments
             )
         ]

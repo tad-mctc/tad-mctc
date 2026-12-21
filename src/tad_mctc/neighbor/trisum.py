@@ -19,9 +19,10 @@ Triangle sums
 =============
 
 A three-body term summed over the triangles of a
-:class:`~tad_mctc.neighbor.triangles.Triangles` index, for any formula of
-the triangle, differentiable to any order, in reverse and forward mode,
-under ``vmap`` and ``torch.compile``, at a memory of the inputs and one
+:class:`~tad_mctc.neighbor.triangles.Triangles` or
+:class:`~tad_mctc.neighbor.tile_triangles.TileTriangles` index, for any
+formula of the triangle, differentiable to any order, in reverse and forward
+mode, under ``vmap`` and ``torch.compile``, at a memory of the inputs and one
 chunk of candidates, never of all triangles.
 
 The term is given by values per entry (pair) of the index, e.g. the squared
@@ -59,8 +60,9 @@ native or Triton ATM sum of :mod:`tad_mctc.neighbor.atm`) is faster; this is
 the general case.
 
 Candidates that are no triangle of the list (in chunks of fixed shape, see
-:meth:`Triangles.chunk`) read `fill` instead of the values of their sides,
-so that ``fn`` stays finite there, and their ``e`` is dropped.
+:meth:`Triangles.chunk`, or inactive slots of a :class:`TileTriangles` block)
+read `fill` instead of the values of their sides, so that ``fn`` stays finite
+there, and their ``e`` is dropped.
 """
 
 from __future__ import annotations
@@ -68,18 +70,24 @@ from __future__ import annotations
 import dataclasses
 import math
 from collections.abc import Callable, Sequence
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.utils import _pytree as pytree
 
 from ..autograd._function import CustomFunction, jvp_tangent
 from ..autograd.checks import in_transform, is_functorch_tensor
-from ..tools import is_compiling
 from ..typing import Tensor
-from . import _native
-from .pairs import gather_rows
-from .triangles import Triangles, decode_candidates
+from ._trisum_walkers import (
+    _IndexTensors,
+    _IndexWalker,
+    mask_candidates,
+    prepare_index,
+)
+
+if TYPE_CHECKING:
+    from .tile_triangles import TileTriangles
+    from .triangles import Triangles
 
 __all__ = ["triangle_sum", "triangle_sum_vjp"]
 
@@ -87,36 +95,18 @@ __all__ = ["triangle_sum", "triangle_sum_vjp"]
 TriangleFn = Callable[..., Tensor]
 """``fn(sides, vertices, params) -> e``, see the module docstring."""
 
-_CHUNK_CPU = 65_536
-_CHUNK_GPU = 262_144
-_CHUNK_COMPILED = 1 << 20
-"""Candidates per chunk: on a CPU, on a GPU (smaller chunks are bound by
-their kernel launches), and under ``torch.compile``, which unrolls the walk
-over the chunks into its graph."""
-
-
-class _Index(NamedTuple):
-    """The tensors of a :class:`Triangles` index (`code` ``None`` for a
-    molecule), passed to the autograd function as its own inputs, so that
-    ``vmap`` maps stacked indices of several systems."""
-
-    first: Tensor
-    centre: Tensor
-    other: Tensor
-    code: Tensor | None
-    key: Tensor
-    base: Tensor
-
 
 @dataclasses.dataclass(frozen=True)
 class _Spec:
     """
-    The static part of a reduction: the per-chunk function `fn` and how its
-    inputs and outputs are grouped.
+    The static part of a reduction: the index walker, the per-chunk function
+    `fn`, and how its inputs and outputs are grouped.
 
-    ``fn(valid, sides, vertices, globals)`` gets, for the three sides, the
-    tuples of the `n_entry` entry inputs, for the three points the tuples of
-    the `n_point` point inputs, the `n_global` global inputs, and returns
+    ``fn(valid, sides, vertices, globals, eager)`` gets, for the three sides,
+    the tuples of the `n_entry` entry inputs, for the three points the tuples
+    of the `n_point` point inputs, the `n_global` global inputs, and whether
+    the currently executing walk is running eagerly (outside transforms,
+    ``torch.compile``, and ``meta``), and returns
     ``(entry_out, point_out, global_out)``: for the three sides tuples of
     `n_entry_out` values per candidate, scattered to the entries; for the
     three points tuples of `n_point_out` values per candidate, scattered to
@@ -127,6 +117,7 @@ class _Spec:
     flattened as a pytree by ``vmap``, and the spec must stay one leaf.
     """
 
+    walker: _IndexWalker
     fn: Callable[..., Any]
     n_entry: int
     n_point: int
@@ -138,97 +129,9 @@ class _Spec:
     capacity: int
     points: int
     chunk: int
-    compact: bool = False
+    eager: bool = False
     fused: bool = False
     active: tuple[bool, ...] | None = None
-
-
-def _walk(
-    spec: _Spec, index: _Index, inputs: Sequence[Tensor]
-) -> tuple[Tensor, ...]:
-    """The reduction of `spec` over all candidates of the index, in chunks
-    of fixed shape under transforms/compile (out of place, without host
-    syncs) and compacted in place eagerly without grad."""
-    entry, point, globals_ = _split(spec, inputs)
-    n_entry_slots = index.centre.shape[-1]
-    in_place = spec.compact and not torch.is_grad_enabled()
-    use_native = index.first.device.type == "cpu" and _native.is_available()
-
-    entry_out: list[Tensor | None] = [None] * spec.n_entry_out
-    point_out: list[Tensor | None] = [None] * spec.n_point_out
-    global_out: list[Tensor | None] = [None] * spec.n_global_out
-
-    def scatter(
-        acc: Tensor | None, n: int, idx: Tensor, value: Tensor
-    ) -> Tensor:
-        if acc is None:
-            acc = value.new_zeros((n, *value.shape[1:]))
-        return (
-            acc.index_add_(0, idx, value)
-            if in_place
-            else acc.index_add(0, idx, value)
-        )
-
-    limit = (
-        min(spec.capacity, int(index.first[-1].item()))
-        if spec.compact
-        else spec.capacity
-    )
-    # an empty walk still evaluates `fn` once, for the shapes of its outputs
-    starts = range(0, limit, spec.chunk) if limit else [0]
-    initialized = False
-    for start in starts:
-        size = min(spec.chunk, limit - start)
-        c, j, k, a, b, s, valid = decode_candidates(
-            *index,
-            n_point=spec.points,
-            start=start,
-            size=size,
-            compact=spec.compact,
-            use_native=use_native,
-        )
-        if spec.compact and c.shape[0] == 0 and initialized:
-            continue
-
-        def side(values: Tensor, idx: Tensor, fill: float) -> Tensor:
-            gathered = gather_rows(values, idx)
-            if valid is None:
-                return gathered
-            mask = valid.view(-1, *([1] * (gathered.dim() - 1)))
-            return torch.where(mask, gathered, fill)
-
-        sides = tuple(
-            tuple(side(x, idx, f) for x, f in zip(entry, spec.fills))
-            for idx in (a, b, s)
-        )
-        vertices = tuple(
-            tuple(gather_rows(x, idx) for x in point) for idx in (c, j, k)
-        )
-        e_out, p_out, g_out = spec.fn(valid, sides, vertices, globals_)
-
-        for m in range(spec.n_entry_out):
-            for idx, values in zip((a, b, s), e_out):
-                entry_out[m] = scatter(
-                    entry_out[m], n_entry_slots, idx, values[m]
-                )
-        for m in range(spec.n_point_out):
-            for idx, values in zip((c, j, k), p_out):
-                point_out[m] = scatter(
-                    point_out[m], spec.points, idx, values[m]
-                )
-        for m in range(spec.n_global_out):
-            acc = global_out[m]
-            if acc is None:
-                global_out[m] = g_out[m].clone() if in_place else g_out[m]
-            elif in_place:
-                acc.add_(g_out[m])
-            else:
-                global_out[m] = acc + g_out[m]
-        initialized = True
-
-    out = (*entry_out, *point_out, *global_out)
-    assert all(o is not None for o in out)
-    return tuple(o for o in out if o is not None)
 
 
 def _split(
@@ -291,6 +194,7 @@ def _bind_active(
     ae: tuple[bool, ...],
     ap: tuple[bool, ...],
     ag: tuple[bool, ...],
+    eager: bool,
 ) -> tuple[tuple[Any, ...], Callable[..., Any]]:
     """Select active primals and bind inactive inputs of ``fn`` as constants."""
     active_primals = (
@@ -305,7 +209,7 @@ def _bind_active(
             _merge_active(va, pv, ap) for va, pv in zip(v_, vertices)
         )
         g_full = _merge_active(g_, globals_, ag)
-        return fn(valid, s_full, v_full, g_full)
+        return fn(valid, s_full, v_full, g_full, eager)
 
     return active_primals, of_primals
 
@@ -322,13 +226,22 @@ def _vjp_spec(spec: _Spec, active: tuple[bool, ...] | None = None) -> _Spec:
     ae, ap, ag = _active_flags(spec, active)
     fn = spec.fn
 
-    def vjp_fn(valid: Any, sides: Any, vertices: Any, globals_: Any) -> Any:
+    def vjp_fn(
+        valid: Any, sides: Any, vertices: Any, globals_: Any, eager: bool
+    ) -> Any:
         primal_sides = tuple(x[:ne] for x in sides)
         primal_vertices = tuple(x[:np_] for x in vertices)
         primal_globals = tuple(globals_[:ng])
         cot_sides = tuple(x[ne:] for x in sides)
         cot_vertices = tuple(x[np_:] for x in vertices)
         cot_globals = tuple(globals_[ng:])
+        if valid is not None:
+            # `cot_sides` are already zeroed on `~valid` by the walkers via
+            # `fills`; only `cot_vertices` (which have no fills) need masking.
+            cot_vertices = tuple(
+                tuple(mask_candidates(valid, c) for c in cs)
+                for cs in cot_vertices
+            )
 
         active_primals, of_primals = _bind_active(
             fn,
@@ -339,10 +252,11 @@ def _vjp_spec(spec: _Spec, active: tuple[bool, ...] | None = None) -> _Spec:
             ae,
             ap,
             ag,
+            eager,
         )
 
-        if valid is None:
-            # eagerly (compact chunks, see `_apply`): plain autograd on the
+        if eager:
+            # eagerly (outside transforms, see `_apply`): plain autograd on the
             # chunk, which spares the overhead of the functorch transform
             return _autograd_vjp(
                 of_primals,
@@ -444,9 +358,11 @@ def _fused_spec(spec: _Spec) -> _Spec:
     ae, ap, ag = _active_flags(spec, spec.active)
     fn = spec.fn
 
-    def fused_fn(valid: Any, sides: Any, vertices: Any, globals_: Any) -> Any:
+    def fused_fn(
+        valid: Any, sides: Any, vertices: Any, globals_: Any, eager: bool
+    ) -> Any:
         active_primals, of_primals = _bind_active(
-            fn, valid, sides, vertices, globals_, ae, ap, ag
+            fn, valid, sides, vertices, globals_, ae, ap, ag, eager
         )
 
         def ones(out: Any) -> Any:
@@ -480,15 +396,24 @@ def _fused_spec(spec: _Spec) -> _Spec:
 
 def _uniform(w: Tensor) -> tuple[Tensor | None, bool]:
     """Return ``(scale, is_one)`` when all entries of ``w`` share one
-    non-NaN value (a 0-D tensor and whether it equals ``1.0``), else
+    finite value (a 0-D tensor and whether it equals ``1.0``), else
     ``(None, False)``."""
-    if w.numel() == 0:
+    if (
+        w.numel() == 0
+        or w.device.type == "meta"
+        or in_transform()
+        or is_functorch_tensor(w)
+    ):
         return None, False
+
     first = w.reshape(-1)[0]
     if w.dim() == 1 and w.stride(0) == 0:
         val = float(first.item())
-        return (None, False) if math.isnan(val) else (first, val == 1.0)
-    same, is_one = torch.stack(((w == first).all(), first == 1.0)).tolist()
+        return (None, False) if not math.isfinite(val) else (first, val == 1.0)
+
+    same, is_one = torch.stack(
+        ((w == first).all() & torch.isfinite(first), first == 1.0)
+    ).tolist()
     return (first, bool(is_one)) if same else (None, False)
 
 
@@ -500,7 +425,10 @@ def _jvp_spec(spec: _Spec, active: tuple[bool, ...] | None = None) -> _Spec:
     ae, ap, ag = _active_flags(spec, active)
     fn = spec.fn
 
-    def jvp_fn(valid: Any, sides: Any, vertices: Any, globals_: Any) -> Any:
+    def jvp_fn(
+        valid: Any, sides: Any, vertices: Any, globals_: Any, eager: bool
+    ) -> Any:
+        del eager
         primal_sides = tuple(x[:ne] for x in sides)
         primal_vertices = tuple(x[:np_] for x in vertices)
         primal_globals = tuple(globals_[:ng])
@@ -509,6 +437,7 @@ def _jvp_spec(spec: _Spec, active: tuple[bool, ...] | None = None) -> _Spec:
             tuple(x[np_:] for x in vertices),
             tuple(globals_[ng:]),
         )
+        # `jvp_tangent` evaluates `of_primals` inside a forward-AD transform.
         active_primals, of_primals = _bind_active(
             fn,
             valid,
@@ -518,6 +447,7 @@ def _jvp_spec(spec: _Spec, active: tuple[bool, ...] | None = None) -> _Spec:
             ae,
             ap,
             ag,
+            False,
         )
         return jvp_tangent(of_primals, active_primals, tangents)
 
@@ -532,12 +462,24 @@ def _jvp_spec(spec: _Spec, active: tuple[bool, ...] | None = None) -> _Spec:
     )
 
 
-_N_INDEX = len(_Index._fields)
+def _index_device(index: _IndexTensors) -> torch.device:
+    """Device of a flat index tuple (slot 0 is always a non-``None`` tensor)."""
+    first = index[0]
+    assert first is not None
+    return first.device
+
+
+def _unpack_index(
+    spec: _Spec, flat: Sequence[Any]
+) -> tuple[_IndexTensors, Sequence[Any]]:
+    """Split flat autograd inputs into ``(index, value_inputs)``."""
+    n = spec.walker.n_index
+    return tuple(flat[:n]), flat[n:]
 
 
 def _apply(
     spec: _Spec,
-    index: _Index,
+    index: _IndexTensors,
     inputs: Sequence[Tensor],
     *,
     fuse: bool = False,
@@ -545,11 +487,11 @@ def _apply(
     """Evaluate the reduction `spec`, recorded for differentiation; with
     `fuse`, eagerly and where an input needs a gradient, together with the
     sums of the backward pass for cotangents of one (see `_fused_spec`)."""
-    # Only the triangles among the candidates, where nothing traces the walk
-    # (each reduction decides for itself: a backward pass under `vmap`, e.g.
-    # of `jacrev`, walks fixed-shape chunks although its forward did not).
-    compact = (
-        index.first.device.type != "meta"
+    # Eager mode runs only where nothing traces the walk (each reduction
+    # decides for itself: a backward pass under `vmap`, e.g. of `jacrev`,
+    # walks fixed-shape chunks although its forward did not).
+    eager = (
+        _index_device(index).type != "meta"
         and not in_transform()
         and not any(
             is_functorch_tensor(t) for t in (*index, *inputs) if t is not None
@@ -557,14 +499,14 @@ def _apply(
     )
     fused = (
         fuse
-        and compact
+        and eager
         and torch.is_grad_enabled()
         and any(t.requires_grad for t in inputs)
     )
     active = tuple(t.requires_grad for t in inputs) if fused else None
-    if (compact, fused, active) != (spec.compact, spec.fused, spec.active):
+    if (eager, fused, active) != (spec.eager, spec.fused, spec.active):
         spec = dataclasses.replace(
-            spec, compact=compact, fused=fused, active=active
+            spec, eager=eager, fused=fused, active=active
         )
     out = _TriangleReduce.apply(spec, *index, *inputs)
     out = out if isinstance(out, tuple) else (out,)
@@ -604,12 +546,15 @@ class _TriangleReduce(CustomFunction):
 
     @staticmethod
     def forward(spec: _Spec, *flat: Any) -> Any:
-        index = _Index(*flat[:_N_INDEX])
+        index, values = _unpack_index(spec, flat)
+        entry, point, globals_ = _split(spec, values)
         if spec.fused:
             # the outputs, then the sums of the backward pass for ones
-            out = _walk(_fused_spec(spec), index, flat[_N_INDEX:])
+            out = spec.walker.walk(
+                _fused_spec(spec), index, entry, point, globals_
+            )
             return _reorder_fused(spec, out)
-        out = _walk(spec, index, flat[_N_INDEX:])
+        out = spec.walker.walk(spec, index, entry, point, globals_)
         return out if len(out) != 1 else out[0]
 
     @staticmethod
@@ -628,38 +573,43 @@ class _TriangleReduce(CustomFunction):
     @staticmethod
     def backward(ctx: Any, *grads: Any) -> Any:
         spec: _Spec = ctx.spec
+        n_idx = spec.walker.n_index
         flat = CustomFunction.saved(ctx)
-        index = _Index(*flat[:_N_INDEX])
-        inputs: list[Tensor] = list(flat[_N_INDEX:])
-        needs = tuple(ctx.needs_input_grad[1 + _N_INDEX :])
+        index, raw_inputs = _unpack_index(spec, flat)
+        inputs: list[Tensor] = list(raw_inputs)
+        needs = tuple(ctx.needs_input_grad[1 + n_idx :])
         if not any(needs):
-            return (None,) * (1 + _N_INDEX + len(inputs))
+            return (None,) * (1 + n_idx + len(inputs))
 
         entry, point, globals_ = _split(spec, inputs)
+        index_device = _index_device(index)
 
         n_out = spec.n_entry_out + spec.n_point_out + spec.n_global_out
-        cot: list[Tensor | None] = list(grads)[:n_out]
-        if any(g is None for g in cot):
+        raw_cot: list[Tensor | None] = list(grads)[:n_out]
+        if any(g is None for g in raw_cot):
             # cotangents of absent outputs are zero, of the shape of the output
             ref = _shapes(spec, index, entry, point, globals_)
-            cot = [
+            cot: list[Tensor] = [
                 (
-                    torch.zeros(shape, dtype=dt, device=index.first.device)
+                    torch.zeros(shape, dtype=dt, device=index_device)
                     if g is None
                     else g
                 )
-                for g, (shape, dt) in zip(cot, ref)
+                for g, (shape, dt) in zip(raw_cot, ref)
             ]
+        else:
+            cot = [g for g in raw_cot if g is not None]
         # Forces: the backward pass for cotangents of one, from the forward
         # pass, scaled (not differentiable, so only without `create_graph`).
-        if ctx.ones is not None and not torch.is_grad_enabled():
-            scale, is_one = (
-                _uniform(cot[0])  # type: ignore[arg-type]
-                if spec.n_point_out == 1 and n_out == 1
-                else (None, False)
-            )
+        if (
+            ctx.ones is not None
+            and not torch.is_grad_enabled()
+            and spec.n_point_out == 1
+            and n_out == 1
+        ):
+            scale, is_one = _uniform(cot[0])
             if scale is not None:
-                return (None,) * (1 + _N_INDEX) + tuple(
+                return (None,) * (1 + n_idx) + tuple(
                     (
                         None
                         if x is None or not need
@@ -676,23 +626,25 @@ class _TriangleReduce(CustomFunction):
         d = _apply(
             vjp,
             index,
-            [*entry, *g_entry, *point, *g_point, *globals_, *g_global],  # type: ignore[list-item]
+            [*entry, *g_entry, *point, *g_point, *globals_, *g_global],
         )
-        return (None,) * (1 + _N_INDEX) + _unpack_active(d, needs)
+        return (None,) * (1 + n_idx) + _unpack_active(d, needs)
 
     @staticmethod
     def jvp(ctx: Any, *tangents: Any) -> Any:
         spec: _Spec = ctx.spec
+        n_idx = spec.walker.n_index
         flat = CustomFunction.saved(ctx)
-        index = _Index(*flat[:_N_INDEX])
-        inputs: list[Tensor] = list(flat[_N_INDEX:])
+        index, raw_inputs = _unpack_index(spec, flat)
+        inputs: list[Tensor] = list(raw_inputs)
         entry, point, globals_ = _split(spec, inputs)
-        input_tangents = tangents[1 + _N_INDEX :]
+        input_tangents = tangents[1 + n_idx :]
         active = tuple(v is not None for v in input_tangents)
+        index_device = _index_device(index)
         if not any(active):
             ref = _shapes(spec, index, entry, point, globals_)
             out = tuple(
-                torch.zeros(shape, dtype=dt, device=index.first.device)
+                torch.zeros(shape, dtype=dt, device=index_device)
                 for shape, dt in ref
             )
             return out if len(out) != 1 else out[0]
@@ -716,34 +668,27 @@ class _TriangleReduce(CustomFunction):
 
 def _shapes(
     spec: _Spec,
-    index: _Index,
-    entry: Sequence[Tensor],
-    point: Sequence[Tensor],
-    globals_: Sequence[Tensor],
+    index: _IndexTensors,
+    entry: tuple[Tensor, ...],
+    point: tuple[Tensor, ...],
+    globals_: tuple[Tensor, ...],
 ) -> list[tuple[tuple[int, ...], torch.dtype]]:
     """Shapes and dtypes of the outputs of `spec`, from an empty chunk."""
-    empty = dataclasses.replace(spec, capacity=0)
-    out = _walk(empty, index, [*entry, *point, *globals_])
+    empty = dataclasses.replace(spec, capacity=0, eager=False)
+    out = spec.walker.walk(empty, index, entry, point, globals_)
     return [(tuple(o.shape), o.dtype) for o in out]
 
 
 def _setup(
-    triangles: Triangles,
+    triangles: Triangles | TileTriangles,
     fn: TriangleFn,
     entry: Sequence[Tensor],
     point: Sequence[Tensor],
     params: Sequence[Tensor],
     fill: float | Sequence[float],
     chunk: int | None,
-) -> tuple[_Spec, _Index]:
-    """The reduction of :func:`triangle_sum` and the index tensors."""
-    device = triangles.first.device
-    others = {t.device for t in (*entry, *point, *params)} - {device}
-    if others:
-        raise ValueError(
-            f"The index is on {device}, but values of the triangles on "
-            f"{', '.join(sorted(str(d) for d in others))}."
-        )
+) -> tuple[_Spec, _IndexTensors]:
+    """The reduction of :func:`triangle_sum` and the flat index tensors."""
     fills = (
         (float(fill),) * len(entry)
         if isinstance(fill, (int, float))
@@ -754,23 +699,19 @@ def _setup(
             f"{len(fills)} fill values given for {len(entry)} entry inputs."
         )
 
-    if chunk is None:
-        if is_compiling():
-            chunk = _CHUNK_COMPILED
-        elif triangles.first.device.type == "cpu":
-            chunk = _CHUNK_CPU
-        else:
-            chunk = _CHUNK_GPU
-    if chunk < 1:
-        raise ValueError(f"A chunk needs at least one candidate, not {chunk}.")
+    prepared = prepare_index(triangles, entry, point, params, chunk)
 
-    def reduced(valid: Any, sides: Any, vertices: Any, globals_: Any) -> Any:
+    def reduced(
+        valid: Any, sides: Any, vertices: Any, globals_: Any, eager: bool
+    ) -> Any:
+        del eager
         e = fn(sides, vertices, globals_)
         if valid is not None:
-            e = torch.where(valid, e, 0.0)
+            e = mask_candidates(valid, e)
         return ((), (), ()), ((e,), (e,), (e,)), ()
 
     spec = _Spec(
+        walker=prepared.walker,
         fn=reduced,
         n_entry=len(entry),
         n_point=len(point),
@@ -779,16 +720,15 @@ def _setup(
         n_point_out=1,
         n_global_out=0,
         fills=fills,
-        capacity=triangles.capacity,
-        points=triangles.n_point,
-        chunk=chunk,
+        capacity=prepared.capacity,
+        points=prepared.points,
+        chunk=prepared.chunk,
     )
-    index = _Index(*triangles._raw_fields())
-    return spec, index
+    return spec, prepared.tensors
 
 
 def triangle_sum_vjp(
-    triangles: Triangles,
+    triangles: Triangles | TileTriangles,
     fn: TriangleFn,
     entry: Sequence[Tensor],
     point: Sequence[Tensor],
@@ -806,6 +746,11 @@ def triangle_sum_vjp(
     walk of the energies. For a fast first-order kernel whose backward pass
     with ``create_graph=True`` needs a differentiable one.
 
+    Accepts either :class:`~tad_mctc.neighbor.triangles.Triangles` or
+    :class:`~tad_mctc.neighbor.tile_triangles.TileTriangles`; call
+    :meth:`~tad_mctc.neighbor.tile_triangles.TileTriangles.materialize_triples`
+    eagerly before tracing under ``torch.compile`` or ``torch.func``.
+
     Returns
     -------
     tuple
@@ -817,7 +762,7 @@ def triangle_sum_vjp(
 
 
 def triangle_sum(
-    triangles: Triangles,
+    triangles: Triangles | TileTriangles,
     fn: TriangleFn,
     entry: Sequence[Tensor] = (),
     point: Sequence[Tensor] = (),
@@ -833,13 +778,18 @@ def triangle_sum(
 
     Differentiable to any order by `entry`, `point` and `params`, in reverse
     and forward mode, at a memory of the inputs and one chunk; under
-    ``vmap`` (also over the systems of stacked indices, see
+    ``vmap`` (also over the systems of stacked :class:`Triangles`, see
     :func:`~tad_mctc.neighbor.list.split_by_system`) and ``torch.compile``.
+    For :class:`~tad_mctc.neighbor.tile_triangles.TileTriangles`, call
+    :meth:`~tad_mctc.neighbor.tile_triangles.TileTriangles.materialize_triples`
+    eagerly before running under ``torch.compile`` or ``torch.func``
+    transforms.
 
     Parameters
     ----------
-    triangles : Triangles
-        The index, of one system or a flat batch.
+    triangles : Triangles | TileTriangles
+        The index, of one system or a flat batch (or stacked :class:`Triangles`
+        under ``vmap``).
     fn : Callable
         ``fn(sides, vertices, params) -> e``: ``sides`` holds three tuples,
         of the sides ``cj``, ``ck`` and ``jk``, each with the values of
@@ -849,17 +799,18 @@ def triangle_sum(
         differentiated by :mod:`torch.func`, so it must be a function of its
         arguments only (no in-place updates of them, no host reads).
     entry : Sequence[Tensor], optional
-        Values per entry of the index, ``(n_entry, ...)``, in the order of
-        the entries (see :attr:`Triangles.slot`).
+        Values per entry of the index: ``(n_entry, ...)`` for
+        :class:`Triangles` (in the order of :attr:`Triangles.slot`) or
+        ``(n_tile_pairs, 8, 8, ...)`` for :class:`TileTriangles`.
     point : Sequence[Tensor], optional
         Values per point, ``(n_point, ...)``.
     params : Sequence[Tensor], optional
         Other tensors ``fn`` depends on, e.g. parameters of a fit.
     fill : float | Sequence[float], optional
         The value of each entry input that the candidates which are no
-        triangle read instead of their sides', so that ``fn`` stays finite
-        there (and its derivatives). One for all or one per entry input.
-        Defaults to one.
+        triangle (or inactive slots of a :class:`TileTriangles` block) read
+        instead of their sides', so that ``fn`` stays finite there (and its
+        derivatives). One for all or one per entry input. Defaults to one.
     chunk : int | None, optional
         Candidates per chunk; the memory is about that of a few dozen values
         per candidate of a chunk. Defaults to 65,536 on a CPU, 262,144 on a

@@ -21,7 +21,7 @@ Three-body sums: evaluation on the GPU
 The Axilrod-Teller-Muto sum of :mod:`tad_mctc.neighbor.atm` over the
 triangles of a :class:`~tad_mctc.neighbor.triangles.Triangles` index on a
 CUDA device: a Triton kernel that walks the triangles as the native CPU
-kernel does (``atm_pass_entries`` in ``_native_pairs.cpp``), with the same
+kernel does (``atm_pass_entries`` in ``native_pairs.cpp``), with the same
 three passes (forward, backward, and fused: forward with the sums of the
 backward pass for weights of one), the same packed factors and the same
 sums per entry, so that :class:`~tad_mctc.neighbor.atm._ATM` drives either.
@@ -49,13 +49,15 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ..typing import Tensor
-from ._distance_kernels import TRITON_AVAILABLE
+from ...typing import Tensor
+from . import triton as _triton
+from .atm_backend import ATMSums, pack_csr_factors, unpack_csr_sums
+from .triton import triton_atm_applicable
 
 if TYPE_CHECKING:
-    from .triangles import Triangles
+    from ..triangles import Triangles
 
-__all__ = ["applicable", "atm_backend"]
+__all__ = ["atm_backend"]
 
 _BLOCK = 32
 """Candidates of an entry per step of a program. An entry has a few dozen
@@ -66,9 +68,7 @@ in two and 4x faster than 128 in four, the default launch."""
 _WARPS = 1
 """Warps per program: one lane per candidate of a block."""
 
-_SUPPORTED_DTYPES = (torch.float32, torch.float64)
-
-if TRITON_AVAILABLE:  # pragma: no cover - needs CUDA and triton
+if _triton.is_available():  # pragma: no cover - needs CUDA and triton
     import triton
     import triton.language as tl
 
@@ -231,11 +231,6 @@ if TRITON_AVAILABLE:  # pragma: no cover - needs CUDA and triton
                     )
 
 
-def applicable(*tensors: Tensor) -> bool:
-    """Whether the kernel runs for `tensors`: CUDA, with ``triton``."""
-    return TRITON_AVAILABLE and all(t.device.type == "cuda" for t in tensors)
-
-
 def _run(
     mode: int,
     triangles: Triangles,
@@ -293,33 +288,39 @@ class _TritonATM:
     """CUDA Triton ATM kernel adapter."""
 
     def forward(
-        self, triangles: Triangles, factors: Tensor, *, damped: bool
-    ) -> Tensor:
-        energy, _ = _run(0, triangles, factors, None, damped)
+        self,
+        triangles: Triangles,
+        u: Tensor,
+        g: Tensor,
+        z: Tensor | None,
+        coefficient: float,
+        *,
+        fuse: bool,
+    ) -> tuple[Tensor, ATMSums | None]:
+        damped = z is not None
+        factors = pack_csr_factors(u, g, z, coefficient, need_inv_u=fuse)
+        energy, sums = _run(2 if fuse else 0, triangles, factors, None, damped)
         assert energy is not None
-        return energy
+        if not fuse:
+            return energy, None
 
-    def fused(
-        self, triangles: Triangles, factors: Tensor, *, damped: bool
-    ) -> tuple[Tensor, Tensor]:
-        energy, sums = _run(2, triangles, factors, None, damped)
-        assert energy is not None and sums is not None
-        return energy, sums
+        assert sums is not None
+        return energy, unpack_csr_sums(sums, damped=damped)
 
     def backward(
         self,
         triangles: Triangles,
-        factors: Tensor,
+        u: Tensor,
+        g: Tensor,
+        z: Tensor | None,
+        coefficient: float,
         grad: Tensor,
-        *,
-        damped: bool,
-    ) -> Tensor:
+    ) -> ATMSums:
+        damped = z is not None
+        factors = pack_csr_factors(u, g, z, coefficient, need_inv_u=True)
         _, sums = _run(1, triangles, factors, grad, damped)
         assert sums is not None
-        return sums
-
-    def can_fuse(self) -> bool:
-        return True
+        return unpack_csr_sums(sums, damped=damped)
 
 
 _TRITON_BACKEND = _TritonATM()
@@ -329,14 +330,6 @@ def atm_backend(
     index: tuple[Tensor, ...], factors: tuple[Tensor, ...]
 ) -> _TritonATM | None:
     """CUDA Triton ATM backend when applicable and non-deterministic, else ``None``."""
-    dtypes = {t.dtype for t in factors}
-    if len(dtypes) != 1 or not dtypes <= set(_SUPPORTED_DTYPES):
-        return None
     # The kernel adds atomically, in an order that varies from run to run:
     # deterministically, the general sum (:mod:`.trisum`) runs instead.
-    if (
-        applicable(*index, *factors)
-        and not torch.are_deterministic_algorithms_enabled()
-    ):
-        return _TRITON_BACKEND
-    return None
+    return _TRITON_BACKEND if triton_atm_applicable(index, factors) else None
