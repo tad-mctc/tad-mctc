@@ -32,9 +32,10 @@ very large molecular indices).
 Because ``(n_tile_pairs, 8, 8)`` blocks are stored in ``[pair, col(B), row(A)]``
 layout, slices over atom ``t`` in cluster ``C`` are contiguous 8-element
 vectors. Empty ``t`` slices are skipped uniformly across the warp, ``AB``
-energies and derivatives accumulate in registers across the entire row loop
-and flush once, and atomic energies use ``float64`` accumulation (<1%
-overhead in ``float32``, ~2e-9 energy accuracy against ``float64`` truth).
+energies and derivatives accumulate in registers in the input dtype across the
+row loop and flush once, and global atomic energy updates widen to ``float64``
+so cross-tile accumulation stays free of single-precision drift without paying
+``float64`` inner-loop ALU cost on consumer GPUs.
 """
 
 from __future__ import annotations
@@ -125,9 +126,10 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
                     w_ab = w_a[None, :] + w_b[:, None]
 
                 dt: tl.constexpr = g1.dtype
-                e_ab_acc = tl.zeros((8, 8), dtype=tl.float64)
+                e_ab_acc = tl.zeros((8, 8), dtype=dt)
                 du_ab_acc = tl.zeros((8, 8), dtype=dt)
-                we_ab_acc = tl.zeros((8, 8), dtype=dt)
+                if MODE == 1:
+                    we_ab_acc = tl.zeros((8, 8), dtype=dt)
                 wx_ab_acc = tl.zeros((8, 8), dtype=dt)
 
                 for p_ac in range(p_ab, a_end):
@@ -180,6 +182,15 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
                                 u2 = tl.load(u_ptr + off_ac)[None, :]
                                 u3 = tl.load(u_ptr + off_bc)[:, None]
                                 big_u = u1 * u2 * u3
+                                if MODE != 0:
+                                    # Issue `inv_u` loads before the division
+                                    # to hide global-load latency in fused/bwd.
+                                    inv_u2 = tl.load(inv_u_ptr + off_ac)[
+                                        None, :
+                                    ]
+                                    inv_u3 = tl.load(inv_u_ptr + off_bc)[
+                                        :, None
+                                    ]
 
                                 if DAMPED:
                                     z2 = tl.load(z_ptr + off_ac)[None, :]
@@ -196,6 +207,10 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
                                 g_du = (
                                     g1 * g2_r[None, :] * g3_s[:, None] * inv_du
                                 )
+                                # Mask `~ok` lanes before every reduction: a
+                                # partially-dead lane (1-2 live sides, 1 dead
+                                # side) can produce `0.0 * inf = NaN` from
+                                # extreme `u`/`g`/`z` on the live side(s).
                                 e = tl.where(
                                     ok, g_du * (big_u + 0.375 * ll), 0.0
                                 )
@@ -204,9 +219,8 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
                                     catoms_ptr + atoms_c_base + t
                                 ).to(tl.int64)
                                 if MODE != 1:
-                                    e64 = e.to(tl.float64)
-                                    e_ab_acc += e64
-                                    e_c_t = tl.sum(e64)
+                                    e_ab_acc += e
+                                    e_c_t = tl.sum(e).to(tl.float64)
                                     tl.atomic_add(
                                         energy_ptr + atom_c_t,
                                         e_c_t,
@@ -218,19 +232,13 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
                                         ws = 3.0
                                     else:
                                         w_c_t = tl.load(w_ptr + atom_c_t)
-                                        ws = w_ab + w_c_t
+                                        ws = tl.where(ok, w_ab + w_c_t, 0.0)
 
-                                    we = tl.where(ok, ws * e, 0.0)
+                                    we = ws * e
                                     base = tl.where(ok, 0.375 * ws * g_du, 0.0)
                                     yc = y * cc
                                     xc = x * cc
                                     xy = x * y
-                                    inv_u2 = tl.load(inv_u_ptr + off_ac)[
-                                        None, :
-                                    ]
-                                    inv_u3 = tl.load(inv_u_ptr + off_bc)[
-                                        :, None
-                                    ]
 
                                     du1 = tl.where(
                                         ok,
@@ -249,7 +257,8 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
                                     )
 
                                     du_ab_acc += du1
-                                    we_ab_acc += we
+                                    if MODE == 1:
+                                        we_ab_acc += we
 
                                     tl.atomic_add(
                                         du_ptr + off_ac,
@@ -277,7 +286,11 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
                                     )
 
                                     if DAMPED:
-                                        wx = we * zzz * (big_u * inv_du)
+                                        wx = tl.where(
+                                            ok,
+                                            we * zzz * (big_u * inv_du),
+                                            0.0,
+                                        )
                                         wx_ab_acc += wx
                                         tl.atomic_add(
                                             wx_ptr + off_ac,
@@ -293,8 +306,8 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
                                         )
 
                 if MODE != 1:
-                    e_a = tl.sum(e_ab_acc, axis=0)
-                    e_b = tl.sum(e_ab_acc, axis=1)
+                    e_a = tl.sum(e_ab_acc, axis=0).to(tl.float64)
+                    e_b = tl.sum(e_ab_acc, axis=1).to(tl.float64)
                     tl.atomic_add(
                         energy_ptr + atoms_a,
                         e_a,
@@ -312,8 +325,9 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
                     tl.atomic_add(
                         du_ptr + base_ab, du_ab_acc, mask=ok_ab, sem="relaxed"
                     )
+                    we_flush = 3.0 * e_ab_acc if MODE == 2 else we_ab_acc
                     tl.atomic_add(
-                        we_ptr + base_ab, we_ab_acc, mask=ok_ab, sem="relaxed"
+                        we_ptr + base_ab, we_flush, mask=ok_ab, sem="relaxed"
                     )
                     if DAMPED:
                         tl.atomic_add(

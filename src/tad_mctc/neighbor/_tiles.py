@@ -64,7 +64,7 @@ from ..autograd.unwrap import outside_transforms
 from ..batch.sorting import rank_in_groups
 from ..typing import Tensor
 from ._index import box_distance_squared
-from .cell import _integer_box, _is_forward
+from .cell import _integer_box
 
 __all__ = ["Tiles", "tile_pairs"]
 
@@ -510,32 +510,41 @@ def tile_pairs(
     # because a tile can sit anywhere inside its own bin. `width` is
     # per-axis (the grid need not be isotropic), so the bound is computed
     # per axis too: `ceil(cutoff / width) + 1` would search too wide;
-    # `cutoff // width + 1` is the tight bound along each axis. The width
-    # is taken in at least float32: along a flat axis it is the tiny
-    # `_MIN_EXTENT` floor, and `cutoff / width` would overflow float16 to
-    # an infinity that `.long()` cannot convert.
-    width_dtype = torch.promote_types(tiles.width.dtype, torch.float32)
-    raw_span = (cutoff_eff // tiles.width.to(width_dtype)).long() + 1
+    # `cutoff // width + 1` is the tight bound along each axis. Evaluate and
+    # clamp in float64 before `.long()` so huge `cutoff / width` (e.g. flat
+    # axes with `width == _MIN_EXTENT`) never overflows `int64` to negative.
+    max_span = tiles.n_axis - 1
+    max_span_f = max_span.to(torch.float64)
+    raw_span_f = torch.floor(cutoff_eff / tiles.width.to(torch.float64)) + 1.0
 
     # Offsets beyond the grid address bins that do not exist. In this
     # Cartesian (non-modular) binning they are simply empty, so this clamp
     # only avoids wasted stencil steps, it is not needed for correctness.
-    span = torch.clamp(tiles.n_axis - 1, max=raw_span)
+    span = torch.minimum(raw_span_f.clamp_min(0.0), max_span_f).long()
+    span = torch.minimum(span.clamp_min(0), max_span)
 
     # Unwrap any outer transform wrapper so `.tolist()` reads all 3 stencil
     # half-widths in a single host sync instead of 3 separate `.item()` calls.
     with outside_transforms(span) as span_val:
         s0, s1, s2 = (int(width) for width in span_val.tolist())
-    offsets = _integer_box((s0, s1, s2), device=span.device)
+
+    # Build the tiny stencil explicitly on CPU (ignoring any ambient default
+    # device) and slice its second half: `_integer_box` enumerates offsets in
+    # row-major lexicographic order symmetric around `(0, 0, 0)`, so its
+    # second half holds all forward-or-zero offsets without a GPU `nonzero`
+    # sync.
+    offsets = _integer_box((s0, s1, s2), device=torch.device("cpu"))
     if anchors is None:
         # Tile ids grow with the row-major bin id, so the tiles of a bin at a
-        # forward offset (see `_is_forward`) all have larger ids than those
-        # of the bin it is reached from, and those at a backward offset all
-        # have smaller ones. With every tile enumerated, a pair across a
-        # backward offset is also reached forward from its other tile, and
-        # `a <= b` below would drop it. So only the forward half of the
-        # stencil is searched; `a <= b` still halves the zero offset.
-        offsets = offsets[_is_forward(offsets)]
+        # forward offset all have larger ids than those of the bin it is
+        # reached from, and those at a backward offset all have smaller ones.
+        # With every tile enumerated, a pair across a backward offset is also
+        # reached forward from its other tile, and `a <= b` below would drop
+        # it. So only the forward half of the stencil is searched; `a <= b`
+        # still halves the zero offset.
+        offsets = offsets[offsets.shape[0] // 2 :]
+    if span.device.type != "cpu":
+        offsets = offsets.to(device=span.device, non_blocking=True)
 
     n_axis, strides = tiles.n_axis, tiles.strides
     ncells = tiles.ncells
@@ -545,7 +554,9 @@ def tile_pairs(
     # The default path does no extra work for this.
     first_tiles = None if anchors is None else anchors.nonzero().squeeze(-1)
     first_cc = (
-        tiles.tile_cc if first_tiles is None else tiles.tile_cc[first_tiles]
+        tiles.tile_cc
+        if first_tiles is None
+        else tiles.tile_cc.index_select(0, first_tiles)
     )
 
     # Tiles are already ordered by spatial bin id (`Tiles.__init__`), so each
@@ -567,9 +578,11 @@ def tile_pairs(
 
     a = owning_slot // offsets.shape[0]
     if first_tiles is not None:
-        a = first_tiles[a]
+        a = first_tiles.index_select(0, a)
 
-    flat_neighbor_start = neighbor_start.reshape(-1)[owning_slot]
+    flat_neighbor_start = neighbor_start.reshape(-1).index_select(
+        0, owning_slot
+    )
     b = flat_neighbor_start + position_within_slot
 
     keep_upper_triangle = a <= b
@@ -578,15 +591,22 @@ def tile_pairs(
         # `a <= b` copy is kept. A pair with a non-anchor tile is enumerated
         # from its anchor only; keeping `(a, b)` unswapped preserves
         # `anchors[a] == True` for every returned pair.
-        keep_upper_triangle |= ~anchors[b]
+        keep_upper_triangle |= ~anchors.index_select(0, b)
 
-    a, b = a[keep_upper_triangle], b[keep_upper_triangle]
+    # Compact `(a, b)` via one `nonzero` + `index_select` per stage instead of
+    # boolean-indexing both tensors separately (4 `nonzero` syncs -> 2).
+    keep_idx = keep_upper_triangle.nonzero().squeeze(-1)
+    a = a.index_select(0, keep_idx)
+    b = b.index_select(0, keep_idx)
 
     # Exact bounding-box separation: the closest possible distance between
     # the two boxes along each axis, zero if they overlap on that axis.
     gap_squared = box_distance_squared(
-        tiles.lo[a], tiles.hi[a], tiles.lo[b], tiles.hi[b]
+        tiles.lo.index_select(0, a),
+        tiles.hi.index_select(0, a),
+        tiles.lo.index_select(0, b),
+        tiles.hi.index_select(0, b),
     )
 
-    keep_within_cutoff = gap_squared <= cutoff_eff * cutoff_eff
-    return a[keep_within_cutoff], b[keep_within_cutoff]
+    within_idx = (gap_squared <= cutoff_eff * cutoff_eff).nonzero().squeeze(-1)
+    return a.index_select(0, within_idx), b.index_select(0, within_idx)

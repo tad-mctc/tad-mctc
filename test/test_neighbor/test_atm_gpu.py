@@ -351,3 +351,141 @@ def test_cuda_deterministic_fallback_and_mixed_devices(kind: str) -> None:
         assert not runs_natively(cpu_idx, u, g, z)
         with pytest.raises(ValueError, match="index is on cpu"):
             atm_energy(cpu_idx, u, g, (z, 6.0))
+
+
+@pytest.mark.triton
+@pytest.mark.usefixtures("nondeterministic")
+@pytest.mark.parametrize("damped", [True, False])
+def test_triton_tile_partially_dead_lane_no_nan_bleed(damped: bool) -> None:
+    """Partially-dead `~ok` lanes with extreme `z` or `u == 0` on live pairs
+    never bleed `NaN` onto live triangles in any kernel mode."""
+    pos = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [1.0, 1.7, 0.0],
+            [20.0, 0.0, 0.0],
+            [22.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+        device=CUDA,
+    )
+    s = Structure(
+        numbers=torch.full((5,), 6, dtype=torch.long, device=CUDA),
+        positions=pos,
+    )
+    tiles = TileTriangles.build(s, 5.0, materialize_triples=True)
+    assert tiles.n_tile_pairs == 1
+
+    # Map original atom index -> cluster slot inside the single 8-atom tile.
+    slot_of = {
+        int(tiles.cluster_atoms[0, k]): k
+        for k in range(8)
+        if bool(tiles.cluster_valid[0, k])
+    }
+
+    def pair_slot(a: int, b: int) -> tuple[int, int]:
+        sa, sb = slot_of[a], slot_of[b]
+        return (sb, sa) if sa < sb else (sa, sb)
+
+    u0 = tiles.distance_squared(pos, fill=1.0).to(torch.float32)
+    g0 = torch.where(tiles.pair_mask, 1.0 / (u0 * u0.sqrt()), 0.0)
+    z0 = torch.where(tiles.pair_mask, 0.5 / u0.sqrt(), 0.0)
+    p34 = pair_slot(3, 4)
+
+    # Case 1: self-tile `z` overflow (`z1 * z2 = inf`, dead closing side `z3 = 0`).
+    # Case 2: coincident active pair `u == 0` closing no triangle (`inv_u = inf`).
+    # Case 3: `g1 * g2` overflow (`g = 1.2e19` on `p34`) and `ll` overflow (`u = 1e14`).
+    scenarios = []
+    if damped:
+        z_ovf = z0.clone()
+        z_ovf[0, p34[0], p34[1]] = 1.2e19
+        scenarios.append((u0.clone(), g0.clone(), z_ovf))
+    u_zero = u0.clone()
+    u_zero[0, p34[0], p34[1]] = 0.0
+    scenarios.append((u_zero, g0.clone(), z0.clone()))
+    g_ovf = g0.clone()
+    g_ovf[0, p34[0], p34[1]] = 1.2e19
+    scenarios.append((u0.clone(), g_ovf, z0.clone()))
+    u_huge = u0.clone()
+    u_huge[0, p34[0], p34[1]] = 1e14
+    scenarios.append((u_huge, g0.clone(), z0.clone()))
+
+    w = torch.tensor(
+        [1.0, 1.5, 2.0, 0.5, 0.7], dtype=torch.float32, device=CUDA
+    )
+    ref_e = _ref_gpu(tiles, u0, g0, (z0, 6.0) if damped else None)
+    for u_in, g_in, z_in in scenarios:
+        u = u_in.detach().requires_grad_()
+        g = g_in.detach().requires_grad_()
+        z = z_in.detach().requires_grad_()
+        damp = (z, 6.0) if damped else None
+        facs = (u, g, z) if damped else (u, g)
+
+        with torch.no_grad():
+            e_nograd = atm_energy(tiles, u, g, damp)
+        e = atm_energy(tiles, u, g, damp)
+        assert torch.isfinite(e_nograd).all() and torch.isfinite(e).all()
+        torch.testing.assert_close(
+            e_nograd[:3], ref_e[:3], rtol=1e-5, atol=1e-6
+        )
+        torch.testing.assert_close(e[:3], ref_e[:3], rtol=1e-5, atol=1e-6)
+
+        for grad_w in (torch.ones_like(w), w):
+            grads = autograd.grad(e, facs, grad_w, retain_graph=True)
+            for t in grads:
+                assert torch.isfinite(t).all()
+
+
+@pytest.mark.triton
+@pytest.mark.usefixtures("nondeterministic")
+@pytest.mark.parametrize(
+    ("dtype", "u_val", "z_val"),
+    [
+        (torch.float32, 1e-14, 1e5),
+        (torch.float64, 1e-103, 1e30),
+    ],
+)
+def test_triton_tile_extreme_damped_inv_du_no_overflow(
+    dtype: torch.dtype, u_val: float, z_val: float
+) -> None:
+    """Extreme damped triangles do not overflow `inv_du` in `MODE != 0` and
+    match `MODE == 0`."""
+    pos = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.866, 0.0]],
+        dtype=dtype,
+        device=CUDA,
+    )
+    s = Structure(
+        numbers=torch.full((3,), 6, dtype=torch.long, device=CUDA),
+        positions=pos,
+    )
+    tiles = TileTriangles.build(s, 3.0, materialize_triples=True)
+
+    u = torch.where(
+        tiles.pair_mask,
+        torch.tensor(u_val, dtype=dtype, device=CUDA),
+        torch.tensor(1.0, dtype=dtype, device=CUDA),
+    ).requires_grad_()
+    g = torch.where(
+        tiles.pair_mask,
+        torch.tensor(1.0, dtype=dtype, device=CUDA),
+        torch.tensor(0.0, dtype=dtype, device=CUDA),
+    ).requires_grad_()
+    z = torch.where(
+        tiles.pair_mask,
+        torch.tensor(z_val, dtype=dtype, device=CUDA),
+        torch.tensor(0.0, dtype=dtype, device=CUDA),
+    ).requires_grad_()
+    w = torch.tensor([1.0, 1.5, 2.0], dtype=dtype, device=CUDA)
+
+    with torch.no_grad():
+        e_nograd = atm_energy(tiles, u, g, (z, 1.0))
+    e = atm_energy(tiles, u, g, (z, 1.0))
+    assert torch.isfinite(e_nograd).all() and torch.isfinite(e).all()
+    torch.testing.assert_close(e, e_nograd, rtol=1e-6, atol=0.0)
+
+    for grad_w in (torch.ones_like(w), w):
+        grads = autograd.grad(e, (u, g, z), grad_w, retain_graph=True)
+        for t in grads:
+            assert torch.isfinite(t).all()

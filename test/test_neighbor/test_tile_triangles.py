@@ -28,6 +28,7 @@ from typing import Any
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.neighbor import _index
@@ -708,3 +709,61 @@ def test_molecular_box_screening_modes_match_reference(
     assert torch.equal(t_het_split.row_ptr, t_het_batched.row_ptr)
     assert t_het_split.pair_id is not None and t_het_batched.pair_id is not None
     assert torch.equal(t_het_split.pair_id, t_het_batched.pair_id)
+
+
+def test_rcb_nonfinite_coords_preserve_system_isolation() -> None:
+    """Non-finite coordinates in one system never scramble `tile_system`
+    ownership or emit cross-system pairs in a batch."""
+    mol0 = _random_molecule(10, seed=31)
+    mol1 = _random_molecule(10, seed=32)
+    pos0 = mol0.positions.clone()
+    pos0[0, 0] = float("nan")
+    pos0[1, 1] = float("inf")
+    pos0[2, 2] = float("-inf")
+    batch = pack_structures([mol0.replace(positions=pos0), mol1])
+
+    cutoff = 6.5
+    tiles = TileTriangles.build(batch, cutoff)
+    nat = batch.numbers.shape[1]
+    real_atoms_sys = torch.div(tiles.cluster_atoms, nat, rounding_mode="floor")
+    expected_sys = tiles.tile_system.unsqueeze(1).expand_as(real_atoms_sys)
+    assert bool(((real_atoms_sys == expected_sys) | ~tiles.cluster_valid).all())
+    assert bool(
+        (tiles.tile_system[tiles.tp_a] == tiles.tile_system[tiles.tp_b]).all()
+    )
+
+    # System 1's ATM energies are unaffected by system 0's non-finite coords.
+    t1_solo = TileTriangles.build(mol1, cutoff)
+    e1_solo = _tile_atm_from_structure(t1_solo, mol1.positions, cutoff, 6.0)
+    e_batch = _tile_atm_from_structure(tiles, batch.positions, cutoff, 6.0)
+    _close(e_batch[nat:], e1_solo)
+
+
+def test_rcb_and_batched_box_screen_pass_repeat_interleave_output_size() -> (
+    None
+):
+    """`_rcb_clusters` and `_screen_batched_boxes` pass `output_size` to every
+    `repeat_interleave` call so CUDA incurs no hidden host syncs."""
+    mols = [_random_molecule(n, seed=40 + i) for i, n in enumerate((12, 9, 15))]
+    batch = pack_structures(mols)
+    missing_output_size = 0
+    seen_calls = 0
+
+    class _RepeatCheck(TorchDispatchMode):
+        def __torch_dispatch__(
+            self,
+            func: Any,
+            types: Any,
+            args: tuple[Any, ...] = (),
+            kwargs: dict[str, Any] | None = None,
+        ) -> Any:
+            nonlocal missing_output_size, seen_calls
+            if str(func) == "aten.repeat_interleave.Tensor":
+                seen_calls += 1
+                if (kwargs or {}).get("output_size") is None:
+                    missing_output_size += 1
+            return func(*args, **(kwargs or {}))
+
+    with _RepeatCheck():
+        TileTriangles.build(batch, cutoff=6.5)
+    assert seen_calls > 0 and missing_output_size == 0

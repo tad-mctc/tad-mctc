@@ -33,9 +33,11 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from tad_mctc.data.structures import get_structure
 from tad_mctc.neighbor._tiles import Tiles, tile_pairs
+from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
+from ..utils import hydrogens
 
 
 def dense_pair_set(positions: Tensor, cutoff: float) -> set[tuple[int, int]]:
@@ -569,3 +571,44 @@ def test_tiles_coalesced_host_syncs_and_non_prefix_primary() -> None:
         if bool(is_primary[i]) or bool(is_primary[j])
     }
     assert got == want
+
+
+def test_tile_pairs_ignores_ambient_default_device() -> None:
+    """`tile_pairs` on CPU tiles ignores ambient `torch.device` contexts."""
+    torch.manual_seed(7)
+    positions = torch.rand(12, 3, dtype=torch.double) * 6.0
+    cpu_tiles = Tiles(positions, tile=4)
+    ref_a, ref_b = tile_pairs(cpu_tiles, cutoff=5.0)
+
+    devices = ["meta"]
+    if torch.cuda.is_available():
+        devices.append("cuda")
+    for dev in devices:
+        with torch.device(dev):
+            got_a, got_b = tile_pairs(cpu_tiles, cutoff=5.0)
+        assert got_a.device.type == "cpu" and got_b.device.type == "cpu"
+        assert torch.equal(got_a, ref_a) and torch.equal(got_b, ref_b)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_tile_pairs_planar_huge_cutoff_no_int64_overflow(
+    dtype: torch.dtype,
+) -> None:
+    """Planar coordinates with huge `cutoff` clamp stencil span before
+    `.long()` instead of wrapping negative."""
+    torch.manual_seed(13)
+    positions = torch.rand(10, 3, dtype=dtype) * 5.0
+    positions[:, 2] = 0.0
+
+    for dev in (
+        (torch.device("cpu"), torch.device("cuda"))
+        if torch.cuda.is_available()
+        else (torch.device("cpu"),)
+    ):
+        pos = positions.to(dev)
+        tiles = Tiles(pos, tile=4)
+        a, b = tile_pairs(tiles, cutoff=1e13)
+        assert a.numel() > 0 and b.numel() == a.numel()
+
+        nbl = build_neighborlist(hydrogens(pos), cutoff=1e13)
+        assert int(nbl.mask.sum()) == 10 * 9 // 2

@@ -121,8 +121,8 @@ def _is_forward(shifts: Tensor) -> Tensor:
 
     For every non-zero shift ``n``, exactly one of ``n`` and ``-n`` is
     forward. :func:`._search._ghost_pool` relies on this to find every bond
-    once, :func:`._tiles.tile_pairs` to find every tile pair once, and
-    :mod:`.tile_triangles` for canonical periodic self-tile shifts.
+    once, and :mod:`.tile_triangles` uses it for canonical periodic self-tile
+    shifts.
     """
     x, y, z = shifts.unbind(-1)
     forward_x = x > 0

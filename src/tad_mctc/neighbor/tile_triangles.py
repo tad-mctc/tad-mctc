@@ -831,17 +831,32 @@ def _rcb_clusters(
     if n_levels > 0:
         # Normalise real coordinates into [0, 1] in float64 so
         # `seg_id * 2 + coord` sorts every segment in one `argsort` per level.
+        # Map non-finite coordinates into [0, 1] (for RCB sorting keys only)
+        # and halve before subtracting so extreme or NaN/inf coordinates never
+        # cross `seg_id * 2.0` segment boundaries between batched systems.
         pos64 = positions.index_select(0, real_idx).to(torch.float64)
-        p_min = pos64.min(dim=0).values
-        p_span = (pos64.max(dim=0).values - p_min).clamp_min(1e-12)
-        p_ord = (pos64 - p_min) / p_span
+        finite = torch.isfinite(pos64)
+        any_finite = finite.any(dim=0)
+        p_min = torch.where(
+            any_finite,
+            torch.where(finite, pos64, float("inf")).amin(dim=0),
+            0.0,
+        )
+        p_max = torch.where(
+            any_finite,
+            torch.where(finite, pos64, float("-inf")).amax(dim=0),
+            0.0,
+        )
+        half_span = (0.5 * p_max - 0.5 * p_min).clamp_min(0.5e-12)
+        p_ord = (0.5 * pos64 - 0.5 * p_min) / half_span
+        p_ord = torch.nan_to_num(p_ord, nan=0.0, posinf=1.0, neginf=0.0).clamp_(
+            0.0, 1.0
+        )
 
         for level in range(n_levels):
             counts_t = torch.tensor(seg_atoms, device=device, dtype=torch.int64)
             n_seg = len(seg_atoms)
-            seg_id = torch.repeat_interleave(
-                torch.arange(n_seg, device=device, dtype=torch.int64), counts_t
-            )
+            seg_id = torch.repeat_interleave(counts_t, output_size=n_real)
 
             seg_min = torch.full(
                 (n_seg, 3), float("inf"), device=device, dtype=torch.float64
@@ -866,20 +881,20 @@ def _rcb_clusters(
             if level + 1 < n_levels:
                 p_ord = p_ord.index_select(0, perm)
 
-            next_atoms: list[int] = []
-            next_tiles: list[int] = []
-            for c, t in zip(seg_atoms, seg_tiles):
-                if t <= 1:
-                    next_atoms.append(c)
-                    next_tiles.append(t)
-                else:
-                    left_t = t // 2
-                    left_c = left_t * TILE_SIZE
-                    next_atoms.append(left_c)
-                    next_tiles.append(left_t)
-                    next_atoms.append(c - left_c)
-                    next_tiles.append(t - left_t)
-            seg_atoms, seg_tiles = next_atoms, next_tiles
+                next_atoms: list[int] = []
+                next_tiles: list[int] = []
+                for c, t in zip(seg_atoms, seg_tiles):
+                    if t <= 1:
+                        next_atoms.append(c)
+                        next_tiles.append(t)
+                    else:
+                        left_t = t // 2
+                        left_c = left_t * TILE_SIZE
+                        next_atoms.append(left_c)
+                        next_tiles.append(left_t)
+                        next_atoms.append(c - left_c)
+                        next_tiles.append(t - left_t)
+                seg_atoms, seg_tiles = next_atoms, next_tiles
 
     # Pack each system's ordered real atoms into `TILE_SIZE`-atom clusters,
     # padding only the trailing cluster of each system with `n_point`.
@@ -905,7 +920,9 @@ def _rcb_clusters(
         slot_starts = slot_counts_t.cumsum(0) - slot_counts_t
         dest = torch.arange(
             n_real, dtype=torch.int64, device=device
-        ) + torch.repeat_interleave(slot_starts - atom_starts, counts_t)
+        ) + torch.repeat_interleave(
+            slot_starts - atom_starts, counts_t, output_size=n_real
+        )
         cluster_atoms.scatter_(0, dest, order.to(_IDX_DTYPE))
         cluster_valid.scatter_(0, dest, True)
 
@@ -914,6 +931,7 @@ def _rcb_clusters(
     tile_system = torch.repeat_interleave(
         torch.tensor(sys_ids, dtype=_IDX_DTYPE, device=device),
         torch.tensor(sys_tile_counts, dtype=torch.int64, device=device),
+        output_size=total_tiles,
     )
     return cluster_atoms, cluster_valid, tile_system
 
@@ -1065,12 +1083,10 @@ def _screen_batched_boxes(
 
     counts_t = torch.tensor(counts, dtype=torch.int64, device=device)
     offsets_t = counts_t.cumsum(0) - counts_t
-    sys_idx = torch.repeat_interleave(
-        torch.arange(m, dtype=torch.int64, device=device), counts_t
-    )
+    sys_idx = torch.repeat_interleave(counts_t, output_size=n_sub)
     local_idx = torch.arange(
         n_sub, dtype=torch.int64, device=device
-    ) - torch.repeat_interleave(offsets_t, counts_t)
+    ) - offsets_t.index_select(0, sys_idx)
     lo_pad[sys_idx, local_idx] = box_lo
     hi_pad[sys_idx, local_idx] = box_hi
     valid_pad[sys_idx, local_idx] = True
