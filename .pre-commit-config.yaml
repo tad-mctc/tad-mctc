@@ -48,7 +48,7 @@ repos:
         args: [--py310-plus, --keep-runtime-typing]
 
   - repo: https://github.com/pycqa/isort
-    rev: 10.0.0b3
+    rev: 10.0.0b4
     hooks:
       - id: isort
         name: isort (python)
@@ -61,7 +61,7 @@ repos:
         args: ["--line-length", "80"]
 
   - repo: https://github.com/pre-commit/mirrors-clang-format
-    rev: v23.1.5
+    rev: v23.1.8
     hooks:
       - id: clang-format
         types_or: [c++, c]
