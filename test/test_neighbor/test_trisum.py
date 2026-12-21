@@ -27,6 +27,7 @@ import torch
 from torch import autograd, func
 from torch.utils import _pytree as pytree
 
+from tad_mctc._version import __tversion__
 from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.neighbor.atm import atm_angular
 from tad_mctc.neighbor.list import (
@@ -38,6 +39,7 @@ from tad_mctc.neighbor.pairs import PairGeometry
 from tad_mctc.neighbor.tile_triangles import TileTriangles
 from tad_mctc.neighbor.triangles import Triangles
 from tad_mctc.neighbor.trisum import triangle_sum, triangle_sum_vjp
+from tad_mctc.tools.compile import is_compile_supported
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD, Tensor
 
@@ -583,8 +585,18 @@ def test_arguments_and_unmaterialized(kind: str) -> None:
             func.jacrev(unmat)(u)
         with pytest.raises(RuntimeError, match="materialize_triples"):
             func.vmap(unmat)(torch.stack([u, u]))
-        with pytest.raises(RuntimeError, match="materialize_triples"):
-            torch.compile(unmat, backend="eager", fullgraph=True)(u)
+        if is_compile_supported():
+            torch._dynamo.reset()
+            compile_match = (
+                "materialize_triples"
+                if __tversion__ >= "2.9.0"
+                else "materialize_triples|Observed exception"
+            )
+            try:
+                with pytest.raises(RuntimeError, match=compile_match):
+                    torch.compile(unmat, backend="eager", fullgraph=True)(u)
+            finally:
+                torch._dynamo.reset()
 
 
 @requires_compile

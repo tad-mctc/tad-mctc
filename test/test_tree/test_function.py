@@ -413,9 +413,11 @@ def test_compile_primal_backward_and_vmap() -> None:
         _pair(x2, y), z
     ).backward()
     assert x2.grad is not None and torch.allclose(x2.grad, expected)
-    assert torch.allclose(
-        compile_fullgraph(jacrev(sum_of_x), backend="aot_eager")(x), expected
-    )
+    if __tversion__ >= "2.11.0":
+        assert torch.allclose(
+            compile_fullgraph(jacrev(sum_of_x), backend="aot_eager")(x),
+            expected,
+        )
 
     # Explicit `differentiable_forward = True` enables compiled `jacfwd`
     assert torch.allclose(

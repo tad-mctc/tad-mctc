@@ -812,13 +812,18 @@ def test_nonfinite_failed_iterate_sanitized_for_shared_params(
         )
         return res._replace(solution=bad)
 
-    def batch_system(s_val: Tensor) -> tuple[Tensor, Tensor]:
+    def solve_batch(s_val: Tensor) -> LinearSolveResult:
         a_batch = torch.stack((s_val * base, -s_val * base))
-        res = implicit_solve(
+        return implicit_solve(
             matvec, b, a_batch, method=cg_nan_on_fail, symmetric=True
         )
-        assert res.status.tolist() == [STATUS_CONVERGED, STATUS_BREAKDOWN]
-        assert torch.isfinite(res.solution).all()
+
+    primal = solve_batch(scale)
+    assert primal.status.tolist() == [STATUS_CONVERGED, STATUS_BREAKDOWN]
+    assert torch.isfinite(primal.solution).all()
+
+    def batch_system(s_val: Tensor) -> tuple[Tensor, Tensor]:
+        res = solve_batch(s_val)
         ok = res.status == STATUS_CONVERGED
         return (
             mask_converged(res.solution, ok.unsqueeze(-1)),

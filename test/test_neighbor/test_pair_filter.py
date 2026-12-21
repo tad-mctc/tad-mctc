@@ -222,8 +222,10 @@ def test_probe_triton_handles_missing_package_headers_and_compiler(
         assert _triton.is_available() is True
 
         monkeypatch.setattr(_triton, "has_python_headers", lambda: False)
-        _triton.is_available.cache_clear()
-        assert _triton.is_available() is False
+        for os_name in ("posix", "nt"):
+            monkeypatch.setattr(os, "name", os_name)
+            _triton.is_available.cache_clear()
+            assert _triton.is_available() is False
 
         monkeypatch.setattr(_triton, "has_python_headers", lambda: True)
         monkeypatch.setattr(_triton, "_has_c_compiler", lambda: False)

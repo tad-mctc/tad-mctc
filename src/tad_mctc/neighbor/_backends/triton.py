@@ -69,7 +69,7 @@ def is_available() -> bool:
     """
     if not _has_c_compiler():
         return False
-    if os.name == "posix" and not has_python_headers():
+    if not has_python_headers():
         return False
 
     try:
