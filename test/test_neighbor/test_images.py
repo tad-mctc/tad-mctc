@@ -34,6 +34,8 @@ from torch.func import jacfwd, jacrev, vmap
 
 from tad_mctc.autograd import no_vmap_fallback
 from tad_mctc.neighbor import active_lattice
+from tad_mctc.neighbor import cell as _cell
+from tad_mctc.neighbor.cell import ActiveCell
 from tad_mctc.neighbor.images import (
     PeriodicShifts,
     build_periodic_shifts,
@@ -951,3 +953,82 @@ def test_reduce_basis_inactive_row_has_zero_grad() -> None:
     assert torch.isfinite(g_fwd).all()
     assert torch.equal(g_rev[..., 2, :], torch.zeros_like(g_rev[..., 2, :]))
     assert torch.equal(g_fwd[..., 2, :], torch.zeros_like(g_fwd[..., 2, :]))
+
+
+def test_reduce_basis_and_from_reduced_lattice_cpu_offload_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lattice CPU offload triggers only for non-CPU/non-meta devices outside
+    transforms/compile, and preserves exact values and 1st/2nd-order grads."""
+    assert not _cell._can_offload_lattice_to_cpu(torch.device("cpu"))
+    assert not _cell._can_offload_lattice_to_cpu(torch.device("meta"))
+    assert _cell._can_offload_lattice_to_cpu(torch.device("cuda", 0))
+
+    # Inside `vmap` / `jacrev` or `is_compiling()`, offload stays disabled.
+    inside_vmap: list[bool] = []
+
+    def check_inside(x: Tensor) -> Tensor:
+        inside_vmap.append(
+            _cell._can_offload_lattice_to_cpu(torch.device("cuda", 0))
+        )
+        return x
+
+    vmap(check_inside)(torch.zeros(2))
+    assert inside_vmap == [False]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_cell, "is_compiling", lambda: True)
+        assert not _cell._can_offload_lattice_to_cpu(torch.device("cuda", 0))
+
+    # Exercise the offload branch across 0D/1D/2D/3D and batched lattices.
+    _, sheared3 = _sheared_3d_ref()
+    cases = [
+        (sheared3.cpu(), torch.tensor([True, True, True])),
+        (
+            torch.tensor(
+                [[5.0, 0.0, 0.0], [14.0, 1.0, 0.0], [0.0, 0.0, 0.0]],
+                dtype=torch.double,
+            ),
+            torch.tensor([True, True, False]),
+        ),
+        (
+            torch.tensor(
+                [[5.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                dtype=torch.double,
+            ),
+            torch.tensor([True, False, False]),
+        ),
+        (
+            torch.zeros(3, 3, dtype=torch.double),
+            torch.tensor([False, False, False]),
+        ),
+        (
+            torch.stack([sheared3.cpu(), sheared3.cpu() * 1.1]),
+            torch.tensor([[True, True, True], [True, True, False]]),
+        ),
+    ]
+    for lat, per in cases:
+        cell_ref, u_ref = ActiveCell.from_reduced_lattice(lat, per)
+        red_ref, u_rb_ref = reduce_basis(lat, per)
+        with monkeypatch.context() as mp:
+            mp.setattr(_cell, "_can_offload_lattice_to_cpu", lambda _d: True)
+            cell_off, u_off = ActiveCell.from_reduced_lattice(lat, per)
+            red_off, u_rb_off = reduce_basis(lat, per)
+        assert torch.equal(u_off, u_ref)
+        assert torch.equal(u_rb_off, u_rb_ref)
+        assert torch.allclose(red_off, red_ref)
+        assert torch.allclose(cell_off.a_act, cell_ref.a_act)
+        assert torch.allclose(cell_off.pinv, cell_ref.pinv)
+        assert torch.allclose(cell_off.spacing, cell_ref.spacing)
+
+    # 1st and 2nd order gradients through `reduce_basis` stay intact with offload.
+    lat_grad = sheared3.cpu().detach().clone().requires_grad_()
+    per_3d = torch.tensor([True, True, True])
+    with monkeypatch.context() as mp:
+        mp.setattr(_cell, "_can_offload_lattice_to_cpu", lambda _d: True)
+        assert torch.autograd.gradcheck(
+            lambda c: reduce_basis(c, per_3d)[0], (lat_grad,)
+        )
+        assert torch.autograd.gradgradcheck(
+            lambda c: reduce_basis(c, per_3d)[0], (lat_grad,)
+        )

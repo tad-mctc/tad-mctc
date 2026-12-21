@@ -55,11 +55,15 @@ def _require_triton_runtime(request: pytest.FixtureRequest) -> None:
 
 
 def test_not_applicable_on_cpu_or_invalid_tile() -> None:
-    """Never applicable on CPU or outside `0 < tile <= MAX_TILE`."""
+    """Never applicable on CPU or outside `0 < tile <= MAX_TILE`, and
+    `_num_warps` widens to 8 for `BLOCK == 64` to avoid register spills."""
     pos = torch.zeros(4, 3, dtype=torch.float64, device="cpu")
     assert not _triton_pairs.applicable(pos, 32)
     assert not _triton_pairs.applicable(pos, 0)
     assert not _triton_pairs.applicable(pos, _triton_pairs.MAX_TILE + 1)
+    for block in (1, 8, 16, 32):
+        assert _triton_pairs._num_warps(block) == 4
+    assert _triton_pairs._num_warps(64) == 8
 
 
 def _random(nat: int, seed: int, dtype: torch.dtype) -> torch.Tensor:

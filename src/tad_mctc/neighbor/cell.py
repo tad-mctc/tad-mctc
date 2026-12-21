@@ -44,6 +44,7 @@ from typing import NamedTuple
 
 import torch
 
+from ..autograd.checks import in_transform
 from ..autograd.unwrap import (
     host_all,
     host_any,
@@ -51,6 +52,7 @@ from ..autograd.unwrap import (
     unwrap_primal,
 )
 from ..math import squared_norm
+from ..tools.compile import is_compiling
 from ..typing import Tensor
 
 __all__ = [
@@ -322,14 +324,28 @@ def _validate_active_lattice(
     return a_act64, metric, det_g
 
 
+def _can_offload_lattice_to_cpu(device: torch.device) -> bool:
+    """Whether small `(..., 3, 3)` lattice reduction should run on CPU to
+    avoid hundreds of tiny GPU kernel launches and per-sweep syncs."""
+    return (
+        device.type not in ("cpu", "meta")
+        and not is_compiling()
+        and not in_transform()
+    )
+
+
 @torch.no_grad()
 def _reduce_basis_transform(a_act64: Tensor) -> Tensor:
     """
     Unimodular integer matrix ``U`` (``torch.long``, ``det(U) == 1``) for
     pairwise size reduction of active lattice rows ``a_act64`` in ``float64``.
     """
-    eye = torch.eye(3, dtype=torch.long, device=a_act64.device)
-    rows = [a_act64[..., k, :] for k in range(3)]
+    orig_device = a_act64.device
+    offload = _can_offload_lattice_to_cpu(orig_device)
+    work = a_act64.detach().cpu() if offload else a_act64
+
+    eye = torch.eye(3, dtype=torch.long, device=work.device)
+    rows = [work[..., k, :] for k in range(3)]
     raw_norms2 = [squared_norm(row) for row in rows]
     active = [norm2 > 0.0 for norm2 in raw_norms2]
     safe_norms2 = [
@@ -363,7 +379,8 @@ def _reduce_basis_transform(a_act64: Tensor) -> Tensor:
         if not host_any(changed):
             break
 
-    return torch.stack(u_rows, dim=-2)
+    transform = torch.stack(u_rows, dim=-2)
+    return transform.to(device=orig_device) if offload else transform
 
 
 def _cell_from_validated(
@@ -444,14 +461,32 @@ class ActiveCell(NamedTuple):
         :func:`reduce_basis`, and return ``(reduced_cell, transform)`` with a
         single Gram-metric inversion on the reduced basis.
         """
-        a_act64, _, det_g = _validate_active_lattice(lattice, periodic)
+        orig_device = lattice.device
+        offload = (
+            orig_device == periodic.device
+            and _can_offload_lattice_to_cpu(orig_device)
+        )
+        lat_w = lattice.detach().cpu() if offload else lattice
+        per_w = periodic.detach().cpu() if offload else periodic
+
+        a_act64, _, det_g = _validate_active_lattice(lat_w, per_w)
         transform = _reduce_basis_transform(a_act64)
         reduced64 = transform.to(dtype=torch.float64) @ a_act64
         # `transform` is unimodular (`det(U) == 1`), so the covolume is unchanged.
-        reduced_metric = active_metric(reduced64, periodic)
+        reduced_metric = active_metric(reduced64, per_w)
         cell = _cell_from_validated(
-            reduced64, reduced_metric, det_g, periodic, torch.float64
+            reduced64, reduced_metric, det_g, per_w, torch.float64
         )
+        if offload:
+            cell = ActiveCell(
+                a_act=cell.a_act.to(device=orig_device),
+                pinv=cell.pinv.to(device=orig_device),
+                spacing=cell.spacing.to(device=orig_device),
+                inv_spacing=cell.inv_spacing.to(device=orig_device),
+                covolume=cell.covolume.to(device=orig_device),
+                periodic=periodic,
+            )
+            transform = transform.to(device=orig_device)
         return cell, transform
 
     def slice_batch(self, start: int, stop: int) -> ActiveCell:

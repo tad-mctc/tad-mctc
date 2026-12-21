@@ -56,9 +56,11 @@ True
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import torch
 
+from ..autograd.unwrap import outside_transforms
 from ..batch.sorting import rank_in_groups
 from ..typing import Tensor
 from ._index import box_distance_squared
@@ -84,7 +86,7 @@ _TILE_TARGET_FILL = 0.9
 
 
 def _choose_n_axis(
-    extent: Tensor,
+    extent: Tensor | Sequence[float],
     nat: int,
     tile: int,
     min_counts: list[int] | None = None,
@@ -93,7 +95,11 @@ def _choose_n_axis(
     Pick per-axis bin counts targeting one tile per bin while accounting for
     thin (slab/rod) axes and avoiding simultaneous 3-axis ``ceil`` overshoot.
     """
-    extents = extent.clamp_min(_MIN_EXTENT).tolist()
+    extents = (
+        extent.clamp_min(_MIN_EXTENT).tolist()
+        if isinstance(extent, Tensor)
+        else [max(float(e), _MIN_EXTENT) for e in extent]
+    )
     floor_counts = [1, 1, 1] if min_counts is None else min_counts
     target_bins = max(1.0, nat / (tile * _TILE_TARGET_FILL))
 
@@ -235,13 +241,19 @@ class Tiles:
         # Anchor bin width and origin to the primary box when present and
         # unbounded. A tiny upper slack keeps atoms on the upper face inside
         # the last primary bin under `floor(...)`.
-        anchor_grid: tuple[Tensor, Tensor, int] | None = None
+        anchor_grid: tuple[Tensor, Tensor, list[float], int] | None = None
         if is_primary is not None and max_bin_width is None:
-            n_primary = int(is_primary.sum())
+            # Coalesce primary count and contiguous-prefix check into one sync.
+            is_prefix = (
+                is_primary[0] & ~((~is_primary[:-1]) & is_primary[1:]).any()
+            )
+            n_primary, prefix_ok = torch.stack(
+                (is_primary.sum(), is_prefix.long())
+            ).tolist()
             if n_primary > 1:
                 if n_primary == nat:
                     primary_pos = positions
-                elif bool(is_primary[:n_primary].all()):
+                elif prefix_ok:
                     primary_pos = positions[:n_primary]
                 else:
                     primary_pos = positions[is_primary]
@@ -249,12 +261,20 @@ class Tiles:
                 primary_lo, primary_hi = torch.aminmax(primary_pos, dim=0)
                 face_slack = max(1e-6, 8.0 * torch.finfo(positions.dtype).eps)
                 extent_ref = (primary_hi - primary_lo) * (1.0 + face_slack)
-                if bool((extent_ref > _MIN_EXTENT).any()):
-                    anchor_grid = (primary_lo, extent_ref, n_primary)
+                # Read the 3-element extent once for anchoring, bin counts, and
+                # flat-axis detection (3 syncs -> 1).
+                extent_vals: list[float] = extent_ref.tolist()
+                if any(e > _MIN_EXTENT for e in extent_vals):
+                    anchor_grid = (
+                        primary_lo,
+                        extent_ref,
+                        extent_vals,
+                        n_primary,
+                    )
 
         if anchor_grid is not None:
-            lo_ref, extent_ref, n_ref = anchor_grid
-            ref_counts = _choose_n_axis(extent_ref, n_ref, tile)
+            lo_ref, extent_ref, extent_vals, n_ref = anchor_grid
+            ref_counts = _choose_n_axis(extent_vals, n_ref, tile)
             n_ref_axis = torch.tensor(
                 ref_counts, dtype=torch.long, device=positions.device
             )
@@ -263,8 +283,8 @@ class Tiles:
             # A flat primary axis (e.g., an atomically thin 2D sheet) has
             # zero primary extent; give it the full cloud extent so slight
             # out-of-plane drift in ghosts never explodes its bin count.
-            flat_axis = extent_ref <= _MIN_EXTENT
-            if bool(flat_axis.any()):
+            if any(e <= _MIN_EXTENT for e in extent_vals):
+                flat_axis = extent_ref <= _MIN_EXTENT
                 lo_box, hi_box = torch.aminmax(positions, dim=0)
                 cloud_extent = (hi_box - lo_box).clamp_min(_MIN_EXTENT)
                 width = torch.where(flat_axis, cloud_extent, width)
@@ -476,12 +496,13 @@ def tile_pairs(
     # so subtracting two nearby tile bounds can lose a few low bits even
     # when their dtype is float64. Expand both the stencil and its final
     # box-distance screen by a bound on that absolute roundoff.
+    cutoff_eff: float | Tensor = cutoff
     if tiles.lo.dtype == torch.float64:
         coordinate_scale = torch.maximum(
             tiles.lo.abs().amax(), tiles.hi.abs().amax()
         )
-        cutoff += (
-            float(coordinate_scale) * torch.finfo(tiles.lo.dtype).eps * 8.0
+        cutoff_eff = cutoff + coordinate_scale * (
+            torch.finfo(tiles.lo.dtype).eps * 8.0
         )
 
     # Two tiles whose bins are `k` apart along an axis are separated
@@ -494,16 +515,17 @@ def tile_pairs(
     # `_MIN_EXTENT` floor, and `cutoff / width` would overflow float16 to
     # an infinity that `.long()` cannot convert.
     width_dtype = torch.promote_types(tiles.width.dtype, torch.float32)
-    raw_span = (cutoff // tiles.width.to(width_dtype)).long() + 1
+    raw_span = (cutoff_eff // tiles.width.to(width_dtype)).long() + 1
 
     # Offsets beyond the grid address bins that do not exist. In this
     # Cartesian (non-modular) binning they are simply empty, so this clamp
     # only avoids wasted stencil steps, it is not needed for correctness.
     span = torch.clamp(tiles.n_axis - 1, max=raw_span)
 
-    # `int()` per element, not `tolist()`: `span` can come from a
-    # transform-wrapped tensor whose `tolist()` fails.
-    s0, s1, s2 = (int(width) for width in span)
+    # Unwrap any outer transform wrapper so `.tolist()` reads all 3 stencil
+    # half-widths in a single host sync instead of 3 separate `.item()` calls.
+    with outside_transforms(span) as span_val:
+        s0, s1, s2 = (int(width) for width in span_val.tolist())
     offsets = _integer_box((s0, s1, s2), device=span.device)
     if anchors is None:
         # Tile ids grow with the row-major bin id, so the tiles of a bin at a
@@ -566,5 +588,5 @@ def tile_pairs(
         tiles.lo[a], tiles.hi[a], tiles.lo[b], tiles.hi[b]
     )
 
-    keep_within_cutoff = gap_squared <= cutoff * cutoff
+    keep_within_cutoff = gap_squared <= cutoff_eff * cutoff_eff
     return a[keep_within_cutoff], b[keep_within_cutoff]
