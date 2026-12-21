@@ -28,7 +28,7 @@ the Grimme group. This includes the following counting functions:
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 
 import torch
 
@@ -49,6 +49,20 @@ CountingFunction = Callable[[Tensor, Tensor], Tensor]
 Signature every counting callable (``ExpCount``, ``ErfCount``, ``GFN2Count``,
 or a custom function) satisfies: ``(r, r0) -> Tensor``.
 """
+
+
+class _CountLUT(NamedTuple):
+    """
+    Precomputed species-pair lookup table returned by a counting function's
+    optional ``_build_lut(r0)`` hook for sparse neighbour-list evaluation.
+
+    ``evaluate(distance, r0, entry)`` must be a static/top-level callable
+    (never a closure) so TorchDynamo traces it cleanly.
+    """
+
+    table: Tensor
+    evaluate: Callable[[Tensor, Tensor, Tensor], Tensor]
+    post_scale: float = 1.0
 
 
 class ExpCount(Node):
@@ -143,6 +157,15 @@ class ErfCount(Node):
         # call, but its CPU kernel is slower than `erf` (2.07s vs 1.32s on a
         # 188M-element float32 array), so `erf` stays.
         return 1.0 + torch.erf(alpha * (r - r0))
+
+    def _build_lut(self, r0: Tensor, /) -> _CountLUT | None:
+        """Return the precomputed ``alpha`` LUT unless a subclass overrides
+        :meth:`__call__`."""
+        if type(self).__call__ is not ErfCount.__call__:
+            return None
+        return _CountLUT(
+            self._alpha(r0), self._unscaled_from_alpha, self._POST_SCALE
+        )
 
     def __call__(self, r: Tensor, r0: Tensor) -> Tensor:
         """

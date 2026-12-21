@@ -20,11 +20,10 @@ evaluation path: the presets, call-time validation, the CN cap's numerics,
 the per-element tables and their cache, and derivatives with respect to
 model parameters. The plain molecular `__call__` serves as the vehicle.
 
-Tests specific to one path live in the quadrant modules
-(`test_dense_molecular.py`, `test_dense_periodic.py`,
-`test_sparse_molecular.py`, `test_sparse_periodic.py`, and `test_sparse.py`
-for both sparse geometries). Per-preset correctness against the mctc-lib
-Fortran references lives in `test_reference.py` and `test_grad/`.
+Tests specific to one path live in `test_dense_molecular.py`,
+`test_dense_periodic.py`, `test_sparse_molecular.py`, and `test_sparse.py`.
+Per-preset correctness against the mctc-lib Fortran references lives in
+`test_reference.py` and `test_grad/`.
 """
 
 from __future__ import annotations
@@ -39,7 +38,6 @@ from torch.utils import _pytree as pytree
 from tad_mctc.autograd import jacrev_matches_finite_diff
 from tad_mctc.data import en as eneg
 from tad_mctc.data import radii
-from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure
 from tad_mctc.ncoord import defaults
 from tad_mctc.ncoord.common import CNModel, cut_coordination_number
@@ -65,82 +63,113 @@ from ..utils import (
     jacrev,
     load_batch,
     load_structure,
-    run_compiled_or_skip,
 )
 from ._paths import bind_dense, bind_precomputed, bind_sparse
 from .samples import MOLECULE_PAIR
 
 # ---------------------------------------------------------------------------
-# Call-time validation
+# Small fixtures & helpers
+
+
+def _h2(dtype: torch.dtype = torch.double) -> Structure:
+    return Structure(
+        numbers=torch.tensor([1, 1]),
+        positions=torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=dtype),
+    )
+
+
+def _ch4(dtype: torch.dtype = torch.double) -> Structure:
+    return Structure(
+        numbers=torch.tensor([6, 1, 1, 1, 1]),
+        positions=torch.tensor(
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [-1.0, -1.0, -1.0],
+            ],
+            dtype=dtype,
+        ),
+    )
+
+
+def _mb01() -> Structure:
+    return load_structure(
+        "mb16_43", "01", {"device": None, "dtype": torch.double}
+    )
+
+
+def _en_diff_fn(en_i: Tensor, en_j: Tensor) -> Tensor:
+    return en_i - en_j
+
+
+# ---------------------------------------------------------------------------
+# Call-time & construction validation
 
 
 def test_non_scalar_cn_max_raises() -> None:
-    """A per-atom cap is rejected when the model is built, not on each
-    call, and also for a variant made with `replace`."""
+    """A per-atom cap is rejected when built and via `replace`."""
     with pytest.raises(ValueError, match="cn_max"):
         CNModel(count=ErfCount(), cutoff=5.0, cn_max=torch.tensor([1.0, 2.0]))
-
     with pytest.raises(ValueError, match="cn_max"):
         cn_eeq.replace(cn_max=torch.tensor([1.0, 2.0]))
+
+
+@pytest.mark.parametrize(
+    "bad_cutoff",
+    [-1.0, float("nan"), float("inf"), float("-inf"), True, None],
+    ids=["neg", "nan", "inf", "ninf", "bool", "none"],
+)
+def test_invalid_cutoff_raises(bad_cutoff: object) -> None:
+    """Negative, non-finite, bool, and None cutoffs are rejected on init & replace."""
+    with pytest.raises(ValueError, match="cutoff"):
+        CNModel(count=ErfCount(), cutoff=bad_cutoff)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="cutoff"):
+        cn_d3.replace(cutoff=bad_cutoff)
+
+
+def test_tensor_cutoff_rejected_and_zero_cutoff_gives_zero() -> None:
+    """A 0-d Tensor cutoff is rejected as a context field; `cutoff=0.0` gives 0."""
+    with pytest.raises(TypeError, match="context"):
+        CNModel(count=ErfCount(), cutoff=torch.tensor(5.0))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="context"):
+        cn_d3.replace(cutoff=torch.tensor(5.0))
+
+    mol = _h2()
+    model = cn_d3.replace(cutoff=0.0)
+    nbl = build_neighborlist(mol, cutoff=0.0)
+    assert torch.equal(model(mol), torch.zeros(2, dtype=torch.double))
+    assert torch.equal(
+        model(mol, pairs=nbl), torch.zeros(2, dtype=torch.double)
+    )
 
 
 # ---------------------------------------------------------------------------
 # CN cap numerics
 
 
-def test_cn_cap_tensor_matches_float() -> None:
-    """A 0-d tensor `cn_max` must give the same cap as the equal Python
-    float, on either device/dtype combination."""
+def test_cn_cap_tensor_float_noop_and_zero() -> None:
+    """0-d tensor matches float; `> 50` float is a no-op; `0.0` still caps."""
     cn = torch.tensor([1.0, 5.0, 12.0], dtype=torch.double)
-
-    capped_float = cut_coordination_number(cn, 8.0)
-    capped_tensor = cut_coordination_number(cn, torch.tensor(8.0))
-
-    assert torch.allclose(capped_float, capped_tensor)
-
-
-def test_cn_cap_large_float_is_noop() -> None:
-    """The `> 50` shortcut only applies to a plain Python number and
-    disables the cap exactly."""
-    cn = torch.tensor([1.0, 5.0, 100.0], dtype=torch.double)
+    assert torch.allclose(
+        cut_coordination_number(cn, 8.0),
+        cut_coordination_number(cn, torch.tensor(8.0)),
+    )
     assert torch.equal(cut_coordination_number(cn, 100.0), cn)
 
-
-def test_cn_cap_checks_is_not_none_not_truthiness() -> None:
-    """A `cn_max` of exactly `0` is a valid (if degenerate) cap, not a
-    falsy sentinel meaning "no cap" -- `CNModel` must test `is not None`."""
+    structure = _ch4()
     model_zero_cap = CNModel(count=ErfCount(), cutoff=25.0, cn_max=0.0)
-    numbers = torch.tensor([6, 1, 1, 1, 1])
-    positions = torch.tensor(
-        [
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [-1.0, -1.0, -1.0],
-        ],
-        dtype=torch.double,
-    )
-    structure = Structure(numbers=numbers, positions=positions)
-
-    cn = model_zero_cap(structure)
-
-    # `cut_coordination_number(cn, 0.0)` is finite and strictly below the
-    # uncapped value for any positive `cn`, unlike an accidentally skipped
-    # cap (`if self.cn_max:` would treat `0.0` as "no cap" and return `cn`
-    # unmodified).
+    capped = model_zero_cap(structure)
     uncapped = model_zero_cap.replace(cn_max=None)(structure)
-    assert torch.isfinite(cn).all()
-    assert torch.all(cn < uncapped)
+    assert torch.isfinite(capped).all() and torch.all(capped < uncapped)
 
 
 # ---------------------------------------------------------------------------
 
 
-def test_dispatch_without_pair_weight_skips_en() -> None:
-    """`en` is only read when `pair_weight` is set (see `CNModel`'s own
-    docstring), so evaluating a model with `pair_weight=None` must not
-    resolve `en` -- not even build the tensor."""
+def test_dispatch_en_resolution() -> None:
+    """`en` is skipped when `pair_weight=None` and resolved on `positions`' dd otherwise."""
     en_calls: list[tuple[torch.device | None, torch.dtype]] = []
 
     def en_table(
@@ -151,52 +180,18 @@ def test_dispatch_without_pair_weight_skips_en() -> None:
         en_calls.append((device, dtype))
         return torch.arange(10, device=device, dtype=dtype)
 
-    numbers = torch.tensor([1, 1])
-    positions = torch.tensor(
-        [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=torch.double
-    )
-    structure = Structure(numbers=numbers, positions=positions)
-    model = CNModel(count=ErfCount(), cutoff=5.0, en=en_table)
-
-    model(structure)
-
+    structure = _h2()
+    CNModel(count=ErfCount(), cutoff=5.0, en=en_table)(structure)
     assert en_calls == []
 
-
-def test_dispatch_with_pair_weight_resolves_en_like_rcov() -> None:
-    """With `pair_weight` set, `en` must be resolved on `positions`'
-    device/dtype, same as `rcov`."""
-    en_calls: list[tuple[torch.device | None, torch.dtype]] = []
-
-    def en_table(
-        *,
-        device: torch.device | None = None,
-        dtype: torch.dtype = torch.float32,
-    ) -> torch.Tensor:
-        en_calls.append((device, dtype))
-        return torch.arange(10, device=device, dtype=dtype)
-
-    numbers = torch.tensor([1, 1])
-    positions = torch.tensor(
-        [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=torch.double
+    CNModel(count=ErfCount(), cutoff=5.0, en=en_table, pair_weight=_en_diff_fn)(
+        structure
     )
-    structure = Structure(numbers=numbers, positions=positions)
-    model = CNModel(
-        count=ErfCount(),
-        cutoff=5.0,
-        en=en_table,
-        pair_weight=lambda en_i, en_j: en_i - en_j,
-    )
-
-    model(structure)
-
-    assert en_calls == [(positions.device, positions.dtype)]
+    assert en_calls == [(structure.positions.device, structure.positions.dtype)]
 
 
 def test_table_cache_is_shared_across_replace() -> None:
-    """The cache lives at function level, not on the `CNModel` instance, so
-    `.replace()` copies (the documented way to get a different variant)
-    share it rather than each rebuilding their own table."""
+    """`.replace()` copies share the function-level table cache."""
     calls: list[tuple[torch.device | None, torch.dtype]] = []
 
     def spy_table(
@@ -209,23 +204,10 @@ def test_table_cache_is_shared_across_replace() -> None:
 
     model = CNModel(count=ErfCount(), cutoff=25.0, rcov=spy_table)
     other = model.replace(cutoff=40.0)
-
-    numbers = torch.tensor([6, 1, 1, 1, 1])
-    positions = torch.tensor(
-        [
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [-1.0, -1.0, -1.0],
-        ],
-        dtype=torch.double,
-    )
-    structure = Structure(numbers=numbers, positions=positions)
+    structure = _ch4()
 
     first = model(structure)
     second = other(structure)
-
     assert len(calls) == 1
     assert torch.allclose(first, second)
 
@@ -240,56 +222,36 @@ def _cached_tables() -> list[torch.Tensor]:
 
 
 def test_table_cache_survives_cold_fill_under_vmap() -> None:
-    """The first resolution of a `TableFunction` (a cold cache) happening
-    *while* ``torch.func.vmap`` is tracing must cache a plain `Tensor`, not a
-    functorch batched-tensor wrapper -- `radii.COV_D3()` builds a table with
-    no data dependency on the vmapped argument, so it is never wrapped, but
-    this pins that behaviour down as a regression test."""
+    """Cold cache fill inside `vmap` caches a plain `Tensor` usable eagerly."""
     from tad_mctc.data.table import _TABLE_CACHE
 
-    sample = get_structure("mb16_43", "01")
-    numbers = sample.numbers
-    positions = sample.positions.double()
-    structure = Structure(numbers=numbers, positions=positions)
-
+    structure = _mb01()
     _TABLE_CACHE.clear()
 
     def f(scale: torch.Tensor) -> torch.Tensor:
         return cn_d3(structure) * scale
 
     batch = torch.tensor([1.0, 1.01, 1.02], dtype=torch.double)
-    batched = vmap(f)(batch)
-    looped = torch.stack([f(s) for s in batch])
-    assert torch.allclose(batched, looped)
-
+    assert torch.allclose(vmap(f)(batch), torch.stack([f(s) for s in batch]))
     assert len(_TABLE_CACHE) > 0
-    for cached in _cached_tables():
-        assert type(cached) is torch.Tensor
-
-    # The cached tensor must remain usable in a plain eager call afterward.
-    eager = cn_d3(structure)
-    assert torch.allclose(eager, f(torch.tensor(1.0, dtype=torch.double)))
+    assert all(type(t) is torch.Tensor for t in _cached_tables())
+    assert torch.allclose(
+        cn_d3(structure), f(torch.tensor(1.0, dtype=torch.double))
+    )
 
 
 def test_table_cache_survives_cold_fill_under_jacrev() -> None:
-    """A cold cache filled while ``torch.func.jacrev`` is active must cache
-    the plain table, not the grad-tracking wrapper created at that level
-    (`type()` does not tell them apart). Otherwise, a later Hessian, i.e. a
-    different transform stack, fails with "INTERNAL ASSERT FAILED ...
-    escaped?"."""
+    """Cold cache fill inside `jacrev` caches a plain, unwrapped table."""
     from tad_mctc.data.table import _TABLE_CACHE
 
-    sample = get_structure("mb16_43", "01")
-    numbers = sample.numbers
-    positions = sample.positions.double()
+    structure = _mb01()
 
     def energy(p: torch.Tensor) -> torch.Tensor:
-        return cn_d3(Structure(numbers=numbers, positions=p)).sum()
+        return cn_d3(Structure(numbers=structure.numbers, positions=p)).sum()
 
     hess = jacrev(jacrev(energy))
-
     _TABLE_CACHE.clear()
-    first = hess(positions)
+    first = hess(structure.positions)
 
     assert len(_TABLE_CACHE) > 0
     for cached in _cached_tables():
@@ -297,197 +259,120 @@ def test_table_cache_survives_cold_fill_under_jacrev() -> None:
             cached
         )
 
-    # A second Hessian and a plain call reuse the cached table.
-    assert torch.allclose(hess(positions), first)
-    assert torch.allclose(jacrev(energy)(positions), jacrev(energy)(positions))
-    energy(positions)
+    assert torch.allclose(hess(structure.positions), first)
+    assert torch.allclose(
+        jacrev(energy)(structure.positions), jacrev(energy)(structure.positions)
+    )
+    energy(structure.positions)
 
 
 @requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
 def test_table_cache_not_filled_under_compile() -> None:
-    """A cold cache is left cold while `torch.compile(fullgraph=True)` is
-    tracing (see `test_table_cache_cold_under_compiled_jacrev` for why), and
-    the next eager call fills it with a plain `Tensor`."""
+    """A cold cache stays cold while `torch.compile(fullgraph=True)` traces."""
     from tad_mctc.data.table import _TABLE_CACHE
 
-    sample = get_structure("mb16_43", "01")
-    numbers = sample.numbers
-    positions = sample.positions.double()
-
+    structure = _mb01()
     _TABLE_CACHE.clear()
-    torch._dynamo.reset()  # pylint: disable=protected-access
 
     def f(p: torch.Tensor) -> torch.Tensor:
-        return cn_d3(Structure(numbers=numbers, positions=p))
+        return cn_d3(Structure(numbers=structure.numbers, positions=p))
 
-    compiled_value = run_compiled_or_skip(f, positions)
+    compiled_value = compile_fullgraph(f, backend="aot_eager")(
+        structure.positions
+    )
     assert len(_TABLE_CACHE) == 0
-
-    eager_value = f(positions)
-    assert torch.allclose(compiled_value, eager_value)
-
+    assert torch.allclose(compiled_value, f(structure.positions))
     assert len(_TABLE_CACHE) > 0
-    for cached in _cached_tables():
-        assert type(cached) is torch.Tensor
+    assert all(type(t) is torch.Tensor for t in _cached_tables())
 
 
 @requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
 @pytest.mark.parametrize("warm", [False, True])
 def test_table_cache_cold_under_compiled_jacrev(warm: bool) -> None:
-    """`torch.compile(jacrev(...))` with a `TableFunction`. Filling a cold
-    cache while tracing would make the table a graph output, which inside
-    the transform is a functorch wrapper and fails to compile ("Cannot
-    access storage of TensorWrapper"). Called directly rather than through
-    `run_compiled_or_skip`, which would turn that failure into a skip."""
+    """`torch.compile(jacrev(...))` with a `TableFunction` compiles cold or warm."""
     from tad_mctc.data.table import _TABLE_CACHE
 
-    sample = get_structure("mb16_43", "01")
-    numbers = sample.numbers
-    positions = sample.positions.double()
+    structure = _mb01()
 
     def energy(p: torch.Tensor) -> torch.Tensor:
-        return cn_d3(Structure(numbers=numbers, positions=p)).sum()
+        return cn_d3(Structure(numbers=structure.numbers, positions=p)).sum()
 
     grad = jacrev(energy)
-    batch = torch.stack([positions, positions * 1.01])
+    batch = torch.stack([structure.positions, structure.positions * 1.01])
 
-    for fn, arg in ((grad, positions), (vmap(grad), batch)):
+    for fn, arg in ((grad, structure.positions), (vmap(grad), batch)):
         _TABLE_CACHE.clear()
-        torch._dynamo.reset()  # pylint: disable=protected-access
         if warm:
-            energy(positions)
-
-        compiled = compile_fullgraph(fn)(arg)
-        assert torch.allclose(compiled, fn(arg))
-
-
-# ---------------------------------------------------------------------------
-# Tables: a tensor and its matching table function give the same result
+            energy(structure.positions)
+        assert torch.allclose(
+            compile_fullgraph(fn, backend="aot_eager")(arg), fn(arg)
+        )
 
 
-def test_tensor_table_matches_table_function() -> None:
-    sample = get_structure("mb16_43", "01")
-    numbers = sample.numbers
-    positions = sample.positions.double()
-    structure = Structure(numbers=numbers, positions=positions)
-
-    as_function = CNModel(count=ErfCount(), cutoff=25.0, rcov=radii.COV_D3)
+def test_tensor_table_and_input_dtype() -> None:
+    """Tensor `rcov` matches table function; output follows input dtype."""
+    structure = _mb01()
+    as_fn = CNModel(count=ErfCount(), cutoff=25.0, rcov=radii.COV_D3)
     as_tensor = CNModel(
         count=ErfCount(), cutoff=25.0, rcov=radii.COV_D3(dtype=torch.double)
     )
+    assert torch.allclose(as_fn(structure), as_tensor(structure))
+    for dtype in (torch.float32, torch.float64):
+        assert (
+            CNModel(count=ErfCount(), cutoff=25.0)(_ch4(dtype)).dtype == dtype
+        )
 
-    assert torch.allclose(as_function(structure), as_tensor(structure))
 
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_model_follows_input_dtype(dtype: torch.dtype) -> None:
-    model = CNModel(count=ErfCount(), cutoff=25.0)
-    numbers = torch.tensor([6, 1, 1, 1, 1])
-    positions = torch.tensor(
-        [
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [-1.0, -1.0, -1.0],
-        ],
-        dtype=dtype,
+def test_cn_eeq_tensor_cn_max_transforms() -> None:
+    """0-d tensor `cn_max` matches float preset and survives `jacrev` & `vmap`."""
+    structure = _mb01()
+    assert torch.allclose(
+        cn_eeq(structure),
+        cn_eeq.replace(cn_max=torch.tensor(cn_eeq.cn_max))(structure),
     )
-    structure = Structure(numbers=numbers, positions=positions)
-    assert model(structure).dtype == dtype
-
-
-# ---------------------------------------------------------------------------
-# `cn_max` as a tensor: matches the float preset and survives
-# jacrev/vmap/compile
-
-
-def test_cn_eeq_tensor_cn_max_matches_float() -> None:
-    sample = get_structure("mb16_43", "01")
-    numbers = sample.numbers
-    positions = sample.positions.double()
-    structure = Structure(numbers=numbers, positions=positions)
-
-    float_result = cn_eeq(structure)
-    tensor_result = cn_eeq.replace(cn_max=torch.tensor(cn_eeq.cn_max))(
-        structure
-    )
-    assert torch.allclose(float_result, tensor_result)
-
-
-def test_cn_eeq_jacrev_wrt_cn_max_matches_finite_differences() -> None:
-    sample = get_structure("mb16_43", "01")
-    numbers = sample.numbers
-    positions = sample.positions.double()
-    structure = Structure(numbers=numbers, positions=positions)
 
     def f(cn_max: torch.Tensor) -> torch.Tensor:
         return cn_eeq.replace(cn_max=cn_max)(structure)
 
-    cn_max = torch.tensor(8.0, dtype=torch.double)
-    assert jacrev_matches_finite_diff(f, cn_max)
-
-
-def test_cn_eeq_vmap_over_cn_max() -> None:
-    """`vmap` over a batch of `cn_max` values, obtained via `.replace()`
-    inside the vmapped function, matches a plain Python loop -- for the
-    dense (all-pairs) path."""
-    sample = get_structure("mb16_43", "01")
-    numbers = sample.numbers
-    positions = sample.positions.double()
-    structure = Structure(numbers=numbers, positions=positions)
-
+    assert jacrev_matches_finite_diff(f, torch.tensor(8.0, dtype=torch.double))
     cn_max_batch = torch.tensor([6.0, 8.0, 10.0], dtype=torch.double)
-
-    def f(cn_max: torch.Tensor) -> torch.Tensor:
-        return cn_eeq.replace(cn_max=cn_max)(structure)
-
-    batched = vmap(f)(cn_max_batch)
-    looped = torch.stack([f(c) for c in cn_max_batch])
-    assert torch.allclose(batched, looped)
-
-
-# ---------------------------------------------------------------------------
-# `cn_d4`: jacrev with respect to the EN-weight parameters
+    assert torch.allclose(
+        vmap(f)(cn_max_batch), torch.stack([f(c) for c in cn_max_batch])
+    )
 
 
 def test_cn_d4_jacrev_wrt_k5_matches_finite_differences() -> None:
-    sample = get_structure("mb16_43", "01")
-    numbers = sample.numbers
-    positions = sample.positions.double()
-    structure = Structure(numbers=numbers, positions=positions)
+    structure = _mb01()
 
     def f(k5: torch.Tensor) -> torch.Tensor:
         return cn_d4.replace(pair_weight=D4ENWeight(k5=k5))(structure).sum()
 
-    k5 = torch.tensor(defaults.D4_K5, dtype=torch.double)
-    assert jacrev_matches_finite_diff(f, k5)
-
-
-# ---------------------------------------------------------------------------
-# `cut_coordination_number`: exact formula and fullgraph compile
+    assert jacrev_matches_finite_diff(
+        f, torch.tensor(defaults.D4_K5, dtype=torch.double)
+    )
 
 
 def test_cut_coordination_number_matches_log1p_formula() -> None:
     cn = torch.tensor([1.0, 5.0, 12.0], dtype=torch.double)
     cn_max = 8.0
-
     got = cut_coordination_number(cn, cn_max)
-    want = torch.log1p(
-        torch.exp(torch.tensor(cn_max, dtype=torch.double))
-    ) - torch.log1p(torch.exp(torch.tensor(cn_max, dtype=torch.double) - cn))
+    c_t = torch.tensor(cn_max, dtype=torch.double)
+    want = torch.log1p(torch.exp(c_t)) - torch.log1p(torch.exp(c_t - cn))
     assert torch.allclose(got, want, atol=1e-12, rtol=0)
 
 
 @requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
 def test_cut_coordination_number_compiles_fullgraph_with_tensor_cn_max() -> (
     None
 ):
     cn = torch.tensor([1.0, 5.0, 12.0], dtype=torch.double)
     cn_max = torch.tensor(8.0, dtype=torch.double)
-
-    torch._dynamo.reset()  # pylint: disable=protected-access
-    compiled_value = compile_fullgraph(cut_coordination_number)(cn, cn_max)
+    compiled_value = compile_fullgraph(
+        cut_coordination_number, backend="aot_eager"
+    )(cn, cn_max)
     assert torch.allclose(compiled_value, cut_coordination_number(cn, cn_max))
 
 
@@ -501,28 +386,27 @@ _EN_WEIGHTED_PRESETS: dict[str, CNModel] = {
 }
 
 
-def test_endifference_antisymmetry() -> None:
-    """`ENDifference` is antisymmetric and vanishes on equal inputs."""
+def test_endifference_antisymmetry_and_homonuclear_zero() -> None:
+    """`ENDifference` is antisymmetric and vanishes on equal inputs / Li2."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     en_i = torch.tensor([0.80, 1.30, 2.55, 3.98], **dd)
     en_j = torch.tensor([3.98, 2.20, 1.30, 0.80], **dd)
     weight = ENDifference()
-
     torch.testing.assert_close(
-        weight(en_i, en_j),
-        -weight(en_j, en_i),
-        atol=0.0,
-        rtol=0.0,
+        weight(en_i, en_j), -weight(en_j, en_i), atol=0.0, rtol=0.0
     )
     torch.testing.assert_close(
         weight(en_i, en_i), torch.zeros_like(en_i), atol=0.0, rtol=0.0
     )
+    li2 = load_structure("other", "Li2", dd)
+    for model in _EN_WEIGHTED_PRESETS.values():
+        cn = model(li2)
+        torch.testing.assert_close(cn, torch.zeros_like(cn), atol=0.0, rtol=0.0)
 
 
 @pytest.mark.parametrize("preset_name", list(_EN_WEIGHTED_PRESETS))
 def test_en_weighted_total_cn_vanishes(preset_name: str) -> None:
-    """Antisymmetric EN-weighted CN sums to zero over symmetric pair
-    enumeration (molecular, padded batch, and periodic; dense and sparse)."""
+    """Antisymmetric EN-weighted CN sums to zero across dense/sparse paths."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     model = _EN_WEIGHTED_PRESETS[preset_name]
     zero = torch.tensor(0.0, **dd)
@@ -549,16 +433,6 @@ def test_en_weighted_total_cn_vanishes(preset_name: str) -> None:
             cn_cell = bind(model, cell)(cell)
             assert cn_cell.abs().max() > 1e-2
             torch.testing.assert_close(cn_cell.sum(), zero, atol=1e-13, rtol=0)
-
-
-@pytest.mark.parametrize("preset_name", list(_EN_WEIGHTED_PRESETS))
-def test_en_weighted_homonuclear_is_zero(preset_name: str) -> None:
-    """Antisymmetric EN-weighted CN is identically zero on a homonuclear
-    molecule."""
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = _EN_WEIGHTED_PRESETS[preset_name]
-    cn = model(load_structure("other", "Li2", dd))
-    torch.testing.assert_close(cn, torch.zeros_like(cn), atol=0.0, rtol=0.0)
 
 
 # ---------------------------------------------------------------------------

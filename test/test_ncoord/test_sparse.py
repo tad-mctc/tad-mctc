@@ -15,28 +15,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-`CNModel` with `pairs=nbl` for both geometries: the call-time checks on
-the structure and the pre-built list. Molecular and periodic sparse
-evaluation share one kernel, so these checks are not split by geometry;
-the geometry-specific tests live in `test_sparse_molecular.py` and
-`test_sparse_periodic.py`.
+`CNModel` with `pairs=nbl` across molecular and periodic geometries:
+call-time compatibility checks, batched periodic cells, and multi-chunk parity.
+Molecular-specific checks live in `test_sparse_molecular.py`; Fortran reference
+agreement lives in `test_reference.py` and `test_grad/`.
 """
 
 from __future__ import annotations
 
 import pytest
 import torch
+from torch.func import vmap
 
-from tad_mctc.io.structure import Structure
-from tad_mctc.ncoord import ErfCount, cn_d3
+from tad_mctc.autograd import dgradcheck
+from tad_mctc.io.structure import Structure, pack_structures
+from tad_mctc.ncoord import ErfCount, cn_d3, cn_d4, cn_eeq_en
 from tad_mctc.ncoord.common import CNModel
 from tad_mctc.neighbor.images import build_periodic_shifts
 from tad_mctc.neighbor.list import build_neighborlist
-from tad_mctc.typing import DD
+from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
-from ..utils import load_structure
-from .samples import PLACEHOLDER, carbon_pair
+from ..utils import jacrev, load_structure, set_chunk_size
+from .samples import PLACEHOLDER, bulk_and_slab, carbon_pair
 
 
 def _dimer(dd: DD) -> Structure:
@@ -102,97 +103,50 @@ def test_recompute_without_list_raises(source: str) -> None:
         model(cell, pairs=pairs, mode="recompute")
 
 
-def test_list_for_other_atoms_raises() -> None:
-    """A list indexes the atoms of the structure it was built from; a
-    single system's list must not serve a batch."""
+def test_incompatible_list_raises() -> None:
+    """Incompatible list shape, lattice presence, cutoff, or overflow raises."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = CNModel(count=ErfCount(), cutoff=5.0)
+    model = CNModel(count=ErfCount(), cutoff=6.0)
+
     single = _dimer(dd)
-    nbl = build_neighborlist(single, model.cutoff)
+    nbl_single = build_neighborlist(single, model.cutoff)
     batch = Structure(
         numbers=single.numbers.repeat(2, 1),
         positions=single.positions.repeat(2, 1, 1),
     )
-
     with pytest.raises(ValueError, match="shape"):
-        model(batch, pairs=nbl)
+        model(batch, pairs=nbl_single)
 
-
-def test_periodic_list_without_lattice_raises() -> None:
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = CNModel(count=ErfCount(), cutoff=5.0)
     periodic = load_structure("other", "periodic_cubic", dd)
-    nbl = build_neighborlist(periodic, model.cutoff)
     molecule = periodic.replace(lattice=None, periodic=None)
-
     with pytest.raises(ValueError, match="lattice"):
-        model(molecule, pairs=nbl)
-
-
-def test_molecular_list_with_lattice_raises() -> None:
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = CNModel(count=ErfCount(), cutoff=5.0)
-    periodic = load_structure("other", "periodic_cubic", dd)
-    molecule = periodic.replace(lattice=None, periodic=None)
-    molecular_nbl = build_neighborlist(molecule, model.cutoff)
-
+        model(molecule, pairs=build_neighborlist(periodic, model.cutoff))
     with pytest.raises(ValueError, match="molecular list"):
-        model(periodic, pairs=molecular_nbl)
+        model(periodic, pairs=build_neighborlist(molecule, model.cutoff))
 
-
-def test_list_smaller_than_cutoff_raises() -> None:
-    """A list built at a smaller cutoff is missing pairs; using it would
-    silently under-count."""
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = CNModel(count=ErfCount(), cutoff=6.0)
-    structure = _cloud(60, dd)
-    small = build_neighborlist(structure, model.cutoff / 2)
-
+    cloud = _cloud(150, dd)
     with pytest.raises(ValueError, match="cutoff"):
-        model(structure, pairs=small)
+        model(cloud, pairs=build_neighborlist(cloud, model.cutoff / 2))
 
-
-def test_overflowed_list_raises() -> None:
-    """A list built with an explicit `capacity` too small for the real
-    pair count sets `nbl.overflow`; summing its truncated list would
-    silently give a wrong coordination number."""
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = CNModel(count=ErfCount(), cutoff=6.0)
-    structure = _cloud(150, dd)
-
-    full = build_neighborlist(structure, model.cutoff, tile=16)
+    full = build_neighborlist(cloud, model.cutoff, tile=16)
     npair = int(full.mask.sum().item())
-    assert npair > 8, "test needs a system with more than 8 real pairs"
-
+    assert npair > 8
     overflowed = build_neighborlist(
-        structure, model.cutoff, tile=16, capacity=npair // 2
+        cloud, model.cutoff, tile=16, capacity=npair // 2
     )
     assert overflowed.overflow is True
-
     with pytest.raises(ValueError, match="overflow"):
-        model(structure, pairs=overflowed)
-
-
-def test_list_with_spare_capacity_does_not_raise() -> None:
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    model = CNModel(count=ErfCount(), cutoff=6.0)
-    structure = _cloud(150, dd)
-
-    full = build_neighborlist(structure, model.cutoff, tile=16)
-    npair = int(full.mask.sum().item())
+        model(cloud, pairs=overflowed)
 
     generous = build_neighborlist(
-        structure, model.cutoff, tile=16, capacity=npair + 64
+        cloud, model.cutoff, tile=16, capacity=npair + 64
     )
     assert generous.overflow is False
-
-    model(structure, pairs=generous)
+    model(cloud, pairs=generous)
 
 
 def test_list_built_for_other_periodic_axes_raises() -> None:
-    """A slab evaluated with a list built periodic along all three axes
-    would count images along the short placeholder axis: without the
-    check, the coordination number nearly doubles, silently."""
+    """A slab evaluated with a 3D-periodic list is rejected."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     lattice = torch.diag(
         torch.tensor([4.0, 4.0, PLACEHOLDER], device=DEVICE, dtype=torch.double)
@@ -205,5 +159,98 @@ def test_list_built_for_other_periodic_axes_raises() -> None:
         cn_d3(slab, pairs=nbl)
 
     own_axes = build_neighborlist(slab, cn_d3.cutoff)
-    sparse = cn_d3(slab, pairs=own_axes)
-    assert torch.allclose(sparse, cn_d3(slab), atol=1e-11, rtol=0)
+    assert torch.allclose(
+        cn_d3(slab, pairs=own_axes), cn_d3(slab), atol=1e-11, rtol=0
+    )
+
+
+def test_batched_cells_sparse_matches_dense() -> None:
+    """Per-system batched cells and shared `(1, 3, 3)` cells match dense."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    model = CNModel(count=ErfCount(), cutoff=25.0)
+
+    batch = bulk_and_slab(dd)
+    nbl = build_neighborlist(batch, model.cutoff)
+    assert torch.allclose(
+        model(batch, pairs=nbl), model(batch), atol=1e-11, rtol=0
+    )
+
+    cell = load_structure("other", "periodic_cubic", dd)
+    assert cell.lattice is not None and cell.periodic is not None
+    shared = pack_structures([cell, cell, cell]).replace(
+        lattice=cell.lattice.unsqueeze(0), periodic=cell.periodic
+    )
+    nbl_shared = build_neighborlist(shared, model.cutoff)
+    assert torch.allclose(
+        model(shared, pairs=nbl_shared), model(shared), atol=1e-11, rtol=0
+    )
+
+
+@pytest.mark.parametrize("model", [cn_d4, cn_eeq_en], ids=["d4", "eeq_en"])
+@pytest.mark.parametrize("kind", ["molecule", "shared_cell", "bulk_and_slab"])
+def test_sparse_multichunk_matches_one_chunk(
+    monkeypatch: pytest.MonkeyPatch, model: CNModel, kind: str
+) -> None:
+    """Multi-chunk sparse CN matches single-chunk values and position/lattice grads."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    if kind == "molecule":
+        structure = load_structure("mb16_43", "01", dd)
+    elif kind == "shared_cell":
+        structure = load_structure("other", "periodic_triclinic", dd)
+    else:
+        structure = bulk_and_slab(dd)
+    nbl = build_neighborlist(structure, cutoff=model.cutoff)
+
+    def eval_with_grads(chunk: int) -> list[Tensor]:
+        set_chunk_size(monkeypatch, chunk)
+        pos = structure.positions.clone().requires_grad_(True)
+        inputs = [pos]
+        lat = None
+        if structure.lattice is not None:
+            lat = structure.lattice.clone().requires_grad_(True)
+            inputs.append(lat)
+        cn = model(structure.replace(positions=pos, lattice=lat), nbl)
+        w = torch.linspace(0.5, 1.5, cn.numel(), **dd).reshape(cn.shape)
+        grads = torch.autograd.grad((cn * w).sum(), inputs)
+        return [cn.detach(), *grads]
+
+    expected = eval_with_grads(2**40)
+    actual = eval_with_grads(37)
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want, atol=1e-12, rtol=0)
+
+
+def test_sparse_multichunk_vmap_jacrev_matches_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``vmap(jacrev(...))`` through multiple sparse chunks matches a Python loop."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    set_chunk_size(monkeypatch, 37)
+    structure = load_structure("mb16_43", "01", dd)
+    nbl = build_neighborlist(structure, cutoff=cn_d4.cutoff, skin=1.0)
+
+    def cn_of_positions(positions: Tensor) -> Tensor:
+        return cn_d4(structure.replace(positions=positions), nbl)
+
+    batch = torch.stack([structure.positions + 0.01 * k for k in range(3)])
+    batched = vmap(jacrev(cn_of_positions))(batch)
+    looped = torch.stack([jacrev(cn_of_positions)(pos) for pos in batch])
+
+    torch.testing.assert_close(batched, looped, atol=1e-12, rtol=0)
+
+
+@pytest.mark.grad
+def test_sparse_multichunk_gradcheck(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finite-difference ``dgradcheck`` holds across sparse chunk boundaries."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    set_chunk_size(monkeypatch, 3)
+    structure = load_structure("mb16_43", "SiH4", dd)
+    nbl = build_neighborlist(structure, cutoff=cn_eeq_en.cutoff, skin=1.0)
+
+    def cn_of_positions(positions: Tensor) -> Tensor:
+        return cn_eeq_en(structure.replace(positions=positions), nbl)
+
+    positions = structure.positions.clone().requires_grad_(True)
+    assert dgradcheck(cn_of_positions, positions)

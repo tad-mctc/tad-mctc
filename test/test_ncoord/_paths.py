@@ -29,10 +29,9 @@ An *evaluation path* is one way to compute the coordination number:
 - ``sparse``: ``model(structure, pairs=nbl)``, over a pre-built
   neighbour list.
 
-Crossed with the two geometries, the paths give the four *quadrants* the
-path-specific tests are split into: `test_dense_molecular.py`,
-`test_dense_periodic.py` (``dense`` and ``precomputed``),
-`test_sparse_molecular.py` and `test_sparse_periodic.py`.
+Crossed with the two geometries, the paths give the path-specific test
+modules: `test_dense_molecular.py`, `test_dense_periodic.py` (``dense``
+and ``precomputed``), `test_sparse_molecular.py`, and `test_sparse.py`.
 
 Each ``bind_*`` function builds what its path needs (periodic shifts or a
 neighbour list) once, from the structure it is given, and returns the
