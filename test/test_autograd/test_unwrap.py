@@ -45,101 +45,78 @@ from ..utils import compile_fullgraph
 ft = getattr(torch._C, "_functorch")  # pylint: disable=protected-access
 
 
-def test_plain_tensor_unchanged() -> None:
-    """Plain tensors without gradients pass through `unwrap_primal` as-is."""
-    x = torch.arange(3.0)
-    assert unwrap_primal(x) is x
-    assert unwrap_all(x) is x
+def test_plain_dual_and_compiling_unwrap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Plain detached tensors keep identity; `requires_grad` and eager duals
+    are detached; while compiling, `unwrap_all` keeps identity."""
+    x = torch.arange(3.0, dtype=torch.double)
+    assert unwrap_primal(x) is x and unwrap_all(x) is x
+
+    xg = x.clone().requires_grad_(True)
+    plain = unwrap_primal(xg)
+    assert not plain.requires_grad and torch.equal(plain, x)
+
+    with torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(xg, torch.ones_like(xg))
+        primal = unwrap_primal(dual)
+        assert not primal.requires_grad and torch.equal(primal, x)
+        assert torch.autograd.forward_ad.unpack_dual(primal).tangent is None
+
+    monkeypatch.setattr(unwrap, "is_compiling", lambda: True)
+    assert unwrap_all(xg) is xg
+    assert not unwrap_primal(xg).requires_grad
 
 
-def test_constant_inside_jacrev() -> None:
-    """
-    A constant built inside `jacrev(jacrev(...))` is wrapped twice; both
-    grad-tracking layers are removed by `unwrap_primal`.
-    """
-    seen: list[torch.Tensor] = []
+def test_constant_and_unwrap_all_under_nested_transforms() -> None:
+    """`unwrap_primal` strips nested grad-tracking levels; `unwrap_all` strips
+    both `vmap` and grad-tracking levels."""
+    seen_const: list[torch.Tensor] = []
 
     def f(x: torch.Tensor) -> torch.Tensor:
         const = torch.full_like(x, 2.0)
         assert ft.is_gradtrackingtensor(const)
-        seen.append(unwrap_primal(const))
+        seen_const.append(unwrap_primal(const))
         return (const * x**3).sum()
 
     jacrev(jacrev(f))(torch.arange(3.0))
+    assert not ft.is_functorch_wrapped_tensor(seen_const[0])
+    assert torch.equal(seen_const[0], torch.full((3,), 2.0))
 
-    assert not ft.is_functorch_wrapped_tensor(seen[0])
-    assert torch.equal(seen[0], torch.full((3,), 2.0))
-
-
-def test_unchanged_while_compiling(monkeypatch: pytest.MonkeyPatch) -> None:
-    """While tracing, `unwrap_all` returns `x` and `unwrap_primal` detaches."""
-    monkeypatch.setattr(unwrap, "is_compiling", lambda: True)
-
-    x = torch.ones(3, requires_grad=True)
-    assert unwrap_all(x) is x
-
-    u = unwrap_primal(x)
-    assert not u.requires_grad
-    assert torch.equal(u, x.detach())
-
-
-def test_unwrap_all_strips_vmap_and_grad() -> None:
-    """`unwrap_all` removes both `vmap` and grad-tracking wrappers."""
-    seen: list[bool] = []
+    seen_all: list[bool] = []
 
     def inner(x: torch.Tensor) -> torch.Tensor:
         with without_transforms():
             raw = unwrap_all(x)
             assert not ft.is_functorch_wrapped_tensor(raw)
-            seen.append(bool((raw > 0).all()))
-
+            seen_all.append(bool((raw > 0).all()))
         return x.sin()
 
     def mapped(x: torch.Tensor) -> torch.Tensor:
         return vmap(inner)(x).sum()
 
     jacrev(mapped)(torch.ones(2, 3, dtype=torch.double))
-    assert seen == [True]
-
-
-def test_unwrap_primal_plain_and_dual() -> None:
-    """Detach plain tensors and strip eager forward-AD dual wrappers."""
-    x = torch.tensor([1.0, 2.0], dtype=torch.double, requires_grad=True)
-    plain = unwrap_primal(x)
-    assert not plain.requires_grad
-    assert torch.equal(plain, x.detach())
-
-    with torch.autograd.forward_ad.dual_level():
-        dual = torch.autograd.forward_ad.make_dual(x, torch.ones_like(x))
-        primal = unwrap_primal(dual)
-        assert not primal.requires_grad
-        assert torch.autograd.forward_ad.unpack_dual(primal).tangent is None
-        assert torch.equal(primal, x.detach())
+    assert seen_all == [True]
 
 
 @pytest.mark.parametrize(
-    "transform",
-    [pytest.param(jacrev, id="jacrev"), pytest.param(jacfwd, id="jacfwd")],
+    "transform", [jacrev, jacfwd], ids=["jacrev", "jacfwd"]
 )
 def test_unwrap_primal_inside_jac(transform: Callable[..., Any]) -> None:
     """Strip AD wrappers across float, bool, and int tensors in jacrev/fwd."""
     x = torch.tensor([1.0, 2.0], dtype=torch.double)
     c = torch.tensor([3.0, 4.0], dtype=torch.double)
-    mask = torch.tensor([True, False])
-    idx = torch.tensor([1, 2])
-    expected = (x, c, mask, idx)
+    mask, idx = torch.tensor([True, False]), torch.tensor([1, 2])
     collected: list[torch.Tensor] = []
 
     def fn(
         a: torch.Tensor, b: torch.Tensor, m: torch.Tensor, i: torch.Tensor
     ) -> torch.Tensor:
-        for t, orig in zip((a, b, m, i), expected):
+        for t, orig in zip((a, b, m, i), (x, c, mask, idx)):
             u = unwrap_primal(t)
-            assert not ft.is_functorch_wrapped_tensor(u)
-            assert not u.requires_grad
+            assert not ft.is_functorch_wrapped_tensor(u) and not u.requires_grad
             assert u[0].item() == orig[0].item()
             collected.append(u)
-
         return (a * b).sum()
 
     transform(fn, argnums=0)(x, c, mask, idx)
@@ -147,25 +124,22 @@ def test_unwrap_primal_inside_jac(transform: Callable[..., Any]) -> None:
 
 
 @pytest.mark.parametrize(
-    "transform",
-    [pytest.param(jacrev, id="jacrev"), pytest.param(jacfwd, id="jacfwd")],
+    "transform", [jacrev, jacfwd], ids=["jacrev", "jacfwd"]
 )
 @pytest.mark.parametrize("nesting", ["vmap_outer", "vmap_inner"])
 def test_unwrap_primal_stops_at_vmap(
     transform: Callable[..., Any], nesting: str
 ) -> None:
-    """
-    `unwrap_primal` strips outer AD wrappers and detaches without stripping a
-    `vmap` `BatchedTensor`, whether `vmap` is outside or inside AD transforms.
-    """
+    """`unwrap_primal` strips outer AD levels without stripping `vmap`."""
     seen: list[torch.Tensor] = []
 
     def inner(x: torch.Tensor) -> torch.Tensor:
-        if nesting == "vmap_outer":
-            assert ft.is_gradtrackingtensor(x)
-        else:
-            assert ft.is_batchedtensor(x)
-
+        check = (
+            ft.is_gradtrackingtensor
+            if nesting == "vmap_outer"
+            else ft.is_batchedtensor
+        )
+        assert check(x)
         u = unwrap_primal(x)
         seen.append(u)
         return (u * 2.0 + x * 3.0).sum()
@@ -174,14 +148,15 @@ def test_unwrap_primal_stops_at_vmap(
         return vmap(inner)(batch).sum()
 
     x = torch.ones(2, 3, dtype=torch.double)
-    if nesting == "vmap_outer":
-        grad = vmap(transform(inner))(x)
-    else:
-        grad = transform(mapped)(x)
-
+    grad = (
+        vmap(transform(inner))(x)
+        if nesting == "vmap_outer"
+        else transform(mapped)(x)
+    )
     assert len(seen) == 1
-    assert not ft.is_gradtrackingtensor(seen[0])
-    assert ft.is_batchedtensor(seen[0])
+    assert not ft.is_gradtrackingtensor(seen[0]) and ft.is_batchedtensor(
+        seen[0]
+    )
     torch.testing.assert_close(grad, torch.full_like(x, 3.0))
 
 
@@ -202,7 +177,7 @@ def test_unwrap_primal_under_compile() -> None:
 def test_outside_transforms_tensor_tuple_and_structure() -> None:
     """`outside_transforms` unwraps tensors, tuples (preserving `None`), and
     `Structure` pytrees, keeps identity on eager plain inputs, and rejects
-    `vmap` when `vmap_error` is given."""
+    `vmap` by default unless `all_layers=True`."""
     plain = torch.tensor([1.0, 2.0], dtype=torch.double)
     s = Structure(
         numbers=torch.tensor([1, 1]),
@@ -235,14 +210,48 @@ def test_outside_transforms_tensor_tuple_and_structure() -> None:
     jacfwd(fn)(s.positions)
     assert seen == [(False, False, False), (False, False, False)]
 
-    with pytest.raises(RuntimeError, match="no vmap here"):
+    # Fail closed on `vmap`-batched tensor, tuple, and Structure by default,
+    # while allowing unbatched leaves and explicit `all_layers=True`.
+    batch = torch.ones(2, 3, dtype=torch.double)
+    pos_batch = s.positions.unsqueeze(0).expand(2, 2, 3).clone()
 
-        def bad(x: torch.Tensor) -> torch.Tensor:
-            with outside_transforms(x, vmap_error="no vmap here"):
+    for arg, mode, match in (
+        (batch, "tensor", "vmap"),
+        (batch, "tuple", "vmap"),
+        (pos_batch, "struct", "vmap"),
+        (batch, "custom", "no vmap here"),
+    ):
+
+        def reject(x: torch.Tensor) -> torch.Tensor:
+            val: Any = (
+                (plain, x)
+                if mode == "tuple"
+                else s.replace(positions=x) if mode == "struct" else x
+            )
+            err = "no vmap here" if mode == "custom" else None
+            with outside_transforms(val, vmap_error=err):
                 return x
-            return x
 
-        vmap(bad)(torch.ones(2, 3))
+        with pytest.raises(RuntimeError, match=match):
+            vmap(reject)(arg)
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        with outside_transforms(plain, all_layers=True, vmap_error="x"):
+            pass
+
+    def allow_unbatched(x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+        with outside_transforms(c) as out_c:
+            assert torch.equal(out_c, plain)
+        return x
+
+    def allow_all_layers(x: torch.Tensor) -> torch.Tensor:
+        with outside_transforms(x, all_layers=True) as raw:
+            assert not ft.is_functorch_wrapped_tensor(raw)
+            assert raw.shape == batch.shape
+        return x
+
+    vmap(allow_unbatched, in_dims=(0, None))(batch, plain)
+    vmap(allow_all_layers)(batch)
 
 
 def test_host_any_and_host_all_under_vmap_and_jacrev() -> None:
@@ -260,8 +269,11 @@ def test_host_any_and_host_all_under_vmap_and_jacrev() -> None:
         )
         return (x * x).sum()
 
+    def mapped_sum(b: torch.Tensor) -> torch.Tensor:
+        return vmap(inner)(b).sum()
+
     batch = torch.tensor([[0.0, 1.0], [2.0, 3.0]], dtype=torch.double)
-    jacrev(lambda b: vmap(inner)(b).sum())(batch)
+    jacrev(mapped_sum)(batch)
     assert seen == [(True, False, False, True)]
 
 
@@ -289,7 +301,7 @@ def test_in_eager_forward_ad() -> None:
 
 def test_private_functorch_confined_to_runtime_adapter() -> None:
     """Only `tad_mctc.autograd._runtime` may access private PyTorch transform
-    internals (`_functorch`, `forward_ad._*`)."""
+    internals (`_functorch`, `_dispatch_keys`, `forward_ad._*`)."""
     import ast
     from pathlib import Path
 
@@ -297,6 +309,9 @@ def test_private_functorch_confined_to_runtime_adapter() -> None:
     runtime_path = Path(runtime.__file__).resolve()
     forbidden_attrs = {
         "_functorch",
+        "_dispatch_keys",
+        "_parse_dispatch_key",
+        "_dispatch_tls_is_dispatch_key_included",
         "_current_level",
         "_set_fwd_grad_enabled",
     }

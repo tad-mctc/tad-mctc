@@ -84,6 +84,7 @@ from ._common import (
     safe_divide,
     vdot,
     vnorm,
+    within_target,
 )
 from .result import LinearSolveResult
 
@@ -222,7 +223,7 @@ def cg(
     rz = vdot(r, z, vdims)
 
     norm = vnorm(r, vdims)
-    active = norm > target
+    active = torch.isfinite(norm) & torch.isfinite(target) & (norm > target)
     checking = torch.zeros_like(active)
     checked = torch.full_like(norm, math.inf)
     breakdown = torch.zeros_like(active)
@@ -270,7 +271,7 @@ def cg(
             # the target; restart if it still decreases, else mark stagnated.
             true_residual = rhs - ap
             true_norm = vnorm(true_residual, vdims)
-            failed = checking & (true_norm > target)
+            failed = checking & ~within_target(true_norm, target)
             stagnated = failed & ~(true_norm < checked)
             restart = failed & ~stagnated
             norm = torch.where(checking, true_norm, norm)
@@ -295,11 +296,13 @@ def cg(
                 p = torch.where(update, z + beta * p, p)
                 rz = torch.where(update, rz_new, rz)
 
-            met = vnorm(r, vdims) <= target
+            r_norm = vnorm(r, vdims)
+            r_finite = torch.isfinite(r_norm)
+            norm = torch.where(update & ~r_finite, r_norm, norm)
+            met = within_target(r_norm, target)
             checking = update & met
-            active = (
-                (update & ~met) | restart if any_checking else update & ~met
-            )
+            still_active = update & ~met & r_finite
+            active = still_active | restart if any_checking else still_active
         else:
             p = torch.where(restart, z, p)
             rz = torch.where(restart, rz_new, rz)
@@ -308,7 +311,7 @@ def cg(
 
     residual = (
         norm
-        if stopped and not host_any(breakdown)
+        if maxiter == 0 or (stopped and not host_any(breakdown))
         else vnorm(rhs - matvec(x, *params), vdims)
     )
     return finalize(
@@ -403,7 +406,7 @@ def gmres(
     norm = vnorm(residual, vdims)
     tiny = torch.finfo(rhs.dtype).tiny
 
-    active = norm > target
+    active = torch.isfinite(norm) & torch.isfinite(target) & (norm > target)
     breakdown = torch.zeros_like(active)
     stagnation = torch.zeros_like(active)
     iterations = torch.zeros_like(active, dtype=torch.int64)

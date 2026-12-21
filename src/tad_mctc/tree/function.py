@@ -71,10 +71,11 @@ tensor(3.)
 
 Under ``torch.compile``, a :class:`NodeFunction` traces as one graph
 (``fullgraph=True``) for both inference and first-order reverse-mode
-differentiation, even when it defines a custom ``jvp``. Set
-``differentiable_forward = False`` on subclasses whose ``forward`` does not
-express their true forward-mode derivative so compiled forward-mode transforms
-fail closed instead of differentiating ``forward`` directly.
+differentiation, even when it defines a custom ``jvp``. By default
+(``differentiable_forward = False``), compiled forward-mode transforms fail
+closed instead of differentiating ``forward`` directly; set
+``differentiable_forward = True`` on subclasses whose ``forward`` is plain
+differentiable PyTorch expressing their exact forward-mode derivative.
 """
 
 from __future__ import annotations
@@ -102,11 +103,12 @@ class NodeFunction:
     generate_vmap_rule: ClassVar[bool] = False
     """Let torch generate the ``vmap`` rule (as ``torch.autograd.Function``)."""
 
-    differentiable_forward: ClassVar[bool] = True
+    differentiable_forward: ClassVar[bool] = False
     """Whether ``forward`` is plain differentiable PyTorch expressing the
-    exact forward-mode derivative under ``torch.compile``. Set to ``False``
-    when ``forward`` is non-differentiable or ignores inputs used only by
-    ``backward`` / ``jvp``."""
+    exact forward-mode derivative under ``torch.compile``. Defaults to
+    ``False`` (fail-closed, matching :class:`CustomFunction`): set to
+    ``True`` only when ``forward`` directly expresses the forward-mode
+    derivative."""
 
     compile_name: ClassVar[str | None] = None
     """Name reported in compiled forward-mode errors when

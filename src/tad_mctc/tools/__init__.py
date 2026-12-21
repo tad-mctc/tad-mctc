@@ -29,7 +29,6 @@ from .compile import (
     has_cxx_compiler,
     is_compile_supported,
     is_compiling,
-    reject_forward_mode,
 )
 
 __all__ = [
@@ -38,5 +37,4 @@ __all__ = [
     "has_cxx_compiler",
     "is_compile_supported",
     "is_compiling",
-    "reject_forward_mode",
 ]

@@ -21,6 +21,7 @@ Test :class:`~tad_mctc.autograd._function.CustomFunction` and
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 import pytest
@@ -29,6 +30,7 @@ from torch.autograd import forward_ad
 from torch.func import jvp, vmap
 
 from tad_mctc._version import __tversion__
+from tad_mctc.autograd import reject_forward_mode
 from tad_mctc.autograd._function import CustomFunction, jvp_tangent
 from tad_mctc.autograd.nested import nested_jvp
 from tad_mctc.tools.testing import requires_compile
@@ -170,9 +172,33 @@ def test_nested_forward_mode_automatic_and_idempotent() -> None:
     torch.testing.assert_close(jacfwd(jacrev(f))(x), jacfwd(jacrev(ref))(x))
 
     # Manual `@nested_jvp` is idempotent (no double-lowering).
-    rule = lambda ctx, dx: dx  # noqa: E731
-    wrapped = nested_jvp(rule)
+    def identity_rule(ctx: Any, dx: Tensor) -> Tensor:
+        del ctx
+        return dx
+
+    wrapped = nested_jvp(identity_rule)
     assert nested_jvp(wrapped) is wrapped
+
+
+def test_reject_forward_mode() -> None:
+    """`reject_forward_mode` ignores non-differentiable values and rejects
+    eager forward-AD duals and `jacfwd` tangents."""
+    x = torch.ones(2, **DD)
+    reject_forward_mode(
+        "f", x, torch.tensor([1, 2]), torch.tensor([True]), None, 1.0
+    )
+
+    with forward_ad.dual_level():
+        dual = forward_ad.make_dual(x, torch.ones_like(x))
+        with pytest.raises(NotImplementedError, match="'f' inside"):
+            reject_forward_mode("f", x, torch.tensor([1]), dual)
+
+    def guarded(a: Tensor) -> Tensor:
+        reject_forward_mode("f", a)
+        return a
+
+    with pytest.raises(NotImplementedError, match="'f' inside"):
+        jacfwd(guarded)(x)
 
 
 def test_save_and_saved_pure_and_pytree() -> None:
@@ -212,40 +238,32 @@ def test_compile_opaque_backward_jacrev_and_reject_jacfwd() -> None:
     x = torch.tensor([1.0, 2.0, -0.5], **DD)
     w = torch.tensor([0.5, 1.5, 2.0], **DD)
 
-    # Default argument omitted under no-grad compile (Dynamo prepends ctx)
+    def apply_scaled(a: Tensor, b: Tensor, scale: float = 1.0) -> Tensor:
+        return _OpaqueWeightedSquare.apply(a, b, scale)
+
+    apply_w_fixed = partial(apply_scaled, b=w, scale=2.0)
+
     with torch.no_grad():
         compiled_default = compile_fullgraph(
-            lambda a, b: _OpaqueWeightedSquare.apply(a, b), backend="aot_eager"
+            _OpaqueWeightedSquare.apply, backend="aot_eager"
         )
         torch.testing.assert_close(compiled_default(x, w), (x**2 * w).sum(-1))
 
-    # Compiled backward
     xl = x.clone().requires_grad_(True)
-    compiled_val = compile_fullgraph(
-        lambda a: _OpaqueWeightedSquare.apply(a, w, 2.0), backend="aot_eager"
-    )
+    compiled_val = compile_fullgraph(apply_w_fixed, backend="aot_eager")
     (gx,) = torch.autograd.grad(compiled_val(xl), xl)
     torch.testing.assert_close(gx, 4.0 * x * w)
 
-    # Compiled jacrev preserves gradients even for inputs unused in `forward`
     if __tversion__ >= "2.11.0":
-
-        def opaque_both(a: Tensor, b: Tensor) -> Tensor:
-            return _OpaqueWeightedSquare.apply(a, b, 2.0)
-
         compiled_rev = compile_fullgraph(
-            jacrev(opaque_both, argnums=(0, 1)),
+            jacrev(partial(apply_scaled, scale=2.0), argnums=(0, 1)),
             backend="aot_eager",
         )
         dx, dw = compiled_rev(x, w)
         torch.testing.assert_close(dx, 4.0 * x * w)
         torch.testing.assert_close(dw, 2.0 * x**2)
 
-    # Compiled forward mode fails closed
-    def opaque_x(a: Tensor) -> Tensor:
-        return _OpaqueWeightedSquare.apply(a, w, 2.0)
-
-    compiled_fwd = compile_fullgraph(jacfwd(opaque_x), backend="aot_eager")
+    compiled_fwd = compile_fullgraph(jacfwd(apply_w_fixed), backend="aot_eager")
     pattern = (
         "Forward-mode derivatives.*'weighted_square'"
         if __tversion__ >= "2.10.0"
@@ -263,30 +281,24 @@ def test_compile_differentiable_forward_and_variadic() -> None:
     a = torch.tensor([0.5, 2.0], **DD)
     b = torch.tensor([-1.0, 0.3], **DD)
 
-    # Variadic no-grad compile with 0, 1, and 2 extra args
-    with torch.no_grad():
-        c0 = compile_fullgraph(
-            lambda t: _DifferentiableCube.apply(t), backend="aot_eager"
-        )
-        c2 = compile_fullgraph(
-            lambda t, u, v: _DifferentiableCube.apply(t, u, v, "tag"),
-            backend="aot_eager",
-        )
-        torch.testing.assert_close(c0(x), x**3)
-        torch.testing.assert_close(c2(x, a, b), x**3 + (a + b) * x)
+    def cube_a(t: Tensor) -> Tensor:
+        return _DifferentiableCube.apply(t, a)
 
-    # Compiled jacfwd succeeds by inlining differentiable `forward`
-    compiled_fwd = compile_fullgraph(
-        jacfwd(lambda t: _DifferentiableCube.apply(t, a)), backend="aot_eager"
-    )
+    def cube_a_sum(t: Tensor) -> Tensor:
+        return _DifferentiableCube.apply(t, a).sum()
+
+    with torch.no_grad():
+        c0 = compile_fullgraph(_DifferentiableCube.apply, backend="aot_eager")
+        torch.testing.assert_close(c0(x), x**3)
+        torch.testing.assert_close(c0(x, a, b, "tag"), x**3 + (a + b) * x)
+
+    compiled_fwd = compile_fullgraph(jacfwd(cube_a), backend="aot_eager")
     torch.testing.assert_close(compiled_fwd(x), torch.diag(3.0 * x**2 + a))
 
-    # Compiled backward succeeds via reverse-only twin
     xl = x.clone().requires_grad_(True)
-    compiled_sum = compile_fullgraph(
-        lambda t: _DifferentiableCube.apply(t, a).sum(), backend="aot_eager"
+    (gx,) = torch.autograd.grad(
+        compile_fullgraph(cube_a_sum, backend="aot_eager")(xl), xl
     )
-    (gx,) = torch.autograd.grad(compiled_sum(xl), xl)
     torch.testing.assert_close(gx, 3.0 * x**2 + a)
 
 
@@ -294,7 +306,11 @@ def test_vmap_over_custom_function() -> None:
     """Generated `vmap` rule works for both primal and nested derivatives."""
     xs = torch.tensor([[1.0, 2.0], [3.0, -1.0]], **DD)
     w = torch.tensor([0.5, 1.5], **DD)
-    out = vmap(lambda a: _OpaqueWeightedSquare.apply(a, w, 2.0))(xs)
+
+    def eval_weighted(a: Tensor) -> Tensor:
+        return _OpaqueWeightedSquare.apply(a, w, 2.0)
+
+    out = vmap(eval_weighted)(xs)
     torch.testing.assert_close(out, 2.0 * (xs**2 * w).sum(-1))
 
 

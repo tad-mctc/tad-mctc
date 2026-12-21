@@ -19,8 +19,9 @@ Autograd Runtime Adapter (internal)
 ===================================
 
 Sole adapter in ``tad_mctc`` for private PyTorch transform internals
-(``torch._C._functorch``, ``torch._functorch.pyfunctorch``, and private
-``torch.autograd.forward_ad`` controls).
+(``torch._C._functorch``, ``torch._C._dispatch_keys``,
+``torch._functorch.pyfunctorch``, and private ``torch.autograd.forward_ad``
+controls).
 
 All higher-level predicates (:mod:`.checks`), unwrapping utilities
 (:mod:`.unwrap`), nested forward-mode lowering (:mod:`.nested`), custom
@@ -46,6 +47,10 @@ from torch.autograd.forward_ad import (
 
 from ..tools.compile import is_compiling
 from ..typing import Tensor
+
+# pylint: disable=protected-access
+_VMAP_MODE_KEY = torch._C._parse_dispatch_key("VmapMode") or "VmapMode"
+# pylint: enable=protected-access
 
 __all__: list[str] = []
 
@@ -125,6 +130,14 @@ def has_eager_forward_ad() -> bool:
     return bool(torch.autograd.forward_ad._current_level >= 0)
 
 
+def has_legacy_vmap() -> bool:
+    """Whether legacy ``VmapMode`` is active in dispatch TLS (used by
+    ``torch.autograd.functional.jacobian(..., vectorize=True)`` and
+    ``torch.autograd.grad(..., is_grads_batched=True)``)."""
+    # pylint: disable=protected-access
+    return bool(torch._C._dispatch_tls_is_dispatch_key_included(_VMAP_MODE_KEY))
+
+
 def in_eager_forward_ad() -> bool:
     """Whether an eager ``torch.autograd.forward_ad`` level is active outside
     ``torch.compile`` tracing and outside any ``torch.func`` transform
@@ -144,6 +157,13 @@ def is_wrapped(x: Tensor) -> bool:
 def is_batched(x: Tensor) -> bool:
     """Whether ``x``'s outermost wrapper is a ``vmap`` ``BatchedTensor``."""
     return bool(_ft.is_batchedtensor(x))
+
+
+def is_legacy_batched(x: Tensor) -> bool:
+    """Whether ``x`` carries the legacy ``Batched`` dispatch key (used by
+    ``torch.autograd.functional.jacobian(..., vectorize=True)``)."""
+    # pylint: disable=protected-access
+    return bool(torch._C._dispatch_keys(x).has("Batched"))
 
 
 def is_grad_tracking(x: Tensor) -> bool:

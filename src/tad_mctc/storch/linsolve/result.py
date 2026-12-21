@@ -163,6 +163,16 @@ _STATUS_NAMES = {
 }
 
 
+def converged_mask(status: Tensor, vdims: int = 0) -> Tensor:
+    """Convergence mask broadcastable to vector tensors (Dynamo-safe)."""
+    # Avoid `LinearSolveResult.converged`, which Dynamo (PyTorch 2.7) does
+    # not trace.
+    mask = status == STATUS_CONVERGED
+    for _ in range(vdims):
+        mask = mask.unsqueeze(-1)
+    return mask
+
+
 def require_convergence(
     result: LinearSolveResult | ConstrainedSolveResult,
     vdims: int = 1,
@@ -215,28 +225,27 @@ def require_convergence(
     ConvergenceError
         A system did not converge (not under ``vmap`` or ``torch.compile``).
     """
+    if is_vmapped(result.status):
+        return mask_converged(
+            result.solution, converged_mask(result.status, vdims)
+        )
+
     converged = result.status == STATUS_CONVERGED
+    if not bool(converged.all()):
+        failed = result.status[~converged]
+        reasons = sorted({_STATUS_NAMES[int(c)] for c in failed.unique()})
 
-    if not is_vmapped(converged):
-        if not bool(converged.all()):
-            failed = result.status[~converged]
-            reasons = sorted({_STATUS_NAMES[int(c)] for c in failed.unique()})
+        # The system furthest from its own target (NaN counts as worst).
+        ratio = (result.residual / result.target).nan_to_num(torch.inf)
+        worst = torch.where(converged, -torch.inf, ratio).argmax()
+        residual = result.residual.flatten()[worst].item()
+        target = result.target.flatten()[worst].item()
 
-            # The system furthest from its own target (NaN counts as worst).
-            ratio = (result.residual / result.target).nan_to_num(torch.inf)
-            worst = torch.where(converged, -torch.inf, ratio).argmax()
-            residual = result.residual.flatten()[worst].item()
-            target = result.target.flatten()[worst].item()
+        raise ConvergenceError(
+            f"{name} did not converge for {failed.numel()} of "
+            f"{converged.numel()} system(s): {', '.join(reasons)}. "
+            f"Worst system: residual {residual:.3e}, target "
+            f"{target:.3e}."
+        )
 
-            raise ConvergenceError(
-                f"{name} did not converge for {failed.numel()} of "
-                f"{converged.numel()} system(s): {', '.join(reasons)}. "
-                f"Worst system: residual {residual:.3e}, target "
-                f"{target:.3e}."
-            )
-
-        return result.solution
-
-    for _ in range(vdims):
-        converged = converged.unsqueeze(-1)
-    return mask_converged(result.solution, converged)
+    return result.solution

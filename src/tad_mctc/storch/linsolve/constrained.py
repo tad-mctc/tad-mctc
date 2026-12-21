@@ -35,9 +35,9 @@ multipliers :math:`\mu` solve the bordered (KKT) system
     \begin{pmatrix} b \\ d \end{pmatrix},
 
 which is symmetric but indefinite, so plain CG does not apply. It is solved
-by projected CG (:func:`projected_cg`), which needs :math:`A` to be symmetric
-positive definite only on the null space of :math:`C`. The derivatives are
-those of the bordered system
+by projected CG, which needs :math:`A` to be symmetric positive definite
+only on the null space of :math:`C`. The derivatives are those of the
+bordered system
 (:func:`~tad_mctc.storch.linsolve.implicit_solve`), so they hold with
 respect to :math:`A`, :math:`b`, :math:`C` and :math:`d`, and their
 solves use the same method and preconditioner.
@@ -70,11 +70,11 @@ from ._common import (
     safe_divide,
     vdot,
     vnorm,
+    within_target,
 )
-from ._response import (
+from .implicit import (
     LinearSystem,
     SolveOptions,
-    detach_value,
     vmapped,
     vmapped_optional,
 )
@@ -89,7 +89,6 @@ def _validate_constrained_inputs(
     value: Tensor,
     x0: Tensor | None,
     params: tuple[Any, ...],
-    maxiter: int | None,
 ) -> tuple[int, int]:
     """Validate constrained-solve arguments and return ``(m, n)``."""
     require_real("right-hand side", rhs)
@@ -123,9 +122,6 @@ def _validate_constrained_inputs(
             f"The initial guess must have the size n = {n} of the "
             f"right-hand side, not {x0.shape[-1]}."
         )
-
-    if maxiter is not None and maxiter < 0:
-        raise ValueError(f"The iteration limit ({maxiter}) is negative.")
 
     return m, n
 
@@ -290,13 +286,6 @@ def _projected_cg_core(
 
         return stat_base + roundoff_factor * (ax_norm + ctmu_n)
 
-    def block_ok(res_norm: Tensor, target_val: Tensor) -> Tensor:
-        return (
-            torch.isfinite(res_norm)
-            & torch.isfinite(target_val)
-            & (res_norm <= target_val)
-        )
-
     def project_step(
         r_vec: Tensor, mu_vec: Tensor, mask: Tensor | None = None
     ) -> tuple[Tensor, Tensor, Tensor]:
@@ -339,7 +328,7 @@ def _projected_cg_core(
 
     stat_norm = vnorm(r, 1)
     cons_norm = vnorm(times_c(x) - d, 1)
-    initial_ok = block_ok(stat_norm, stat_target) & block_ok(
+    initial_ok = within_target(stat_norm, stat_target) & within_target(
         cons_norm, cons_target
     )
     breakdown = singular & ~initial_ok
@@ -394,7 +383,7 @@ def _projected_cg_core(
             last_scale, cons_target = x_scale_and_cons_target(x)
             cons_norm = vnorm(times_c(x) - d, 1)
 
-        cons_ok = block_ok(cons_norm, cons_target)
+        cons_ok = within_target(cons_norm, cons_target)
 
         if any_checking:
             # Check the true residual of checking lanes (`avec == A x`);
@@ -403,7 +392,7 @@ def _projected_cg_core(
             check_stat_target = stat_target_for(avec, ctmu_norm, last_scale)
             true_stat = avec + ctmu - b
             true_stat_norm = vnorm(true_stat, 1)
-            stat_ok = block_ok(true_stat_norm, check_stat_target)
+            stat_ok = within_target(true_stat_norm, check_stat_target)
             failed = checking & ~(stat_ok & cons_ok)
             stagnated = failed & (
                 (~stat_ok & ~(true_stat_norm < checked_stat))
@@ -446,7 +435,7 @@ def _projected_cg_core(
             step_stat_target = stat_target_for(
                 r + b - ctmu, ctmu_norm, last_scale
             )
-            met = block_ok(vnorm(r, 1), step_stat_target) & cons_ok
+            met = within_target(vnorm(r, 1), step_stat_target) & cons_ok
             checking = update & met
             active = (
                 (update & ~met) | restart if any_checking else update & ~met
@@ -486,66 +475,6 @@ def _projected_cg_core(
     return result, cons_norm.squeeze(-1)
 
 
-def projected_cg(
-    matvec: Operator,
-    rhs: Tensor,
-    constraint: Tensor,
-    value: Tensor,
-    *params: Any,
-    x0: Tensor | None = None,
-    preconditioner: Operator | None = None,
-    residual_scale: Operator | None = None,
-    rtol: float = 1e-10,
-    atol: float = 1e-12,
-    maxiter: int | None = None,
-    early_exit: bool | None = None,
-) -> LinearSolveResult:
-    r"""
-    Projected preconditioned conjugate gradient method for a system with
-    linear equality constraints,
-
-    .. math::
-
-        \begin{pmatrix} A & C^\mathsf{T} \\ C & 0 \end{pmatrix}
-        \begin{pmatrix} x \\ \mu \end{pmatrix} =
-        \begin{pmatrix} b \\ d \end{pmatrix},
-
-    i.e. the minimizer of :math:`\frac12 x^\mathsf{T} A x - b^\mathsf{T} x`
-    subject to :math:`C x = d` and its Lagrange multipliers :math:`\mu`
-    (Gould, Hribar and Nocedal, SIAM J. Sci. Comput. 23, 1376 (2001), with
-    their residual update). :math:`A` must be symmetric and positive
-    definite on the null space of the ``m x n`` matrix :math:`C`, which
-    must have full rank; :math:`A` itself may be indefinite. The iterates
-    stay feasible, and each iteration applies the operator once.
-
-    ``matvec``, ``preconditioner`` and ``residual_scale`` act directly on
-    length-``n`` vectors. Convergence is decided by the true residuals of
-    the stationarity and constraint blocks separately, each on its own
-    units.
-    """
-    m, n = _validate_constrained_inputs(
-        rhs, constraint, value, x0, params, maxiter
-    )
-    batch = torch.broadcast_shapes(
-        rhs.shape[:-1], value.shape[:-1], constraint.shape[:-2]
-    )
-    result, _ = _projected_cg_core(
-        matvec,
-        rhs.expand(*batch, n),
-        constraint.expand(*batch, m, n),
-        value.expand(*batch, m),
-        params,
-        x0=None if x0 is None else x0.expand(*batch, n),
-        preconditioner=preconditioner,
-        residual_scale=residual_scale,
-        rtol=rtol,
-        atol=atol,
-        maxiter=maxiter,
-        early_exit=early_exit,
-    )
-    return result
-
-
 def _align_constraint(b: Tensor, c: Tensor) -> Tensor:
     """Broadcast constraint matrix ``c`` to the batch shape of ``b``."""
     return c.expand(*b.shape[:-1], *c.shape[-2:])
@@ -561,17 +490,18 @@ class _ProjectedCGSolver:
     m: int
     align_c: Callable[[Tensor, Tensor], Tensor]
 
-    def solve(
+    def solve_with_residual(
         self,
         rhs: Tensor,
         params: tuple[Any, ...],
         x0: Tensor | None,
         options: SolveOptions,
-    ) -> LinearSolveResult:
+    ) -> tuple[LinearSolveResult, Tensor]:
+        """Run projected CG and return ``(result, constraint_residual)``."""
         c, *user_params = params
         n = rhs.shape[-1] - self.m
         b, d = rhs[..., :n], rhs[..., n:]
-        result, _ = _projected_cg_core(
+        return _projected_cg_core(
             self.matvec,
             b,
             self.align_c(b, c),
@@ -585,7 +515,15 @@ class _ProjectedCGSolver:
             maxiter=options.maxiter,
             early_exit=options.early_exit,
         )
-        return result
+
+    def solve(
+        self,
+        rhs: Tensor,
+        params: tuple[Any, ...],
+        x0: Tensor | None,
+        options: SolveOptions,
+    ) -> LinearSolveResult:
+        return self.solve_with_residual(rhs, params, x0, options)[0]
 
     def batched(self, dims: tuple[Any, ...]) -> _ProjectedCGSolver:
         """
@@ -733,9 +671,7 @@ def constrained_solve(
     >>> round(total.grad.item(), 4)
     0.6667
     """
-    m, n = _validate_constrained_inputs(
-        rhs, constraint, value, x0, params, maxiter
-    )
+    m, n = _validate_constrained_inputs(rhs, constraint, value, x0, params)
 
     options = SolveOptions(rtol, atol, maxiter, vdims=1, early_exit=early_exit)
     derivative_options = options.for_derivative(
@@ -766,25 +702,11 @@ def constrained_solve(
         transpose_solver=solver,
         options=options,
         derivative_options=derivative_options,
+        compile_name="constrained_solve",
     )
-    with torch.no_grad():
-        detached_params = tuple(detach_value(p) for p in params)
-        raw, constraint_residual = _projected_cg_core(
-            matvec,
-            rhs_b.detach(),
-            _align_constraint(rhs_b, constraint.detach()),
-            value_b.detach(),
-            detached_params,
-            x0=None if x0 is None else x0.detach(),
-            preconditioner=preconditioner,
-            residual_scale=residual_scale,
-            rtol=options.rtol,
-            atol=options.atol,
-            maxiter=options.maxiter,
-            early_exit=options.early_exit,
-        )
-
-    result = system.attach_result(raw, bordered, (constraint, *params))
+    result, constraint_residual = system.solve_with(
+        solver.solve_with_residual, bordered, (constraint, *params), x0=x0
+    )
 
     return ConstrainedSolveResult(
         solution=result.solution[..., :n],

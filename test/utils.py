@@ -51,6 +51,7 @@ __all__ = [
     "load_pair",
     "load_sample",
     "load_structure",
+    "nest_jac",
     "run_compiled_or_skip",
     "set_chunk_size",
 ]
@@ -68,6 +69,17 @@ def jacfwd(
 ) -> Callable[..., Any]:
     """`torch.func.jacfwd` typed to return `Any` instead of a `PyTree` union."""
     return torch.func.jacfwd(f, *args, **kwargs)
+
+
+def nest_jac(
+    fn: Callable[..., Any],
+    modes: str,
+    argnums: int | tuple[int, ...] = 0,
+) -> Callable[..., Any]:
+    """Apply a sequence of ``'r'`` (``jacrev``) / ``'f'`` (``jacfwd``) wraps."""
+    for mode in modes:
+        fn = (jacrev if mode == "r" else jacfwd)(fn, argnums=argnums)
+    return fn
 
 
 def _rng(size: tuple[int, ...] | int, dd: DD) -> Tensor:

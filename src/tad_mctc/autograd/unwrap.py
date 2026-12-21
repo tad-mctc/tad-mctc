@@ -24,8 +24,8 @@ Removal of the wrappers that ``torch.func`` transforms put around tensors.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterator
-from typing import TypeVar
+from collections.abc import Iterable, Iterator
+from typing import Any, TypeVar
 
 from torch.utils import _pytree as pytree
 
@@ -160,6 +160,22 @@ def unwrap_primal(x: Tensor) -> Tensor:
         return primal.detach()
 
 
+_DEFAULT_VMAP_ERROR = (
+    "Cannot step outside transforms on a `vmap`-batched tensor; pass "
+    "`all_layers=True` for whole-batch host reads."
+)
+
+
+def _check_not_vmapped(leaves: Iterable[Any], message: str | None) -> None:
+    """Raise ``RuntimeError(message)`` if ``message`` is set and any tensor
+    leaf is ``vmap``-batched outside ``torch.compile`` tracing."""
+    if message is None or is_compiling():
+        return
+    for leaf in leaves:
+        if isinstance(leaf, Tensor) and is_vmapped(leaf):
+            raise RuntimeError(message)
+
+
 @contextlib.contextmanager
 def outside_transforms(
     value: _T,
@@ -184,11 +200,12 @@ def outside_transforms(
     all_layers : bool, optional
         If ``True``, unwrap every wrapper via :func:`unwrap_all` (including
         ``vmap`` ``BatchedTensor`` layers) for whole-batch host reads. If
-        ``False`` (default), unwrap primals via :func:`unwrap_primal`.
+        ``False`` (default), unwrap primals via :func:`unwrap_primal` and
+        reject any ``vmap``-batched tensor leaf.
     vmap_error : str | None, optional
-        If provided, check every tensor leaf with :func:`is_vmapped` before
-        stepping outside transforms and raise ``RuntimeError(vmap_error)`` if
-        any leaf is ``vmap``-batched.
+        Custom error message raised when ``all_layers`` is ``False`` and any
+        tensor leaf is ``vmap``-batched. Mutually exclusive with
+        ``all_layers=True``.
 
     Yields
     ------
@@ -197,14 +214,21 @@ def outside_transforms(
 
     Raises
     ------
+    ValueError
+        If both ``all_layers=True`` and ``vmap_error`` are given.
     RuntimeError
-        If ``vmap_error`` is set and any tensor leaf is ``vmap``-batched.
+        If ``all_layers`` is ``False`` and any tensor leaf is ``vmap``-batched.
     """
+    if all_layers and vmap_error is not None:
+        raise ValueError(
+            "`all_layers=True` and `vmap_error` are mutually exclusive."
+        )
+
     unwrap_fn = unwrap_all if all_layers else unwrap_primal
+    err = None if all_layers else (vmap_error or _DEFAULT_VMAP_ERROR)
 
     if isinstance(value, Tensor):
-        if vmap_error is not None and is_vmapped(value):
-            raise RuntimeError(vmap_error)
+        _check_not_vmapped((value,), err)
         with without_transforms():
             yield unwrap_fn(value)  # type: ignore[misc]
         return
@@ -214,10 +238,7 @@ def outside_transforms(
         and type(value) is tuple
         and all(item is None or isinstance(item, Tensor) for item in value)
     ):
-        if vmap_error is not None and any(
-            isinstance(item, Tensor) and is_vmapped(item) for item in value
-        ):
-            raise RuntimeError(vmap_error)
+        _check_not_vmapped(value, err)
         with without_transforms():
             unwrapped_tuple = tuple(
                 unwrap_fn(item) if isinstance(item, Tensor) else None
@@ -230,10 +251,7 @@ def outside_transforms(
         return
 
     leaves, spec = pytree.tree_flatten(value)
-    if vmap_error is not None and any(
-        isinstance(leaf, Tensor) and is_vmapped(leaf) for leaf in leaves
-    ):
-        raise RuntimeError(vmap_error)
+    _check_not_vmapped(leaves, err)
 
     with without_transforms():
         unwrapped = [

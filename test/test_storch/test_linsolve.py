@@ -236,9 +236,18 @@ def test_maxiter(name: str) -> None:
     assert result.iterations.item() == 2
     check_result(result, a, b)
 
-    result = SOLVERS[name](matvec, b, a, maxiter=0)
+    calls = 0
+
+    def counted_matvec(x: torch.Tensor, mat: torch.Tensor) -> torch.Tensor:
+        nonlocal calls
+        calls += 1
+        return matvec(x, mat)
+
+    result = SOLVERS[name](counted_matvec, b, a, maxiter=0)
     assert result.status.item() == STATUS_NOT_CONVERGED
     assert (result.solution == 0).all()
+    if name == "cg":
+        assert calls == 1
 
 
 @pytest.mark.parametrize("name", SOLVERS)
@@ -473,6 +482,15 @@ def test_nonfinite_infinite_rhs_and_target(name: str) -> None:
     inf_tol = SOLVERS[name](identity, torch.tensor([1.0], **dd), atol=math.inf)
     assert inf_tol.status.item() == STATUS_NONFINITE
 
+    # Non-finite initial guess exits immediately without entering the loop.
+    inf_x0 = SOLVERS[name](
+        identity,
+        torch.tensor([1.0, 2.0], **dd),
+        x0=torch.tensor([math.inf, 0.0], **dd),
+    )
+    assert inf_x0.status.item() == STATUS_NONFINITE
+    assert inf_x0.iterations.item() == 0
+
 
 def test_finalize_nonfinite_beats_converged() -> None:
     """`finalize` prioritizes `STATUS_NONFINITE` over `STATUS_CONVERGED`."""
@@ -517,8 +535,10 @@ def test_result_is_pytree() -> None:
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     a, b = spd(4, dd, batch=(2,)), rhs((2, 4), dd)
 
-    result = vmap(lambda a, b: cg(matvec, b, a))(a, b)
+    def run_cg(mat: Tensor, vec: Tensor) -> LinearSolveResult:
+        return cg(matvec, vec, mat)
 
+    result = vmap(run_cg)(a, b)
     assert isinstance(result, LinearSolveResult)
     assert result.converged.shape == (2,)
 
@@ -540,38 +560,27 @@ def test_unrolled_gradient() -> None:
 # Argument validation
 
 
-def test_invalid_vdims() -> None:
+def test_invalid_arguments() -> None:
+    """Reject bad `vdims`, `x0`, non-shape-preserving operators, and negative
+    `maxiter`."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     a, b = spd(3, dd), rhs((3,), dd)
+
+    def scalar_op(x: Tensor, mat: Tensor) -> Tensor:
+        return (mat @ x).sum()
 
     with pytest.raises(ValueError, match="vector dimensions"):
         cg(matvec, b, a, vdims=0)
     with pytest.raises(ValueError, match="vector dimensions"):
         cg(matvec, b, a, vdims=2)
-
-
-def test_invalid_x0() -> None:
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    a, b = spd(3, dd), rhs((3,), dd)
-
     with pytest.raises(ValueError, match="initial guess"):
         cg(matvec, b, a, x0=torch.zeros(4, **dd))
-
-
-def test_invalid_operator() -> None:
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    a, b = spd(3, dd), rhs((3,), dd)
-
     with pytest.raises(ValueError, match="preserve the shape"):
-        cg(lambda x, a: (a @ x).sum(), b, a)
-
-
-def test_invalid_maxiter() -> None:
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-    a, b = spd(3, dd), rhs((3,), dd)
-
+        cg(scalar_op, b, a)
     with pytest.raises(ValueError, match="negative"):
         cg(matvec, b, a, maxiter=-1)
+    with pytest.raises(ValueError, match="restart"):
+        gmres(matvec, b, a, restart=0)
 
 
 def test_exports() -> None:
@@ -582,6 +591,8 @@ def test_exports() -> None:
 
 
 def test_require_convergence() -> None:
+    """Eager checks raise, empty batches pass, and `vmap` masks failed lanes
+    across `vdims` = 0, 1, 2."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     a = torch.stack((torch.eye(3, **dd), torch.zeros(3, 3, **dd)))
     b = torch.ones(2, 3, **dd)
@@ -589,21 +600,47 @@ def test_require_convergence() -> None:
     good = cg(matvec, b[0], a[0])
     assert torch.equal(require_convergence(good), good.solution)
 
+    empty = LinearSolveResult(
+        solution=torch.empty((0, 3), **dd),
+        residual=torch.empty((0,), **dd),
+        target=torch.empty((0,), **dd),
+        iterations=torch.empty((0,), dtype=torch.int64, device=DEVICE),
+        status=torch.empty((0,), dtype=torch.int64, device=DEVICE),
+    )
+    assert require_convergence(empty).shape == (0, 3)
+
     failed = cg(matvec, b, a)
     with pytest.raises(ConvergenceError, match="1 of 2 system"):
         require_convergence(failed, name="Test solve")
 
-    # under `vmap`: NaN for the failed system only
-    def solve(a: Tensor, b: Tensor) -> Tensor:
-        return require_convergence(cg(matvec, b, a))
+    def solve_1d(mat: Tensor, vec: Tensor) -> Tensor:
+        return require_convergence(cg(matvec, vec, mat))
 
-    out = torch.vmap(solve)(a, b)
+    out = torch.vmap(solve_1d)(a, b)
     torch.testing.assert_close(out[0], b[0], atol=1e-12, rtol=1e-6)
     assert torch.isnan(out[1]).all()
 
+    # Broadcast mask across `vdims=0` (scalar) and `vdims=2` (matrix) under vmap.
+    statuses = torch.tensor(
+        [STATUS_CONVERGED, STATUS_NOT_CONVERGED], device=DEVICE
+    )
+    zeros = torch.zeros(2, **dd)
+    iters = torch.zeros(2, dtype=torch.int64, device=DEVICE)
+    for vdims, shape in ((0, (2,)), (2, (2, 2, 3))):
+        sol = torch.ones(shape, **dd)
+
+        def mask_lane(
+            x_i: Tensor, s_i: Tensor, z_i: Tensor, it_i: Tensor
+        ) -> Tensor:
+            res = LinearSolveResult(x_i, z_i, z_i, it_i, s_i)
+            return require_convergence(res, vdims=vdims)
+
+        masked = torch.vmap(mask_lane)(sol, statuses, zeros, iters)
+        assert torch.equal(masked[0], sol[0]) and torch.isnan(masked[1]).all()
+
 
 def test_require_convergence_worst_system() -> None:
-    """The message reports the residual and target of the same system."""
+    """Reports the worst system by `residual / target`, treating NaN as worst."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     result = LinearSolveResult(
         solution=torch.zeros(3, 2, **dd),
@@ -615,71 +652,45 @@ def test_require_convergence_worst_system() -> None:
             device=DEVICE,
         ),
     )
-
     with pytest.raises(ConvergenceError) as error:
         require_convergence(result)
     message = str(error.value)
     assert "2 of 3 system(s)" in message
-    assert "iteration limit reached" in message
-    assert "stagnation" in message
+    assert "iteration limit reached" in message and "stagnation" in message
     assert "residual 1.000e-01, target 1.000e-02" in message
 
-
-def test_gmres_invalid_restart() -> None:
-    a, b = torch.eye(2, dtype=torch.double), torch.ones(2, dtype=torch.double)
-    with pytest.raises(ValueError, match="restart"):
-        gmres(matvec, b, a, restart=0)
+    nan_res = result._replace(residual=torch.tensor([1.0, math.nan, 0.1], **dd))
+    with pytest.raises(ConvergenceError, match="residual nan"):
+        require_convergence(nan_res)
 
 
 @pytest.mark.parametrize("name", SOLVERS)
-@pytest.mark.parametrize("dtype", [torch.cdouble, torch.int64])
-def test_rejects_non_real(name: str, dtype: torch.dtype) -> None:
-    a = torch.eye(2, dtype=torch.double)
-    with pytest.raises(DtypeError, match="right-hand side"):
-        SOLVERS[name](matvec, torch.ones(2, dtype=dtype), a)
-    with pytest.raises(DtypeError, match="initial guess"):
-        SOLVERS[name](
-            matvec,
-            torch.ones(2, dtype=torch.double),
-            a,
-            x0=torch.ones(2, dtype=dtype),
-        )
-
-
-@pytest.mark.parametrize("name", SOLVERS)
-def test_rejects_complex_operator(name: str) -> None:
+def test_operator_dtype_device_and_integer_params(name: str) -> None:
+    """Reject non-real/complex/mixed-precision/other-device inputs; allow int."""
     b = torch.ones(2, dtype=torch.double)
-    a = torch.eye(2, dtype=torch.cdouble)
-
-    # as a parameter
-    with pytest.raises(DtypeError, match="Parameter 0"):
-        SOLVERS[name](lambda x, a: a @ x, b, a)
-
-    # captured in a closure: the operator output is checked
-    with pytest.raises(DtypeError, match="operator output"):
-        SOLVERS[name](lambda x: a @ x.to(a.dtype), b)
-
-
-@pytest.mark.parametrize("name", SOLVERS)
-def test_rejects_mixed_precision_operator(name: str) -> None:
-    b = torch.ones(2, dtype=torch.float)
-    a = torch.eye(2, dtype=torch.double)
-    with pytest.raises(DtypeError, match="operator output"):
-        SOLVERS[name](lambda x: a @ x.double(), b)
-
-
-@pytest.mark.parametrize("name", SOLVERS)
-def test_integer_parameter(name: str) -> None:
-    """Integer tensors are structural arguments, not rejected."""
-    b = torch.ones(3, dtype=torch.double)
-    k = torch.tensor(1)
-    result = SOLVERS[name](lambda x, k: 2.0**k * x, b, k)
-    torch.testing.assert_close(
-        result.solution.tolist(), [0.5, 0.5, 0.5], atol=1e-12, rtol=1e-6
+    a_c, a_d = torch.eye(2, dtype=torch.cdouble), torch.eye(
+        2, dtype=torch.double
     )
 
-
-def test_rejects_operator_on_other_device() -> None:
-    b = torch.ones(2, dtype=torch.double)
+    for dtype in (torch.cdouble, torch.int64):
+        with pytest.raises(DtypeError, match="right-hand side"):
+            SOLVERS[name](matvec, torch.ones(2, dtype=dtype), a_d)
+        with pytest.raises(DtypeError, match="initial guess"):
+            SOLVERS[name](matvec, b, a_d, x0=torch.ones(2, dtype=dtype))
+    with pytest.raises(DtypeError, match="Parameter 0"):
+        SOLVERS[name](lambda x, a: a @ x, b, a_c)
+    with pytest.raises(DtypeError, match="operator output"):
+        SOLVERS[name](lambda x: a_c @ x.to(a_c.dtype), b)
+    with pytest.raises(DtypeError, match="operator output"):
+        SOLVERS[name](lambda x: a_d @ x.double(), b.float())
     with pytest.raises(DeviceError, match="operator output"):
-        cg(lambda x: x.to("meta"), b)
+        SOLVERS[name](lambda x: x.to("meta"), b)
+
+    res = SOLVERS[name](
+        lambda x, k: 2.0**k * x,
+        torch.ones(3, dtype=torch.double),
+        torch.tensor(1),
+    )
+    torch.testing.assert_close(
+        res.solution.tolist(), [0.5, 0.5, 0.5], atol=1e-12, rtol=1e-6
+    )

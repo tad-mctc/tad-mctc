@@ -33,6 +33,7 @@ import torch
 import torch.nn.functional as F
 
 from ..autograd.checks import in_transform
+from ..exceptions import DeviceError, DtypeError
 from ..typing import Size, Tensor, TensorOrTensors
 
 __all__ = ["pack"]
@@ -136,8 +137,29 @@ def pack(
         return tensors
 
     _count = len(tensors)
+    if _count == 0:
+        raise ValueError("Cannot pack an empty sequence of tensors.")
+
     _device = tensors[0].device
     _dtype = tensors[0].dtype
+    _ndim = tensors[0].ndim
+
+    for tensor in tensors[1:]:
+        if tensor.device != _device:
+            raise DeviceError(
+                f"All tensors to pack must live on the same device; got "
+                f"{_device} and {tensor.device}."
+            )
+        if tensor.dtype != _dtype:
+            raise DtypeError(
+                f"All tensors to pack must share one dtype; got "
+                f"{_dtype} and {tensor.dtype}."
+            )
+        if tensor.ndim != _ndim:
+            raise ValueError(
+                f"All tensors to pack must have the same number of dimensions; "
+                f"got {_ndim} and {tensor.ndim}."
+            )
 
     # Identify the maximum size, if one was not specified.
     target_size = (
@@ -145,6 +167,30 @@ def pack(
         if size is None
         else list(size)
     )
+
+    if size is not None:
+        if len(target_size) != _ndim:
+            raise RuntimeError(
+                f"Target size {tuple(target_size)} must have {_ndim} "
+                f"dimensions to match input tensors."
+            )
+
+        for source in tensors:
+            for dim, (n, s) in enumerate(zip(target_size, source.shape)):
+                if n < s:
+                    raise RuntimeError(
+                        f"Target size {tuple(target_size)} is smaller than "
+                        f"tensor shape {tuple(source.shape)} along "
+                        f"dimension {dim}."
+                    )
+
+    out_ndim = _ndim + 1
+    norm_axis = out_ndim + axis if axis < 0 else axis
+    if norm_axis < 0 or norm_axis >= out_ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of "
+            f"[{-out_ndim}, {out_ndim - 1}], but got {axis})."
+        )
 
     if in_transform() or any(t.requires_grad for t in tensors):
         padded_items: list[Tensor] = []
@@ -157,7 +203,7 @@ def pack(
             padded_items.append(
                 F.pad(source, pad, value=value) if any(pad) else source
             )
-        padded = torch.stack(padded_items, dim=axis)
+        padded = torch.stack(padded_items, dim=norm_axis)
 
         if return_mask is False:
             return padded
@@ -166,12 +212,17 @@ def pack(
             (_count, *target_size), False, dtype=torch.bool, device=_device
         )
         for n, source in enumerate(tensors):
-            mask[(n, *(slice(0, s) for s in source.shape))] = True
-        if axis != 0:
-            norm_axis = mask.dim() + axis if axis < 0 else axis
+            mask_idx: tuple[int | slice, ...] = (
+                n,
+                *(slice(0, s) for s in source.shape),
+            )
+            mask[mask_idx] = True
+
+        if norm_axis != 0:
             order = list(range(1, mask.dim()))
             order.insert(norm_axis, 0)
             mask = mask.permute(order)
+
         return padded, mask
 
     # Tensor to pack into, filled with padding value
@@ -196,23 +247,12 @@ def pack(
         if return_mask is True and mask is not None:
             mask[idx] = True
 
-    # If "axis" was anything other than 0, then "padded" must be permuted.
-    if axis != 0:
-        # Resolve relative any axes to their absolute equivalents to maintain
-        # expected slicing behaviour when using the insert function.
-        axis = padded.dim() + 1 + axis if axis < 0 else axis
-
-        # Build a list of axes indices; but omit the axis on which the data
-        # was concatenated (i.e. 0).
+    # If "norm_axis" is not 0, move the leading batch axis into place.
+    if norm_axis != 0:
         order = list(range(1, padded.dim()))
-
-        # Re-insert the concatenation axis as specified
-        order.insert(axis, 0)
-
-        # Perform the permeation
+        order.insert(norm_axis, 0)
         padded = padded.permute(order)
 
-        # Perform permeation on the mask is present.
         if return_mask is True and mask is not None:
             mask = mask.permute(order)
 

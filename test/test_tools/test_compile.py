@@ -24,9 +24,12 @@ indirectly, through their own compile tests.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import torch
 
+from tad_mctc import tools as tools_pkg
 from tad_mctc.tools import compile as compile_module
 from tad_mctc.tools import (
     compile_fullgraph,
@@ -34,40 +37,33 @@ from tad_mctc.tools import (
     has_cxx_compiler,
     is_compile_supported,
     is_compiling,
-    reject_forward_mode,
 )
+from tad_mctc.tools.compile import has_python_headers
 from tad_mctc.tools.testing import COMPILE_UNSUPPORTED_REASON, requires_compile
 
 from ..utils import run_compiled_or_skip
 
 
-def test_is_compiling_outside_compile() -> None:
+def test_compile_helpers_outside_compile() -> None:
+    """Eager state, lazy cached support probe, and `requires_compile` marker."""
     assert is_compiling() is False
-
-
-def test_requires_compile_skips_without_compile_support() -> None:
-    assert requires_compile.args == (not is_compile_supported(),)
+    supported = is_compile_supported()
+    assert isinstance(supported, bool)
+    assert is_compile_supported() is supported
+    assert requires_compile.args == (not supported,)
     assert requires_compile.kwargs["reason"] == COMPILE_UNSUPPORTED_REASON
+    assert not hasattr(tools_pkg, "reject_forward_mode")
 
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
 def test_is_compiling_inside_torch_compile_fullgraph() -> None:
     def f(x: torch.Tensor) -> torch.Tensor:
-        # `is_compiling()` itself is the thing under test, so its result is
-        # smuggled out as a tensor rather than a Python `bool` return value
-        # (returning a `bool` straight from a compiled function is not
-        # representative of how the helper is actually used elsewhere in
-        # this package, always as a guard around some tensor computation).
-        flag = torch.tensor(1.0 if is_compiling() else 0.0)
-        return x + flag
+        return x + torch.tensor(1.0 if is_compiling() else 0.0)
 
     x = torch.zeros(3)
-    eager_result = f(x)
-    compiled_result = run_compiled_or_skip(f, x)
-
-    assert torch.equal(eager_result, torch.zeros(3))
-    assert torch.equal(compiled_result, torch.ones(3))
+    assert torch.equal(f(x), torch.zeros(3))
+    assert torch.equal(run_compiled_or_skip(f, x), torch.ones(3))
 
 
 @pytest.mark.parametrize(
@@ -95,63 +91,131 @@ def test_has_cxx_compiler(
 
 
 @pytest.mark.parametrize(
-    "compiler,expected", [(True, "inductor"), (False, "aot_eager")]
+    "compiler,headers,expected",
+    [
+        (True, True, "inductor"),
+        (True, False, "aot_eager"),
+        (False, True, "aot_eager"),
+        (False, False, "aot_eager"),
+    ],
 )
 def test_get_compile_backend(
-    monkeypatch: pytest.MonkeyPatch, compiler: bool, expected: str
+    monkeypatch: pytest.MonkeyPatch,
+    compiler: bool,
+    headers: bool,
+    expected: str,
 ) -> None:
+    """Select `inductor` only when both C++ compiler and `Python.h` exist."""
     monkeypatch.setattr(compile_module, "has_cxx_compiler", lambda: compiler)
+    monkeypatch.setattr(compile_module, "has_python_headers", lambda: headers)
     assert get_compile_backend() == expected
 
 
+def test_has_python_headers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Detect `Python.h` across default, `posix_local`, macOS, and Windows."""
+    assert "has_python_headers" in compile_module.__all__
+
+    inc_dir = tmp_path / "inc"
+    inc_dir.mkdir()
+    monkeypatch.setattr(compile_module.sys, "platform", "linux")
+    monkeypatch.setattr(compile_module, "has_cxx_compiler", lambda: True)
+    monkeypatch.setattr(
+        compile_module.sysconfig, "get_default_scheme", lambda: "posix_prefix"
+    )
+    monkeypatch.setattr(
+        compile_module.sysconfig,
+        "get_path",
+        lambda name, scheme=None: str(inc_dir) if name == "include" else None,
+    )
+
+    assert has_python_headers() is False
+    assert get_compile_backend() == "aot_eager"
+
+    (inc_dir / "Python.h").write_text("", encoding="utf-8")
+    assert has_python_headers() is True
+    assert get_compile_backend() == "inductor"
+
+    # Debian/Ubuntu `posix_local` falls back to `posix_prefix`.
+    local_dir = tmp_path / "local_inc"
+    prefix_dir = tmp_path / "prefix_inc"
+    local_dir.mkdir()
+    prefix_dir.mkdir()
+    (prefix_dir / "Python.h").write_text("", encoding="utf-8")
+    monkeypatch.setattr(
+        compile_module.sysconfig, "get_default_scheme", lambda: "posix_local"
+    )
+
+    def get_path_debian(name: str, scheme: str | None = None) -> str | None:
+        if name != "include":
+            return None
+        return str(prefix_dir) if scheme == "posix_prefix" else str(local_dir)
+
+    monkeypatch.setattr(compile_module.sysconfig, "get_path", get_path_debian)
+    assert has_python_headers() is True
+
+    # macOS framework `Headers` fallback via `stdlib`.
+    fw_root = tmp_path / "Python.framework" / "Versions" / "3.10"
+    stdlib_dir = fw_root / "lib" / "python3.10"
+    headers_dir = fw_root / "Headers"
+    stdlib_dir.mkdir(parents=True)
+    headers_dir.mkdir(parents=True)
+    monkeypatch.setattr(compile_module.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        compile_module.sysconfig, "get_default_scheme", lambda: "posix_prefix"
+    )
+
+    def get_path_darwin(name: str, scheme: str | None = None) -> str | None:
+        del scheme
+        if name == "stdlib":
+            return str(stdlib_dir)
+        return str(local_dir) if name == "include" else None
+
+    monkeypatch.setattr(compile_module.sysconfig, "get_path", get_path_darwin)
+    assert has_python_headers() is False
+    (headers_dir / "Python.h").write_text("", encoding="utf-8")
+    assert has_python_headers() is True
+
+    # Windows `include` / `platinclude`.
+    win_plat = tmp_path / "win_plat"
+    win_plat.mkdir()
+    monkeypatch.setattr(compile_module.sys, "platform", "win32")
+    monkeypatch.setattr(
+        compile_module.sysconfig, "get_default_scheme", lambda: "nt"
+    )
+
+    def get_path_win(name: str, scheme: str | None = None) -> str | None:
+        del scheme
+        if name == "platinclude":
+            return str(win_plat)
+        return str(local_dir) if name == "include" else None
+
+    monkeypatch.setattr(compile_module.sysconfig, "get_path", get_path_win)
+    assert has_python_headers() is False
+    (win_plat / "Python.h").write_text("", encoding="utf-8")
+    assert has_python_headers() is True
+
+
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
-def test_compile_fullgraph() -> None:
+def test_compile_fullgraph(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit backend, default backend dispatch, and graph-break rejection."""
+
     def f(x: torch.Tensor) -> torch.Tensor:
         return torch.sin(x) * 2.0
 
     x = torch.linspace(0.0, 1.0, 5)
-    compiled = compile_fullgraph(f, backend="aot_eager")
-    assert torch.equal(compiled(x), f(x))
+    assert torch.equal(compile_fullgraph(f, backend="aot_eager")(x), f(x))
 
-
-@requires_compile
-@pytest.mark.usefixtures("reset_dynamo")
-def test_compile_fullgraph_default_backend(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Without `backend`, `get_compile_backend()` chooses it."""
     monkeypatch.setattr(
         compile_module, "get_compile_backend", lambda: "aot_eager"
     )
-
-    def f(x: torch.Tensor) -> torch.Tensor:
-        return torch.sin(x) * 2.0
-
-    x = torch.linspace(0.0, 1.0, 5)
     assert torch.equal(compile_fullgraph(f)(x), f(x))
 
-
-@requires_compile
-@pytest.mark.usefixtures("reset_dynamo")
-def test_compile_fullgraph_graph_break() -> None:
-    def f(x: torch.Tensor) -> torch.Tensor:
+    def broken(t: torch.Tensor) -> torch.Tensor:
         torch._dynamo.graph_break()
-        return x + 1.0
+        return t + 1.0
 
-    compiled = compile_fullgraph(f, backend="aot_eager")
     with pytest.raises(Exception):
-        compiled(torch.zeros(3))
-
-
-def test_reject_forward_mode() -> None:
-    x = torch.ones(2)
-    reject_forward_mode("f", x, None, 1.0)
-
-    with torch.autograd.forward_ad.dual_level():
-        dual = torch.autograd.forward_ad.make_dual(x, torch.ones(2))
-        with pytest.raises(NotImplementedError, match="'f' inside"):
-            reject_forward_mode("f", x, dual)
-
-    with pytest.raises(NotImplementedError):
-        torch.func.jacfwd(lambda x: reject_forward_mode("f", x) or x)(x)
+        compile_fullgraph(broken, backend="aot_eager")(torch.zeros(3))

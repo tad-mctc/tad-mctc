@@ -394,8 +394,9 @@ def eighb(
         any "ghost" entries are moved to the end. "Ghost" are values which
         emerge as a result of zero-padding. [DEFAULT=True]
     aux : bool, optional
-        Converts zero-padding to identity-padding. This can improve
-        the stability of backwards propagation. [DEFAULT=True]
+        Shifts trailing zero-padded diagonal entries strictly above the
+        Gershgorin upper bound of the matrix so padded modes stay separated
+        from the real spectrum during differentiation. [DEFAULT=True]
     is_posdef : bool, optional
         If True, `b` is assumed to be positive definite already and the
         identity-padding of its zero-padded rows/columns is skipped.

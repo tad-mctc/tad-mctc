@@ -60,8 +60,9 @@ __all__ = [
 def in_transform() -> bool:
     """
     Check if execution is inside ``torch.compile`` tracing, any
-    ``torch.func`` transform, or an eager ``torch.autograd.forward_ad``
-    dual level.
+    ``torch.func`` transform, an eager ``torch.autograd.forward_ad`` dual
+    level, or legacy ``VmapMode`` (e.g. ``vectorize=True`` /
+    ``is_grads_batched=True``).
 
     Intended as an O(1) guard for eager-only in-place buffer reuse and
     host-side reads, without scanning individual tensor operands.
@@ -69,30 +70,35 @@ def in_transform() -> bool:
     Returns
     -------
     bool
-        ``True`` if a compile trace, ``torch.func`` layer, or forward-AD
-        dual level is active, ``False`` otherwise.
+        ``True`` if a compile trace, ``torch.func`` layer, forward-AD
+        dual level, or legacy ``VmapMode`` is active, ``False`` otherwise.
     """
     if is_compiling():
         return True
 
-    return _runtime.has_functorch_stack() or _runtime.has_eager_forward_ad()
+    return (
+        _runtime.has_functorch_stack()
+        or _runtime.has_eager_forward_ad()
+        or _runtime.has_legacy_vmap()
+    )
 
 
 def is_vmapped(x: Tensor) -> bool:
     """
-    Check if the input tensor is wrapped by a ``torch.func.vmap`` at any layer
-    of the functorch wrapper stack.
+    Check if the input tensor is batched by ``torch.func.vmap`` (at any level
+    of the functorch stack) or carries the legacy ``Batched`` dispatch key
+    (from ``torch.autograd.functional.jacobian(..., vectorize=True)``).
 
-    This is about ``vmap`` only, not about a leading batch dimension (e.g.
-    from :func:`tad_mctc.batch.pack`), which is an ordinary dimension of the
-    tensor. Only a ``vmap`` layer makes data-dependent output shapes (e.g.
-    ``torch.unique``) illegal; ``torch.func.jacrev``/``grad`` wrap *all*
-    arguments in a grad-tracking layer, which :func:`is_functorch_tensor`
-    also reports, but this check does not.
+    This is about batching transforms only, not about an ordinary leading
+    batch dimension (e.g. from :func:`tad_mctc.batch.pack`). Only a batching
+    transform makes data-dependent output shapes (e.g. ``torch.unique``) or
+    host reads illegal; ``torch.func.jacrev``/``grad`` wrap *all* arguments
+    in a grad-tracking level, which :func:`is_functorch_tensor` also reports,
+    but this check does not.
 
-    The ``vmap`` layer is found even below such grad-tracking layers, e.g.
+    The ``vmap`` level is found even below such grad-tracking levels, e.g.
     under ``vmap(jacrev(jacrev(f)))`` for batched Hessians, where the
-    outermost wrapper is a grad-tracking one.
+    outermost level is a grad-tracking one.
 
     Note
     ----
@@ -106,7 +112,8 @@ def is_vmapped(x: Tensor) -> bool:
     Returns
     -------
     bool
-        ``True`` if a ``vmap`` is active on the tensor, ``False`` otherwise.
+        ``True`` if ``vmap`` or legacy ``Batched`` batching is active on the
+        tensor, ``False`` otherwise.
     """
     if is_compiling():
         return True
@@ -117,7 +124,7 @@ def is_vmapped(x: Tensor) -> bool:
 
         x = _runtime.unwrap_one(x)
 
-    return False
+    return _runtime.is_legacy_batched(x)
 
 
 def is_functorch_tensor(x: Tensor) -> bool:
@@ -213,6 +220,9 @@ def is_active_transform(x: Tensor) -> bool:
                 return True
 
             cur = _runtime.unwrap_one(cur)
+
+        if _runtime.is_legacy_batched(cur):
+            return True
 
         if not (cur.is_floating_point() or cur.is_complex()):
             return False

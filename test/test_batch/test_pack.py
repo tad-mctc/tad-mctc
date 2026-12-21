@@ -27,6 +27,7 @@ import torch
 from tad_mctc.autograd import dgradcheck
 from tad_mctc.batch import pack
 from tad_mctc.convert import normalize_device
+from tad_mctc.exceptions import DeviceError, DtypeError
 from tad_mctc.typing import DD
 
 from ..conftest import DEVICE
@@ -213,6 +214,32 @@ def test_pack_single_tensor_return_mask() -> None:
     assert torch.equal(mask, torch.ones_like(t, dtype=torch.bool))
 
 
+def test_pack_rejects_empty_and_mismatched_inputs() -> None:
+    """``pack`` rejects empty sequences, mixed dtypes/devices, and mismatched
+    ranks explicitly instead of failing late or truncating silently."""
+    with pytest.raises(ValueError, match="empty"):
+        pack([])
+
+    with pytest.raises(DtypeError, match="dtype"):
+        pack(
+            [
+                torch.tensor([1.0], dtype=torch.float32),
+                torch.tensor([1.0], dtype=torch.float64),
+            ]
+        )
+
+    with pytest.raises(DeviceError, match="device"):
+        pack(
+            [
+                torch.tensor([1.0], device="cpu"),
+                torch.empty((1,), device="meta"),
+            ]
+        )
+
+    with pytest.raises(ValueError, match="dimensions"):
+        pack([torch.tensor([1.0]), torch.tensor([[1.0]])])
+
+
 def test_pack_under_torch_func_transforms() -> None:
     """`pack` composes cleanly with `jacrev`, `jacfwd`, and `vmap`."""
     from torch.func import jacfwd, jacrev, vmap
@@ -261,3 +288,68 @@ def test_pack_under_compile() -> None:
     torch._dynamo.reset()  # pylint: disable=protected-access
     out = compile_fullgraph(fn)(a, b)
     torch.testing.assert_close(out, fn(a, b))
+
+
+@pytest.mark.parametrize("axis", [-3, -2, -1, 0, 1, 2])
+def test_pack_axis_parity_across_modes(axis: int) -> None:
+    """Negative and positive axes match across no-grad, grad, and `vmap`."""
+    from torch.func import vmap
+
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    a = torch.tensor([[1.0, 2.0], [3.0, 4.0]], **dd)
+    b = torch.arange(1.0, 10.0, **dd).reshape(3, 3)
+
+    expected_dim = axis + 3 if axis < 0 else axis
+    expected_shape = [3, 3]
+    expected_shape.insert(expected_dim, 2)
+
+    p_eager, m_eager = pack([a, b], axis=axis, return_mask=True)
+    p_grad, m_grad = pack(
+        [a.clone().requires_grad_(True), b], axis=axis, return_mask=True
+    )
+
+    assert list(p_eager.shape) == expected_shape
+    assert list(m_eager.shape) == expected_shape
+    assert torch.equal(p_eager, p_grad.detach())
+    assert torch.equal(m_eager, m_grad)
+
+    def pack_pair(
+        x: torch.Tensor, y: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return pack([x, y], axis=axis, return_mask=True)
+
+    ab = torch.stack([a, 2.0 * a])
+    bb = torch.stack([b, 3.0 * b])
+    p_vmap, m_vmap = vmap(pack_pair)(ab, bb)
+    looped = [pack_pair(x, y) for x, y in zip(ab, bb)]
+    assert torch.equal(p_vmap, torch.stack([item[0] for item in looped]))
+    assert torch.equal(m_vmap, torch.stack([item[1] for item in looped]))
+
+
+def test_pack_rejects_out_of_range_axis_and_undersized_target() -> None:
+    """Reject out-of-range axes and target sizes smaller than any input in both
+    eager and grad/transform paths."""
+    from torch.func import jacrev
+
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    a = torch.tensor([1.0, 2.0, 3.0], **dd)
+    b = torch.tensor([4.0, 5.0], **dd)
+    ag = a.clone().requires_grad_(True)
+
+    for bad_axis in (-3, 2):
+        with pytest.raises(IndexError, match="Dimension out of range"):
+            pack([a, b], axis=bad_axis)
+        with pytest.raises(IndexError, match="Dimension out of range"):
+            pack([ag, b], axis=bad_axis)
+
+    for bad_size in ([2], [3, 3]):
+        with pytest.raises(RuntimeError):
+            pack([a, b], size=bad_size)
+        with pytest.raises(RuntimeError):
+            pack([ag, b], size=bad_size)
+
+    def pack_undersized(x: torch.Tensor) -> torch.Tensor:
+        return pack([x, b], size=[2]).sum()
+
+    with pytest.raises(RuntimeError, match="smaller than tensor shape"):
+        jacrev(pack_undersized)(a)

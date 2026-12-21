@@ -117,6 +117,7 @@ from torch import Tensor
 from torch.utils import _pytree as pytree
 from typing_extensions import dataclass_transform
 
+from ..exceptions import DeviceError
 from ..tools import is_compiling
 from ..typing import DD
 from ..typing.compat import Self
@@ -674,7 +675,7 @@ def _check_values(node: Node) -> None:
             pass  # object without a device: nothing to compare
 
     if len(devices) > 1:
-        raise RuntimeError(
+        raise DeviceError(
             f"{cls_name}: tensors are on different devices "
             f"{sorted(str(d) for d in devices)}."
         )

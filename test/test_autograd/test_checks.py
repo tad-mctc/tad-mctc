@@ -18,6 +18,8 @@
 Test the checks for function-transformed tensors.
 """
 
+from __future__ import annotations
+
 from collections.abc import Callable
 from typing import Any
 
@@ -30,17 +32,15 @@ from tad_mctc.tools.testing import requires_compile
 from ..utils import compile_fullgraph
 
 
-def test_plain_tensor_behavior() -> None:
-    """Plain tensors report False for every functorch check."""
-    t = torch.tensor([1.0, 2.0, 3.0])
-    assert checks.in_transform() is False
-    assert checks.is_vmapped(t) is False
-    assert checks.is_functorch_tensor(t) is False
-
-
-def test_in_transform_under_transforms_and_forward_ad() -> None:
-    """`in_transform` detects functorch transforms and eager forward AD."""
-    assert checks.in_transform() is False
+def test_plain_in_transform_and_compiling_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Plain tensors report False; `in_transform` tracks functorch & eager
+    forward AD; while compiling, every predicate returns True."""
+    t = torch.tensor([1.0, 2.0], dtype=torch.double)
+    assert not checks.in_transform()
+    assert not checks.is_vmapped(t)
+    assert not checks.is_functorch_tensor(t)
 
     seen: list[bool] = []
 
@@ -48,15 +48,21 @@ def test_in_transform_under_transforms_and_forward_ad() -> None:
         seen.append(checks.in_transform())
         return x * x
 
-    t = torch.tensor([1.0, 2.0], dtype=torch.double)
-    _ = torch.func.jacrev(f)(t)
-    _ = torch.func.vmap(f)(t)
+    torch.func.jacrev(f)(t)
+    torch.func.vmap(f)(t)
     assert seen == [True, True]
 
     with torch.autograd.forward_ad.dual_level():
         assert checks.in_transform() is True
-
     assert checks.in_transform() is False
+
+    monkeypatch.setattr(checks, "is_compiling", lambda: True)
+    assert (
+        checks.in_transform()
+        and checks.is_vmapped(t)
+        and checks.is_functorch_tensor(t)
+        and checks.is_active_transform(t)
+    )
 
 
 @pytest.mark.parametrize(
@@ -73,11 +79,8 @@ def test_in_transform_under_transforms_and_forward_ad() -> None:
 def test_vmapped_vs_functorch_under_transforms(
     transform: str, functorch: bool, vmapped: bool
 ) -> None:
-    """
-    `is_functorch_tensor` is true under any transform, `is_vmapped` only if a
-    `vmap` is active, even below grad-tracking layers. Checks both
-    differentiated (`p`) and non-differentiated (`n`) arguments.
-    """
+    """`is_functorch_tensor` is true under any transform, `is_vmapped` only if
+    a `vmap` is active (even below grad-tracking levels)."""
     seen: list[tuple[bool, bool]] = []
 
     def f(n: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
@@ -85,23 +88,21 @@ def test_vmapped_vs_functorch_under_transforms(
         seen.append((checks.is_functorch_tensor(p), checks.is_vmapped(p)))
         return p.sum()
 
-    numbers = torch.tensor([[1, 1], [6, 1]])
-    positions = torch.rand(2, 2, 3, dtype=torch.double)
-    jac = torch.func.jacrev
-    vmap = torch.func.vmap
-
+    nums = torch.tensor([[1, 1], [6, 1]])
+    pos = torch.rand(2, 2, 3, dtype=torch.double)
+    jac, vm = torch.func.jacrev, torch.func.vmap
     if transform == "eager":
-        f(numbers[0], positions[0])
+        f(nums[0], pos[0])
     elif transform == "jacrev":
-        jac(f, argnums=1)(numbers[0], positions[0])
+        jac(f, argnums=1)(nums[0], pos[0])
     elif transform == "jacrev(jacrev)":
-        jac(jac(f, argnums=1), argnums=1)(numbers[0], positions[0])
+        jac(jac(f, argnums=1), argnums=1)(nums[0], pos[0])
     elif transform == "vmap":
-        vmap(f)(numbers, positions)
+        vm(f)(nums, pos)
     elif transform == "vmap(jacrev)":
-        vmap(jac(f, argnums=1))(numbers, positions)
+        vm(jac(f, argnums=1))(nums, pos)
     else:
-        vmap(jac(jac(f, argnums=1), argnums=1))(numbers, positions)
+        vm(jac(jac(f, argnums=1), argnums=1))(nums, pos)
 
     assert seen == [(functorch, vmapped)] * 2
 
@@ -109,14 +110,7 @@ def test_vmapped_vs_functorch_under_transforms(
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
 def test_true_under_compile() -> None:
-    """
-    All four transform checks trace under `torch.compile(fullgraph=True)` and
-    report the safe answer, `True`.
-
-    Calls the compiled function directly instead of `run_compiled_or_skip`,
-    so that a graph break fails the test instead of skipping it. Distinct bit
-    weights identify which check fails and keep the FX graph non-empty.
-    """
+    """All four transform checks trace fullgraph and return `True`."""
 
     def f(x: torch.Tensor) -> torch.Tensor:
         mask = (
@@ -132,32 +126,71 @@ def test_true_under_compile() -> None:
     assert torch.equal(f(x), torch.zeros(3))
 
 
-def test_checks_true_while_compiling(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """While tracing, every check is `True` without touching functorch."""
-    monkeypatch.setattr(checks, "is_compiling", lambda: True)
-    x = torch.zeros(3)
-    assert checks.in_transform() is True
-    assert checks.is_vmapped(x) is True
-    assert checks.is_functorch_tensor(x) is True
-    assert checks.is_active_transform(x) is True
+def test_legacy_batched_detected_by_vmapped_and_active() -> None:
+    """Legacy `Batched` tensors in `autograd.functional.jacobian(...,
+    vectorize=True)` backward hooks trigger `in_transform`, `is_vmapped`, and
+    `is_active_transform`, while `is_functorch_tensor` stays False."""
+    seen: list[tuple[bool, bool, bool, bool]] = []
 
+    def record(grad: torch.Tensor) -> None:
+        seen.append(
+            (
+                checks.in_transform(),
+                checks.is_vmapped(grad),
+                checks.is_active_transform(grad),
+                checks.is_functorch_tensor(grad),
+            )
+        )
 
-def test_is_active_transform_plain_and_forward_ad() -> None:
-    """Plain tensors return False; eager forward-AD duals return True."""
-    plain = torch.tensor([1.0, 2.0], dtype=torch.double)
-    assert checks.is_active_transform(plain) is False
-    assert (
-        checks.is_active_transform(plain.clone().requires_grad_(True)) is False
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        y = x * x
+        if y.requires_grad:
+            y.register_hook(record)
+        return y
+
+    torch.autograd.functional.jacobian(
+        fn, torch.tensor([1.0, 2.0], dtype=torch.double), vectorize=True
     )
+    assert seen == [(True, True, True, False)]
+
+
+def test_is_active_transform_eager_forward_ad_and_functionalize() -> None:
+    """Plain tensors return False; eager forward-AD duals and `functionalize`
+    return True (including unmapped duals inside `vmap`)."""
+    plain = torch.tensor([1.0, 2.0], dtype=torch.double)
+    assert not checks.is_active_transform(plain)
+    assert not checks.is_active_transform(plain.clone().requires_grad_(True))
 
     with torch.autograd.forward_ad.dual_level():
         dual = torch.autograd.forward_ad.make_dual(
             plain, torch.ones_like(plain)
         )
-        assert checks.is_active_transform(dual) is True
-        assert checks.is_active_transform(plain) is False
+        assert checks.is_active_transform(dual)
+        assert not checks.is_active_transform(plain)
+
+        seen_vmap: list[tuple[bool, bool]] = []
+
+        def fn_vmap(
+            a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
+        ) -> torch.Tensor:
+            seen_vmap.append(
+                (checks.is_active_transform(b), checks.is_active_transform(c))
+            )
+            return (a * b * c).sum()
+
+        torch.func.vmap(fn_vmap, in_dims=(0, None, None))(
+            plain.unsqueeze(0), dual, plain
+        )
+        assert seen_vmap == [(True, False)]
+
+    seen_func: list[bool] = []
+
+    def fn_func(a: torch.Tensor) -> torch.Tensor:
+        seen_func.append(checks.is_active_transform(a))
+        return a + 1.0
+
+    torch.func.functionalize(fn_func)(plain)
+    assert seen_func == [True]
 
 
 @pytest.mark.parametrize(
@@ -165,130 +198,62 @@ def test_is_active_transform_plain_and_forward_ad() -> None:
     [torch.func.jacrev, torch.func.jacfwd],
     ids=["jacrev", "jacfwd"],
 )
-def test_is_active_transform_jac(transform: Callable[..., Any]) -> None:
-    """Differentiated inputs are active; non-differentiated ones are not."""
+def test_is_active_transform_jac_vmap_and_nested(
+    transform: Callable[..., Any],
+) -> None:
+    """Differentiated/mapped args are active; inactive args, indexed tables,
+    and unmapped `vmap` args remain False across single and nested transforms.
+    """
     x = torch.tensor([1.0, 2.0], dtype=torch.double)
     y = torch.tensor([3.0, 4.0], dtype=torch.double)
+    z = torch.tensor([5.0, 6.0], dtype=torch.double)
     table = torch.tensor([10.0, 20.0], dtype=torch.double)
     idx = torch.tensor([0, 1])
-    seen: dict[str, bool] = {}
+    seen: list[tuple[bool, ...]] = []
 
-    def fn(a: torch.Tensor, b: torch.Tensor, i: torch.Tensor) -> torch.Tensor:
-        seen["active"] = checks.is_active_transform(a)
-        seen["inactive"] = checks.is_active_transform(b)
-        seen["table"] = checks.is_active_transform(table[i])
-        seen["const"] = checks.is_active_transform(torch.ones_like(a))
+    def fn_single(
+        a: torch.Tensor, b: torch.Tensor, i: torch.Tensor
+    ) -> torch.Tensor:
+        seen.append(
+            (
+                checks.is_active_transform(a),
+                checks.is_active_transform(b),
+                checks.is_active_transform(table[i]),
+                checks.is_active_transform(torch.ones_like(a)),
+            )
+        )
         return (a * b).sum()
 
-    transform(fn, argnums=0)(x, y, idx)
-    assert seen == {
-        "active": True,
-        "inactive": False,
-        "table": False,
-        "const": False,
-    }
-
-
-def test_is_active_transform_vmap() -> None:
-    """Mapped `vmap` arguments are active; unmapped ones are not."""
-    x = torch.tensor([[1.0, 2.0]], dtype=torch.double)
-    y = torch.tensor([3.0, 4.0], dtype=torch.double)
-    seen: dict[str, bool] = {}
-
-    def fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        seen["mapped"] = checks.is_active_transform(a)
-        seen["unmapped"] = checks.is_active_transform(b)
-        return (a * b).sum()
-
-    torch.func.vmap(fn, in_dims=(0, None))(x, y)
-    assert seen == {"mapped": True, "unmapped": False}
-
-
-def test_is_active_transform_jacfwd_of_vmap() -> None:
-    """Under `jacfwd(vmap(...))`, unmapped untouched inputs stay False."""
-    x = torch.tensor([[1.0, 2.0]], dtype=torch.double)
-    y = torch.tensor([[3.0, 4.0]], dtype=torch.double)
-    z = torch.tensor([5.0, 6.0], dtype=torch.double)
-    seen: dict[str, bool] = {}
-
-    def inner(
+    def fn_triple(
         a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
     ) -> torch.Tensor:
-        seen["diff"] = checks.is_active_transform(a)
-        seen["mapped"] = checks.is_active_transform(b)
-        seen["unmapped"] = checks.is_active_transform(c)
+        seen.append(
+            (
+                checks.is_active_transform(a),
+                checks.is_active_transform(b),
+                checks.is_active_transform(c),
+            )
+        )
         return (a * b * c).sum()
 
-    def outer(
+    def fn_nested(
         a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
     ) -> torch.Tensor:
-        return torch.func.vmap(inner, in_dims=(0, 0, None))(a, b, c)
+        return transform(fn_triple, argnums=1)(a, b, c)
 
-    torch.func.jacfwd(outer, argnums=0)(x, y, z)
-    assert seen == {"diff": True, "mapped": True, "unmapped": False}
-
-
-@pytest.mark.parametrize(
-    "inner",
-    [torch.func.jacrev, torch.func.jacfwd],
-    ids=["jacrev", "jacfwd"],
-)
-def test_is_active_transform_nested_jac(inner: Callable[..., Any]) -> None:
-    """Nested Jacobians mark outer and inner differentiated args as active."""
-    x = torch.tensor([1.0, 2.0], dtype=torch.double)
-    y = torch.tensor([3.0, 4.0], dtype=torch.double)
-    z = torch.tensor([5.0, 6.0], dtype=torch.double)
-    seen: dict[str, bool] = {}
-
-    def fn_inner(
+    def fn_vmap(
         a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
     ) -> torch.Tensor:
-        seen["outer"] = checks.is_active_transform(a)
-        seen["inner"] = checks.is_active_transform(b)
-        seen["inactive"] = checks.is_active_transform(c)
-        return (a * b * c).sum()
+        return torch.func.vmap(fn_triple, in_dims=(0, 0, None))(a, b, c)
 
-    def fn_outer(
-        a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
-    ) -> torch.Tensor:
-        return inner(fn_inner, argnums=1)(a, b, c)
-
-    torch.func.jacfwd(fn_outer, argnums=0)(x, y, z)
-    assert seen == {"outer": True, "inner": True, "inactive": False}
-
-
-def test_is_active_transform_vmap_with_forward_ad() -> None:
-    """Inside `vmap`, unmapped eager forward-AD duals still report True."""
-    x = torch.tensor([[1.0, 2.0]], dtype=torch.double)
-    y = torch.tensor([3.0, 4.0], dtype=torch.double)
-    z = torch.tensor([5.0, 6.0], dtype=torch.double)
-    seen: dict[str, bool] = {}
-
-    with torch.autograd.forward_ad.dual_level():
-        dual_y = torch.autograd.forward_ad.make_dual(y, torch.ones_like(y))
-
-        def fn(
-            a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
-        ) -> torch.Tensor:
-            seen["dual"] = checks.is_active_transform(b)
-            seen["plain"] = checks.is_active_transform(c)
-            return (a * b * c).sum()
-
-        torch.func.vmap(fn, in_dims=(0, None, None))(x, dual_y, z)
-
-    assert seen == {"dual": True, "plain": False}
-
-
-def test_is_active_transform_functionalize() -> None:
-    """Non-batched, non-grad-tracking functorch wrappers return True."""
-    seen: list[bool] = []
-
-    def fn(a: torch.Tensor) -> torch.Tensor:
-        seen.append(checks.is_active_transform(a))
-        return a + 1.0
-
-    torch.func.functionalize(fn)(torch.tensor([1.0, 2.0], dtype=torch.double))
-    assert seen == [True]
+    transform(fn_single, argnums=0)(x, y, idx)
+    torch.func.jacfwd(fn_nested, argnums=0)(x, y, z)
+    transform(fn_vmap, argnums=0)(x.unsqueeze(0), y.unsqueeze(0), z)
+    assert seen == [
+        (True, False, False, False),
+        (True, True, False),
+        (True, True, False),
+    ]
 
 
 def test_is_active_transform_dead_wrappers_from_vjp() -> None:

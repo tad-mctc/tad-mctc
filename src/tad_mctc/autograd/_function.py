@@ -33,9 +33,9 @@ PyTorch 2.7–2.14 require several workarounds around ``torch.autograd.Function`
   and ignores ``jvp``. For Functions whose ``forward`` does not express their
   true derivatives (``differentiable_forward = False``, the default),
   :meth:`CustomFunction.apply` rejects compiled forward mode via
-  :func:`~tad_mctc.tools.compile.reject_forward_mode` and aliases
-  differentiable tensor inputs with ``.view_as(...)`` so compiled ``jacrev``
-  preserves gradients for inputs unused by ``forward``.
+  :func:`reject_forward_mode` and aliases differentiable tensor inputs with
+  ``.view_as(...)`` so compiled ``jacrev`` preserves gradients for inputs
+  unused by ``forward``.
 - Without gradients, Dynamo prepends a :class:`~torch.autograd.function.FunctionCtx`
   as ``args[0]`` to a ``forward`` whose signature uses ``*args`` or default
   parameter values. :class:`CustomFunction` strips that leading context
@@ -45,26 +45,23 @@ PyTorch 2.7–2.14 require several workarounds around ``torch.autograd.Function`
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from typing import Any, ClassVar, TypeGuard, TypeVar
 
 import torch
 from torch.autograd.function import FunctionCtx
 from torch.utils import _pytree as pytree
 
-from ..tools.compile import is_compiling, reject_forward_mode
+from ..tools.compile import is_compiling
 from ..typing import Tensor
-from ._runtime import in_eager_forward_ad
+from ._runtime import has_forward_dual_tangent, in_eager_forward_ad
 from .nested import nested_jvp
 
 __all__ = [
     "CustomFunction",
-    "differentiable_grad_indices",
     "is_differentiable",
     "jvp_tangent",
-    "param_jvp",
-    "param_vjp",
-    "replace_at",
+    "reject_forward_mode",
     "vmap_to_front",
 ]
 
@@ -263,28 +260,37 @@ def is_differentiable(value: Any) -> TypeGuard[Tensor]:
     )
 
 
-def replace_at(
-    params: Sequence[Any], index: Sequence[int], values: Sequence[Tensor]
-) -> tuple[Any, ...]:
-    """Return ``params`` with entries at ``index`` replaced by ``values``."""
-    full = list(params)
-    for i, value in zip(index, values):
-        full[i] = value
-
-    return tuple(full)
-
-
-def differentiable_grad_indices(
-    params: Sequence[Any], needs_input_grad: Sequence[bool], offset: int
-) -> list[int]:
+def reject_forward_mode(name: str, *values: Any) -> None:
     """
-    Return indices of differentiable parameter tensors that need gradients.
+    Raise if a tensor in ``values`` carries a forward-mode tangent.
+
+    Inside ``torch.compile``, Dynamo inlines the ``forward`` of a
+    ``torch.autograd.Function`` under forward-mode transforms (``jacfwd``,
+    ``jvp``) and ignores its ``jvp`` rule, so the tangents are those of the
+    plain forward computation and silently wrong for Functions whose
+    ``forward`` does not express the dependence on their inputs (PyTorch 2.7
+    to 2.14). Call this in the ``torch.compile`` branch of such Functions.
+
+    Parameters
+    ----------
+    name : str
+        Name of the function, for the error message.
+    *values : Any
+        Inputs of the Function; values that are not differentiable tensors
+        are ignored.
+
+    Raises
+    ------
+    NotImplementedError
+        A tensor carries a forward-mode tangent.
     """
-    return [
-        i
-        for i, p in enumerate(params)
-        if is_differentiable(p) and needs_input_grad[offset + i]
-    ]
+    for value in values:
+        if is_differentiable(value) and has_forward_dual_tangent(value):
+            raise NotImplementedError(
+                f"Forward-mode derivatives (jacfwd, jvp) of '{name}' inside "
+                "torch.compile are not supported. Use reverse mode (jacrev) "
+                "inside compiled code, or differentiate outside of it."
+            )
 
 
 def jvp_tangent(
@@ -311,59 +317,3 @@ def jvp_tangent(
         zeros = pytree.tree_map_only(Tensor, torch.zeros_like, out)
         double = torch.func.vjp(pullback, zeros)[1]
         return double(tangents)[0]
-
-
-def param_vjp(
-    fn: Callable[..., Tensor],
-    fixed: Tensor,
-    params: tuple[Any, ...],
-    index: Sequence[int],
-    cotangent: Tensor,
-    *,
-    negate: bool = False,
-) -> list[Tensor | None]:
-    """
-    Pull ``cotangent`` back through ``fn(fixed, *params)`` into ``params`` at
-    ``index``, returning a parameter-aligned list (negated when ``negate`` is
-    set).
-    """
-    grads: list[Tensor | None] = [None] * len(params)
-    if len(index) == 0:
-        return grads
-
-    def fn_params(*values: Tensor) -> Tensor:
-        return fn(fixed, *replace_at(params, index, values))
-
-    pullback = torch.func.vjp(fn_params, *(params[i] for i in index))[1]
-    for i, grad in zip(index, pullback(cotangent)):
-        grads[i] = -grad if negate else grad
-
-    return grads
-
-
-def param_jvp(
-    fn: Callable[..., Tensor],
-    fixed: Tensor,
-    params: tuple[Any, ...],
-    params_dot: tuple[Tensor | None, ...],
-) -> Tensor | None:
-    """
-    Directional derivative of ``fn(fixed, *params)`` along ``params_dot``, or
-    ``None`` when no differentiable parameter carries a tangent.
-    """
-    active = [
-        (i, p, t)
-        for i, (p, t) in enumerate(zip(params, params_dot))
-        if is_differentiable(p) and t is not None
-    ]
-    if len(active) == 0:
-        return None
-
-    index = [i for i, _, _ in active]
-    primals = tuple(p for _, p, _ in active)
-    tangents = tuple(t for _, _, t in active)
-
-    def fn_params(*values: Tensor) -> Tensor:
-        return fn(fixed, *replace_at(params, index, values))
-
-    return jvp_tangent(fn_params, primals, tangents)

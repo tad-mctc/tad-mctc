@@ -47,7 +47,6 @@ __all__ = [
     "_EPS_MULTIPLIER",
     "any2_host",
     "check_image",
-    "converged_mask",
     "convergence_target",
     "exit_early",
     "finalize",
@@ -57,6 +56,7 @@ __all__ = [
     "safe_divide",
     "vdot",
     "vnorm",
+    "within_target",
 ]
 
 Operator = Callable[..., Tensor]
@@ -147,6 +147,13 @@ def vnorm(a: Tensor, vdims: int) -> Tensor:
     )
 
 
+def within_target(res_norm: Tensor, target: Tensor) -> Tensor:
+    """Whether ``res_norm <= target`` with both values finite."""
+    return (
+        torch.isfinite(res_norm) & torch.isfinite(target) & (res_norm <= target)
+    )
+
+
 def safe_divide(numerator: Tensor, denominator: Tensor) -> Tensor:
     """
     Division that replaces a vanishing denominator by one.
@@ -157,17 +164,6 @@ def safe_divide(numerator: Tensor, denominator: Tensor) -> Tensor:
     tiny = torch.finfo(denominator.dtype).tiny
     safe = torch.where(denominator.abs() > tiny, denominator, 1.0)
     return numerator / safe
-
-
-def converged_mask(status: Tensor, vdims: int) -> Tensor:
-    """Convergence mask broadcastable to vector tensors (Dynamo-safe)."""
-    # Avoid `LinearSolveResult.converged`, which Dynamo (PyTorch 2.7) does
-    # not trace.
-    mask = status == STATUS_CONVERGED
-    for _ in range(vdims):
-        mask = mask.unsqueeze(-1)
-
-    return mask
 
 
 def convergence_target(
