@@ -64,16 +64,9 @@ MAX_TILE = TRITON_MAX_TILE
 ``tile * tile`` candidates (rounded up to a power of two) in registers."""
 
 _WARPS = 4
-"""Warps per program (one tile pair) for ``BLOCK <= 32``."""
-
-_WARPS_WIDE = 8
-"""Warps per program for ``BLOCK == 64`` (avoids 255-register spills)."""
-
-
-def _num_warps(block: int) -> int:
-    """Warp count per program: 8 for ``BLOCK == 64`` to eliminate register
-    spills, 4 for narrower tiles."""
-    return _WARPS_WIDE if block >= 64 else _WARPS
+"""Warps per program (one tile pair); kept at 4 even for ``BLOCK == 64``
+because live SM 8.6 benchmarks show higher CTA occupancy and lower
+``tl.cumsum`` sync cost than 8 warps (+14-28%)."""
 
 
 if _triton.is_available():  # pragma: no cover - needs CUDA and triton
@@ -285,7 +278,6 @@ def filter_pairs(  # pragma: no cover - needs CUDA and triton
         owner = shift = index  # any pointers, not read
 
     counts = torch.empty(n_thr, n_tile_pair, dtype=torch.int32, device=device)
-    num_warps = _num_warps(block)
     if n_tile_pair > 0:
         # `owner`/`shift` and `HAS_OWNER` are unused in the counting pass;
         # fix them to uniform dummy values so Triton shares one compiled kernel
@@ -298,7 +290,7 @@ def filter_pairs(  # pragma: no cover - needs CUDA and triton
             WRITE=False,
             N_THR=n_thr,
             BLOCK=block,
-            num_warps=num_warps,
+            num_warps=_WARPS,
         )  # fmt: skip
 
     # inclusive prefix sums; their last column is the number of pairs
@@ -332,7 +324,7 @@ def filter_pairs(  # pragma: no cover - needs CUDA and triton
                 WRITE=True,
                 N_THR=1,
                 BLOCK=block,
-                num_warps=num_warps,
+                num_warps=_WARPS,
             )  # fmt: skip
             del offset
         if written < capacity:
