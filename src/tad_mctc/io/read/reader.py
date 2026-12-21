@@ -217,10 +217,22 @@ def read_structure(
         **kwargs,
     )
 
-    charge = read_chrg(filepath, device=device, dtype=structure.positions.dtype)
-    uhf = read_uhf(filepath, device=device, dtype=dtype_int)
-    # `uhf` counts unpaired electrons, so it stays an integer tensor
-    # (matching the mstore mirror's `torch.tensor(1)`-style records),
-    # while `charge` is a float tensor.
+    # `charge` is always floating-point matching `positions.dtype`, while
+    # `uhf` counts unpaired electrons and stays an integer tensor.
+    charge = read_chrg(
+        filepath,
+        device=structure.positions.device,
+        dtype=structure.positions.dtype,
+    )
+    uhf = read_uhf(
+        filepath,
+        device=structure.positions.device,
+        dtype=dtype_int,
+    )
+
+    batch = structure.numbers.shape[:-1]
+    if batch:
+        charge = charge.expand(batch).clone()
+        uhf = uhf.expand(batch).clone()
 
     return structure.replace(charge=charge, uhf=uhf)

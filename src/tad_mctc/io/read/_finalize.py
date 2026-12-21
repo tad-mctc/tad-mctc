@@ -109,8 +109,10 @@ def finalize_geometry(
     _reject_unknown_options(extra)
     structure_check(numbers, positions, allow_batched=False)
     content_checks(numbers, allow_batched=False)
+
+    checked_positions = positions.clone() if shift_for_last else positions
     deflatable_check(
-        positions,
+        checked_positions,
         fileobj,
         padding_value=padding_value,
         raise_padding_exception=raise_padding_exception,
@@ -118,7 +120,7 @@ def finalize_geometry(
         shift_for_last=shift_for_last,
         shift_value=shift_value,
     )
-    return positions
+    return checked_positions
 
 
 def finalize_structure(
@@ -160,9 +162,14 @@ def finalize_structure(
             "Expected unbatched 1D `numbers` from a single-structure reader, "
             f"got shape {tuple(structure.numbers.shape)}."
         )
+
     content_checks(structure.numbers, allow_batched=False)
+
+    checked_positions = (
+        structure.positions.clone() if shift_for_last else structure.positions
+    )
     deflatable_check(
-        structure.positions,
+        checked_positions,
         fileobj,
         padding_value=padding_value,
         raise_padding_exception=raise_padding_exception,
@@ -170,4 +177,8 @@ def finalize_structure(
         shift_for_last=shift_for_last,
         shift_value=shift_value,
     )
+
+    if shift_for_last:
+        return structure.replace(positions=checked_positions)
+
     return structure

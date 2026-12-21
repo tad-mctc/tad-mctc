@@ -26,38 +26,46 @@ from __future__ import annotations
 from typing import IO, Any
 
 from ...data import pse
-from ...typing import Tensor
 from ..checks import content_checks
-from ..structure import structure_check
-from .topath import DEFAULT_COORD_FMT, create_path_writer
+from ..structure import Structure, structure_check
+from .topath import DEFAULT_COORD_FMT, create_path_writer, require_molecular
 
 __all__ = ["write_turbomole"]
 
 
 def write_turbomole_fileobj(
     fileobj: IO[Any],
-    numbers: Tensor,
-    positions: Tensor,
+    structure: Structure,
     *,
     fmt: str = DEFAULT_COORD_FMT,
 ) -> None:
     """
-    Write atomic coordinates in Turbomole format to a file object.
-    The input positions are expected to be in atomic units (bohrs).
+    Write an unbatched molecular :class:`~tad_mctc.io.structure.Structure` in
+    Turbomole format to a file object. Positions are expected in atomic units
+    (bohrs).
 
     Parameters
     ----------
     fileobj : IO[Any]
         The file-like object to which the Turbomole data will be written.
-    numbers : Tensor
-        A 1D tensor containing atomic numbers.
-    positions : Tensor
-        A 2D tensor of shape ``(nat, 3)`` containing atomic positions in
-        atomic units (bohrs).
+    structure : Structure
+        Unbatched molecular structure (positions in bohrs).
     fmt : str, optional
         Format string for the position coordinates. Defaults to
         :data:`~tad_mctc.io.write.topath.DEFAULT_COORD_FMT`.
+
+    Raises
+    ------
+    NotImplementedError
+        If ``structure`` carries a periodic ``lattice``.
+    RuntimeError
+        If ``structure`` is batched.
+    StructureError
+        If atomic numbers are out of range or contain padding.
     """
+    require_molecular(structure)
+
+    numbers, positions = structure.numbers, structure.positions
     structure_check(numbers, positions, allow_batched=False)
     content_checks(numbers, allow_batched=False)
 

@@ -86,19 +86,19 @@ def test_write_batch_fail() -> None:
         # numbers batched, positions not
         numbers = pack((sample.numbers, sample.numbers))
         positions = sample.positions
-        with pytest.raises(ValueError):
+        with pytest.raises(RuntimeError):
             write.write_xyz(filepath, numbers, positions, overwrite=True)
 
         # positions batched, numbers not
         numbers = sample.numbers
         positions = pack((sample.positions, sample.positions))
-        with pytest.raises(ValueError):
+        with pytest.raises(RuntimeError):
             write.write_xyz(filepath, numbers, positions, overwrite=True)
 
         # too many dimensions
-        numbers = torch.rand(2, 3, 4)
+        numbers = torch.ones(2, 3, 4, dtype=torch.long)
         positions = torch.rand(2, 3, 4, 3)
-        with pytest.raises(ValueError):
+        with pytest.raises(RuntimeError):
             write.write_xyz(filepath, numbers, positions, overwrite=True)
 
         # unbatched residual zero padding
@@ -240,6 +240,23 @@ def test_parse_atom_block_zero_atoms() -> None:
     assert coords.shape == (0, 3)
     assert numbers.dtype == np.int64
     assert coords.dtype == np.float64
+
+
+def test_parse_atom_block_truncated_line_raises_format_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Truncated XYZ lines raise ``FormatErrorXYZ`` on both modern NumPy
+    (``ValueError``) and older NumPy ``< 1.23`` (``IndexError``)."""
+    truncated = "1\ncomment\nH 0.0 0.0\n"
+    with pytest.raises(FormatErrorXYZ, match="Malformed coordinate block"):
+        _read(truncated)
+
+    def raise_index_error(*args: object, **kwargs: object) -> object:
+        raise IndexError("list index out of range")
+
+    monkeypatch.setattr(np, "loadtxt", raise_index_error)
+    with pytest.raises(FormatErrorXYZ, match="Malformed coordinate block"):
+        _read(truncated)
 
 
 ##############################################################################
@@ -529,6 +546,51 @@ def test_invalid4_xyz_negative_natoms() -> None:
         read.xyz.read_xyz_fileobj(io.StringIO(text))
 
 
+def test_invalid_xyz_zero_atoms() -> None:
+    """An XYZ frame declaring zero atoms raises ``FormatErrorXYZ``."""
+    with pytest.raises(FormatErrorXYZ, match="positive"):
+        read.xyz.read_xyz_fileobj(io.StringIO("0\nempty\n"))
+
+
+def test_write_xyz_rejects_empty_and_all_padded_frames(
+    tmp_path: Path,
+) -> None:
+    """Writing a 0-atom structure or an all-padded batch frame raises
+    ``StructureError`` without creating a file."""
+    out = tmp_path / "empty.xyz"
+    empty = Structure(
+        numbers=torch.empty(0, dtype=torch.long),
+        positions=torch.empty(0, 3, dtype=torch.double),
+    )
+    with pytest.raises(StructureError, match="empty"):
+        write.write_xyz(out, empty)
+    assert not out.exists()
+
+    all_padded_frame = Structure(
+        numbers=torch.tensor([[8, 1, 1], [0, 0, 0]], dtype=torch.long),
+        positions=torch.zeros(2, 3, 3, dtype=torch.double),
+    )
+    with pytest.raises(StructureError, match="all-padded"):
+        write.write_xyz(out, all_padded_frame)
+    assert not out.exists()
+
+
+def test_write_xyz_zero_frame_batch_truncates_stale_file(
+    tmp_path: Path,
+) -> None:
+    """Writing a 0-frame batched structure with ``overwrite=True`` truncates
+    any stale contents on disk."""
+    out = tmp_path / "empty_batch.xyz"
+    out.write_text("stale\n", encoding="utf-8")
+
+    empty_batch = Structure(
+        numbers=torch.empty((0, 3), dtype=torch.long),
+        positions=torch.empty((0, 3, 3), dtype=torch.double),
+    )
+    write.write_xyz(out, empty_batch, overwrite=True)
+    assert out.read_text(encoding="utf-8") == ""
+
+
 def test_invalid5_xyz_unknown_symbol() -> None:
     """mctc-lib's ``test_invalid5_xyz``: element symbols corrupted with a
     ``****`` prefix that cannot be mapped to an atomic number."""
@@ -555,10 +617,7 @@ def test_invalid6_xyz_reversed_columns() -> None:
         "2.0242676    1.0811246    0.4301417      H\n"
     )
 
-    # Not wrapped in `FormatErrorXYZ`: this fails inside `numpy.loadtxt`
-    # trying to parse "O"/"H" as the first column's float, since the first
-    # four columns are always assumed to be `symbol x y z`.
-    with pytest.raises(ValueError):
+    with pytest.raises(FormatErrorXYZ):
         read.xyz.read_xyz_fileobj(io.StringIO(text))
 
 

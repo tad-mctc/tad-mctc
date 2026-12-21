@@ -546,9 +546,38 @@ def test_read_structure_chrg_uhf_sidecars() -> None:
     assert structure.positions.dtype == torch.double
     assert structure.charge is not None
     assert structure.charge.dtype == torch.double
-    assert structure.charge.item() == 1
+    assert structure.charge.item() == pytest.approx(1.0)
     assert structure.uhf is not None
+    assert structure.uhf.dtype == torch.long
     assert structure.uhf.item() == 2
+
+
+def test_read_structure_multiframe_vmap_safe_sidecars(tmp_path: Path) -> None:
+    """``read_structure`` attaches batched floating ``charge`` and integer
+    ``uhf`` on multi-frame XYZ so ``torch.func.vmap`` works directly."""
+    from torch.func import vmap
+
+    traj = tmp_path / "traj.xyz"
+    traj.write_text(
+        "2\nf1\nH 0.0 0.0 0.0\nH 1.0 0.0 0.0\n"
+        "2\nf2\nH 0.0 0.0 0.0\nH 1.5 0.0 0.0\n",
+        encoding="utf-8",
+    )
+
+    structure = read.read_structure(traj)
+
+    assert structure.charge is not None
+    assert structure.charge.dtype == structure.positions.dtype
+    assert structure.charge.shape == (2,)
+    assert structure.uhf is not None
+    assert structure.uhf.shape == (2,)
+
+    def frame_total(frame: Structure) -> torch.Tensor:
+        assert frame.charge is not None
+        return frame.positions.sum() + frame.charge
+
+    totals = vmap(frame_total)(structure)
+    assert totals.shape == (2,)
 
 
 ################################################################################
@@ -593,3 +622,48 @@ def test_format_registry_lazy_entries_resolve() -> None:
             assert callable(_formats.resolve_reader(spec.extensions[0]))
         if spec.writer is not None:
             assert callable(_formats.resolve_writer(spec.extensions[0]))
+
+
+def test_finalize_structure_validates_before_deflatable_check() -> None:
+    """``finalize_structure`` validates ``Structure`` shape and dtype before
+    ``deflatable_check`` and clones positions on ``shift_for_last=True``."""
+    import warnings
+
+    from tad_mctc.exceptions import DtypeError
+    from tad_mctc.io.read._finalize import finalize_structure
+
+    stream = io.StringIO("")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(RuntimeError, match="Cartesian directions"):
+            finalize_structure(
+                torch.tensor([1, 1], dtype=torch.long),
+                torch.zeros((2, 2), dtype=torch.double),
+                stream,
+                raise_padding_exception=True,
+            )
+    assert caught == []
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(DtypeError):
+            finalize_structure(
+                torch.tensor([1, 1], dtype=torch.uint8),
+                torch.zeros((2, 3), dtype=torch.double),
+                stream,
+                raise_padding_exception=True,
+            )
+    assert caught == []
+
+    origin = torch.zeros((1, 3), dtype=torch.double)
+    shifted = finalize_structure(
+        torch.tensor([1], dtype=torch.long),
+        origin,
+        stream,
+        shift_for_last=True,
+        shift_value=1.0,
+    )
+    assert torch.equal(origin, torch.zeros((1, 3), dtype=torch.double))
+    assert torch.equal(
+        shifted.positions, torch.ones((1, 3), dtype=torch.double)
+    )

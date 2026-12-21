@@ -48,6 +48,7 @@ from typing import IO, Any
 
 import torch
 
+from ...exceptions import FormatError
 from ..structure import Structure
 from ._parse import load_json
 from .frompath import create_path_reader
@@ -88,11 +89,10 @@ def read_json_fileobj(
 
     Raises
     ------
-    ValueError
-        The file is not valid JSON (``json.JSONDecodeError``, a
-        ``ValueError`` subclass).
+    FormatError
+        The file is not valid JSON or fails the matched schema reader.
     """
-    data = load_json(fileobj)
+    data = load_json(fileobj, FormatError)
 
     # QCSchema JSON uses "schema_name" and "schema_version" keys -- checked
     # first to match mctc-lib's own precedence (json.F90) for the case

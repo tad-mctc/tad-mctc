@@ -71,9 +71,6 @@ def positive_int(value: str) -> int:
     return number
 
 
-_positive_int = positive_int
-
-
 def build_parser() -> argparse.ArgumentParser:
     """The parser of the ``tad_mctc`` command line."""
     parser = argparse.ArgumentParser(

@@ -222,11 +222,23 @@ def structure_check(
             f"'{tuple(positions.shape)}'."
         )
 
+    batch = numbers.shape[:-1]
+
     if charge is not None:
         dimension_check(charge, min_ndim=0, max_ndim=batch_dim)
+        if charge.shape != batch:
+            raise RuntimeError(
+                f"Shape of 'charge' ({tuple(charge.shape)}) does not match "
+                f"the batch shape ({tuple(batch)})."
+            )
 
     if uhf is not None:
         dimension_check(uhf, min_ndim=0, max_ndim=batch_dim)
+        if uhf.shape != batch:
+            raise RuntimeError(
+                f"Shape of 'uhf' ({tuple(uhf.shape)}) does not match "
+                f"the batch shape ({tuple(batch)})."
+            )
 
     if lattice is not None:
         dimension_check(lattice, min_ndim=2, max_ndim=2 + batch_dim)
@@ -234,6 +246,14 @@ def structure_check(
             raise RuntimeError(
                 "Lattice vectors must be given as a '(..., 3, 3)' tensor, "
                 f"but shape is '{tuple(lattice.shape)}'."
+            )
+
+        if lattice.shape[:-2] != batch and not (
+            bool(batch) and lattice.shape[:-2] in ((), (1,))
+        ):
+            raise RuntimeError(
+                f"Batch shape of 'lattice' ({tuple(lattice.shape[:-2])}) "
+                f"does not match the batch shape ({tuple(batch)})."
             )
 
     if periodic is not None:
@@ -277,6 +297,12 @@ def structure_check(
                 f"atom-index pairs, but shape is '{tuple(bonds.shape)}'."
             )
 
+        if bonds.shape[:-2] != batch:
+            raise RuntimeError(
+                f"Batch shape of 'bonds' ({tuple(bonds.shape[:-2])}) does "
+                f"not match the batch shape ({tuple(batch)})."
+            )
+
         if bonds.dtype not in _ALLOWED_INDEX_DTYPES:
             raise DtypeError(
                 "Dtype of bond indices must be one of the following to "
@@ -287,10 +313,10 @@ def structure_check(
 
         if bond_orders is not None:
             dimension_check(bond_orders, min_ndim=1, max_ndim=1 + batch_dim)
-            if bond_orders.shape[-1] != bonds.shape[-2]:
+            if bond_orders.shape != bonds.shape[:-1]:
                 raise RuntimeError(
-                    f"Number of bond orders ({bond_orders.shape[-1]}) does "
-                    f"not match the number of bonds ({bonds.shape[-2]})."
+                    f"Shape of 'bond_orders' ({tuple(bond_orders.shape)}) "
+                    f"does not match bonds ({tuple(bonds.shape[:-1])})."
                 )
 
     if numbers.dtype not in _ALLOWED_INDEX_DTYPES:
@@ -333,14 +359,14 @@ class Structure(Node):
     because comparing the tensor fields directly raises (a tensor's `==`
     returns another tensor, not a `bool`).
 
-    On construction, floating-point ``charge``, ``lattice`` and
-    ``bond_orders`` tensors with a dtype different from ``positions`` are
-    cast to the dtype of ``positions``, and a missing ``periodic`` mask is
-    filled in for a periodic structure (see below). ``numbers``, ``uhf``,
-    ``periodic`` and ``bonds`` are integer/boolean data and are never cast
-    to a floating dtype by `.to()`/`.type()`. Every *set* field moves with
-    ``device`` in `.to()`, so that the device-consistency check of
-    `structure_check` keeps passing.
+    On construction, floating-point ``lattice`` and ``bond_orders`` tensors
+    —and floating-point or integer ``charge`` tensors—with a dtype different
+    from ``positions`` are cast to the dtype of ``positions``, and a missing
+    ``periodic`` mask is filled in for a periodic structure (see below).
+    ``numbers``, ``uhf``, ``periodic`` and ``bonds`` are integer/boolean data
+    and are never cast to a floating dtype by `.to()`/`.type()`. Every *set*
+    field moves with ``device`` in `.to()`, so that the device-consistency
+    check of `structure_check` keeps passing.
 
     Parameters
     ----------
@@ -392,22 +418,34 @@ class Structure(Node):
     def _normalize(self) -> dict[str, Tensor]:
         updates: dict[str, Tensor] = {}
 
-        if self.lattice is not None and self.periodic is None:
+        if isinstance(self.lattice, Tensor) and self.periodic is None:
             updates["periodic"] = torch.ones(
                 self.lattice.shape[:-1],
                 dtype=torch.bool,
                 device=self.lattice.device,
             )
 
-        dtype = self.positions.dtype
-        for name in ("charge", "lattice", "bond_orders"):
-            value = getattr(self, name)
+        if (
+            isinstance(self.positions, Tensor)
+            and self.positions.is_floating_point()
+        ):
+            dtype = self.positions.dtype
             if (
-                isinstance(value, Tensor)
-                and value.is_floating_point()
-                and value.dtype != dtype
+                isinstance(self.charge, Tensor)
+                and not self.charge.is_complex()
+                and self.charge.dtype != torch.bool
+                and self.charge.dtype != dtype
             ):
-                updates[name] = value.to(dtype=dtype)
+                updates["charge"] = self.charge.to(dtype=dtype)
+
+            for name in ("lattice", "bond_orders"):
+                value = getattr(self, name)
+                if (
+                    isinstance(value, Tensor)
+                    and value.is_floating_point()
+                    and value.dtype != dtype
+                ):
+                    updates[name] = value.to(dtype=dtype)
 
         return updates
 

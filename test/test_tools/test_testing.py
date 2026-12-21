@@ -25,13 +25,15 @@ import subprocess
 import sys
 
 
-def test_package_does_not_import_pytest() -> None:
-    # `pytest` is already imported here, so check in a fresh interpreter
+def test_package_does_not_import_pytest_or_dynamo() -> None:
+    # Check in a fresh interpreter that neither `pytest` nor `torch._dynamo`
+    # is eagerly imported by `tad_mctc`, `tools`, or `autograd`.
     code = (
         "import sys\n"
-        "import tad_mctc, tad_mctc.tools, tad_mctc.autograd\n"
+        "import tad_mctc, tad_mctc.tools, tad_mctc.tools.compile, tad_mctc.autograd\n"
         "assert 'pytest' not in sys.modules\n"
         "assert 'tad_mctc.tools.testing' not in sys.modules\n"
+        "assert 'torch._dynamo' not in sys.modules\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
 

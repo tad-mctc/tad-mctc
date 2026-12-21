@@ -18,11 +18,13 @@
 Test the check for deflating (padding clash).
 """
 
+import io
 from pathlib import Path
 
 import pytest
 import torch
 
+from tad_mctc.exceptions import FormatError
 from tad_mctc.io import read
 from tad_mctc.typing import DD
 
@@ -89,6 +91,22 @@ def test_read_tblite_engrad(dtype: torch.dtype, file: str) -> None:
 
     torch.testing.assert_close(energies, ref_e, atol=1e-12, rtol=1e-6)
     torch.testing.assert_close(gradients, ref_g, atol=1e-12, rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{bad json",
+        "[]",
+        '{"energies": [0.1]}',
+        '{"energies": [0.1], "gradient": [1.0, 2.0]}',
+        '{"energies": [0.1, 0.2], "gradient": [1.0, 2.0, 3.0]}',
+    ],
+)
+def test_read_tblite_engrad_malformed_raises_format_error(text: str) -> None:
+    """Malformed or incomplete tblite JSON raises ``FormatError``."""
+    with pytest.raises(FormatError):
+        read.tblite.read_tblite_engrad_fileobj(io.StringIO(text))
 
 
 def test_read_tblite_engrad_defaults_to_float64() -> None:

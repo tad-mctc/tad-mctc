@@ -19,12 +19,12 @@ Test the QM9-style XYZ file reader.
 """
 
 import io
-import tempfile
 from pathlib import Path
 
 import pytest
 import torch
 
+from tad_mctc.exceptions import EmptyFileError, FormatErrorXYZ
 from tad_mctc.io import read
 from tad_mctc.typing import DD
 from tad_mctc.units import length
@@ -37,15 +37,14 @@ def test_read_fail() -> None:
         read.read_xyz_qm9("not found")
 
 
-def test_read_fail_empty() -> None:
-    # Create a temporary directory to save the file
-    with tempfile.TemporaryDirectory() as tmpdirname:
-        filepath = Path(tmpdirname) / "qm9.xyz"
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write("")
+def test_read_fail_empty_and_malformed() -> None:
+    """Empty QM9 files raise ``EmptyFileError``; malformed ones raise ``FormatErrorXYZ``."""
+    with pytest.raises(EmptyFileError):
+        read.xyz.read_xyz_qm9_fileobj(io.StringIO(""))
 
-        with pytest.raises(ValueError):
-            read.read_xyz_qm9(filepath)
+    for bad in ("notanint\n\n", "1\n\nH 0.0\n", "1\n\nH 0.0 bad 0.0\n"):
+        with pytest.raises(FormatErrorXYZ):
+            read.xyz.read_xyz_qm9_fileobj(io.StringIO(bad))
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])

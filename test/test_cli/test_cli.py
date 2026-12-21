@@ -32,6 +32,7 @@ from tad_mctc.cli import (
     CN_MODELS,
     RunConfig,
     RunReport,
+    Timings,
     main,
     parse_config,
     render_report,
@@ -40,7 +41,8 @@ from tad_mctc.cli import (
 from tad_mctc.exceptions import StructureWarning
 from tad_mctc.io.structure import Structure
 from tad_mctc.ncoord import PRESETS
-from tad_mctc.neighbor import NativeBuildInfo, _native
+from tad_mctc.neighbor import NativeBuildInfo
+from tad_mctc.neighbor._backends import native as _native
 from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD
@@ -207,23 +209,20 @@ def test_multi_frame_file_with_the_neighbour_list_only(tmp_path: Path) -> None:
     assert "Neighbour list" in out
 
 
-def test_omp_setting_is_restored_after_the_run(tmp_path: Path) -> None:
-    """``--omp`` applies to the run only, leaving the caller's thread count
-    unchanged."""
+def test_omp_setting_is_reported_and_restored_after_the_run(
+    tmp_path: Path,
+) -> None:
+    """``--omp`` applies to the run, is snapshotted in the rendered report,
+    and leaves the caller's thread count unchanged afterward."""
     structure = tmp_path / "water.xyz"
     structure.write_text(_WATER)
     before = torch.get_num_threads()
-    during = str(before + 1)
+    during = before + 1
 
     buf = io.StringIO()
-    assert (
-        main(
-            ["--omp", during, "--neighbor", "dense", str(structure)],
-            stream=buf,
-        )
-        == 0
-    )
+    assert main(["--omp", str(during), str(structure)], stream=buf) == 0
     assert torch.get_num_threads() == before
+    assert f"threads   {during}" in buf.getvalue()
 
 
 def test_single_atom_has_a_finite_std(tmp_path: Path) -> None:
@@ -581,3 +580,94 @@ def test_cli_selects_distinct_eeqbc_parametrizations(tmp_path: Path) -> None:
     assert r_2025.cn_name == "cn_eeqbc2025"
     assert r_gxtb.cn_name == "cn_eeqbc_gxtb"
     assert not torch.allclose(r_2025.cn, r_gxtb.cn)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"cn": "unknown"},
+        {"neighbor": "invalid"},
+        {"mode": "invalid"},
+        {"dtype": "float16"},
+        {"omp": 0},
+        {"omp": True},
+        {"nlist_only": True, "neighbor": "dense"},
+        {"compile": True, "mode": "recompute", "neighbor": "sparse"},
+    ],
+)
+def test_run_config_enforces_invariants(kwargs: dict[str, object]) -> None:
+    """Direct ``RunConfig`` construction rejects invalid combinations."""
+    with pytest.raises(ValueError):
+        RunConfig(structure="water.xyz", **kwargs)  # type: ignore[arg-type]
+
+
+def test_run_rejects_cuda_when_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Programmatic ``run(RunConfig(..., cuda=True))`` fails cleanly without CUDA."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="no CUDA device"):
+        run(RunConfig(structure="water.xyz", cuda=True, neighbor="dense"))
+
+
+@pytest.mark.parametrize(
+    ("src_dtype", "cfg_dtype", "expected_dtype"),
+    [
+        (torch.float32, "float64", torch.float64),
+        (torch.float64, "float32", torch.float32),
+    ],
+)
+def test_run_applies_config_dtype_to_in_memory_structure(
+    src_dtype: torch.dtype,
+    cfg_dtype: str,
+    expected_dtype: torch.dtype,
+) -> None:
+    """``RunConfig.dtype`` casts an in-memory ``Structure`` consistently with path reads."""
+    structure = Structure(
+        numbers=torch.tensor([1, 1]),
+        positions=torch.tensor(
+            [[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]], dtype=src_dtype
+        ),
+    )
+    report = run(
+        RunConfig(
+            structure=structure,
+            neighbor="dense",
+            dtype=cfg_dtype,  # type: ignore[arg-type]
+        )
+    )
+    assert report.structure.positions.dtype == expected_dtype
+    assert report.cn is not None
+    assert report.cn.dtype == expected_dtype
+
+
+def test_timings_stage_ends_live_line_on_exception() -> None:
+    """An exception inside a live ``Timings.stage`` terminates the partial line."""
+    buf = io.StringIO()
+    timings = Timings(True, stream=buf)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with timings.stage("failing step"):
+            raise RuntimeError("boom")
+
+    assert buf.getvalue().endswith("\n")
+    assert timings.entries == ()
+
+
+def test_render_report_handles_zero_real_atoms() -> None:
+    """``render_report`` handles a report with zero real atoms without crashing."""
+    structure = Structure(
+        numbers=torch.zeros(2, dtype=torch.long),
+        positions=torch.zeros(2, 3, dtype=torch.double),
+    )
+    report = RunReport(
+        source="empty.xyz",
+        cn_name="cn_d3",
+        structure=structure,
+        cn=torch.zeros(2, dtype=torch.double),
+    )
+    buf = io.StringIO()
+    render_report(report, stream=buf)
+    out = buf.getvalue()
+    assert "atoms     0" in out
+    assert "(no real atoms)" in out

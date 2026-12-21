@@ -28,27 +28,22 @@ including the steps of the neighbour-list build.
    tad_mctc --cn d4 --timing --cuda --omp 4 coord
    tad_mctc --cn d4 --nlist-only --timing structure.xyz
 
-The package splits into the argument parser (:mod:`._args`), the step
-timer (:mod:`._timing`), the printed sections (:mod:`._output`) and the
-execution entry points (:mod:`._main`).
+The package splits into the argument parser (:mod:`._args`), timing and
+report rendering (:mod:`._report`), and the execution entry points
+(:mod:`._main`).
 """
 
 from ._args import CN_MODELS, DTYPES, positive_int
-from ._main import (
-    RunConfig,
+from ._main import RunConfig, main, parse_config, run, torch_threads
+from ._report import (
     RunReport,
-    main,
-    parse_config,
-    run,
-    torch_threads,
-)
-from ._output import (
+    Timings,
     describe_atom,
     print_native_build,
     print_system_info,
+    print_timings,
     render_report,
 )
-from ._timing import Timings, print_timings
 
 __all__ = [
     "CN_MODELS",

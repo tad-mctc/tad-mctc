@@ -30,12 +30,12 @@ a comment line is only treated as an Extended XYZ header if it contains a
 ``pbc`` overriding the all-``True`` default that ``Lattice`` alone
 implies) are both optional and, together, are how periodicity is
 declared. A ``pbc`` marking a periodic axis needs a ``Lattice``, whereas
-mctc-lib accepts it and keeps a zero cell. Unlike every other case in this reader, mctc-lib's own
-``read_xyz`` handles exactly one frame -- multi-frame batching is this
-package's own pre-existing extension, so a periodic frame is only
-supported when the whole file is a single frame; a multi-frame file with
-periodicity in any frame raises :class:`FormatErrorXYZ` rather than
-inventing a per-frame-batched lattice/periodic convention.
+mctc-lib accepts it and keeps a zero cell. Unlike every other case in this
+reader, mctc-lib's own ``read_xyz`` handles exactly one frame -- multi-frame
+batching is this package's own pre-existing extension, so a periodic frame is
+only supported when the whole file is a single frame; a multi-frame file with
+periodicity in any frame raises :class:`FormatErrorXYZ` rather than inventing
+a per-frame-batched lattice/periodic convention.
 """
 
 from __future__ import annotations
@@ -441,15 +441,20 @@ def _parse_atom_block(
     if natoms == 0 or not block.strip():
         return np.empty(0, dtype=np.int64), np.empty((0, 3), dtype=np.float64)
 
-    data = np.loadtxt(
-        _io.StringIO(block),
-        dtype={
-            "names": ("symbol", "x", "y", "z"),
-            "formats": ("U8", "f8", "f8", "f8"),
-        },
-        usecols=(0, 1, 2, 3),
-        ndmin=1,
-    )
+    try:
+        data = np.loadtxt(
+            _io.StringIO(block),
+            dtype={
+                "names": ("symbol", "x", "y", "z"),
+                "formats": ("U8", "f8", "f8", "f8"),
+            },
+            usecols=(0, 1, 2, 3),
+            ndmin=1,
+        )
+    except (ValueError, IndexError) as e:
+        raise FormatErrorXYZ(
+            f"Malformed coordinate block in '{fileobj}': {e}"
+        ) from e
 
     coords = np.stack([data["x"], data["y"], data["z"]], axis=-1)
 
@@ -548,6 +553,10 @@ def read_xyz_fileobj(
                 f"in the structure, but is {repr(natoms_line)}."
             )
         natoms = int(natoms_line)
+        if natoms <= 0:
+            raise FormatErrorXYZ(
+                f"Atom count in '{fileobj}' must be positive, got {natoms}."
+            )
 
         comment_line = fileobj.readline()
         header = _parse_extxyz_header(comment_line, dd, fileobj)
@@ -659,17 +668,52 @@ def read_xyz_qm9_fileobj(
     dd, ddi = resolve_dd(device, dtype, dtype_int)
 
     natoms_line = fileobj.readline()
-    natoms = int(natoms_line.strip())
+    if not natoms_line.strip():
+        raise EmptyFileError(f"File '{fileobj}' is empty.")
+
+    try:
+        natoms = int(natoms_line.strip())
+    except ValueError as e:
+        raise FormatErrorXYZ(
+            f"Expected integer atom count in '{fileobj}', got "
+            f"{natoms_line.strip()!r}."
+        ) from e
+
+    if natoms <= 0:
+        raise FormatErrorXYZ(
+            f"Atom count in '{fileobj}' must be positive, got {natoms}."
+        )
 
     # Skip comment line
-    fileobj.readline()
+    if fileobj.readline() == "":
+        raise FormatErrorXYZ(
+            f"Unexpected end of file '{fileobj}' while reading comment line."
+        )
 
     symbols = []
     coords = []
-    for _ in range(natoms):
-        line = fileobj.readline().split()
+    for i in range(natoms):
+        raw = fileobj.readline()
+        if raw == "":
+            raise FormatErrorXYZ(
+                f"Unexpected end of file '{fileobj}' at atom {i + 1} of "
+                f"{natoms}."
+            )
+
+        line = raw.split()
+        if len(line) < 4:
+            raise FormatErrorXYZ(
+                f"Expected symbol and 3 coordinates in '{fileobj}' at atom "
+                f"{i + 1}, got {raw.strip()!r}."
+            )
+
         symbols.append(line[0])
-        coords.append([float(x.replace("*^", "e")) for x in line[1:4]])
+        try:
+            coords.append([float(x.replace("*^", "e")) for x in line[1:4]])
+        except ValueError as e:
+            raise FormatErrorXYZ(
+                f"Malformed coordinates in '{fileobj}' at atom {i + 1}: {e}"
+            ) from e
 
     numbers = torch.tensor(
         [

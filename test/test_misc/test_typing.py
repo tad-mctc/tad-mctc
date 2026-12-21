@@ -84,26 +84,66 @@ def test_typing_excludes_removed_legacy_and_domain_symbols() -> None:
         assert not hasattr(mctc_typing, removed)
 
 
-def test_top_level_exports_match_imported_subpackages() -> None:
-    """Every public subpackage imported by ``tad_mctc`` on a fresh import
-    appears in ``__all__``, and every name in ``__all__`` resolves."""
+def test_top_level_exports_lazy_and_complete() -> None:
+    """``import tad_mctc`` keeps subpackages and ``torch._dynamo`` lazy while
+    resolving every name in ``__all__`` and exposing it via ``dir()``."""
     import subprocess
     import sys
 
     script = (
-        "import types, tad_mctc\n"
-        "imported = {\n"
-        "    name for name, value in vars(tad_mctc).items()\n"
-        "    if not name.startswith('_')\n"
-        "    and isinstance(value, types.ModuleType)\n"
-        "    and value.__name__.startswith('tad_mctc.')\n"
-        "}\n"
+        "import sys, tad_mctc\n"
+        "for mod in ('torch._dynamo', 'tad_mctc.neighbor', 'tad_mctc.ewald', 'tad_mctc.ncoord'):\n"
+        "    assert mod not in sys.modules, f'Eagerly imported: {mod}'\n"
         "exported = set(tad_mctc.__all__)\n"
-        "assert imported <= exported, f'Missing from __all__: {imported - exported}'\n"
+        "assert exported <= set(dir(tad_mctc))\n"
+        "for expected in ('Structure', 'ewald', 'kpoints', 'properties', 'tools', 'tree'):\n"
+        "    assert expected in exported\n"
         "for name in tad_mctc.__all__:\n"
         "    assert hasattr(tad_mctc, name), f'Missing attribute: {name}'\n"
-        "for expected in ('ewald', 'kpoints', 'properties', 'tools', 'tree'):\n"
-        "    assert expected in exported\n"
+        "try:\n"
+        "    getattr(tad_mctc, '_definitely_nonexistent_attr')\n"
+        "    raise AssertionError('Expected AttributeError')\n"
+        "except AttributeError:\n"
+        "    pass\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_leaf_packages_and_lazy_neighbor_ncoord_avoid_dynamo() -> None:
+    """Importing ``ewald``, ``kpoints``, ``properties``, ``neighbor.cell``, or
+    ``ncoord.count`` keeps ``torch._dynamo`` and ``triton`` unloaded, while
+    ``neighbor`` and ``ncoord`` resolve every name in ``__all__`` lazily."""
+    import subprocess
+    import sys
+
+    script = (
+        "import importlib, sys\n"
+        "for mod in (\n"
+        "    'tad_mctc.ewald',\n"
+        "    'tad_mctc.kpoints',\n"
+        "    'tad_mctc.properties',\n"
+        "    'tad_mctc.neighbor.cell',\n"
+        "    'tad_mctc.ncoord.count',\n"
+        "):\n"
+        "    importlib.import_module(mod)\n"
+        "    for forbidden in ('torch._dynamo', 'triton'):\n"
+        "        assert forbidden not in sys.modules, f'{mod} loaded {forbidden}'\n"
+        "import tad_mctc.neighbor as nb, tad_mctc.ncoord as nc\n"
+        "for pkg in (nb, nc):\n"
+        "    assert set(pkg.__all__) <= set(dir(pkg))\n"
+        "    for name in pkg.__all__:\n"
+        "        assert hasattr(pkg, name), f'{pkg.__name__} missing {name}'\n"
+        "    try:\n"
+        "        getattr(pkg, '_definitely_nonexistent_attr')\n"
+        "        raise AssertionError('Expected AttributeError')\n"
+        "    except AttributeError:\n"
+        "        pass\n"
     )
     result = subprocess.run(
         [sys.executable, "-c", script],

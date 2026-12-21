@@ -564,3 +564,10 @@ def test_content_functorch_via_vmap() -> None:
         return nums.sum()
 
     _ = torch.func.vmap(f)(numbers_batch)
+
+
+def test_content_checks_empty_tensor() -> None:
+    """Empty atomic-number tensors do not crash inside ``content_checks``."""
+    empty = torch.empty(0, dtype=torch.long)
+    assert checks.content_checks(empty) is True
+    assert checks.content_checks(empty, allow_batched=False) is True

@@ -18,13 +18,14 @@
 I/O Write: To Path
 ==================
 
-Shared path-opening, overwrite-guard, geometry-unpacking, and path-writer
-factory helpers used by :mod:`tad_mctc.io.write.writer` and the format
-writers.
+Shared path-opening, overwrite-guard, ``Structure`` normalization, and
+path-writer factory helpers used by :mod:`tad_mctc.io.write.writer` and the
+format writers.
 """
 
 from __future__ import annotations
 
+import io
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -40,41 +41,57 @@ DEFAULT_COORD_FMT = "%22.15f"
 """Default printf-style format string for written Cartesian coordinates."""
 
 
-def unpack_geometry(
+def to_structure(
     numbers: Structure | Tensor,
     positions: Tensor | None,
-) -> tuple[Tensor, Tensor]:
+) -> Structure:
     """
     Resolve either a :class:`~tad_mctc.io.structure.Structure` or a raw
-    ``(numbers, positions)`` tensor pair into ``(numbers, positions)``.
+    ``(numbers, positions)`` tensor pair into a validated ``Structure``.
+
+    Periodic structures pass through intact so each format writer decides
+    whether it supports a unit cell (see :func:`require_molecular`).
 
     Raises
     ------
     TypeError
         If both a ``Structure`` and ``positions`` are passed, or if
         ``numbers`` is a tensor without ``positions``.
-    NotImplementedError
-        If a periodic ``Structure`` (carrying a ``lattice``) is passed to a
-        writer that only emits molecular Cartesian coordinates.
     """
     if isinstance(numbers, Structure):
         if positions is not None:
             raise TypeError(
                 "Pass either a `Structure` or `(numbers, positions)`, not both."
             )
-        if numbers.lattice is not None:
-            raise NotImplementedError(
-                "Writing periodic structures (with a lattice) is not "
-                "implemented yet. Pass `(structure.numbers, "
-                "structure.positions)` to write Cartesian coordinates only."
-            )
-        return numbers.numbers, numbers.positions
+        return numbers
 
     if positions is None:
         raise TypeError(
             "`positions` is required when passing an atomic-numbers tensor."
         )
-    return numbers, positions
+
+    return Structure(numbers=numbers, positions=positions)
+
+
+def require_molecular(structure: Structure) -> None:
+    """Reject periodic structures in writers that only emit molecular formats."""
+    if structure.lattice is not None:
+        raise NotImplementedError(
+            "Writing periodic structures (with a lattice) is not "
+            "implemented yet. Pass `(structure.numbers, "
+            "structure.positions)` to write Cartesian coordinates only."
+        )
+
+
+def _check_overwrite(filepath: PathLike, mode: str, overwrite: bool) -> Path:
+    """Reject truncating writes to an existing file unless ``overwrite=True``."""
+    path = Path(filepath)
+    if "w" in mode and path.exists() and not overwrite:
+        raise FileExistsError(
+            f"The file '{filepath}' already exists. If you want to "
+            "overwrite it, set `overwrite=True`."
+        )
+    return path
 
 
 @contextmanager
@@ -101,12 +118,12 @@ def open_for_write(
         Allow overwriting an existing file in write mode. Defaults to
         ``False``.
     encoding : str, optional
-        File encoding. Defaults to ``"utf-8"``.
+        File encoding (ignored for binary modes). Defaults to ``"utf-8"``.
 
     Yields
     ------
     IO[Any]
-        The open file object.
+        Writable file handle.
 
     Raises
     ------
@@ -114,15 +131,42 @@ def open_for_write(
         If ``mode`` would overwrite an existing file and ``overwrite`` is
         ``False``.
     """
-    path = Path(filepath)
-    if "w" in mode and path.exists() and not overwrite:
-        raise FileExistsError(
-            f"The file '{filepath}' already exists. If you want to "
-            "overwrite it, set `overwrite=True`."
-        )
-
-    with open(path, mode=mode, encoding=encoding) as fileobj:
+    path = _check_overwrite(filepath, mode, overwrite)
+    open_kwargs: dict[str, Any] = {} if "b" in mode else {"encoding": encoding}
+    with open(path, mode=mode, **open_kwargs) as fileobj:
         yield fileobj
+
+
+def write_via_buffer(
+    filepath: PathLike,
+    writer_function: StructureStreamWriter,
+    structure: Structure,
+    *,
+    mode: str = "w",
+    overwrite: bool = False,
+    encoding: str = "utf-8",
+    **kwargs: Any,
+) -> None:
+    """
+    Render ``structure`` into an in-memory buffer with ``writer_function``
+    before opening ``filepath`` via :func:`open_for_write`.
+
+    Checking the overwrite policy up front and buffering the rendered output
+    ensures that validation or formatting errors never create empty files or
+    leave truncated files on disk, while valid empty writes still create or
+    truncate the target file cleanly.
+    """
+    _check_overwrite(filepath, mode, overwrite)
+
+    buf: io.BytesIO | io.StringIO = (
+        io.BytesIO() if "b" in mode else io.StringIO()
+    )
+    writer_function(buf, structure, **kwargs)
+
+    with open_for_write(
+        filepath, mode=mode, overwrite=overwrite, encoding=encoding
+    ) as fileobj:
+        fileobj.write(buf.getvalue())
 
 
 class FileWriterFunction(Protocol):
@@ -140,7 +184,8 @@ class FileWriterFunction(Protocol):
         overwrite: bool = False,
         encoding: str = "utf-8",
         **kwargs: Any,
-    ) -> None: ...
+    ) -> None:
+        """Write a :class:`Structure` to ``filepath``."""
 
     @overload
     def __call__(
@@ -153,7 +198,8 @@ class FileWriterFunction(Protocol):
         overwrite: bool = False,
         encoding: str = "utf-8",
         **kwargs: Any,
-    ) -> None: ...
+    ) -> None:
+        """Write ``(numbers, positions)`` tensors to ``filepath``."""
 
 
 def create_path_writer(
@@ -171,8 +217,9 @@ def create_path_writer(
     Returns
     -------
     FileWriterFunction
-        A function that opens ``filepath`` via :func:`open_for_write` and
-        delegates to ``writer_function``.
+        A function that validates/resolves the input to a :class:`Structure`,
+        opens ``filepath`` via :func:`open_for_write`, and delegates to
+        ``writer_function``.
     """
 
     def write_to_path(
@@ -211,10 +258,16 @@ def create_path_writer(
         **kwargs : Any
             Additional keyword arguments forwarded to the stream writer.
         """
-        num, pos = unpack_geometry(numbers, positions)
-        with open_for_write(
-            filepath, mode=mode, overwrite=overwrite, encoding=encoding
-        ) as fileobj:
-            writer_function(fileobj, num, pos, fmt=fmt, **kwargs)
+        structure = to_structure(numbers, positions)
+        write_via_buffer(
+            filepath,
+            writer_function,
+            structure,
+            mode=mode,
+            overwrite=overwrite,
+            encoding=encoding,
+            fmt=fmt,
+            **kwargs,
+        )
 
     return write_to_path

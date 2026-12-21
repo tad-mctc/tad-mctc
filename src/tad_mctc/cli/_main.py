@@ -19,7 +19,7 @@ Command line interface: the run
 ===============================
 
 Separates CLI execution (:class:`RunConfig`, :func:`run` -> :class:`RunReport`)
-from text rendering (:func:`~._output.render_report`) so programmatic callers
+from text rendering (:func:`~._report.render_report`) so programmatic callers
 and tests inspect structured results without parsing stdout.
 """
 
@@ -40,10 +40,10 @@ from ..ncoord.common import CNModel, NeighborListMode
 from ..neighbor import native_build_info, native_is_available
 from ..neighbor.images import build_periodic_shifts
 from ..neighbor.list import NeighborList, build_neighborlist
+from ..neighbor.pairs import validate_neighborlist_mode
 from ..typing import Tensor
 from ._args import CN_MODELS, DTYPES, build_parser
-from ._output import RunReport, render_report
-from ._timing import _LABEL_WIDTH, Timings
+from ._report import RunReport, Timings, render_report
 
 __all__ = [
     "RunConfig",
@@ -53,6 +53,8 @@ __all__ = [
     "run",
     "torch_threads",
 ]
+
+_VALID_NEIGHBORS = ("dense", "sparse")
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,50 @@ class RunConfig:
     omp: int | None = None
     source_label: str | None = None
 
+    def __post_init__(self) -> None:
+        if self.cn not in CN_MODELS:
+            raise ValueError(
+                f"Unknown coordination number model {self.cn!r}; "
+                f"must be one of {sorted(CN_MODELS)}."
+            )
+
+        if self.neighbor not in _VALID_NEIGHBORS:
+            raise ValueError(
+                f"Unknown neighbor strategy {self.neighbor!r}; "
+                f"must be one of {list(_VALID_NEIGHBORS)}."
+            )
+
+        validate_neighborlist_mode(self.mode)
+
+        if self.dtype not in DTYPES:
+            raise ValueError(
+                f"Unknown dtype {self.dtype!r}; "
+                f"must be one of {sorted(DTYPES)}."
+            )
+
+        if self.omp is not None and (
+            isinstance(self.omp, bool)
+            or not isinstance(self.omp, int)
+            or self.omp < 1
+        ):
+            raise ValueError(f"omp must be an integer >= 1, got {self.omp!r}.")
+
+        if self.nlist_only and self.neighbor == "dense":
+            raise ValueError(
+                "--nlist-only builds a neighbour list, so it cannot be "
+                "combined with '--neighbor dense'."
+            )
+
+        if (
+            self.compile
+            and self.mode == "recompute"
+            and self.neighbor == "sparse"
+        ):
+            raise ValueError(
+                "--compile needs '--mode graph': 'recompute' checkpoints the "
+                "pair loop, which is not meant for a compiled function."
+            )
+
 
 def _cn_stage_label(config: RunConfig) -> str:
     """Stage label for evaluating the chosen coordination-number model."""
@@ -80,15 +126,15 @@ def _cn_stage_label(config: RunConfig) -> str:
     return f"cn_{config.cn} (dense)"
 
 
-def _initial_label_width(config: RunConfig) -> int:
-    """Initial live timing column width sized for this run's CN stage."""
+def _min_label_width(config: RunConfig) -> int:
+    """Minimum live timing column width sized for this run's CN stage."""
     if config.nlist_only:
-        return _LABEL_WIDTH
+        return 0
 
     cn_label = _cn_stage_label(config)
     if config.compile:
         cn_label = f"torch.compile ({cn_label})"
-    return max(_LABEL_WIDTH, len(cn_label))
+    return len(cn_label)
 
 
 def _build_timed_neighborlist(
@@ -184,56 +230,51 @@ def torch_threads(n_threads: int | None) -> Generator[None, None, None]:
         torch.set_num_threads(previous)
 
 
-_torch_threads = torch_threads
-
-
 def parse_config(argv: list[str] | None = None) -> RunConfig:
     """Parse and validate CLI arguments into a :class:`RunConfig`."""
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.nlist_only and args.neighbor == "dense":
-        parser.error(
-            "--nlist-only builds a neighbour list, so it cannot be "
-            "combined with '--neighbor dense'."
+    try:
+        config = RunConfig(
+            structure=args.structure,
+            cn=args.cn,
+            neighbor=args.neighbor,
+            nlist_only=args.nlist_only,
+            mode=args.mode,
+            compile=args.compile,
+            coldfusion_check=args.coldfusion_check,
+            timing=args.timing,
+            dtype=args.dtype,
+            cuda=args.cuda,
+            omp=args.omp,
         )
+    except ValueError as exc:
+        parser.error(str(exc))
 
-    if args.compile and args.mode == "recompute" and args.neighbor == "sparse":
-        parser.error(
-            "--compile needs '--mode graph': 'recompute' checkpoints the "
-            "pair loop, which is not meant for a compiled function."
-        )
-
-    if args.cuda and not torch.cuda.is_available():
+    if config.cuda and not torch.cuda.is_available():
         raise SystemExit("--cuda given but no CUDA device is available.")
 
-    return RunConfig(
-        structure=args.structure,
-        cn=args.cn,
-        neighbor=args.neighbor,
-        nlist_only=args.nlist_only,
-        mode=args.mode,
-        compile=args.compile,
-        coldfusion_check=args.coldfusion_check,
-        timing=args.timing,
-        dtype=args.dtype,
-        cuda=args.cuda,
-        omp=args.omp,
-    )
+    return config
 
 
 def run(config: RunConfig, *, live_stream: TextIO | None = None) -> RunReport:
     """Execute a CLI run described by ``config`` and return a :class:`RunReport`."""
+    if config.cuda and not torch.cuda.is_available():
+        raise RuntimeError("--cuda given but no CUDA device is available.")
+
     model = CN_MODELS[config.cn]
     timings = Timings(
         config.timing,
         stream=live_stream,
-        label_width=_initial_label_width(config),
+        min_label_width=_min_label_width(config),
     )
 
     with torch_threads(config.omp):
+        active_threads = torch.get_num_threads()
+
         if isinstance(config.structure, Structure):
-            structure = config.structure
+            structure = config.structure.to(dtype=DTYPES[config.dtype])
             source = (
                 config.source_label
                 if config.source_label is not None
@@ -255,8 +296,8 @@ def run(config: RunConfig, *, live_stream: TextIO | None = None) -> RunReport:
         # read, unless it is a tiny molecule checked with the broadcast kernel.
         # Loading the extension can mean compiling it, so it is timed
         # separately rather than folded into whichever search runs first.
-        checks_with_native = config.coldfusion_check and coldfusion_uses_native(
-            structure
+        checks_with_native = config.coldfusion_check and (
+            coldfusion_uses_native(structure)
         )
         uses_native = checks_with_native or (
             not config.cuda and config.neighbor == "sparse"
@@ -289,6 +330,7 @@ def run(config: RunConfig, *, live_stream: TextIO | None = None) -> RunReport:
         neighborlist=nbl,
         native_build=build,
         timings=timings.entries,
+        num_threads=active_threads,
     )
 
 

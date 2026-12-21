@@ -30,6 +30,7 @@ import torch
 from tad_mctc.batch import pack
 from tad_mctc.io import read, write
 from tad_mctc.io.structure import Structure
+from tad_mctc.io.write.topath import open_for_write
 from tad_mctc.typing import DD
 
 from ..conftest import DEVICE
@@ -147,6 +148,28 @@ def test_write_to_fileobj_roundtrip() -> None:
         write.write_to_fileobj(io.StringIO(), structure)
 
 
+def test_open_for_write_preserves_name_for_write_to_fileobj(
+    tmp_path: Path,
+) -> None:
+    """``open_for_write`` exposes ``.name`` so ``write_to_fileobj`` infers the
+    format from the target path without an explicit ``ftype``."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    numbers, positions = load_sample("heavy28", "h2o", dd)
+    structure = Structure(numbers=numbers, positions=positions)
+
+    for fname in ("mol.xyz", "coord"):
+        filepath = tmp_path / fname
+        with open_for_write(filepath) as f:
+            assert f.name == str(filepath)
+            write.write_to_fileobj(f, structure)
+
+        loaded = read.read(filepath, **dd)
+        assert (loaded.numbers == numbers).all()
+        torch.testing.assert_close(
+            loaded.positions, positions, atol=1e-12, rtol=1e-6
+        )
+
+
 def test_write_xyz_batched_planar_molecules() -> None:
     """Batched XYZ writing uses atomic-number masks rather than value-guessing
     ``deflate``, so planar molecules with all ``z == 0`` write cleanly."""
@@ -188,6 +211,10 @@ def test_write_structure_rejects_periodic_and_bad_args(tmp_path: Path) -> None:
     assert not out.exists()
 
     mol = Structure(numbers=numbers, positions=positions)
+    with pytest.raises(ValueError, match="line breaks"):
+        write.write(out, mol, comment="line1\nline2")
+    assert not out.exists()
+
     with pytest.raises(TypeError):
         write.write(out, mol, positions)  # type: ignore[call-overload]
     with pytest.raises(TypeError):
@@ -236,3 +263,51 @@ def test_write_matches_format_writer_output(tmp_path: Path) -> None:
     assert tm_general.read_text(encoding="utf-8") == tm_direct.read_text(
         encoding="utf-8"
     )
+
+
+def test_open_for_write_returns_real_io_and_truncates_empty_writes(
+    tmp_path: Path,
+) -> None:
+    """``open_for_write`` yields a real ``IO`` stream and truncates existing
+    files even when the ``with`` block writes nothing."""
+    filepath = tmp_path / "stale.xyz"
+    filepath.write_text("stale contents\n", encoding="utf-8")
+
+    with open_for_write(filepath, overwrite=True) as f:
+        raw_stream: object = f
+        assert isinstance(raw_stream, io.TextIOBase)
+        assert raw_stream.encoding == "utf-8"
+        assert f.name == str(filepath)
+        assert f.writable()
+        assert f.tell() == 0
+        f.seek(0)
+
+    assert filepath.read_text(encoding="utf-8") == ""
+
+
+def test_write_invalid_fmt_leaves_no_truncated_file(tmp_path: Path) -> None:
+    """A mid-write formatting error raises without creating a truncated file
+    or clobbering an existing file under ``overwrite=True``."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    numbers, positions = load_sample("heavy28", "h2o", dd)
+    structure = Structure(numbers=numbers, positions=positions)
+
+    xyz_new = tmp_path / "bad.xyz"
+    with pytest.raises(ValueError):
+        write.write_xyz(xyz_new, structure, fmt="%q")
+    assert not xyz_new.exists()
+
+    with pytest.raises(ValueError):
+        write.write(xyz_new, structure, fmt="%q")
+    assert not xyz_new.exists()
+
+    tm_new = tmp_path / "bad.coord"
+    with pytest.raises(ValueError):
+        write.write_turbomole(tm_new, structure, fmt="%q")
+    assert not tm_new.exists()
+
+    existing = tmp_path / "existing.xyz"
+    existing.write_text("original\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        write.write_xyz(existing, structure, fmt="%q", overwrite=True)
+    assert existing.read_text(encoding="utf-8") == "original\n"

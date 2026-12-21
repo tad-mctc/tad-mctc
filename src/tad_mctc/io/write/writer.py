@@ -28,7 +28,7 @@ from typing import IO, Any, overload
 from ...typing import PathLike, Tensor
 from .._formats import resolve_writer
 from ..structure import Structure
-from .topath import open_for_write, unpack_geometry
+from .topath import to_structure, write_via_buffer
 
 __all__ = ["write", "write_to_fileobj"]
 
@@ -41,7 +41,8 @@ def write_to_fileobj(
     *,
     ftype: str | None = None,
     **kwargs: Any,
-) -> None: ...
+) -> None:
+    """Write a :class:`Structure` to ``fileobj``."""
 
 
 @overload
@@ -51,7 +52,8 @@ def write_to_fileobj(
     positions: Tensor,
     ftype: str | None = None,
     **kwargs: Any,
-) -> None: ...
+) -> None:
+    """Write ``(numbers, positions)`` tensors to ``fileobj``."""
 
 
 def write_to_fileobj(
@@ -92,8 +94,8 @@ def write_to_fileobj(
         periodic ``Structure`` is passed.
     """
     writer = resolve_writer(ftype, fileobj=fileobj)
-    num, pos = unpack_geometry(numbers, positions)
-    writer(fileobj, num, pos, **kwargs)
+    structure = to_structure(numbers, positions)
+    writer(fileobj, structure, **kwargs)
 
 
 @overload
@@ -107,7 +109,8 @@ def write(
     overwrite: bool = False,
     encoding: str = "utf-8",
     **kwargs: Any,
-) -> None: ...
+) -> None:
+    """Write a :class:`Structure` to ``filepath``."""
 
 
 @overload
@@ -120,7 +123,8 @@ def write(
     overwrite: bool = False,
     encoding: str = "utf-8",
     **kwargs: Any,
-) -> None: ...
+) -> None:
+    """Write ``(numbers, positions)`` tensors to ``filepath``."""
 
 
 def write(
@@ -173,8 +177,13 @@ def write(
         periodic ``Structure`` is passed.
     """
     writer = resolve_writer(ftype, filepath=filepath)
-    num, pos = unpack_geometry(numbers, positions)
-    with open_for_write(
-        filepath, mode=mode, overwrite=overwrite, encoding=encoding
-    ) as fileobj:
-        writer(fileobj, num, pos, **kwargs)
+    structure = to_structure(numbers, positions)
+    write_via_buffer(
+        filepath,
+        writer,
+        structure,
+        mode=mode,
+        overwrite=overwrite,
+        encoding=encoding,
+        **kwargs,
+    )

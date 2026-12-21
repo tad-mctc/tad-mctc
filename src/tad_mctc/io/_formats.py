@@ -34,7 +34,7 @@ from typing import IO, Any, Protocol, cast
 
 import torch
 
-from ..typing import PathLike, Tensor
+from ..typing import PathLike
 from .structure import Structure
 
 __all__: list[str] = []
@@ -50,7 +50,8 @@ class StructureStreamReader(Protocol):
         dtype: torch.dtype | None = None,
         dtype_int: torch.dtype = torch.long,
         **kwargs: Any,
-    ) -> Structure: ...
+    ) -> Structure:
+        """Read a :class:`Structure` from ``fileobj``."""
 
 
 class StructureStreamWriter(Protocol):
@@ -59,11 +60,11 @@ class StructureStreamWriter(Protocol):
     def __call__(
         self,
         fileobj: IO[Any],
-        numbers: Tensor,
-        positions: Tensor,
+        structure: Structure,
         *,
         fmt: str = ...,
-    ) -> None: ...
+    ) -> None:
+        """Write ``structure`` to ``fileobj``."""
 
 
 @dataclass(frozen=True)

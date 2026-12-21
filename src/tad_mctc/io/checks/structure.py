@@ -244,7 +244,7 @@ def content_checks(
     StructureError
         Atomic number too large or too small.
     """
-    if not is_functorch_tensor(numbers):
+    if not is_functorch_tensor(numbers) and numbers.numel() > 0:
         if numbers.max() > max_element:
             raise StructureError(
                 f"Atomic number larger than {max_element} found."
