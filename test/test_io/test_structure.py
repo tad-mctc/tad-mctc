@@ -335,6 +335,7 @@ def test_vmap_fills_in_the_mask_per_lane() -> None:
     assert torch.equal(result, torch.stack([l.diagonal() for l in lattices]))
 
 
+@requires_compile
 def test_compile_fullgraph_fills_in_the_mask() -> None:
     """Building a `Structure` with a lattice, and so its default mask,
     traces under `torch.compile(fullgraph=True)`."""

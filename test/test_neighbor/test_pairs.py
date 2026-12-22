@@ -105,6 +105,7 @@ def _exp_pair_energy(
     return e, e
 
 
+@pytest.mark.compile
 @pytest.mark.parametrize("kind", ["molecule", "cell", "batched_cells"])
 def test_pair_geometry_with_phantom_and_sum(kind: str) -> None:
     """`PairGeometry` (direct and `pad_phantom=True`) + `sum_over_neighborlist`
@@ -394,6 +395,7 @@ def _row_distance_squared(
     return x * x + y * y + z * z
 
 
+@pytest.mark.compile
 @pytest.mark.parametrize("case", ["molecule", "shared_cell", "cell_per_system"])
 def test_pair_geometry_int32_matches_int64_across_transforms(
     case: str,
@@ -488,6 +490,7 @@ def test_gather_rows_compiling_dispatch(
     assert torch.equal(gather_rows(table, index), table[index])
 
 
+@requires_compile
 def test_compiled_gather_rows_gradient() -> None:
     """``torch.compile(jacrev(f))`` of an ``index_select`` is wrong on
     PyTorch 2.5 to 2.13: every row came out as the sum of all rows."""

@@ -34,6 +34,7 @@ from tad_mctc.kpoints import (
     to_cartesian,
     to_fractional,
 )
+from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
 from ..utils import compile_fullgraph
@@ -157,6 +158,7 @@ def test_conversions_jacrev() -> None:
     assert torch.allclose(jac[..., 1, 2], numerical, atol=1e-5)
 
 
+@requires_compile
 def test_compile() -> None:
     """Consuming a set compiles as one graph and equals eager."""
     kpts = KPoints(points=_points(4, seed=9))

@@ -26,6 +26,7 @@ import torch
 from torch.func import jacfwd, jacrev, vmap
 
 from tad_mctc.kpoints import grid, make_kpoints, to_fractional
+from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
 from ..utils import compile_fullgraph
@@ -193,6 +194,7 @@ def test_derivatives() -> None:
     assert torch.allclose(frac, torch.zeros_like(frac), atol=1e-12)
 
 
+@requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
 def test_compile() -> None:
     """The grid compiles as one graph and equals eager, including low-D masks."""

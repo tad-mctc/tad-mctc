@@ -28,6 +28,7 @@ from tad_mctc.autograd import dgradcheck
 from tad_mctc.batch import pack
 from tad_mctc.convert import normalize_device
 from tad_mctc.exceptions import DeviceError, DtypeError
+from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD
 
 from ..conftest import DEVICE
@@ -269,13 +270,9 @@ def test_pack_under_torch_func_transforms() -> None:
     torch.testing.assert_close(vmapped, looped)
 
 
+@requires_compile
 def test_pack_under_compile() -> None:
     """`pack` traces cleanly under `torch.compile(fullgraph=True)`."""
-    from tad_mctc.tools.compile import is_compile_supported
-
-    if not is_compile_supported():
-        pytest.skip("torch.compile not supported")
-
     from ..utils import compile_fullgraph
 
     dd: DD = {"device": DEVICE, "dtype": torch.double}

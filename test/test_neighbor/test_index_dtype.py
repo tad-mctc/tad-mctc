@@ -52,6 +52,7 @@ from tad_mctc.neighbor._pair_filter import Padding, filter_tile_pairs
 from tad_mctc.neighbor._tiles import Tiles, tile_pairs
 from tad_mctc.neighbor.list import NeighborList, build_neighborlist
 from tad_mctc.neighbor.tile_triangles import TileTriangles
+from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
@@ -189,6 +190,7 @@ def test_transforms_match_int64_indices_exactly(
     _assert_same(run(nbl), run(view))
 
 
+@requires_compile
 @pytest.mark.parametrize("structure", [_molecule, _cell])
 @pytest.mark.parametrize("wrap_jacrev", [False, True])
 def test_compiled_matches_int64_indices(

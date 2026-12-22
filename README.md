@@ -218,6 +218,18 @@ The pre-commit hooks are initialized by running the following command in the roo
 pre-commit install
 ```
 
+The tests run in parallel with `pytest-xdist`. Four workers need about 3.5 GB of memory.
+
+```sh
+pytest -n 4 --dist worksteal
+```
+
+The tests of `torch.compile` take about half of the time. To leave them out while working on something else, deselect their marker.
+
+```sh
+pytest -n 4 --dist worksteal -m "not compile"
+```
+
 For testing all Python environments, simply run `tox`.
 
 ```sh

@@ -27,6 +27,7 @@ from tad_mctc.tools.testing import (  # noqa: F401
     add_common_options,
     configure_common_pytest,
     fixture_reset_dynamo,
+    requires_compile,
     seed_rng,
     skip_missing_cuda,
 )
@@ -64,6 +65,20 @@ def pytest_configure(config: pytest.Config) -> None:
         "native CPU neighbour-list extension (a C++ compiler and "
         "OpenMP).",
     )
+    config.addinivalue_line(
+        "markers",
+        "compile: mark test that calls `torch.compile` (added to every test "
+        "with `requires_compile`); skip them with `-m 'not compile'`.",
+    )
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Mark every test with ``requires_compile`` as ``compile``. Runs first,
+    so that the selection with ``-m`` sees the marker."""
+    for item in items:
+        if requires_compile.mark in item.iter_markers("skipif"):
+            item.add_marker(pytest.mark.compile)
 
 
 def pytest_runtest_setup(item: pytest.Function) -> None:
