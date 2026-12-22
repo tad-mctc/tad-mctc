@@ -47,9 +47,10 @@ from tad_mctc.storch.linsolve import (
     LinearSolveResult,
     cg,
     gmres,
+    implicit_solve,
+    mask_converged,
 )
 from tad_mctc.storch.linsolve import implicit as implicit_module
-from tad_mctc.storch.linsolve import implicit_solve, mask_converged
 from tad_mctc.storch.linsolve.implicit import attach_implicit
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor

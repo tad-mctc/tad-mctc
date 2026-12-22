@@ -38,9 +38,9 @@ from tad_mctc.neighbor import (
     PairGeometry,
     _index,
     gather_index,
+    sum_over_neighborlist,
 )
 from tad_mctc.neighbor import pairs as pairs_module
-from tad_mctc.neighbor import sum_over_neighborlist
 from tad_mctc.neighbor._backends import native as _native
 from tad_mctc.neighbor._index import (
     IDX_DTYPE,
