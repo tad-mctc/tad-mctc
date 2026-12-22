@@ -206,6 +206,7 @@ def coldfusion_check(
             shift[start:stop],
         )
 
+        # Check if any distance below the threshold is found
         if torch.any(distance_squared < threshold_sq):
             raise StructureError("Too close interatomic distances found")
 
@@ -316,13 +317,16 @@ def deflatable_check(
             "if the last atom is in the origin."
         )
 
+        # raise exception
         if raise_padding_exception:
             raise StructureError(msg)
 
+        # shift all atoms
         if shift_for_last:
             positions += shift_value
             return True
 
+        # issue warning
         if raise_padding_warning:
             # pylint: disable=import-outside-toplevel
             from warnings import warn

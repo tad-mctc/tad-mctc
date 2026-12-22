@@ -184,6 +184,8 @@ def pack(
                         f"dimension {dim}."
                     )
 
+    # Resolve any relative axes to their absolute equivalents to maintain
+    # expected slicing behaviour when using the insert function.
     out_ndim = _ndim + 1
     norm_axis = out_ndim + axis if axis < 0 else axis
     if norm_axis < 0 or norm_axis >= out_ndim:
@@ -192,9 +194,13 @@ def pack(
             f"[{-out_ndim}, {out_ndim - 1}], but got {axis})."
         )
 
+    # Transforms and autograd: pad each tensor and stack them, instead of
+    # writing into a preallocated tensor in place.
     if in_transform() or any(t.requires_grad for t in tensors):
         padded_items: list[Tensor] = []
         for source in tensors:
+            # `F.pad` takes (left, right) pairs, starting from the last
+            # dimension; only the right side is padded.
             pad = [
                 p
                 for n, s in zip(reversed(target_size), reversed(source.shape))
@@ -208,6 +214,7 @@ def pack(
         if return_mask is False:
             return padded
 
+        # Generate the mask, with the batch axis leading.
         mask = torch.full(
             (_count, *target_size), False, dtype=torch.bool, device=_device
         )
@@ -218,9 +225,17 @@ def pack(
             )
             mask[mask_idx] = True
 
+        # "padded" is already stacked along "norm_axis"; only the mask must be
+        # permuted.
         if norm_axis != 0:
+            # Build a list of axes indices; but omit the axis on which the data
+            # was concatenated (i.e. 0).
             order = list(range(1, mask.dim()))
+
+            # Re-insert the concatenation axis as specified
             order.insert(norm_axis, 0)
+
+            # Perform the permutation
             mask = mask.permute(order)
 
         return padded, mask
@@ -247,12 +262,19 @@ def pack(
         if return_mask is True and mask is not None:
             mask[idx] = True
 
-    # If "norm_axis" is not 0, move the leading batch axis into place.
+    # If "axis" was anything other than 0, then "padded" must be permuted.
     if norm_axis != 0:
+        # Build a list of axes indices; but omit the axis on which the data was
+        # concatenated (i.e. 0).
         order = list(range(1, padded.dim()))
+
+        # Re-insert the concatenation axis as specified
         order.insert(norm_axis, 0)
+
+        # Perform the permutation
         padded = padded.permute(order)
 
+        # Perform the permutation on the mask if present.
         if return_mask is True and mask is not None:
             mask = mask.permute(order)
 

@@ -143,6 +143,8 @@ def cn_dense(
     positions = images.positions
     pair_vector = positions[..., None, :, :] - positions[..., :, None, :]
     if images.translations is None:
+        # The single image is the atom itself: nothing to add, and a view spares
+        # a second `(..., nat, nat, 3)` tensor.
         difference = pair_vector.unsqueeze(-2)
     else:
         translations = images.translations[..., None, None, :, :]
@@ -154,6 +156,8 @@ def cn_dense(
     within_cutoff, distance = masked_distance(
         distance_squared, images.valid, cutoff
     )
+
+    # Not needed any more; free it before reducing over periodic images.
     del distance_squared
     counts = torch.where(within_cutoff, count(distance, rcov_pair_sum), 0.0)
 
@@ -162,6 +166,9 @@ def cn_dense(
     if pair_weight is not None:
         assert en is not None
         en_species = en[species]
+
+        # Entry `(i, j)` is what atom `i` receives from atom `j` across all
+        # periodic images.
         en_i = en_species[..., :, None]
         en_j = en_species[..., None, :]
         counts = pair_weight(en_i, en_j) * counts

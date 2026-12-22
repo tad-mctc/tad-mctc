@@ -439,6 +439,10 @@ def snapshot_stale(
         real_mask_dev != index.build_real_mask.to(positions.device)
     ).any()
 
+    # `displacement` is deliberately *not* wrapped to its minimum image: `shift`
+    # counts cells relative to the caller's own positions, so an atom re-wrapped
+    # into the cell (moved by a whole lattice vector) leaves every stored shift
+    # of its pairs off by that vector. Re-wrapping therefore costs one rebuild.
     displacement = positions - index.build_positions.to(positions.device)
     displacement = torch.where(real_mask_dev.unsqueeze(-1), displacement, 0.0)
     lattice_changed = torch.tensor(False, device=positions.device)
@@ -459,6 +463,11 @@ def snapshot_stale(
         ), "a periodic index always records its axes and lattice"
 
         list_axes = index.periodic_axes.to(lattice.device)
+
+        # Conservative: any change to the periodic-axis mask or to an active
+        # cell vector counts as stale, since it alters the image topology and
+        # pair distances. Inactive rows are masked so placeholder or non-finite
+        # entries are ignored while periodicity is unchanged.
         periodic_changed = torch.any(periodic != list_axes)
         active = list_axes.unsqueeze(-1)
         build_lattice = index.build_lattice.to(lattice.device)

@@ -118,6 +118,9 @@ def deflate(
     if (ndim := mask.ndim) > 1:
         for dim in range(ndim):
             reduce_dims = tuple(d for d in range(ndim) if d != dim)
+
+            # Count the number of trailing padding values, i.e. the length of
+            # the last run of slices that hold padding only.
             v, c = mask.all(dim=reduce_dims).unique_consecutive(
                 return_counts=True
             )

@@ -104,6 +104,8 @@ def open_for_read(
         The file specified in ``filepath`` does not exist.
     """
     path = Path(filepath)
+
+    # Check if the file exists
     if not path.exists():
         raise FileNotFoundError(f"The file '{path}' does not exist.")
 

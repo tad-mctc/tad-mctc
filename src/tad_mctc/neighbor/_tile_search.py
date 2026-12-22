@@ -304,6 +304,7 @@ def _rcb_order(
         counts = torch.tensor(seg_atoms, device=device, dtype=torch.int64)
         seg_id = torch.repeat_interleave(counts, output_size=n_real)
 
+        # Longest axis of the bounding box of each segment.
         lo = coords.new_full((len(seg_atoms), 3), float("inf"))
         hi = coords.new_full((len(seg_atoms), 3), float("-inf"))
         seg_id3 = seg_id.unsqueeze(1).expand(-1, 3)
@@ -742,6 +743,9 @@ def _periodic_pairs(
 
         shifts = shifts.index_select(0, live)
         translations = translations.index_select(0, live)
+
+        # A tile and its own image are paired at forward shifts only (first
+        # non-zero component > 0).
         candidates = _screen_shifted_boxes(
             lo, hi, translations, _is_forward(shifts), rc2
         )

@@ -384,6 +384,11 @@ class _ImplicitAttach(CustomFunction):
             return (None, None, None, *([None] * len(params)))
 
         spec: _ImplicitSpec = ctx.spec
+
+        # Linear system:
+        #   A^T lambda = grad, grad_b = lambda, grad_p = -(d(A x)/dp)^T lambda
+        # Nonlinear equation:
+        #   F_z^T lambda = grad, grad_p = -F_p^T lambda
         adjoint = spec.solve_adjoint(grad, solution, params)
         grads = _param_vjp(
             spec.residual, solution, params, index, adjoint, negate=True
@@ -405,6 +410,11 @@ class _ImplicitAttach(CustomFunction):
 
         solution, params = CustomFunction.saved(ctx)
         spec: _ImplicitSpec = ctx.spec
+
+        # Linear system:
+        #   A x_dot = b_dot - (d(A x)/dp) p_dot
+        # Nonlinear equation:
+        #   F_z z_dot = -F_p p_dot
         dp = _param_jvp(spec.residual, solution, params, params_dot)
         if rhs_dot is None and dp is None:
             return torch.zeros_like(solution)

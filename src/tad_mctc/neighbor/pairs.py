@@ -364,6 +364,7 @@ class PairGeometry:
         # `lattice`.
         entry: Callable[[int, int], Tensor] | None = None
         if self.shared_lattice is not None:
+            # One `(3, 3)` cell for every pair: nine scalars.
             shared = self.shared_lattice
 
             def _shared_entry(m: int, k: int) -> Tensor:
@@ -371,6 +372,7 @@ class PairGeometry:
 
             entry = _shared_entry
         elif self.system_lattice_columns is not None:
+            # Each pair takes the cell of its own system: nine `(n,)` columns.
             sys_cols = self.system_lattice_columns
             system = torch.div(
                 idx_i, max(self.atoms_per_system, 1), rounding_mode="trunc"
@@ -403,6 +405,10 @@ class PairGeometry:
         # Sum three columns explicitly: `(diff**2).sum(-1)` over an axis of
         # length 3 is ~10x slower on CPU.
         if in_place:
+            # `x.mul_(x)` overwrites `x`, which autograd saves for `d(x^2)/dx =
+            # 2x`, so it only runs under `no_grad`. With grad enabled,
+            # accumulate into a fresh `x * x` buffer (`addcmul_` backward is
+            # slower on CPU than `add_(y * y)`).
             if not torch.is_grad_enabled():
                 return x.mul_(x).addcmul_(y, y).addcmul_(z, z)
 

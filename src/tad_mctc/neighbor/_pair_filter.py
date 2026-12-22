@@ -226,6 +226,8 @@ def join_pairs(
 
     shift: Tensor | None = None
     if fragments_shift is not None:
+        # Only the kept pairs are stored, so the shift of a discarded pair must
+        # not raise here and hide the overflow.
         kept_shifts = _slice_kept(fragments_shift)
         fragments_shift.clear()
         narrowed: list[Tensor] = []

@@ -86,6 +86,8 @@ def require_molecular(structure: Structure) -> None:
 def _check_overwrite(filepath: PathLike, mode: str, overwrite: bool) -> Path:
     """Reject truncating writes to an existing file unless ``overwrite=True``."""
     path = Path(filepath)
+
+    # Check if the file already exists
     if "w" in mode and path.exists() and not overwrite:
         raise FileExistsError(
             f"The file '{filepath}' already exists. If you want to "

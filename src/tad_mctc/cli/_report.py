@@ -175,6 +175,8 @@ def print_system_info(
     unpaired electrons, and periodicity."""
     out = sys.stdout if stream is None else stream
     numbers = structure.numbers
+
+    # Padding atoms of the shorter frames of a batch are not atoms.
     is_real = real_atoms(numbers)
 
     print(file=out)
@@ -261,6 +263,7 @@ def _print_results(
         print("  (no real atoms)", file=stream)
         return
 
+    # `nonzero` lists the real atoms in the same order as `cn[is_real]`.
     real_index = is_real.nonzero()
     imin = int(torch.argmin(real_cn))
     imax = int(torch.argmax(real_cn))
@@ -283,6 +286,7 @@ def _print_results(
 
 def _print_neighborlist(nbl: NeighborList, *, stream: TextIO) -> None:
     """Print the size of the neighbour list that was built."""
+    # `sum` would first copy the boolean mask to int64, 8 bytes per slot.
     n_pairs = int(nbl.mask.count_nonzero())
 
     print(file=stream)

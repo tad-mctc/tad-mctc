@@ -84,12 +84,15 @@ def write_xyz_fileobj(
     # Collect and validate every frame before writing byte 0 so a malformed
     # frame never leaves a half-written file on disk.
     frames: list[tuple[Tensor, Tensor]]
+
+    # single frame
     if numbers.ndim == 1:
         if numbers.numel() == 0:
             raise StructureError("Cannot write an empty structure to XYZ.")
         content_checks(numbers, allow_batched=False)
         frames = [(numbers, pos_aa)]
     else:
+        # batch: one frame per system, without its padding atoms
         frames = []
         for num, pos in zip(numbers, pos_aa):
             real = real_atoms(num)

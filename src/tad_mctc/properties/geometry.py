@@ -52,6 +52,7 @@ def bond_angles(numbers: Tensor, positions: Tensor) -> Tensor:
     Tensor
         Tensor of bond angles of shape `(..., nat, nat, nat)`.
     """
+    # masking utility to avoid NaN's
     mask = real_triples(numbers, mask_diagonal=True, mask_self=True)
 
     # Expanding dimensions to compute vectors for all combinations

@@ -163,9 +163,11 @@ class _SymEigBroad(CustomFunction):
         method: str = "cond",
         factor: Tensor | float = 1e-12,
     ) -> tuple[Tensor, Tensor]:
+        # Compute eigen-values & vectors
+        w, v = torch.linalg.eigh(a)
+
         # Return a plain tuple rather than `return_types.linalg_eigh` for
         # PyTorch's generated vmap rule under nested forward mode.
-        w, v = torch.linalg.eigh(a)
         return w, v
 
     @staticmethod
@@ -174,6 +176,9 @@ class _SymEigBroad(CustomFunction):
     ) -> None:
         _, method, factor = inputs
         w, v = output
+
+        # Save tensors that will be needed in the backward and jvp passes, and
+        # the selected broadening method.
         CustomFunction.save(ctx, w, v, factor)
         ctx.bm = method
 
@@ -188,12 +193,22 @@ class _SymEigBroad(CustomFunction):
         w_bar: Tensor,
         v_bar: Tensor,
     ) -> tuple[Tensor, None, None]:
+        # Equation to variable legend
+        #   w <- λ
+        #   v <- U
         v, F = _SymEigBroad._unpack(ctx)
+
+        # Form the eigenvalue gradients into diagonal matrix
         lambda_bar = w_bar.diag_embed()
+
+        # Construct the gradient following the equation in the doc-string.
         # F_ij = h(w_j - w_i), zero on the diagonal; `h` is odd, so F is
         # antisymmetric.
         temp = symmetrize(F * (v.transpose(-2, -1) @ v_bar), force=True)
         a_bar = v @ (lambda_bar + temp) @ v.transpose(-2, -1)
+
+        # Return the gradient. PyTorch expects a gradient for each parameter
+        # (method, factor) hence two extra Nones are returned
         return a_bar, None, None
 
     @staticmethod
@@ -205,6 +220,10 @@ class _SymEigBroad(CustomFunction):
     ) -> tuple[Tensor, Tensor]:
         """Forward-mode derivative using the same broadened ``F`` as ``backward``."""
         v, F = _SymEigBroad._unpack(ctx)
+
+        # With P = U^T sym(dA) U, the tangents are dw = diag(P) and
+        # dU = U (F o P). As in the backward pass, the input tangent is
+        # symmetrized first.
         a_dot = symmetrize(a_dot, force=True)
         p = v.transpose(-2, -1) @ a_dot @ v
         return torch.diagonal(p, dim1=-2, dim2=-1), v @ (F * p)
@@ -270,6 +289,8 @@ def _eig_sort_out(
     # arbitrary batch shapes without data-dependent `torch.where` indexing,
     # keeping `vmap` and `torch.compile(fullgraph=True)` compatible.
     order = torch.argsort(mask.to(torch.int8), dim=-1, stable=True)
+
+    # Fix the order of the eigen values and eigen vectors.
     w = w.gather(-1, order)
     v = v.gather(-1, order.unsqueeze(-2).expand_as(v))
 
@@ -334,6 +355,7 @@ def inv_cholesky_factor(b: Tensor, is_posdef: bool = False) -> Tensor:
     deadlocks (pytorch/pytorch#142815).
     """
     if is_posdef is False:
+        # Set the diagonals of zero-padded rows/columns to 1
         mask = _trailing_zero_mask(b)
         b = b + torch.diag_embed(mask.type(b.dtype))
 

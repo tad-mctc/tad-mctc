@@ -176,8 +176,11 @@ def write(
         If the file type is recognized but no writer is available, or if a
         periodic ``Structure`` is passed.
     """
+    # Infer file type from file extension if not provided.
     writer = resolve_writer(ftype, filepath=filepath)
     structure = to_structure(numbers, positions)
+
+    # Call the selected writer and write its output to the file.
     write_via_buffer(
         filepath,
         writer,

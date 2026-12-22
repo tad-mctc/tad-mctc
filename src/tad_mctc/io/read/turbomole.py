@@ -101,6 +101,7 @@ def _read_data_groups(fileobj: IO[Any]) -> _DataGroups:
             i += 1
         body = lines[start:i]
 
+        # unknown tag (e.g. $eht, $redundant, ...): skip its whole group
         if tag not in ("$coord", "$periodic", "$lattice", "$cell"):
             continue
         if tag in seen:
@@ -235,6 +236,7 @@ def _resolve_lattice(groups: _DataGroups, fileobj: IO[Any], dd: DD) -> Tensor:
         alpha, beta, gamma = angles
         return cell_to_lattice((a, b, c, alpha, beta, gamma), dd)
 
+    # Unit vectors stay in place for the non-periodic axes.
     lattice = torch.eye(3, **dd)
     if groups.lattice_lines is not None:
         n_vectors = len(groups.lattice_lines)

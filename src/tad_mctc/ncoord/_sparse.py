@@ -217,6 +217,7 @@ class _PairTable:
                 return to_i, -to_i
             return to_i, to_i
 
+        # The weight is taken as seen from the receiving atom.
         en_i = gather_rows(weights.en_atoms, idx_i)
         en_j = gather_rows(weights.en_atoms, idx_j)
         return weights.fn(en_i, en_j) * counts, weights.fn(en_j, en_i) * counts
@@ -243,6 +244,8 @@ def _sparse_pair_contributions(
     within_cutoff, distance = masked_distance(distance_squared, mask, cutoff)
     pair_key = table.pair_key(idx_i, idx_j)
     raw_counts = table.evaluate_count(distance, pair_key)
+
+    # A masked count is exactly zero, so it stays zero for any finite weight.
     counts = torch.where(within_cutoff, raw_counts, 0.0)
     return table.apply_weights(counts, idx_i, idx_j, pair_key)
 
@@ -265,6 +268,8 @@ def cn_sparse(
     so it composes with autograd to any order, ``vmap``, and
     ``torch.compile(fullgraph=True)`` (``mode="graph"``).
     """
+    # A batch is summed as one flat system: the list indexes atom `i` of system
+    # `b` as `b * atoms_per_system + i` (see `NeighborList`).
     numbers = structure.numbers
     numbers_shape = numbers.shape
     geometry = PairGeometry.from_structure(structure, pad_phantom=True)

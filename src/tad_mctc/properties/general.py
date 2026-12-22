@@ -180,6 +180,7 @@ def inertia_moment(
     im = einsum("...m,...mx,...my->...xy", masses, positions, positions)
 
     if center_pa is True:
+        # trace(im) * identity - im
         ident = torch.eye(3, device=im.device, dtype=im.dtype)
         trace = torch.diagonal(im, dim1=-2, dim2=-1).sum(-1)
         return trace[..., None, None] * ident - im

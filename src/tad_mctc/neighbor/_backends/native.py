@@ -561,6 +561,8 @@ class _NativeLoader:
                     stacklevel=3,
                 )
             else:
+                # Without the source to compare with, the module cannot be
+                # checked, but there is no JIT build to fall back to either.
                 digest = self.source_digest()
                 if digest is None or digest == getattr(
                     module, "source_digest", None
@@ -636,6 +638,8 @@ class _NativeLoader:
                     compiler=compiler,
                 )
 
+            # The build was asked for, so its failure is reported. With added
+            # flags, it is most likely a flag the compiler rejects.
             flags = (
                 f" with TAD_MCTC_NATIVE_CFLAGS={' '.join(extra)!r}"
                 if extra
@@ -653,6 +657,7 @@ class _NativeLoader:
                 compiler=compiler,
             )
 
+        # A library written after the load started was compiled by it.
         compiled_now = self._probe.getmtime(module.__file__) >= started
         info = BuildInfo(
             "jit",
