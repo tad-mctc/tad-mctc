@@ -704,7 +704,9 @@ int64_t capacity_for(
 ) {
   if (capacity.has_value()) { return *capacity; }
   int64_t step = 1;
-  while (n_found / step >= 32) { step *= 2; }
+  while (n_found / step >= 32) {
+    step *= 2;
+  }
   return std::max((n_found + step - 1) / step * step, minimum);
 }
 
@@ -774,13 +776,12 @@ std::vector<SearchResult> search_pairs(
   std::vector<torch::Tensor> pair_shift(remap ? n_thresholds : 0);
   for (size_t k = 0; k < n_thresholds; ++k) {
     n_found[k] = offsets[k].back();
-    const int64_t length = pad_value.has_value()
-                             ? capacity_for(
-                                 n_found[k],
-                                 capacity,
-                                 min_capacity.empty() ? 0 : min_capacity[k]
-                               )
-                             : n_found[k];
+    const int64_t length =
+      pad_value.has_value()
+        ? capacity_for(
+            n_found[k], capacity, min_capacity.empty() ? 0 : min_capacity[k]
+          )
+        : n_found[k];
     idx_i[k] = torch::empty({length}, torch::kInt);
     idx_j[k] = torch::empty({length}, torch::kInt);
     request_huge_pages(idx_i[k].data_ptr(), idx_i[k].nbytes());
