@@ -505,8 +505,10 @@ class PeriodicImages(NamedTuple):
     """Cartesian translation of each periodic image, shape ``(..., n_shift, 3)``."""
 
     valid: Tensor
-    """``True`` for ``(i, j, image)`` entries that are real pairs, shape
-    ``(..., nat, nat, n_shift)``."""
+    """
+    ``True`` for ``(i, j, image)`` entries that are real pairs, shape
+    ``(..., nat, nat, n_shift)``.
+    """
 
 
 def _periodic_valid_pairs(
@@ -520,6 +522,20 @@ def _periodic_valid_pairs(
     An atom with its own image at a non-zero shift is a real pair. The
     self-pair test can use the raw ``shifts`` because for ``i == j`` the
     wrap's cell offsets cancel.
+
+    Parameters
+    ----------
+    numbers : Tensor
+        Atomic numbers of shape ``(..., nat)``, with ``0`` marking padding.
+    shifts : Tensor
+        Integer lattice translations of shape ``(n_shift, 3)``.
+    periodic : Tensor
+        Periodic axes of each system, shape ``(3,)`` or ``(..., 3)``.
+
+    Returns
+    -------
+    Tensor
+        Boolean mask of shape ``(..., nat, nat, n_shift)``.
     """
     both_real = real_pairs(numbers, mask_diagonal=False)  # (..., nat, nat)
     both_real = both_real.unsqueeze(-1)  # (..., nat, nat, 1)

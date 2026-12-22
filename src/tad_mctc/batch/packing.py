@@ -75,14 +75,15 @@ def pack(
     ----------
     tensors : list[Tensor] | tuple[Tensor] | Tensor
         List of tensors to be packed, all with identical dtypes.
-    axis : int
-        Axis along which tensors should be packed; 0 for first axis -1
-        for the last axis, etc. This will be a new dimension.
-    value : int | float
-        The value with which the tensor is to be padded.
-    size :
-        Size of each dimension to which tensors should be padded.
-        This to the largest size encountered along each dimension.
+    axis : int, optional
+        Axis along which tensors should be packed; ``0`` for the first axis,
+        ``-1`` for the last axis, etc. This will be a new dimension. Defaults
+        to ``0``.
+    value : int | float, optional
+        The value with which the tensor is to be padded. Defaults to ``0``.
+    size : Size | None, optional
+        Size of each dimension to which tensors should be padded. Defaults to
+        ``None``, i.e., the largest size encountered along each dimension.
     return_mask : bool, optional
         If `True`, a mask identifying the padding values is returned.
         Defaults to `False`.
@@ -92,6 +93,21 @@ def pack(
     Tensor | tuple[Tensor, Tensor]
         Input tensors padded and packed into a single tensor. Optionally, the
         mask is also returned.
+
+    Raises
+    ------
+    ValueError
+        The sequence is empty, or the tensors differ in their number of
+        dimensions.
+    DeviceError
+        The tensors live on different devices.
+    DtypeError
+        The tensors have different dtypes.
+    RuntimeError
+        ``size`` has the wrong number of dimensions or is smaller than one of
+        the tensors.
+    IndexError
+        ``axis`` is out of range.
 
     Examples
     --------

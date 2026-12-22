@@ -49,7 +49,7 @@ def deflate(
         The tensor to be deflated.
     value : int | float | bool, optional
         The identity of the padding value, by default 0.
-    axis : int or None, optional
+    axis : int | None, optional
         The axis which is exempt from deflation, by default None.
 
     Returns

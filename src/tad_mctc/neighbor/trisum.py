@@ -393,9 +393,11 @@ def _fused_spec(spec: _Spec) -> _Spec:
 
 
 def _uniform(w: Tensor) -> tuple[Tensor | None, bool]:
-    """Return ``(scale, is_one)`` when all entries of ``w`` share one
+    """
+    Return ``(scale, is_one)`` when all entries of ``w`` share one
     finite value (a 0-D tensor and whether it equals ``1.0``), else
-    ``(None, False)``."""
+    ``(None, False)``.
+    """
     if (
         w.numel() == 0
         or w.device.type == "meta"
@@ -416,9 +418,11 @@ def _uniform(w: Tensor) -> tuple[Tensor | None, bool]:
 
 
 def _jvp_spec(spec: _Spec, active: tuple[bool, ...] | None = None) -> _Spec:
-    """The reduction of the Jacobian-vector product of `spec`: its inputs
+    """
+    The reduction of the Jacobian-vector product of `spec`: its inputs
     are those of `spec` and the tangents of its active inputs, its outputs
-    the tangents of the outputs of `spec`."""
+    the tangents of the outputs of `spec`.
+    """
     ne, np_, ng = spec.n_entry, spec.n_point, spec.n_global
     ae, ap, ag = _active_flags(spec, active)
     fn = spec.fn
@@ -482,9 +486,11 @@ def _apply(
     *,
     fuse: bool = False,
 ) -> tuple[Tensor, ...]:
-    """Evaluate the reduction `spec`, recorded for differentiation; with
+    """
+    Evaluate the reduction `spec`, recorded for differentiation; with
     `fuse`, eagerly and where an input needs a gradient, together with the
-    sums of the backward pass for cotangents of one (see `_fused_spec`)."""
+    sums of the backward pass for cotangents of one (see `_fused_spec`).
+    """
     # Eager mode runs only where nothing traces the walk (each reduction
     # decides for itself: a backward pass under `vmap`, e.g. of `jacrev`,
     # walks fixed-shape chunks although its forward did not).
@@ -515,9 +521,11 @@ def _apply(
 
 
 def _reorder_fused(spec: _Spec, out: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
-    """The outputs of :func:`_fused_spec` (by category, each category the
+    """
+    The outputs of :func:`_fused_spec` (by category, each category the
     outputs of `spec` and then the active sums) as the outputs of `spec`
-    followed by the sums, ordered as the active inputs of `spec`."""
+    followed by the sums, ordered as the active inputs of `spec`.
+    """
     neo, npo, ngo = spec.n_entry_out, spec.n_point_out, spec.n_global_out
     ae, ap, _ = _active_flags(spec, spec.active)
     ne, np_ = sum(ae), sum(ap)
@@ -535,9 +543,11 @@ def _reorder_fused(spec: _Spec, out: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
 
 
 class _TriangleReduce(CustomFunction):
-    """The reduction of a :class:`_Spec` over the candidates of an index;
+    """
+    The reduction of a :class:`_Spec` over the candidates of an index;
     its derivatives, in both modes, are reductions again (see the module
-    docstring)."""
+    docstring).
+    """
 
     differentiable_forward = True
     generate_vmap_rule = True
@@ -749,6 +759,27 @@ def triangle_sum_vjp(
     :class:`~tad_mctc.neighbor.tile_triangles.TileTriangles`; call
     :meth:`~tad_mctc.neighbor.tile_triangles.TileTriangles.materialize_triples`
     eagerly before tracing under ``torch.compile`` or ``torch.func``.
+
+    Parameters
+    ----------
+    triangles : Triangles | TileTriangles
+        Index of the triangles, see :func:`triangle_sum`.
+    fn : TriangleFn
+        Three-body term, see :func:`triangle_sum`.
+    entry : Sequence[Tensor]
+        Values per entry of the index.
+    point : Sequence[Tensor]
+        Values per point, ``(n_point, ...)``.
+    params : Sequence[Tensor]
+        Other tensors ``fn`` depends on.
+    cotangent : Tensor
+        Cotangent of the energies, shape ``(n_point,)``.
+    fill : float | Sequence[float], optional
+        Value of each entry input for candidates that are no triangle, see
+        :func:`triangle_sum`. Defaults to ``1.0``.
+    chunk : int | None, optional
+        Candidates per chunk, see :func:`triangle_sum`. Defaults to ``None``,
+        i.e., the default of the device.
 
     Returns
     -------

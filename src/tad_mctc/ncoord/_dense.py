@@ -56,13 +56,22 @@ PairWeightFunction = Callable[[Tensor, Tensor], Tensor]
 
 def table_index(numbers: Tensor) -> Tensor:
     """
-    Map atomic numbers to per-element table indices, treating padding as
-    atomic number 1.
+    Map atomic numbers to per-element table indices.
 
-    Padding atoms (``numbers == 0``) look up element 1, not 0: ``rcov[0]
-    == 0`` makes ``r0**norm_exp`` non-differentiable, so table Jacobians
-    would turn non-finite even though the padded pairs are masked out by
-    ``real_pairs`` regardless of which species they resolve to here.
+    Padding atoms (``numbers == 0``) look up element 1, not 0: ``rcov[0] == 0``
+    makes ``r0**norm_exp`` non-differentiable, so table Jacobians would turn
+    non-finite even though the padded pairs are masked out by ``real_pairs``
+    regardless of which species they resolve to here.
+
+    Parameters
+    ----------
+    numbers : Tensor
+        Atomic numbers of any shape.
+
+    Returns
+    -------
+    Tensor
+        Table indices, same shape as ``numbers``.
     """
     return torch.where(numbers == 0, 1, numbers)
 
@@ -77,6 +86,21 @@ def masked_distance(
 
     Masking before ``sqrt`` avoids infinite derivatives at ``distance_squared
     == 0`` (self-pairs and padding slots).
+
+    Parameters
+    ----------
+    distance_squared : Tensor
+        Squared distances.
+    valid : Tensor
+        Boolean mask of the real pairs, broadcastable to ``distance_squared``.
+    cutoff : float
+        Real-space cutoff.
+
+    Returns
+    -------
+    tuple[Tensor, Tensor]
+        Mask of the valid pairs within the cutoff, and the distances, which are
+        one for all other pairs.
     """
     within_cutoff = valid & (distance_squared <= cutoff**2)
     distance = torch.where(within_cutoff, distance_squared, 1.0).sqrt()
@@ -128,8 +152,33 @@ def cn_dense(
     cutoff: float,
 ) -> Tensor:
     """
-    Dense coordination number over every real pair and periodic image, masked
-    at ``cutoff``. Works for molecules and cells, single or batched.
+    Dense coordination number over every real pair and periodic image.
+
+    The same kernel, masked at ``cutoff``, serves molecules and cells, single or
+    batched.
+
+    Parameters
+    ----------
+    structure : Structure
+        Single or batched structure.
+    shifts : PeriodicShifts | None
+        Lattice translations to sum over, ``None`` for a molecule.
+    rcov : Tensor
+        Covalent radii, one per element.
+    en : Tensor | None
+        Electronegativities, one per element; ``None`` unless ``pair_weight`` is
+        set.
+    count : CountingFunction
+        Pair counting function.
+    pair_weight : PairWeightFunction | None
+        Weight of each pair, see :class:`~tad_mctc.ncoord.common.CNModel`.
+    cutoff : float
+        Real-space cutoff.
+
+    Returns
+    -------
+    Tensor
+        Coordination numbers of shape ``(..., nat)``.
     """
     images = _dense_images(structure, shifts, cutoff=cutoff)
     numbers = structure.numbers

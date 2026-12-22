@@ -104,15 +104,19 @@ class NodeFunction:
     """Let torch generate the ``vmap`` rule (as ``torch.autograd.Function``)."""
 
     differentiable_forward: ClassVar[bool] = False
-    """Whether ``forward`` is plain differentiable PyTorch expressing the
+    """
+    Whether ``forward`` is plain differentiable PyTorch expressing the
     exact forward-mode derivative under ``torch.compile``. Defaults to
     ``False`` (fail-closed, matching :class:`CustomFunction`): set to
     ``True`` only when ``forward`` directly expresses the forward-mode
-    derivative."""
+    derivative.
+    """
 
     compile_name: ClassVar[str | None] = None
-    """Name reported in compiled forward-mode errors when
-    ``differentiable_forward = False``; defaults to ``cls.__qualname__``."""
+    """
+    Name reported in compiled forward-mode errors when
+    ``differentiable_forward = False``; defaults to ``cls.__qualname__``.
+    """
 
     _function: ClassVar[type[CustomFunction]]
 
@@ -143,26 +147,113 @@ class NodeFunction:
 
     @staticmethod
     def forward(*args: Any) -> Any:
-        """Evaluate the function (see ``torch.autograd.Function``)."""
+        """
+        Evaluate the function (see ``torch.autograd.Function``).
+
+        Parameters
+        ----------
+        *args : Any
+            Arguments of the function.
+
+        Returns
+        -------
+        Any
+            Output of the function.
+
+        Raises
+        ------
+        NotImplementedError
+            The subclass does not define ``forward``.
+        """
         raise NotImplementedError("A NodeFunction must define `forward`.")
 
     @staticmethod
     def setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
-        """Save what the derivatives need (see ``torch.autograd.Function``)."""
+        """
+        Save what the derivatives need (see ``torch.autograd.Function``).
+
+        Parameters
+        ----------
+        ctx : Any
+            Context of the autograd function.
+        inputs : tuple[Any, ...]
+            Arguments of ``forward``.
+        output : Any
+            Output of ``forward``.
+        """
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Any) -> Any:
-        """Gradients of the arguments (see module docstring)."""
+        """
+        Gradients of the arguments (see module docstring).
+
+        Parameters
+        ----------
+        ctx : Any
+            Context of the autograd function.
+        *grad_outputs : Any
+            Cotangents of the outputs.
+
+        Returns
+        -------
+        Any
+            One gradient per argument of ``forward``.
+
+        Raises
+        ------
+        NotImplementedError
+            The subclass does not define ``backward``.
+        """
         raise NotImplementedError
 
     @staticmethod
     def jvp(ctx: Any, *tangents: Any) -> Any:
-        """Tangents of the outputs (see module docstring)."""
+        """
+        Tangents of the outputs (see module docstring).
+
+        Parameters
+        ----------
+        ctx : Any
+            Context of the autograd function.
+        *tangents : Any
+            Tangent of each argument of ``forward``.
+
+        Returns
+        -------
+        Any
+            Tangents of the outputs.
+
+        Raises
+        ------
+        NotImplementedError
+            The subclass does not define ``jvp``.
+        """
         raise NotImplementedError
 
     @staticmethod
     def vmap(info: Any, in_dims: tuple[Any, ...], *args: Any) -> Any:
-        """Batching rule (see module docstring)."""
+        """
+        Batching rule (see module docstring).
+
+        Parameters
+        ----------
+        info : Any
+            Size and randomness of the ``vmap``.
+        in_dims : tuple[Any, ...]
+            Batch dimension of each argument, ``None`` for unmapped ones.
+        *args : Any
+            Arguments of ``forward``.
+
+        Returns
+        -------
+        Any
+            The batched output and its batch dimension.
+
+        Raises
+        ------
+        NotImplementedError
+            The subclass does not define ``vmap``.
+        """
         raise NotImplementedError
 
     # -- saving structured inputs -----------------------------------------
@@ -221,7 +312,7 @@ class _BackwardContext:
 
 
 def _defines(cls: type[NodeFunction], name: str) -> bool:
-    """Whether a subclass overrides the method `name`"""
+    """Whether a subclass overrides the method `name`."""
     return getattr(cls, name) is not getattr(NodeFunction, name)
 
 
@@ -323,7 +414,7 @@ def _leaf_gradients(
 
 
 def _path(path: tuple[Any, ...]) -> tuple[Any, ...]:
-    """A key path with Node fields and dict keys alike"""
+    """A key path with Node fields and dict keys alike."""
     parts: list[Any] = []
     for key in path:
         if isinstance(key, pytree.GetAttrKey):

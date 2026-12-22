@@ -110,8 +110,10 @@ _NACL_FRAC = torch.tensor(
 
 
 def _periodic_xyz() -> torch.Tensor:
-    """A fresh `[True, True, True]` tensor -- each record gets its own
-    rather than sharing one mutable tensor between dict entries."""
+    """
+    A fresh `[True, True, True]` tensor -- each record gets its own
+    rather than sharing one mutable tensor between dict entries.
+    """
     return torch.tensor([True, True, True], dtype=torch.bool)
 
 

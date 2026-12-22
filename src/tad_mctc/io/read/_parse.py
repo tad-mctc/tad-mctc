@@ -43,8 +43,28 @@ def parse_symbol(
     allow_atomic_number: bool = False,
 ) -> int:
     """
-    Resolve an element symbol (and optionally a positive integer string) to
-    an atomic number, raising ``error_cls`` if unresolved.
+    Resolve an element symbol to an atomic number.
+
+    Parameters
+    ----------
+    symbol : str
+        Element symbol.
+    fileobj : IO[Any]
+        The file-like object that is read (only for error messages).
+    error_cls : type[Exception]
+        Exception raised for an unknown symbol.
+    allow_atomic_number : bool, optional
+        Also accept a positive integer, given as text. Defaults to ``False``.
+
+    Returns
+    -------
+    int
+        The atomic number.
+
+    Raises
+    ------
+    error_cls
+        The symbol cannot be resolved.
     """
     number = symbol_to_number(symbol)
     if number is not None:
@@ -69,7 +89,32 @@ def next_line(
     *,
     strip_newline: bool = False,
 ) -> str:
-    """Pop the next line from ``lines``, raising ``error_cls`` on EOF."""
+    """
+    Pop the next line from ``lines``.
+
+    Parameters
+    ----------
+    lines : Iterator[str]
+        Remaining lines of the file.
+    fileobj : IO[Any]
+        The file-like object that is read (only for error messages).
+    context : str
+        What is being read, for the error message.
+    error_cls : type[Exception]
+        Exception raised at the end of the file.
+    strip_newline : bool, optional
+        Remove the trailing newline. Defaults to ``False``.
+
+    Returns
+    -------
+    str
+        The next line.
+
+    Raises
+    ------
+    error_cls
+        There is no line left.
+    """
     try:
         line = next(lines)
     except StopIteration as e:
@@ -82,7 +127,29 @@ def next_line(
 def load_json(
     fileobj: IO[Any], error_cls: type[Exception] | None = None
 ) -> Any:
-    """Load JSON from ``fileobj``, optionally wrapping decode errors."""
+    """
+    Load JSON from an open file.
+
+    Parameters
+    ----------
+    fileobj : IO[Any]
+        The file-like object to read from.
+    error_cls : type[Exception] | None, optional
+        Exception that replaces a decoding error. Defaults to ``None``, which
+        keeps the original one.
+
+    Returns
+    -------
+    Any
+        The parsed JSON value.
+
+    Raises
+    ------
+    error_cls
+        The file is not valid JSON.
+    json.JSONDecodeError
+        The file is not valid JSON and ``error_cls`` is ``None``.
+    """
     try:
         return json.load(fileobj)
     except json.JSONDecodeError as e:
@@ -92,10 +159,34 @@ def load_json(
 
 
 def is_json_number(value: Any) -> bool:
-    """Whether ``value`` is a JSON number (``int`` or ``float``, not ``bool``)."""
+    """
+    Whether ``value`` is a JSON number (``int`` or ``float``, not ``bool``).
+
+    Parameters
+    ----------
+    value : Any
+        Parsed JSON value.
+
+    Returns
+    -------
+    bool
+        ``True`` for a number.
+    """
     return isinstance(value, Real) and not isinstance(value, bool)
 
 
 def is_json_int(value: Any) -> bool:
-    """Whether ``value`` is a JSON integer (``int``, not ``bool``)."""
+    """
+    Whether ``value`` is a JSON integer (``int``, not ``bool``).
+
+    Parameters
+    ----------
+    value : Any
+        Parsed JSON value.
+
+    Returns
+    -------
+    bool
+        ``True`` for an integer.
+    """
     return isinstance(value, int) and not isinstance(value, bool)

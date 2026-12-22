@@ -145,5 +145,20 @@ def GAM(
     device: torch.device | None = None,
     dtype: torch.dtype | None = torch.double,
 ) -> Tensor:
-    """Element-specific chemical hardnesses."""
+    """
+    Element-specific chemical hardnesses.
+
+    Parameters
+    ----------
+    device : torch.device | None, optional
+        Device to store the tensor on. Defaults to ``None``.
+    dtype : torch.dtype | None, optional
+        Floating point data type of the tensor. Defaults to ``torch.double``.
+
+    Returns
+    -------
+    Tensor
+        Hardnesses of shape ``(104,)``, indexed by atomic number (index 0 is a
+        dummy entry).
+    """
     return build_table(_GAM, device=device, dtype=dtype)

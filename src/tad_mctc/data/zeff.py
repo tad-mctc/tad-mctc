@@ -87,7 +87,22 @@ def ECORE(
     device: torch.device | None = None,
     dtype: torch.dtype | None = _DTYPE,
 ) -> Tensor:
-    """Number of core electrons."""
+    """
+    Number of core electrons.
+
+    Parameters
+    ----------
+    device : torch.device | None, optional
+        Device to store the tensor on. Defaults to ``None``.
+    dtype : torch.dtype | None, optional
+        Data type of the tensor. Defaults to ``torch.int8``.
+
+    Returns
+    -------
+    Tensor
+        Electron counts of shape ``(87,)``, indexed by atomic number (index 0 is
+        a dummy entry).
+    """
     return build_table(_ECORE, device=device, dtype=dtype, default_dtype=_DTYPE)
 
 
@@ -96,7 +111,22 @@ def ZEFF(
     device: torch.device | None = None,
     dtype: torch.dtype | None = _DTYPE,
 ) -> Tensor:
-    """Effective nuclear charges from the def2-ECPs."""
+    """
+    Effective nuclear charges from the def2-ECPs.
+
+    Parameters
+    ----------
+    device : torch.device | None, optional
+        Device to store the tensor on. Defaults to ``None``.
+    dtype : torch.dtype | None, optional
+        Data type of the tensor. Defaults to ``torch.int8``.
+
+    Returns
+    -------
+    Tensor
+        Charges of shape ``(119,)``, indexed by atomic number (index 0 is a
+        dummy entry).
+    """
     return build_table(_ZEFF, device=device, dtype=dtype, default_dtype=_DTYPE)
 
 
@@ -105,7 +135,22 @@ def ZVALENCE(
     device: torch.device | None = None,
     dtype: torch.dtype | None = _DTYPE,
 ) -> Tensor:
-    """Charge of the valence shell."""
+    """
+    Charge of the valence shell.
+
+    Parameters
+    ----------
+    device : torch.device | None, optional
+        Device to store the tensor on. Defaults to ``None``.
+    dtype : torch.dtype | None, optional
+        Data type of the tensor. Defaults to ``torch.int8``.
+
+    Returns
+    -------
+    Tensor
+        Charges of shape ``(87,)``, indexed by atomic number (index 0 is a dummy
+        entry).
+    """
     return build_table(
         _ZVALENCE, device=device, dtype=dtype, default_dtype=_DTYPE
     )

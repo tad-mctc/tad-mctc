@@ -43,9 +43,22 @@ def cell_to_lattice(
     dd: DD,
 ) -> Tensor:
     """
-    Build lattice vectors (as rows) from cell parameters, following
-    mctc-lib's ``cell_to_dlat``/``cell_to_dvol``. Lengths ``(a, b, c)`` are
-    in bohr and angles ``(alpha, beta, gamma)`` are in degrees.
+    Build lattice vectors from cell parameters.
+
+    Follows mctc-lib's ``cell_to_dlat``/``cell_to_dvol``.
+
+    Parameters
+    ----------
+    cellpar : tuple[float, float, float, float, float, float]
+        Lengths ``(a, b, c)`` in bohr and angles ``(alpha, beta, gamma)`` in
+        degrees.
+    dd : DD
+        Device and dtype of the lattice.
+
+    Returns
+    -------
+    Tensor
+        Lattice vectors as rows, shape ``(3, 3)``, in bohr.
     """
     a, b, c, alpha_deg, beta_deg, gamma_deg = cellpar
     alpha = math.radians(alpha_deg)
@@ -71,7 +84,21 @@ def cell_to_lattice(
 
 
 def periodic_mask(periodic_dims: int, device: torch.device | None) -> Tensor:
-    """Boolean ``(3,)`` mask with the first ``periodic_dims`` axes ``True``."""
+    """
+    Boolean ``(3,)`` mask with the first ``periodic_dims`` axes ``True``.
+
+    Parameters
+    ----------
+    periodic_dims : int
+        Number of periodic axes, from 0 to 3.
+    device : torch.device | None
+        Device to store the tensor on.
+
+    Returns
+    -------
+    Tensor
+        Boolean mask of shape ``(3,)``.
+    """
     mask = torch.zeros(3, dtype=torch.bool, device=device)
     mask[:periodic_dims] = True
     return mask

@@ -60,12 +60,14 @@ _FALLBACK_ELEMENTS = "HCNOSPF"
 
 
 def _read_fixed_float(line: str, start: int, end: int) -> float:
-    """Parse a fixed-column numeric field the way Fortran formatted I/O
+    """
+    Parse a fixed-column numeric field the way Fortran formatted I/O
     does: embedded blanks within the field are ignored (not just leading
     /trailing whitespace), which real PDB files rely on -- mctc-lib's own
     ``token_type(60, 66)`` for the temperature factor overlaps the
     occupancy field by one column, so the field it reads often looks like
-    ``"0 39.42"``."""
+    ``"0 39.42"``.
+    """
     return float(line[start:end].replace(" ", ""))
 
 
@@ -106,6 +108,9 @@ def read_pdb_fileobj(
         Floating point data type of the tensor. Defaults to `None`.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------

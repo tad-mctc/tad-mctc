@@ -36,17 +36,34 @@ __all__ = ["cflags", "extra_cflags", "source_digest"]
 
 
 def extra_cflags() -> tuple[str, ...]:
-    """The compiler flags added by ``TAD_MCTC_NATIVE_CFLAGS``, split like a
-    shell command line."""
+    """
+    The compiler flags added by ``TAD_MCTC_NATIVE_CFLAGS``.
+
+    Returns
+    -------
+    tuple[str, ...]
+        The flags, split like a shell command line.
+    """
     return tuple(shlex.split(os.environ.get("TAD_MCTC_NATIVE_CFLAGS", "")))
 
 
 def cflags(extra: tuple[str, ...]) -> tuple[str, ...]:
     """
-    The compiler flags of a build with the ``extra`` flags added. They come
-    before ``-fno-fast-math -ffp-contract=off``, so that they cannot turn
-    fast math or floating-point contraction back on (see
+    All compiler flags of a build.
+
+    The added flags come before ``-fno-fast-math -ffp-contract=off``, so that
+    they cannot turn fast math or floating-point contraction back on (see
     ``native_pairs.cpp`` for why both are off).
+
+    Parameters
+    ----------
+    extra : tuple[str, ...]
+        Flags to add, see :func:`extra_cflags`.
+
+    Returns
+    -------
+    tuple[str, ...]
+        The flags in the order in which they are passed to the compiler.
     """
     return (
         "-O3",
@@ -59,9 +76,21 @@ def cflags(extra: tuple[str, ...]) -> tuple[str, ...]:
 
 def source_digest(source: bytes) -> str:
     """
-    Digest of the extension's source code ``source``. The ahead-of-time
-    build compiles it into the module (as ``TAD_MCTC_SOURCE_DIGEST``), and
-    :mod:`.native` compares it with the digest of the installed source.
-    Hexadecimal digits only, so that it is a single preprocessor token.
+    Digest of the extension's source code.
+
+    The ahead-of-time build compiles it into the module (as
+    ``TAD_MCTC_SOURCE_DIGEST``), and :mod:`.native` compares it with the digest
+    of the installed source.
+
+    Parameters
+    ----------
+    source : bytes
+        Content of the source file.
+
+    Returns
+    -------
+    str
+        Hexadecimal digits only, so that the digest is a single preprocessor
+        token.
     """
     return hashlib.sha256(source).hexdigest()[:16]

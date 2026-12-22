@@ -159,8 +159,10 @@ class ErfCount(Node):
         return 1.0 + torch.erf(alpha * (r - r0))
 
     def _build_lut(self, r0: Tensor, /) -> _CountLUT | None:
-        """Return the precomputed ``alpha`` LUT unless a subclass overrides
-        :meth:`__call__`."""
+        """
+        Return the precomputed ``alpha`` LUT unless a subclass overrides
+        :meth:`__call__`.
+        """
         if type(self).__call__ is not ErfCount.__call__:
             return None
         return _CountLUT(

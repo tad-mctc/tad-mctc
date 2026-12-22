@@ -245,8 +245,10 @@ class TileTriangles(Node):
         return enumerate_tile_triples(self)
 
     def _resolve_triples(self) -> TileTripleTable:
-        """Return active tile triples, materializing lazily when eager or
-        returning an empty table on ``meta``."""
+        """
+        Return active tile triples, materializing lazily when eager or
+        returning an empty table on ``meta``.
+        """
         if self.triples is not None:
             return self.triples
 
@@ -263,9 +265,11 @@ class TileTriangles(Node):
         return self._lazy_triples
 
     def _pair_weights(self, grad: Tensor) -> Tensor | None:
-        """Per-tile-pair weights ``(n_tile_pairs, 1, 1)`` when every cluster
+        """
+        Per-tile-pair weights ``(n_tile_pairs, 1, 1)`` when every cluster
         holds one finite weight and both clusters of every tile pair agree,
-        else ``None``."""
+        else ``None``.
+        """
         if self.n_tile_pairs == 0:
             return grad.new_ones((0, 1, 1))
 
@@ -422,13 +426,17 @@ class TileTriangles(Node):
     @torch.no_grad()
     def materialize_triples(self) -> TileTriangles:
         """
-        Return a :class:`TileTriangles` with active tile triples
-        ``(ab, ac, bc)`` pre-enumerated as child tensors.
+        Enumerate the active tile triples ``(ab, ac, bc)`` as child tensors.
 
         Call this once eagerly before tracing
         :func:`~tad_mctc.neighbor.trisum.triangle_sum` or
         :func:`~tad_mctc.neighbor.atm.atm_energy` under
         ``torch.compile(fullgraph=True)`` or ``torch.func.vmap``.
+
+        Returns
+        -------
+        TileTriangles
+            The index with its triples; the same object if it already has them.
         """
         if self.triples is not None:
             return self
@@ -440,9 +448,11 @@ class TileTriangles(Node):
         periodic: Tensor | None,
         dtype: torch.dtype,
     ) -> Tensor:
-        """Active reduced lattice ``U @ active_lattice(lattice, periodic)``,
+        """
+        Active reduced lattice ``U @ active_lattice(lattice, periodic)``,
         shape ``(n_system, 3, 3)``, differentiable in active rows of
-        `lattice`."""
+        `lattice`.
+        """
         assert (
             self.basis_transform is not None and self.periodic_axes is not None
         )
@@ -478,6 +488,12 @@ class TileTriangles(Node):
         -------
         Tensor
             Displacement vectors, shape ``(n_tile_pairs, 8, 8, 3)``.
+
+        Raises
+        ------
+        ValueError
+            ``lattice`` is missing for a periodic index or given for a molecular
+            one.
         """
         flat_pos = positions.reshape(self.n_point, 3)
         a_eff: Tensor | None = None
@@ -563,12 +579,17 @@ class TileTriangles(Node):
 
     def pair_atoms(self) -> tuple[Tensor, Tensor]:
         """
-        Atom indices ``(idx_i, idx_j)`` of the two sides of every tile pair,
-        broadcastable to ``(n_tile_pairs, 8, 8)``: ``idx_i`` has shape
-        ``(n_tile_pairs, 1, 8)`` (row atom in cluster ``A``) and ``idx_j``
-        has shape ``(n_tile_pairs, 8, 1)`` (column atom in cluster ``B``).
+        Atom indices of the two sides of every tile pair.
 
-        Padded cluster slots carry the phantom atom index :attr:`n_point`.
+        They broadcast to ``(n_tile_pairs, 8, 8)``. Padded cluster slots carry
+        the phantom atom index :attr:`n_point`.
+
+        Returns
+        -------
+        tuple[Tensor, Tensor]
+            ``idx_i`` of shape ``(n_tile_pairs, 1, 8)`` (row atom in cluster
+            ``A``) and ``idx_j`` of shape ``(n_tile_pairs, 8, 1)`` (column atom
+            in cluster ``B``).
         """
         idx_a = gather_index(self.tp_a)
         idx_b = gather_index(self.tp_b)
@@ -580,12 +601,23 @@ class TileTriangles(Node):
         self, values: Tensor, *, fill: float | int = 0
     ) -> tuple[Tensor, Tensor]:
         """
-        Gather a per-atom tensor ``(..., nat, *trailing)`` onto both ends of
-        every tile pair without expanding to ``(n_tile_pairs, 8, 8)``.
+        Gather a per-atom tensor onto both ends of every tile pair.
 
-        Returns ``(val_i, val_j)`` of shapes ``(n_tile_pairs, 1, 8, *trailing)``
-        and ``(n_tile_pairs, 8, 1, *trailing)``, matching :meth:`distance_squared`
-        under standard broadcasting. Padded cluster slots receive `fill`.
+        This does not expand the values to ``(n_tile_pairs, 8, 8)``; they match
+        :meth:`distance_squared` under standard broadcasting.
+
+        Parameters
+        ----------
+        values : Tensor
+            Values per atom, shape ``(..., nat, *trailing)``.
+        fill : float | int, optional
+            Value of the padded cluster slots. Defaults to ``0``.
+
+        Returns
+        -------
+        tuple[Tensor, Tensor]
+            ``val_i`` of shape ``(n_tile_pairs, 1, 8, *trailing)`` and ``val_j``
+            of shape ``(n_tile_pairs, 8, 1, *trailing)``.
         """
         tail = values.shape[len(self.numbers_shape) :]
         flat = values.reshape(self.n_point, *tail)
@@ -604,7 +636,19 @@ class TileTriangles(Node):
 
     def check_compatible(self, structure: Structure, cutoff: float) -> None:
         """
-        Raise unless this index is compatible with `structure` and `cutoff`.
+        Check that this index can be used for a structure and a cutoff.
+
+        Parameters
+        ----------
+        structure : Structure
+            Structure the index is used with.
+        cutoff : float
+            Real-space cutoff of the consumer.
+
+        Raises
+        ------
+        ValueError
+            The index does not match the structure or does not cover the cutoff.
         """
         check_snapshot_compatible(
             self,
@@ -617,10 +661,26 @@ class TileTriangles(Node):
     @torch.no_grad()
     def stale(self, structure: Structure) -> Tensor:
         """
-        Whether this index should be rebuilt: any real atom has drifted more
-        than ``skin / 2`` since it was built (or become non-finite), or (for
-        periodic indices) the cell or periodic axes have changed. Raises
-        ``ValueError`` if periodicity disagrees with ``structure.lattice``.
+        Whether this index should be rebuilt.
+
+        It is stale if any real atom has drifted more than ``skin / 2`` since it
+        was built (or become non-finite), or, for a periodic index, if the cell
+        or the periodic axes have changed.
+
+        Parameters
+        ----------
+        structure : Structure
+            Current state of the structure the index was built from.
+
+        Returns
+        -------
+        Tensor
+            Scalar boolean tensor.
+
+        Raises
+        ------
+        ValueError
+            Only one of the index and the structure is periodic.
         """
         return snapshot_stale(self, structure, label="TileTriangles")
 
@@ -633,8 +693,10 @@ def _snapshot(tensor: Tensor | None) -> Tensor | None:
 def _row_statistics(
     pairs: TilePairs, n_tiles: int
 ) -> tuple[Tensor, int, float]:
-    """The CSR row offsets of the tile pairs, their largest row, and the
-    fraction of active entries in the pair mask."""
+    """
+    The CSR row offsets of the tile pairs, their largest row, and the
+    fraction of active entries in the pair mask.
+    """
     row_ptr = torch.zeros(n_tiles + 1, dtype=IDX_DTYPE, device=pairs.a.device)
     if pairs.mask.numel() == 0:
         return row_ptr, 0, 0.0

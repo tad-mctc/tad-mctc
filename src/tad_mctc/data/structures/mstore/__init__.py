@@ -77,7 +77,8 @@ __all__ = [*_DATASET_NAMES, "datasets"]
 
 
 class _MStoreModule(types.ModuleType):
-    """Module class that unwraps submodule bindings for dataset names.
+    """
+    Module class that unwraps submodule bindings for dataset names.
 
     Importing ``tad_mctc.data.structures.mstore.<name>`` directly causes
     Python's import machinery to bind the submodule object onto this package

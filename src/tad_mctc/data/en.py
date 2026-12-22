@@ -85,6 +85,19 @@ def PAULING(
 ) -> Tensor:
     """
     Pauling electronegativities, used for the covalent coordination number.
+
+    Parameters
+    ----------
+    device : torch.device | None, optional
+        Device to store the tensor on. Defaults to ``None``.
+    dtype : torch.dtype | None, optional
+        Floating point data type of the tensor. Defaults to ``torch.double``.
+
+    Returns
+    -------
+    Tensor
+        Electronegativities of shape ``(119,)``, indexed by atomic number (index
+        0 is a dummy entry).
     """
     return build_table(_PAULING, device=device, dtype=dtype)
 

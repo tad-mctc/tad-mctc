@@ -133,8 +133,23 @@ def COV_D3(
     dtype: torch.dtype | None = torch.double,
 ) -> Tensor:
     """
-    Covalent radii (taken from Pyykko and Atsumi, Chem. Eur. J. 15, 2009,
-    188-197). Values for metals decreased by 10 %.
+    Covalent radii for the D3 coordination number.
+
+    Taken from Pyykko and Atsumi, Chem. Eur. J. 15, 2009, 188-197. Values for
+    metals decreased by 10 %.
+
+    Parameters
+    ----------
+    device : torch.device | None, optional
+        Device to store the tensor on. Defaults to ``None``.
+    dtype : torch.dtype | None, optional
+        Floating point data type of the tensor. Defaults to ``torch.double``.
+
+    Returns
+    -------
+    Tensor
+        Radii in bohr of shape ``(119,)``, indexed by atomic number (index 0 is
+        a dummy entry).
     """
     return build_table(_COV_D3, device=device, dtype=dtype)
 
@@ -320,7 +335,22 @@ def VDW_D3(
     device: torch.device | None = None,
     dtype: torch.dtype | None = torch.double,
 ) -> Tensor:
-    """D3 pairwise van-der-Waals radii (only homoatomic pairs present here)."""
+    """
+    D3 pairwise van-der-Waals radii (only homoatomic pairs present here).
+
+    Parameters
+    ----------
+    device : torch.device | None, optional
+        Device to store the tensor on. Defaults to ``None``.
+    dtype : torch.dtype | None, optional
+        Floating point data type of the tensor. Defaults to ``torch.double``.
+
+    Returns
+    -------
+    Tensor
+        Radii in bohr of shape ``(95,)``, indexed by atomic number (index 0 is a
+        dummy entry).
+    """
     return build_table(_VDW_D3, device=device, dtype=dtype)
 
 
@@ -402,9 +432,22 @@ def VDW_PAIRWISE(
     dtype: torch.dtype | None = torch.double,
 ) -> Tensor:
     """
-    Pair-wise Van-der-Waals radii for ``Z = 0..118`` as a ``(119, 119)`` tensor
-    (``Z = 0..103`` loaded from the packaged data file and ``Z = 104..118``
-    extended via ``mctc-lib``'s covalent-radius rule). Returns a fresh copy the
-    caller may modify.
+    Pair-wise van-der-Waals radii for ``Z = 0..118``.
+
+    The entries for ``Z = 0..103`` are loaded from the packaged data file and
+    those for ``Z = 104..118`` extended via ``mctc-lib``'s covalent-radius rule.
+
+    Parameters
+    ----------
+    device : torch.device | None, optional
+        Device to store the tensor on. Defaults to ``None``.
+    dtype : torch.dtype | None, optional
+        Floating point data type of the tensor. Defaults to ``torch.double``.
+
+    Returns
+    -------
+    Tensor
+        Fresh copy of the radii, shape ``(119, 119)``, which the caller may
+        modify.
     """
     return build_table(_VDW_PAIRWISE_TABLE, device=device, dtype=dtype)

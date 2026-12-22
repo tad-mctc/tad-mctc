@@ -54,6 +54,11 @@ def is_compile_supported() -> bool:
     safe to call from code that is itself traced under
     ``torch.compile(fullgraph=True)`` -- it is meant for deciding, ahead of
     time, whether to attempt compiling at all.
+
+    Returns
+    -------
+    bool
+        ``True`` if ``torch.compile`` can be used.
     """
     import torch._dynamo as dynamo  # pylint: disable=protected-access
 
@@ -64,7 +69,14 @@ def is_compile_supported() -> bool:
 
 
 def is_compiling() -> bool:
-    """Whether we are currently being traced by ``torch.compile``."""
+    """
+    Whether we are currently being traced by ``torch.compile``.
+
+    Returns
+    -------
+    bool
+        ``True`` while tracing.
+    """
     return torch.compiler.is_compiling()
 
 
@@ -74,6 +86,11 @@ def has_cxx_compiler() -> bool:
 
     On Windows, that is MSVC's ``cl``, which a plain CI runner does not
     expose (``InvalidCxxCompiler: Compiler: cl is not found``).
+
+    Returns
+    -------
+    bool
+        ``True`` if a compiler was found.
     """
     names = ["cl"] if sys.platform == "win32" else ["c++", "g++", "clang++"]
     return any(shutil.which(name) is not None for name in names)
@@ -86,6 +103,11 @@ def has_python_headers() -> bool:
     TorchInductor and Triton compile generated C/C++ wrappers against
     ``Python.h``; a host with a compiler on ``PATH`` but without Python
     development headers (e.g. ``python3-dev``) fails during compilation.
+
+    Returns
+    -------
+    bool
+        ``True`` if the headers were found.
     """
     candidates: list[Path] = []
     schemes: list[str | None] = [None]
@@ -114,10 +136,13 @@ def get_compile_backend() -> str:
     """
     The ``torch.compile`` backend usable in this environment.
 
-    ``"inductor"`` if both a C++ compiler (:func:`has_cxx_compiler`) and
-    Python C headers (:func:`has_python_headers`) are available, otherwise
-    ``"aot_eager"``, which still traces with Dynamo and runs AOTAutograd
-    without generating C++ code.
+    Returns
+    -------
+    str
+        ``"inductor"`` if both a C++ compiler (:func:`has_cxx_compiler`) and
+        Python C headers (:func:`has_python_headers`) are available, otherwise
+        ``"aot_eager"``, which still traces with Dynamo and runs AOTAutograd
+        without generating C++ code.
     """
     return (
         "inductor"

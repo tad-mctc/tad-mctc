@@ -44,8 +44,10 @@ __all__ = [
 _IndexT = TypeVar("_IndexT", contravariant=True)
 
 ATMSums = tuple[Tensor, Tensor, Tensor | None]
-"""Raw backward sums ``(du, we, wx)`` matching the shape of ``(u, g, z)``;
-``wx`` is ``None`` when undamped."""
+"""
+Raw backward sums ``(du, we, wx)`` matching the shape of ``(u, g, z)``;
+``wx`` is ``None`` when undamped.
+"""
 
 
 class ATMBackend(Protocol[_IndexT]):
@@ -62,7 +64,31 @@ class ATMBackend(Protocol[_IndexT]):
         *,
         fuse: bool,
     ) -> tuple[Tensor, ATMSums | None]:
-        """Compute per-point ATM energies and optional fused backward sums."""
+        """
+        Compute per-point ATM energies and optional fused backward sums.
+
+        Parameters
+        ----------
+        index : _IndexT
+            Index of the triangles.
+        u : Tensor
+            Squared side length of each entry.
+        g : Tensor
+            Strength factor of each entry; triangles with a zero factor are
+            skipped.
+        z : Tensor | None
+            Damping factor of each entry, ``None`` for no damping.
+        coefficient : float
+            Coefficient ``b`` of the damping ``1 / (1 + b z z z)``.
+        fuse : bool
+            Also form the sums of the backward pass for weights of one.
+
+        Returns
+        -------
+        tuple[Tensor, ATMSums | None]
+            Energy of every point, and the backward sums, or ``None`` if they
+            were not requested or the backend cannot form them here.
+        """
 
     def backward(
         self,
@@ -74,12 +100,49 @@ class ATMBackend(Protocol[_IndexT]):
         grad: Tensor,
         /,
     ) -> ATMSums:
-        """Compute per-entry backward sums for point weights ``grad``."""
+        """
+        Compute per-entry backward sums for point weights ``grad``.
+
+        Parameters
+        ----------
+        index : _IndexT
+            Index of the triangles.
+        u : Tensor
+            Squared side length of each entry.
+        g : Tensor
+            Strength factor of each entry; triangles with a zero factor are
+            skipped.
+        z : Tensor | None
+            Damping factor of each entry, ``None`` for no damping.
+        coefficient : float
+            Coefficient ``b`` of the damping ``1 / (1 + b z z z)``.
+        grad : Tensor
+            Weight of each point, i.e., the cotangent of its energy.
+
+        Returns
+        -------
+        ATMSums
+            The sums ``(du, we, wx)`` of each entry.
+        """
 
 
 def cbrt_scale(coefficient: float) -> float:
-    """Real signed cube root of the damping coefficient ``b``, folded into
-    ``z`` so kernels damp by ``1 / (1 + z z z)`` without a multiplication."""
+    """
+    Real signed cube root of the damping coefficient ``b``.
+
+    It is folded into ``z`` so kernels damp by ``1 / (1 + z z z)`` without a
+    multiplication.
+
+    Parameters
+    ----------
+    coefficient : float
+        The damping coefficient ``b``.
+
+    Returns
+    -------
+    float
+        The scale of ``z``.
+    """
     return math.copysign(abs(coefficient) ** (1.0 / 3.0), coefficient)
 
 
@@ -91,15 +154,51 @@ def pack_csr_factors(
     *,
     need_inv_u: bool = True,
 ) -> Tensor:
-    """Pack CSR factors ``(u, g, z, 1 / u)`` into ``(n_entry, 4)`` so CSR
-    kernels read a side from one place with the damping coefficient folded
-    into ``z``."""
+    """
+    Pack the factors ``(u, g, z, 1 / u)`` of the CSR entries.
+
+    CSR kernels thereby read a side from one place, with the damping coefficient
+    folded into ``z``.
+
+    Parameters
+    ----------
+    u : Tensor
+        Squared side lengths of shape ``(n_entry,)``.
+    g : Tensor
+        Strength factors of shape ``(n_entry,)``.
+    z : Tensor | None
+        Damping factors of shape ``(n_entry,)``, ``None`` for no damping.
+    coefficient : float
+        Coefficient ``b`` of the damping.
+    need_inv_u : bool, optional
+        Whether the kernel reads ``1 / u``; otherwise the last column repeats
+        ``u``. Defaults to ``True``.
+
+    Returns
+    -------
+    Tensor
+        The packed factors, shape ``(n_entry, 4)``.
+    """
     z_col = u if z is None else z * cbrt_scale(coefficient)
     inv_u = 1.0 / u if need_inv_u else u
     return torch.stack([u, g, z_col, inv_u], dim=1)
 
 
 def unpack_csr_sums(sums: Tensor, *, damped: bool) -> ATMSums:
-    """Unpack packed CSR backward sums ``(n_entry, 2 | 3)`` into
-    ``(du, we, wx)`` column views."""
+    """
+    Split the packed backward sums of the CSR entries into columns.
+
+    Parameters
+    ----------
+    sums : Tensor
+        Packed sums of shape ``(n_entry, 2)``, or ``(n_entry, 3)`` with damping.
+    damped : bool
+        Whether the sums hold the column of the damping.
+
+    Returns
+    -------
+    ATMSums
+        Views ``(du, we, wx)`` of the columns, with ``wx`` being ``None``
+        without damping.
+    """
     return sums[:, 0], sums[:, 1], sums[:, 2] if damped else None

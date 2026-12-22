@@ -277,9 +277,11 @@ def _parse_lattice_value(value: str, dd: DD, fileobj: IO[Any]) -> Tensor:
 
 
 def _parse_pbc_value(value: str, fileobj: IO[Any]) -> list[bool]:
-    """Parse a ``pbc="..."`` value into 3 booleans, mirroring mctc-lib's
+    """
+    Parse a ``pbc="..."`` value into 3 booleans, mirroring mctc-lib's
     ``parse_pbc`` (Fortran list-directed logical input: a token starting
-    with ``t``/``T`` is true, ``f``/``F`` is false)."""
+    with ``t``/``T`` is true, ``f``/``F`` is false).
+    """
     tokens = _strip_list_delims(value).split()
     if len(tokens) != 3:
         raise FormatErrorXYZ(
@@ -362,10 +364,12 @@ def _parse_extxyz_header(
 def _parse_extxyz_atom(
     line: str, header: _ExtxyzHeader, fileobj: IO[Any]
 ) -> tuple[int, float, float, float]:
-    """Parse one Extended XYZ atom line according to the column layout
+    """
+    Parse one Extended XYZ atom line according to the column layout
     from :func:`_parse_properties_spec`, mirroring mctc-lib's
     ``read_extxyz_atom``: exactly ``header.ncols`` whitespace-separated
-    tokens must be present, no more, no fewer."""
+    tokens must be present, no more, no fewer.
+    """
     tokens = line.split()
     if len(tokens) != header.ncols:
         raise FormatErrorXYZ(
@@ -505,6 +509,9 @@ def read_xyz_fileobj(
         If ``True`` and the file contains a single non-periodic frame, add a
         leading batch dimension of size 1 so single-frame and multi-frame
         structures have uniform rank. Defaults to ``False``.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------
@@ -656,11 +663,21 @@ def read_xyz_qm9_fileobj(
         Floating point data type of the tensor. Defaults to `None`.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------
     Structure
         Atomic numbers and positions (shape ``(nat, 3)``, bohr).
+
+    Raises
+    ------
+    EmptyFileError
+        The file is empty.
+    FormatErrorXYZ
+        The file does not conform with the expected format.
     """
     line: list[str]
     natoms_line: str

@@ -51,20 +51,26 @@ __all__ = [
 _CHUNK_CPU = 65_536
 _CHUNK_GPU = 262_144
 _CHUNK_COMPILED = 1 << 20
-"""Candidates per chunk: on a CPU, on a GPU (smaller chunks are bound by
+"""
+Candidates per chunk: on a CPU, on a GPU (smaller chunks are bound by
 their kernel launches), and under ``torch.compile``, which unrolls the walk
-over the chunks into its graph."""
+over the chunks into its graph.
+"""
 
 _TILE_TRIPLE_VOLUME = TILE_SIZE**3
 
 IndexTensors = tuple[Tensor | None, ...]
-"""Flat index tensor tuple passed through ``_TriangleReduce``. Invariant:
-slot ``0`` is always a non-``None`` :class:`Tensor` on the index device."""
+"""
+Flat index tensor tuple passed through ``_TriangleReduce``. Invariant:
+slot ``0`` is always a non-``None`` :class:`Tensor` on the index device.
+"""
 
 
 class _WalkSpec(Protocol):
-    """Read-only view of :class:`~tad_mctc.neighbor.trisum._Spec` fields
-    consumed by index walkers."""
+    """
+    Read-only view of :class:`~tad_mctc.neighbor.trisum._Spec` fields
+    consumed by index walkers.
+    """
 
     @property
     def fn(self) -> Callable[..., Any]:
@@ -135,9 +141,11 @@ class _PreparedIndex:
 
 
 class _Index(NamedTuple):
-    """The tensors of a :class:`Triangles` index (`code` ``None`` for a
+    """
+    The tensors of a :class:`Triangles` index (`code` ``None`` for a
     molecule), passed to ``_TriangleReduce`` as flat inputs so ``vmap`` maps
-    stacked indices of several systems."""
+    stacked indices of several systems.
+    """
 
     first: Tensor
     centre: Tensor
@@ -148,9 +156,11 @@ class _Index(NamedTuple):
 
 
 class _TileIndex(NamedTuple):
-    """The tensors of a materialized :class:`TileTriangles` index, passed as
+    """
+    The tensors of a materialized :class:`TileTriangles` index, passed as
     flat inputs to ``_TriangleReduce`` so ``vmap`` and ``torch.compile``
-    trace through fixed-shape tile chunks with zero candidate decoding."""
+    trace through fixed-shape tile chunks with zero candidate decoding.
+    """
 
     ab: Tensor
     ac: Tensor
@@ -225,7 +235,23 @@ def _unpack_tile_index(tensors: IndexTensors) -> _TileIndex:
 
 
 def mask_candidates(valid: Tensor, values: Tensor, fill: float = 0.0) -> Tensor:
-    """Replace invalid leading candidate rows of `values` with `fill`."""
+    """
+    Replace invalid leading candidate rows of `values` with `fill`.
+
+    Parameters
+    ----------
+    valid : Tensor
+        Boolean mask of shape ``(n,)``.
+    values : Tensor
+        Values of the candidates, shape ``(n, ...)``.
+    fill : float, optional
+        Value of the invalid rows. Defaults to ``0.0``.
+
+    Returns
+    -------
+    Tensor
+        The masked values, same shape as ``values``.
+    """
     mask = valid.view(-1, *([1] * (values.dim() - 1)))
     return torch.where(mask, values, fill)
 
@@ -237,8 +263,10 @@ def _walk_csr(
     point: tuple[Tensor, ...],
     globals_: tuple[Tensor, ...],
 ) -> tuple[Tensor, ...]:
-    """Chunked reduction over CSR :class:`Triangles` candidates: fixed-shape
-    under transforms/compile, and compacted in place when eager without grad."""
+    """
+    Chunked reduction over CSR :class:`Triangles` candidates: fixed-shape
+    under transforms/compile, and compacted in place when eager without grad.
+    """
     index = _unpack_csr_index(raw_index)
     n_entry_slots = index.centre.shape[-1]
     compact = spec.eager
@@ -326,10 +354,12 @@ def _walk_tiles(
     point: tuple[Tensor, ...],
     globals_: tuple[Tensor, ...],
 ) -> tuple[Tensor, ...]:
-    """Chunked reduction over materialized 8x8x8 tile triples (zero candidate
+    """
+    Chunked reduction over materialized 8x8x8 tile triples (zero candidate
     decoding). Passes flattened ``(k * 512, *tail)`` side/vertex tensors to
     ``spec.fn`` so every formula written for :class:`Triangles` works
-    unchanged, then reduces over the broadcast tile axes before scattering."""
+    unchanged, then reduces over the broadcast tile axes before scattering.
+    """
     index = _unpack_tile_index(raw_index)
     n_tp = int(index.pair_mask.shape[0])
     in_place = spec.eager and not torch.is_grad_enabled()
@@ -507,7 +537,33 @@ def prepare_index(
     params: Sequence[Tensor],
     chunk: int | None,
 ) -> _PreparedIndex:
-    """Validate devices/shapes and pack `triangles` into flat walker tensors."""
+    """
+    Validate the inputs of a triangle sum and prepare its index.
+
+    Parameters
+    ----------
+    triangles : Triangles | TileTriangles
+        Index of the triangles.
+    entry : Sequence[Tensor]
+        Values per entry of the index.
+    point : Sequence[Tensor]
+        Values per point.
+    params : Sequence[Tensor]
+        Other tensors of the formula.
+    chunk : int | None
+        Candidates per chunk, ``None`` for the default of the device.
+
+    Returns
+    -------
+    _PreparedIndex
+        Flat index tensors and the walker that enumerates them.
+
+    Raises
+    ------
+    ValueError
+        A tensor is on another device or has the wrong leading shape, or
+        ``chunk`` is smaller than one.
+    """
     device = triangles.device
     _check_devices(device, entry, point, params)
     resolved_chunk = _resolve_chunk(device, chunk)

@@ -289,9 +289,13 @@ def read_turbomole_fileobj(
     device : :class:`torch.device` | None, optional
         Device to store the tensor on. Defaults to `None`.
     dtype : :class:`torch.dtype` | None, optional
-        Floating point data type of the tensor. Defaults to `None`.
+        Floating point data type of the tensor. Defaults to `None`, which
+        resolves to ``torch.double``.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------

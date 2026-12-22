@@ -84,7 +84,21 @@ _REDUCE_TOL = 1e-12
 
 
 def check_cutoff(cutoff: float, name: str = "cutoff") -> None:
-    """Reject boolean, non-numeric, non-finite, or negative distance radii."""
+    """
+    Check that a distance radius is finite and non-negative.
+
+    Parameters
+    ----------
+    cutoff : float
+        The radius.
+    name : str, optional
+        Name of the argument, for the error message. Defaults to ``"cutoff"``.
+
+    Raises
+    ------
+    ValueError
+        The radius is boolean, non-numeric, non-finite, or negative.
+    """
     if (
         isinstance(cutoff, bool)
         or not isinstance(cutoff, (int, float))
@@ -189,6 +203,18 @@ def active_metric(a_act: Tensor, periodic: Tensor) -> Tensor:
     every non-periodic axis, so ``G`` is symmetric positive definite iff the
     active rows are linearly independent, regardless of zero or placeholder
     inactive rows.
+
+    Parameters
+    ----------
+    a_act : Tensor
+        Active lattice rows with inactive rows zeroed, shape ``(..., 3, 3)``.
+    periodic : Tensor
+        Boolean periodicity mask, shape ``(3,)`` or ``(..., 3)``.
+
+    Returns
+    -------
+    Tensor
+        Metric of shape ``(..., 3, 3)``.
     """
     inactive = (~periodic).to(dtype=a_act.dtype)
     return a_act @ a_act.mT + torch.diag_embed(inactive)
@@ -325,8 +351,10 @@ def _validate_active_lattice(
 
 
 def _can_offload_lattice_to_cpu(device: torch.device) -> bool:
-    """Whether small `(..., 3, 3)` lattice reduction should run on CPU to
-    avoid hundreds of tiny GPU kernel launches and per-sweep syncs."""
+    """
+    Whether small `(..., 3, 3)` lattice reduction should run on CPU to
+    avoid hundreds of tiny GPU kernel launches and per-sweep syncs.
+    """
     return (
         device.type not in ("cpu", "meta")
         and not is_compiling()
@@ -390,8 +418,10 @@ def _cell_from_validated(
     periodic: Tensor,
     dtype: torch.dtype,
 ) -> ActiveCell:
-    """Build an :class:`ActiveCell` from a validated active lattice in one
-    Gram-metric inversion."""
+    """
+    Build an :class:`ActiveCell` from a validated active lattice in one
+    Gram-metric inversion.
+    """
     inv_metric = torch.linalg.inv(metric)
     pinv = a_act64.mT @ inv_metric
     diag_inv = inv_metric.diagonal(dim1=-2, dim2=-1)
@@ -418,16 +448,22 @@ class ActiveCell(NamedTuple):
     """Active lattice rows with inactive rows zeroed, ``(..., 3, 3)``."""
 
     pinv: Tensor
-    """Active-subspace pseudoinverse ``(G^{-1} A_act)^T`` in ``float64``,
-    ``(..., 3, 3)``."""
+    """
+    Active-subspace pseudoinverse ``(G^{-1} A_act)^T`` in ``float64``,
+    ``(..., 3, 3)``.
+    """
 
     spacing: Tensor
-    """Interplanar spacing ``1 / sqrt(inv(G)[..., k, k])`` in ``float64``,
-    ``(..., 3)``."""
+    """
+    Interplanar spacing ``1 / sqrt(inv(G)[..., k, k])`` in ``float64``,
+    ``(..., 3)``.
+    """
 
     inv_spacing: Tensor
-    """Inverse interplanar spacing ``sqrt(inv(G)[..., k, k])`` in ``float64``,
-    zeroed on inactive axes, ``(..., 3)``."""
+    """
+    Inverse interplanar spacing ``sqrt(inv(G)[..., k, k])`` in ``float64``,
+    zeroed on inactive axes, ``(..., 3)``.
+    """
 
     covolume: Tensor
     """Active-subspace covolume ``sqrt(det(G))`` in ``float64``, ``(...)``."""
@@ -439,12 +475,29 @@ class ActiveCell(NamedTuple):
     @torch.no_grad()
     def from_lattice(cls, lattice: Tensor, periodic: Tensor) -> ActiveCell:
         """
-        Validate ``lattice``/``periodic`` shapes and active linear independence
-        and build an :class:`ActiveCell` from one Gram-metric inversion.
+        Validate a cell and compute its geometry from one Gram-metric inversion.
 
         Left-handed cells and 0D/1D/2D cells with zero or placeholder inactive
         rows are accepted as long as the active periodic rows are linearly
         independent with non-degenerate covolume.
+
+        Parameters
+        ----------
+        lattice : Tensor
+            Lattice vectors as rows, shape ``(..., 3, 3)``.
+        periodic : Tensor
+            Boolean periodicity mask, shape ``(3,)`` or ``(..., 3)``.
+
+        Returns
+        -------
+        ActiveCell
+            The validated cell.
+
+        Raises
+        ------
+        RuntimeError
+            A shape is wrong, or the active lattice vectors are not finite and
+            linearly independent.
         """
         a_act64, metric, det_g = _validate_active_lattice(lattice, periodic)
         return _cell_from_validated(
@@ -457,9 +510,29 @@ class ActiveCell(NamedTuple):
         cls, lattice: Tensor, periodic: Tensor
     ) -> tuple[ActiveCell, Tensor]:
         """
-        Validate ``lattice``/``periodic``, size-reduce the active basis via
-        :func:`reduce_basis`, and return ``(reduced_cell, transform)`` with a
-        single Gram-metric inversion on the reduced basis.
+        Validate a cell and size-reduce its active basis.
+
+        Reduces via :func:`reduce_basis`, with a single Gram-metric inversion on
+        the reduced basis.
+
+        Parameters
+        ----------
+        lattice : Tensor
+            Lattice vectors as rows, shape ``(..., 3, 3)``.
+        periodic : Tensor
+            Boolean periodicity mask, shape ``(3,)`` or ``(..., 3)``.
+
+        Returns
+        -------
+        tuple[ActiveCell, Tensor]
+            The reduced cell and the unimodular transformation to it, shape
+            ``(..., 3, 3)``.
+
+        Raises
+        ------
+        RuntimeError
+            A shape is wrong, or the active lattice vectors are not finite and
+            linearly independent.
         """
         orig_device = lattice.device
         offload = (
@@ -490,7 +563,21 @@ class ActiveCell(NamedTuple):
         return cell, transform
 
     def slice_batch(self, start: int, stop: int) -> ActiveCell:
-        """Return the batch slice ``[start:stop]`` along dimension 0."""
+        """
+        Select consecutive cells of a batch.
+
+        Parameters
+        ----------
+        start : int
+            First cell.
+        stop : int
+            End of the range (exclusive).
+
+        Returns
+        -------
+        ActiveCell
+            The cells ``[start:stop]`` along dimension 0.
+        """
         periodic = (
             self.periodic[start:stop]
             if self.periodic.ndim > 1
@@ -506,7 +593,24 @@ class ActiveCell(NamedTuple):
         )
 
     def rings(self, cutoff: float) -> Tensor:
-        """Image rings along each axis from precomputed interplanar spacings."""
+        """
+        Image rings along each axis from precomputed interplanar spacings.
+
+        Parameters
+        ----------
+        cutoff : float
+            Real-space cutoff.
+
+        Returns
+        -------
+        Tensor
+            Integer rings of shape ``(..., 3)``, zero along inactive axes.
+
+        Raises
+        ------
+        ValueError
+            The number of rings exceeds the integer range.
+        """
         extent = cutoff / self.spacing
         return torch.ceil(_checked_active_extent(extent, self.periodic)).long()
 
@@ -516,11 +620,39 @@ class ActiveCell(NamedTuple):
 
         An atom sitting right at a periodic boundary can have a real neighbour
         arbitrarily close on the other side of it, however small ``cutoff`` is.
+
+        Parameters
+        ----------
+        cutoff : float
+            Real-space cutoff.
+
+        Returns
+        -------
+        Tensor
+            Integer rings of shape ``(..., 3)``, zero along inactive axes.
+
+        Raises
+        ------
+        ValueError
+            The number of rings exceeds the integer range.
         """
         return torch.maximum(self.rings(cutoff), self.periodic.long())
 
     def wrap(self, positions: Tensor) -> tuple[Tensor, Tensor]:
-        """Fold ``positions`` into the central cell using cached geometry."""
+        """
+        Fold ``positions`` into the central cell using cached geometry.
+
+        Parameters
+        ----------
+        positions : Tensor
+            Cartesian coordinates of shape ``(..., nat, 3)``.
+
+        Returns
+        -------
+        tuple[Tensor, Tensor]
+            The wrapped positions, and the integer cell offset that was added to
+            each atom.
+        """
         return _wrap_with_pinv(positions, self.a_act, self.periodic, self.pinv)
 
 

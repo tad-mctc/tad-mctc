@@ -209,7 +209,7 @@ def _pairs_within_radii(
 ) -> tuple[Tensor, Tensor, Tensor]:
     """
     Pairs of atoms within their radii and the image shift of the second
-    atom (zero for a molecule)
+    atom (zero for a molecule).
     """
     if radii.shape != structure.numbers.shape:
         raise ValueError(

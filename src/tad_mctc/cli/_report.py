@@ -119,7 +119,19 @@ class Timings:
 
     @contextlib.contextmanager
     def stage(self, label: str) -> Generator[None, None, None]:
-        """Time the ``with`` block under ``label``."""
+        """
+        Time the ``with`` block under ``label``.
+
+        Parameters
+        ----------
+        label : str
+            Name of the step.
+
+        Yields
+        ------
+        None
+            Nothing; the time is recorded on exit.
+        """
         if not self.enabled:
             yield
             return
@@ -154,15 +166,25 @@ class Timings:
             print(f"\r{done}", file=self._stream)
 
     def report(self, stream: TextIO | None = None) -> None:
-        """Print the recorded steps as an aligned table, with a total row."""
+        """
+        Print the recorded steps as an aligned table, with a total row.
+
+        Parameters
+        ----------
+        stream : TextIO | None, optional
+            Stream to print to. Defaults to ``None``, which resolves to
+            ``sys.stdout``.
+        """
         if not self.enabled or not self._entries:
             return
         print_timings(self._entries, stream=stream)
 
 
 def _format_integers(values: Tensor) -> str:
-    """A charge or unpaired-electron count, one value per frame of a
-    batch unless all frames share it."""
+    """
+    A charge or unpaired-electron count, one value per frame of a
+    batch unless all frames share it.
+    """
     if values.numel() == 1:
         return f"{values.item():.0f}"
     return " ".join(f"{v:.0f}" for v in values.flatten().tolist())
@@ -171,8 +193,22 @@ def _format_integers(values: Tensor) -> str:
 def print_system_info(
     path: str, structure: Structure, *, stream: TextIO | None = None
 ) -> None:
-    """Print summary of the structure: path, frames, atoms, formula, charge,
-    unpaired electrons, and periodicity."""
+    """
+    Print a summary of the structure.
+
+    It lists the path, frames, atoms, formula, charge, unpaired electrons, and
+    periodicity.
+
+    Parameters
+    ----------
+    path : str
+        Path or label of the structure.
+    structure : Structure
+        Single or batched structure.
+    stream : TextIO | None, optional
+        Stream to print to. Defaults to ``None``, which resolves to
+        ``sys.stdout``.
+    """
     out = sys.stdout if stream is None else stream
     numbers = structure.numbers
 
@@ -198,8 +234,22 @@ def print_system_info(
 
 
 def describe_atom(numbers: Tensor, index: Tensor) -> str:
-    """Name the atom at ``index``, ``(frame, atom)`` for a batch, one-based
-    as in the structure file."""
+    """
+    Name an atom by its one-based position, as in the structure file.
+
+    Parameters
+    ----------
+    numbers : Tensor
+        Atomic numbers of shape ``(nat,)`` or ``(nframes, nat)``.
+    index : Tensor
+        Zero-based index of the atom, ``(atom,)`` or ``(frame, atom)`` for a
+        batch.
+
+    Returns
+    -------
+    str
+        Position and element symbol of the atom.
+    """
     position = index.tolist()
     symbol = pse.Z2S[int(numbers[tuple(position)])]
     if len(position) == 1:
@@ -214,8 +264,22 @@ def print_native_build(
     num_threads: int | None = None,
     stream: TextIO | None = None,
 ) -> None:
-    """Print how the run obtained the native CPU extension and the thread
-    count active during the run."""
+    """
+    Print how the run obtained the native CPU extension.
+
+    The thread count active during the run is printed as well.
+
+    Parameters
+    ----------
+    info : NativeBuildInfo
+        Origin and build options of the extension.
+    num_threads : int | None, optional
+        Thread count active during the run. Defaults to ``None``, which resolves
+        to the current one.
+    stream : TextIO | None, optional
+        Stream to print to. Defaults to ``None``, which resolves to
+        ``sys.stdout``.
+    """
     out = sys.stdout if stream is None else stream
     if info.origin == "jit":
         origin = "compiled on first use (JIT), " + (
@@ -251,8 +315,10 @@ def print_native_build(
 def _print_results(
     cn_name: str, cn: Tensor, structure: Structure, *, stream: TextIO
 ) -> None:
-    """Print summary statistics of the computed coordination number over real
-    atoms."""
+    """
+    Print summary statistics of the computed coordination number over real
+    atoms.
+    """
     is_real = real_atoms(structure.numbers)
     real_cn = cn[is_real]
 
@@ -302,7 +368,17 @@ def _print_neighborlist(nbl: NeighborList, *, stream: TextIO) -> None:
 def print_timings(
     entries: Sequence[tuple[str, float]], stream: TextIO | None = None
 ) -> None:
-    """Print ``(label, seconds)`` entries as an aligned table with a total row."""
+    """
+    Print timings as an aligned table with a total row.
+
+    Parameters
+    ----------
+    entries : Sequence[tuple[str, float]]
+        ``(label, seconds)`` of each step.
+    stream : TextIO | None, optional
+        Stream to print to. Defaults to ``None``, which resolves to
+        ``sys.stdout``.
+    """
     if not entries:
         return
 
@@ -329,7 +405,17 @@ def print_timings(
 
 
 def render_report(report: RunReport, stream: TextIO | None = None) -> None:
-    """Render all sections of a :class:`RunReport` to ``stream``."""
+    """
+    Print all sections of a :class:`RunReport`.
+
+    Parameters
+    ----------
+    report : RunReport
+        Result of :func:`run`.
+    stream : TextIO | None, optional
+        Stream to print to. Defaults to ``None``, which resolves to
+        ``sys.stdout``.
+    """
     out = sys.stdout if stream is None else stream
     print_system_info(report.source, report.structure, stream=out)
     if report.native_build is not None:

@@ -388,12 +388,12 @@ def eighb(
 
     Parameters
     ----------
-    a : array_like
+    a : Tensor
         Real symmetric matrix whose eigen-values/vectors will be computed.
-    b : array_like
+    b : Tensor | None, optional
         Complementary positive definite real symmetric matrix for the
         generalised eigenvalue problem.
-    scheme : str, optional
+    scheme : {"chol", "lowd"}, optional
         Scheme to convert generalised eigenvalue problems to standard ones.
         Options are:
 
@@ -401,15 +401,15 @@ def eighb(
         - "lowd": Löwdin orthogonalisation.
 
         Has no effect on solving standard problems.
-    broadening_method : str, optional
-        Broadening method to used. Options are:
+    broadening_method : {"cond", "lorn", "none"} | None, optional
+        Broadening method to use. Options are:
 
         - "cond": conditional broadening. [DEFAULT='cond']
         - "lorn": Lorentzian broadening.
         - "none": broadening path with the broadening disabled, kept only
           for debugging/testing against the ``None`` fast path below.
         - None: no broadening (uses `torch.linalg.eigh`).
-    factor : float, optional
+    factor : Tensor | float, optional
         The degree of broadening (broadening factor). [Default=1E-12]
     sort_out : bool, optional
         If True, eigen-vector/value tensors are reordered so that
@@ -423,7 +423,7 @@ def eighb(
         If True, `b` is assumed to be positive definite already and the
         identity-padding of its zero-padded rows/columns is skipped.
         [DEFAULT=False]
-    l_inv : array_like, optional
+    l_inv : Tensor | None, optional
         Precomputed inverse of the lower Cholesky factor of the metric
         (see :func:`inv_cholesky_factor`), used instead of `b` to solve the
         generalised eigenvalue problem with the Cholesky scheme. As the
@@ -434,10 +434,14 @@ def eighb(
 
     Returns
     -------
-    w : ndarray
-        The eigenvalues, in ascending order.
-    v : ndarray
-        The eigenvectors.
+    tuple[Tensor, Tensor]
+        The eigenvalues, in ascending order, and the eigenvectors.
+
+    Raises
+    ------
+    ValueError
+        The broadening method or the scheme is unknown, both `b` and `l_inv` are
+        given, or `l_inv` is used with another scheme than "chol".
 
     Notes
     -----

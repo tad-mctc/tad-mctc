@@ -103,6 +103,8 @@ def safe_divide(
     eps : Tensor | float | int | None, optional
         Value added to the denominator. Defaults to `None`, which resolves to
         `torch.finfo(x.dtype).eps`.
+    **kwargs : Any
+        Additional arguments of :func:`torch.divide`.
 
     Returns
     -------
@@ -132,6 +134,8 @@ def safe_reciprocal(
     eps : Tensor | float | int | None, optional
         Value added to the denominator. Defaults to `None`, which resolves to
         `torch.finfo(x.dtype).eps`.
+    **kwargs : Any
+        Additional arguments of :func:`torch.reciprocal`.
 
     Returns
     -------

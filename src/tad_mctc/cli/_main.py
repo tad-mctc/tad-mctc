@@ -156,9 +156,11 @@ def _evaluate(
     label: str,
     timings: Timings,
 ) -> Tensor:
-    """Call ``func(structure, pairs)`` as the step ``label``. With
+    """
+    Call ``func(structure, pairs)`` as the step ``label``. With
     ``compile=True``, ``func`` goes through ``torch.compile(fullgraph=True)``
-    and the first call, which traces and compiles, is timed separately."""
+    and the first call, which traces and compiles, is timed separately.
+    """
     if not config.compile:
         with timings.stage(label):
             return func(structure, pairs)
@@ -216,8 +218,21 @@ def _evaluate_cn(
 
 @contextlib.contextmanager
 def torch_threads(n_threads: int | None) -> Generator[None, None, None]:
-    """Run the ``with`` block with ``n_threads`` intra-op threads, then
-    restore the previous count."""
+    """
+    Run the ``with`` block with a given number of intra-op threads.
+
+    The previous count is restored afterwards.
+
+    Parameters
+    ----------
+    n_threads : int | None
+        Number of threads, ``None`` to keep the current one.
+
+    Yields
+    ------
+    None
+        Nothing.
+    """
     if n_threads is None:
         yield
         return
@@ -231,7 +246,25 @@ def torch_threads(n_threads: int | None) -> Generator[None, None, None]:
 
 
 def parse_config(argv: list[str] | None = None) -> RunConfig:
-    """Parse and validate CLI arguments into a :class:`RunConfig`."""
+    """
+    Parse and validate CLI arguments into a :class:`RunConfig`.
+
+    Parameters
+    ----------
+    argv : list[str] | None, optional
+        Command line arguments. Defaults to ``None``, which resolves to
+        ``sys.argv[1:]``.
+
+    Returns
+    -------
+    RunConfig
+        The validated configuration.
+
+    Raises
+    ------
+    SystemExit
+        The arguments are invalid, or ``--cuda`` is given without a CUDA device.
+    """
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -259,7 +292,29 @@ def parse_config(argv: list[str] | None = None) -> RunConfig:
 
 
 def run(config: RunConfig, *, live_stream: TextIO | None = None) -> RunReport:
-    """Execute a CLI run described by ``config`` and return a :class:`RunReport`."""
+    """
+    Execute the CLI run described by ``config``.
+
+    Parameters
+    ----------
+    config : RunConfig
+        Configuration of the run.
+    live_stream : TextIO | None, optional
+        Stream on which the steps are reported while they run. Defaults to
+        ``None``, i.e., no live report.
+
+    Returns
+    -------
+    RunReport
+        Structure, results and timings of the run.
+
+    Raises
+    ------
+    RuntimeError
+        CUDA is requested, but no CUDA device is available.
+    StructureError
+        The cold-fusion check is requested and two atoms are too close.
+    """
     if config.cuda and not torch.cuda.is_available():
         raise RuntimeError("--cuda given but no CUDA device is available.")
 
@@ -335,7 +390,23 @@ def run(config: RunConfig, *, live_stream: TextIO | None = None) -> RunReport:
 
 
 def main(argv: list[str] | None = None, *, stream: TextIO | None = None) -> int:
-    """Entry point for the ``tad_mctc`` command line tool."""
+    """
+    Entry point for the ``tad_mctc`` command line tool.
+
+    Parameters
+    ----------
+    argv : list[str] | None, optional
+        Command line arguments. Defaults to ``None``, which resolves to
+        ``sys.argv[1:]``.
+    stream : TextIO | None, optional
+        Stream to print to. Defaults to ``None``, which resolves to
+        ``sys.stdout``.
+
+    Returns
+    -------
+    int
+        Exit code, ``0`` on success.
+    """
     config = parse_config(argv)
     out = sys.stdout if stream is None else stream
     report = run(config, live_stream=out if config.timing else None)

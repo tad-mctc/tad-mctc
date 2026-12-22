@@ -143,7 +143,7 @@ class KPoints(Node):
 
     @property
     def nkpts(self) -> int:
-        """Number of k-points (per structure, including padding)"""
+        """Number of k-points (per structure, including padding)."""
         return self.points.shape[-2]
 
 

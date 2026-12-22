@@ -65,8 +65,10 @@ collections: dict[str, Mapping[str, dict[str, Tensor]]] = {
     "other": other,
     "glu_ala": glu_ala,
 }
-"""Every collection, keyed by collection name, each mapping record ids to
-the fields of one :class:`~tad_mctc.io.structure.Structure`."""
+"""
+Every collection, keyed by collection name, each mapping record ids to
+the fields of one :class:`~tad_mctc.io.structure.Structure`.
+"""
 
 
 V = TypeVar("V")

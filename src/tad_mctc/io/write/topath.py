@@ -46,11 +46,23 @@ def to_structure(
     positions: Tensor | None,
 ) -> Structure:
     """
-    Resolve either a :class:`~tad_mctc.io.structure.Structure` or a raw
-    ``(numbers, positions)`` tensor pair into a validated ``Structure``.
+    Resolve the arguments of a writer into a validated ``Structure``.
 
     Periodic structures pass through intact so each format writer decides
     whether it supports a unit cell (see :func:`require_molecular`).
+
+    Parameters
+    ----------
+    numbers : Structure | Tensor
+        Either a :class:`~tad_mctc.io.structure.Structure` or a tensor of atomic
+        numbers.
+    positions : Tensor | None
+        Atomic positions in bohr if ``numbers`` is a tensor, else ``None``.
+
+    Returns
+    -------
+    Structure
+        The structure to write.
 
     Raises
     ------
@@ -74,7 +86,19 @@ def to_structure(
 
 
 def require_molecular(structure: Structure) -> None:
-    """Reject periodic structures in writers that only emit molecular formats."""
+    """
+    Reject periodic structures in writers of molecular formats.
+
+    Parameters
+    ----------
+    structure : Structure
+        Structure to write.
+
+    Raises
+    ------
+    NotImplementedError
+        The structure has a lattice.
+    """
     if structure.lattice is not None:
         raise NotImplementedError(
             "Writing periodic structures (with a lattice) is not "
@@ -150,13 +174,35 @@ def write_via_buffer(
     **kwargs: Any,
 ) -> None:
     """
-    Render ``structure`` into an in-memory buffer with ``writer_function``
-    before opening ``filepath`` via :func:`open_for_write`.
+    Render a structure in memory before opening the file.
 
     Checking the overwrite policy up front and buffering the rendered output
     ensures that validation or formatting errors never create empty files or
     leave truncated files on disk, while valid empty writes still create or
     truncate the target file cleanly.
+
+    Parameters
+    ----------
+    filepath : PathLike
+        Path of the file to write.
+    writer_function : StructureStreamWriter
+        Writer of the format, called with the buffer.
+    structure : Structure
+        Structure to write.
+    mode : str, optional
+        Mode in which the file is opened. Defaults to ``"w"``.
+    overwrite : bool, optional
+        Whether an existing file may be truncated. Defaults to ``False``.
+    encoding : str, optional
+        Encoding of the file. Defaults to ``"utf-8"``.
+    **kwargs : Any
+        Additional arguments of ``writer_function``.
+
+    Raises
+    ------
+    FileExistsError
+        The file exists, ``mode`` would truncate it and ``overwrite`` is
+        ``False``.
     """
     _check_overwrite(filepath, mode, overwrite)
 

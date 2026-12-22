@@ -381,6 +381,11 @@ def gmres(
     LinearSolveResult
         Solution and diagnostics.
 
+    Raises
+    ------
+    ValueError
+        ``restart`` is not positive, or another option or shape is invalid.
+
     Example
     -------
     >>> import torch

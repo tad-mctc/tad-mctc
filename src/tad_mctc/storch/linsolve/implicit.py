@@ -112,8 +112,10 @@ __all__ = ["implicit_solve"]
 _AuxT = TypeVar("_AuxT")
 
 Method = Literal["cg", "gmres"]
-"""Iterative method used by :func:`implicit_solve` and
-:func:`~tad_mctc.storch.implicit.implicit_root`."""
+"""
+Iterative method used by :func:`implicit_solve` and
+:func:`~tad_mctc.storch.implicit.implicit_root`.
+"""
 
 Linearization = Callable[..., Callable[[Tensor], Tensor]]
 """
@@ -149,7 +151,30 @@ class SolveOptions:
         atol: float | None,
         maxiter: int | None,
     ) -> SolveOptions | None:
-        """Return overridden options for derivative solves, or ``None``."""
+        """
+        Options of the derivative solves.
+
+        Every argument that is ``None`` keeps the option of the primal solve.
+
+        Parameters
+        ----------
+        rtol : float | None
+            Relative tolerance.
+        atol : float | None
+            Absolute tolerance.
+        maxiter : int | None
+            Limit of the number of iterations.
+
+        Returns
+        -------
+        SolveOptions | None
+            The overridden options, or ``None`` if nothing is overridden.
+
+        Raises
+        ------
+        ValueError
+            The iteration limit is negative.
+        """
         if maxiter is not None and maxiter < 0:
             raise ValueError(
                 f"The derivative iteration limit ({maxiter}) is negative."
@@ -184,14 +209,42 @@ def _transpose(matvec: Operator) -> Operator:
 
 
 def vmapped(fn: Operator, dims: tuple[Any, ...]) -> Operator:
-    """Operator acting on a leading ``vmap`` dimension of its arguments."""
+    """
+    Operator acting on a leading ``vmap`` dimension of its arguments.
+
+    Parameters
+    ----------
+    fn : Operator
+        Operator ``fn(x, *params)``.
+    dims : tuple[Any, ...]
+        Batch dimension of each parameter, ``None`` for unmapped ones.
+
+    Returns
+    -------
+    Operator
+        The operator mapped over the leading dimension of ``x``.
+    """
     return torch.vmap(fn, in_dims=(0, *dims))
 
 
 def vmapped_optional(
     fn: Operator | None, dims: tuple[Any, ...]
 ) -> Operator | None:
-    """Map an optional operator over ``dims``, preserving ``None``."""
+    """
+    Map an optional operator over ``dims``, preserving ``None``.
+
+    Parameters
+    ----------
+    fn : Operator | None
+        Operator ``fn(x, *params)``, or ``None``.
+    dims : tuple[Any, ...]
+        Batch dimension of each parameter, ``None`` for unmapped ones.
+
+    Returns
+    -------
+    Operator | None
+        The mapped operator, or ``None`` if there is none.
+    """
     if fn is None:
         return None
 
@@ -245,10 +298,40 @@ class Solver(Protocol):
         x0: Tensor | None,
         options: SolveOptions,
     ) -> LinearSolveResult:
-        """Run the detached numerical solve."""
+        """
+        Run the detached numerical solve.
+
+        Parameters
+        ----------
+        rhs : Tensor
+            Right-hand side.
+        params : tuple[Any, ...]
+            Additional arguments of the operator.
+        x0 : Tensor | None
+            Initial guess, ``None`` for the default of the method.
+        options : SolveOptions
+            Numerical options.
+
+        Returns
+        -------
+        LinearSolveResult
+            Solution and diagnostics, without derivatives.
+        """
 
     def batched(self, dims: tuple[Any, ...]) -> Solver:
-        """Return a solver whose operators are ``vmap``-ped over ``dims``."""
+        """
+        Return a solver whose operators are ``vmap``-ped over ``dims``.
+
+        Parameters
+        ----------
+        dims : tuple[Any, ...]
+            Batch dimension of each parameter, ``None`` for unmapped ones.
+
+        Returns
+        -------
+        Solver
+            The mapped solver.
+        """
 
 
 class _ImplicitSpec(Protocol):
@@ -306,8 +389,10 @@ def _param_vjp(
     *,
     negate: bool = False,
 ) -> list[Tensor | None]:
-    """Pull ``cotangent`` back through ``fn(fixed, *params)`` into ``params``
-    at ``index``."""
+    """
+    Pull ``cotangent`` back through ``fn(fixed, *params)`` into ``params``
+    at ``index``.
+    """
     grads: list[Tensor | None] = [None] * len(params)
     if len(index) == 0:
         return grads
@@ -327,8 +412,10 @@ def _param_jvp(
     params: tuple[Any, ...],
     params_dot: tuple[Tensor | None, ...],
 ) -> Tensor | None:
-    """Directional derivative of ``fn(fixed, *params)`` along ``params_dot``,
-    or ``None`` when no differentiable parameter carries a tangent."""
+    """
+    Directional derivative of ``fn(fixed, *params)`` along ``params_dot``,
+    or ``None`` when no differentiable parameter carries a tangent.
+    """
     active = [
         (i, p, t)
         for i, (p, t) in enumerate(zip(params, params_dot))
@@ -463,7 +550,31 @@ def attach_implicit(
     *,
     rhs: Tensor | None = None,
 ) -> Tensor:
-    """Attach implicit derivatives defined by ``spec`` to a detached solution."""
+    """
+    Attach implicit derivatives to a detached solution.
+
+    Parameters
+    ----------
+    solution : Tensor
+        Solution of the equation, found by any solver.
+    spec : _ImplicitSpec
+        The equation and the solvers of its response equations.
+    params : tuple[Any, ...]
+        Arguments of the equation.
+    rhs : Tensor | None, optional
+        Right-hand side of a linear system. Defaults to ``None`` for a nonlinear
+        equation.
+
+    Returns
+    -------
+    Tensor
+        ``solution`` with derivatives with respect to ``params`` and ``rhs``.
+
+    Raises
+    ------
+    NotImplementedError
+        A compiled call is differentiated in forward mode.
+    """
     if is_compiling():
         reject_forward_mode(spec.compile_name, solution, rhs, *params)
 
@@ -541,7 +652,14 @@ class LinearSystem:
         return self.matvec
 
     def transposed(self) -> LinearSystem:
-        """The system with the transposed operator."""
+        """
+        The system with the transposed operator.
+
+        Returns
+        -------
+        LinearSystem
+            The system ``A^T x = b``.
+        """
         return replace(
             self,
             matvec=self.rmatvec,
@@ -552,8 +670,17 @@ class LinearSystem:
 
     def batched(self, dims: tuple[Any, ...], /) -> LinearSystem:
         """
-        The system for a leading batch dimension of the vectors and the
-        given batch dimensions (or ``None``) of the operator arguments.
+        The system for a leading batch dimension of the vectors.
+
+        Parameters
+        ----------
+        dims : tuple[Any, ...]
+            Batch dimension of each parameter, ``None`` for unmapped ones.
+
+        Returns
+        -------
+        LinearSystem
+            The system with mapped operators and solvers.
         """
         solver = self.solver.batched(dims)
         transpose_solver = (
@@ -618,8 +745,29 @@ class LinearSystem:
         params: tuple[Any, ...],
         x0: Tensor | None = None,
     ) -> tuple[LinearSolveResult, _AuxT]:
-        """Solve on detached inputs via ``primal_fn``, preserving auxiliary
-        diagnostics, and attach implicit derivatives."""
+        """
+        Solve with a custom solver and attach the implicit derivatives.
+
+        The solver runs on detached inputs, and its auxiliary diagnostics are
+        preserved.
+
+        Parameters
+        ----------
+        primal_fn : Callable[..., tuple[LinearSolveResult, _AuxT]]
+            Solver ``primal_fn(rhs, params, x0, options)``, which returns the
+            result and its auxiliary diagnostics.
+        rhs : Tensor
+            Right-hand side.
+        params : tuple[Any, ...]
+            Additional arguments of the operator.
+        x0 : Tensor | None, optional
+            Initial guess. Defaults to ``None``, i.e., that of the solver.
+
+        Returns
+        -------
+        tuple[LinearSolveResult, _AuxT]
+            The result with derivatives, and the auxiliary diagnostics.
+        """
         with torch.no_grad():
             detached_rhs, detached_params, initial = _detach_args(
                 rhs, params, x0
@@ -633,7 +781,23 @@ class LinearSystem:
     def solve(
         self, rhs: Tensor, params: tuple[Any, ...], x0: Tensor | None = None
     ) -> LinearSolveResult:
-        """Solve on detached inputs and attach the implicit derivatives."""
+        """
+        Solve on detached inputs and attach the implicit derivatives.
+
+        Parameters
+        ----------
+        rhs : Tensor
+            Right-hand side.
+        params : tuple[Any, ...]
+            Additional arguments of the operator.
+        x0 : Tensor | None, optional
+            Initial guess. Defaults to ``None``, i.e., that of the solver.
+
+        Returns
+        -------
+        LinearSolveResult
+            Solution with derivatives, and diagnostics.
+        """
         with torch.no_grad():
             detached_rhs, detached_params, initial = _detach_args(
                 rhs, params, x0
@@ -646,9 +810,22 @@ class LinearSystem:
 
     def derivative(self, rhs: Tensor, params: tuple[Any, ...]) -> Tensor:
         """
-        Solution of a derivative/response system, fail-closed NaN (with
-        derivative-aware :func:`mask_converged`) for systems that did not
-        converge.
+        Solve a derivative (response) system.
+
+        Systems that did not converge fail closed: their solution is NaN (with
+        the derivative-aware :func:`mask_converged`).
+
+        Parameters
+        ----------
+        rhs : Tensor
+            Right-hand side.
+        params : tuple[Any, ...]
+            Additional arguments of the operator.
+
+        Returns
+        -------
+        Tensor
+            The solution.
         """
         solver = (
             self
@@ -673,14 +850,46 @@ class LinearSystem:
     def solve_adjoint(
         self, grad: Tensor, solution: Tensor, params: tuple[Any, ...], /
     ) -> Tensor:
-        """Solve ``A^T lambda = grad`` for :class:`_ImplicitSpec`."""
+        """
+        Solve ``A^T lambda = grad`` for :class:`_ImplicitSpec`.
+
+        Parameters
+        ----------
+        grad : Tensor
+            Cotangent of the solution.
+        solution : Tensor
+            Primal solution, which a linear system does not need.
+        params : tuple[Any, ...]
+            Additional arguments of the operator.
+
+        Returns
+        -------
+        Tensor
+            The adjoint ``lambda``.
+        """
         del solution
         return self.transposed().derivative(grad, params)
 
     def solve_tangent(
         self, rhs: Tensor, solution: Tensor, params: tuple[Any, ...], /
     ) -> Tensor:
-        """Solve ``A x_dot = rhs`` for :class:`_ImplicitSpec`."""
+        """
+        Solve ``A x_dot = rhs`` for :class:`_ImplicitSpec`.
+
+        Parameters
+        ----------
+        rhs : Tensor
+            Right-hand side of the tangent equation.
+        solution : Tensor
+            Primal solution, which a linear system does not need.
+        params : tuple[Any, ...]
+            Additional arguments of the operator.
+
+        Returns
+        -------
+        Tensor
+            The tangent ``x_dot``.
+        """
         del solution
         return self.derivative(rhs, params)
 
@@ -698,7 +907,50 @@ def build_linear_system(
     options: SolveOptions,
     derivative_options: SolveOptions | None = None,
 ) -> LinearSystem:
-    """Assemble a :class:`LinearSystem` from Krylov operator specifications."""
+    """
+    Assemble a :class:`LinearSystem` from Krylov operator specifications.
+
+    Parameters
+    ----------
+    matvec : Operator
+        Linear operator, ``matvec(x, *params) -> A x``.
+    method : Method | Callable[..., LinearSolveResult], optional
+        Name of a Krylov method, or a solver with the same signature. Defaults
+        to ``"gmres"``.
+    rmatvec : Operator | None, optional
+        Transposed operator. Defaults to ``None``, i.e., derived from
+        ``matvec``.
+    symmetric : bool | None, optional
+        Whether the operator is symmetric. Defaults to ``None``, i.e., only for
+        ``method="cg"``.
+    preconditioner : Operator | None, optional
+        Approximation of the inverse operator. Defaults to ``None``, i.e., no
+        preconditioning.
+    transpose_preconditioner : Operator | None, optional
+        Preconditioner of the transposed system. Defaults to ``None``, i.e.,
+        ``preconditioner``.
+    linearize : Linearization | None, optional
+        Factory of the operator for fixed arguments, see :data:`Linearization`.
+        Defaults to ``None``.
+    rlinearize : Linearization | None, optional
+        Factory of the transposed operator for fixed arguments. Defaults to
+        ``None``, i.e., ``linearize`` for a symmetric operator.
+    options : SolveOptions
+        Options of the primal solve.
+    derivative_options : SolveOptions | None, optional
+        Options of the derivative solves. Defaults to ``None``, i.e., those of
+        the primal solve.
+
+    Returns
+    -------
+    LinearSystem
+        The assembled system.
+
+    Raises
+    ------
+    ValueError
+        The method is unknown.
+    """
     if isinstance(method, str):
         if method not in _METHODS:
             raise ValueError(

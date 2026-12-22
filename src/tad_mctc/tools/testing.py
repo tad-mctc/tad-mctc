@@ -62,14 +62,28 @@ requires_compile = pytest.mark.skipif(
 
 @pytest.fixture(name="reset_dynamo")
 def fixture_reset_dynamo() -> Generator[None, None, None]:
-    """Reset ``torch.compile`` state before and after a test."""
+    """
+    Reset ``torch.compile`` state before and after a test.
+
+    Yields
+    ------
+    None
+        Nothing.
+    """
     torch._dynamo.reset()  # pylint: disable=protected-access
     yield
     torch._dynamo.reset()  # pylint: disable=protected-access
 
 
 def seed_rng(seed: int = 0) -> None:
-    """Seed NumPy and PyTorch RNGs and enable deterministic CPU algorithms."""
+    """
+    Seed NumPy and PyTorch RNGs and enable deterministic CPU algorithms.
+
+    Parameters
+    ----------
+    seed : int, optional
+        Seed of both generators. Defaults to ``0``.
+    """
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.use_deterministic_algorithms(True)
@@ -77,7 +91,14 @@ def seed_rng(seed: int = 0) -> None:
 
 
 def add_common_options(parser: pytest.Parser) -> None:
-    """Register the shared ``tad-*`` pytest command line options."""
+    """
+    Register the shared ``tad-*`` pytest command line options.
+
+    Parameters
+    ----------
+    parser : pytest.Parser
+        Parser the options are added to.
+    """
     parser.addoption(
         "--cuda",
         action="store_true",
@@ -151,6 +172,11 @@ def configure_common_pytest(
     tuple[torch.device | None, bool]
         Resolved ``(device, fast_mode)`` pair for the test suite's ``DEVICE``
         and ``FAST_MODE`` globals.
+
+    Raises
+    ------
+    RuntimeError
+        ``--cuda`` is given, but no CUDA device is available.
     """
     if config.getoption("--detect-anomaly"):
         torch.autograd.anomaly_mode.set_detect_anomaly(True)
@@ -195,7 +221,14 @@ def configure_common_pytest(
 
 
 def skip_missing_cuda(item: pytest.Function) -> None:
-    """Skip tests marked ``cuda`` when no CUDA device is available."""
+    """
+    Skip tests marked ``cuda`` when no CUDA device is available.
+
+    Parameters
+    ----------
+    item : pytest.Function
+        Test that is about to run.
+    """
     for _ in item.iter_markers(name="cuda"):
         if not torch.cuda.is_available():
             pytest.skip(

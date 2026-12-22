@@ -121,10 +121,38 @@ def read_qcschema_from_dict(
     **kwargs: Any,
 ) -> Structure:
     """
-    Builds a structure from an already-parsed QCSchema
-    JSON object, factored out of :func:`read_qcschema_fileobj` so a
-    sniff-and-dispatch caller (:func:`tad_mctc.io.read.json.read_json_fileobj`)
-    can reuse it without re-parsing the same JSON text a second time.
+    Build a structure from an already-parsed QCSchema JSON object.
+
+    Factored out of :func:`read_qcschema_fileobj` so a sniff-and-dispatch caller
+    (:func:`tad_mctc.io.read.json.read_json_fileobj`) can reuse it without
+    parsing the same JSON text a second time.
+
+    Parameters
+    ----------
+    data : Any
+        The parsed JSON object.
+    fileobj : IO[Any]
+        The file-like object that is read (only for error messages).
+    device : torch.device | None, optional
+        Device to store the tensor on. Defaults to ``None``.
+    dtype : torch.dtype | None, optional
+        Floating point data type of the tensors. Defaults to ``None``, which
+        resolves to ``torch.double``.
+    dtype_int : torch.dtype, optional
+        Integer data type of the tensor. Defaults to ``torch.long``.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
+
+    Returns
+    -------
+    Structure
+        The structure, with positions and lattice in bohr.
+
+    Raises
+    ------
+    FormatError
+        The parsed JSON does not conform with the expected schema.
     """
     dd, ddi = resolve_dd(device, dtype, dtype_int)
 
@@ -222,6 +250,9 @@ def read_qcschema_fileobj(
         Floating point data type of the tensor. Defaults to `None`.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------

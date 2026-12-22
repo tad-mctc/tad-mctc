@@ -55,9 +55,11 @@ __all__ = ["read_cjson"]
 
 
 def _get_alias(data: dict[str, Any], key1: str, key2: str) -> Any:
-    """mctc-lib's own ``cjson_get_*`` fallback: try ``key1``, then
+    """
+    mctc-lib's own ``cjson_get_*`` fallback: try ``key1``, then
     ``key2`` (cjson's schema allows both a camelCase and a spaced key for
-    several fields)."""
+    several fields).
+    """
     if key1 in data:
         return data[key1]
     return data.get(key2)
@@ -73,11 +75,34 @@ def read_cjson_from_dict(
     **kwargs: Any,
 ) -> Structure:
     """
-    Builds a structure (with lattice/periodicity and bonds/bond_orders if
-    present) from an already-parsed cjson JSON object, factored
-    out of :func:`read_cjson_fileobj` so a sniff-and-dispatch caller
-    (:func:`tad_mctc.io.read.json.read_json_fileobj`) can reuse it
-    without re-parsing the same JSON text a second time.
+    Build a structure from an already-parsed cjson JSON object.
+
+    The structure carries a lattice, periodicity, bonds and bond orders if
+    present. Factored out of :func:`read_cjson_fileobj` so a sniff-and-dispatch
+    caller (:func:`tad_mctc.io.read.json.read_json_fileobj`) can reuse it
+    without parsing the same JSON text a second time.
+
+    Parameters
+    ----------
+    data : Any
+        The parsed JSON object.
+    fileobj : IO[Any]
+        The file-like object that is read (only for error messages).
+    device : torch.device | None, optional
+        Device to store the tensor on. Defaults to ``None``.
+    dtype : torch.dtype | None, optional
+        Floating point data type of the tensors. Defaults to ``None``, which
+        resolves to ``torch.double``.
+    dtype_int : torch.dtype, optional
+        Integer data type of the tensor. Defaults to ``torch.long``.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
+
+    Returns
+    -------
+    Structure
+        The structure, with positions and lattice in bohr.
 
     Raises
     ------
@@ -258,6 +283,9 @@ def read_cjson_fileobj(
         Floating point data type of the tensor. Defaults to `None`.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------

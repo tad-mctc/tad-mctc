@@ -113,6 +113,16 @@ def coldfusion_uses_native(structure: Structure) -> bool:
     ``distance_kernel="broadcast"`` so checking them never loads or compiles
     the native extension. Larger molecules and periodic cells use automatic
     kernel selection.
+
+    Parameters
+    ----------
+    structure : Structure
+        Structure to be checked.
+
+    Returns
+    -------
+    bool
+        ``True`` if the check may load the extension.
     """
     return (
         structure.positions.device.type == "cpu"

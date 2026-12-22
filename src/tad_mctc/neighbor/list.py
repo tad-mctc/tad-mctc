@@ -829,6 +829,9 @@ def build_neighborlist(
         Force the exact-distance filter to use one named kernel, including
         the native extension (``"native"``), instead of the automatic
         choice; see :func:`build_neighborlists`.
+    stage : StageHook, optional
+        Wraps each step of the search, see :func:`build_neighborlists`. Defaults
+        to no wrapping.
 
     Returns
     -------

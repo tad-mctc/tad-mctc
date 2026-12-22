@@ -88,8 +88,10 @@ def _read_sidecar(
     device: torch.device | None = None,
     dtype: torch.dtype | None = None,
 ) -> Tensor:
-    """Locate and read a ``.CHRG``/``.UHF`` sidecar next to ``filepath``
-    (or inside it if a directory), returning zero when absent."""
+    """
+    Locate and read a ``.CHRG``/``.UHF`` sidecar next to ``filepath``
+    (or inside it if a directory), returning zero when absent.
+    """
     path = Path(filepath)
 
     # possibly coordinate file given -> search dotfile in same directory
@@ -205,7 +207,28 @@ def read_spin(
     device: torch.device | None = None,
     dtype: torch.dtype | None = None,
 ) -> Tensor:
-    """Read a ``.UHF`` file (alias for :func:`read_uhf`)."""
+    """
+    Read a ``.UHF`` file (alias for :func:`read_uhf`).
+
+    Parameters
+    ----------
+    filepath : PathLike
+        Path of the file or of the directory that contains it, see
+        :func:`read_uhf`.
+    mode : str, optional
+        Mode in which the file is opened. Defaults to ``"r"``.
+    encoding : str, optional
+        Encoding of the file. Defaults to ``"utf-8"``.
+    device : torch.device | None, optional
+        Device to store the tensor on. Defaults to ``None``.
+    dtype : torch.dtype | None, optional
+        Data type of the tensor, see :func:`read_uhf`. Defaults to ``None``.
+
+    Returns
+    -------
+    Tensor
+        Number of unpaired electrons.
+    """
     return read_uhf(
         filepath,
         mode=mode,

@@ -132,9 +132,22 @@ VMAP_BUILD_ERROR = (
 
 def squared_threshold(threshold: float, dtype: torch.dtype) -> float:
     """
-    The squared `threshold` that a squared distance is compared against, with
-    a few ulps of slack (see :data:`_THRESHOLD_SLACK`) so that the result at a
-    tie does not depend on the distance kernel.
+    The squared threshold that a squared distance is compared against.
+
+    It has a few ulps of slack (see :data:`_THRESHOLD_SLACK`) so that the result
+    at a tie does not depend on the distance kernel.
+
+    Parameters
+    ----------
+    threshold : float
+        Distance threshold.
+    dtype : torch.dtype
+        Floating point data type of the distances.
+
+    Returns
+    -------
+    float
+        The squared threshold.
     """
     slack = _THRESHOLD_SLACK * torch.finfo(dtype).eps
     return float(threshold) * float(threshold) * (1.0 + slack)
@@ -144,23 +157,52 @@ def squared_threshold(threshold: float, dtype: torch.dtype) -> float:
 def box_distance_squared(
     lo_a: Tensor, hi_a: Tensor, lo_b: Tensor, hi_b: Tensor
 ) -> Tensor:
-    """Squared Euclidean separation between axis-aligned bounding boxes along
-    the trailing coordinate axis (zero when overlapping)."""
+    """
+    Squared Euclidean separation between axis-aligned bounding boxes.
+
+    The shapes of the bounds, ``(..., 3)``, are broadcast against each other.
+
+    Parameters
+    ----------
+    lo_a, hi_a : Tensor
+        Lower and upper corner of the first boxes.
+    lo_b, hi_b : Tensor
+        Lower and upper corner of the second boxes.
+
+    Returns
+    -------
+    Tensor
+        Squared distances of shape ``(...)``, zero for overlapping boxes.
+    """
     d_lo = (lo_a - hi_b).clamp_min_(0.0)
     d_hi = (lo_b - hi_a).clamp_min_(0.0)
     return squared_norm(d_lo.add_(d_hi))
 
 
 class StageHook(Protocol):
-    """Context manager factory entered around one labelled step of a
-    neighbour-list build (see :func:`.list.build_neighborlists`)."""
+    """
+    Context manager factory entered around one labelled step of a
+    neighbour-list build (see :func:`.list.build_neighborlists`).
+    """
 
     def __call__(self, label: str) -> contextlib.AbstractContextManager[object]:
         """Return a context manager wrapping build stage ``label``."""
 
 
 def no_stage_hook(label: str) -> contextlib.AbstractContextManager[None]:
-    """The default stage hook: runs each step as it is."""
+    """
+    The default stage hook: runs each step as it is.
+
+    Parameters
+    ----------
+    label : str
+        Name of the step, which is ignored.
+
+    Returns
+    -------
+    contextlib.AbstractContextManager[None]
+        A context manager that does nothing.
+    """
     del label
     return contextlib.nullcontext()
 
@@ -172,6 +214,16 @@ def bucket_capacity(n: int) -> int:
     A count that varies by a few percent between rebuilds thereby mostly keeps
     its capacity, whatever the size of the system, at no more than a sixteenth
     of padding. ``native_pairs.cpp`` applies the same rule.
+
+    Parameters
+    ----------
+    n : int
+        The count.
+
+    Returns
+    -------
+    int
+        The capacity, at least ``n``.
     """
     step = max(1, 1 << max(0, n.bit_length() - 5))
     return -(-n // step) * step
@@ -179,10 +231,22 @@ def bucket_capacity(n: int) -> int:
 
 def check_index_range(max_index: int, what: str = "atom") -> None:
     """
-    Raise ``ValueError`` if ``max_index`` does not fit :data:`IDX_DTYPE`.
+    Check that an index fits :data:`IDX_DTYPE`.
 
-    Reads :data:`IDX_MAX` at call time so tests can exercise the guard
-    without allocating a billion-atom system.
+    Reads :data:`IDX_MAX` at call time so tests can exercise the guard without
+    allocating a billion-atom system.
+
+    Parameters
+    ----------
+    max_index : int
+        Largest index to store.
+    what : str, optional
+        What is indexed, for the error message. Defaults to ``"atom"``.
+
+    Raises
+    ------
+    ValueError
+        The index exceeds the range.
     """
     if max_index > IDX_MAX:
         raise ValueError(
@@ -195,9 +259,27 @@ def check_index_range(max_index: int, what: str = "atom") -> None:
 def check_shift_range(
     shifts: Tensor, what: str = "image shift"
 ) -> tuple[int, int] | None:
-    """Raise ``ValueError`` unless every entry of `shifts` fits the signed
-    range of :data:`SHIFT_DTYPE`. Returns ``(low, high)`` when evaluated,
-    else ``None`` (for empty or already-`SHIFT_DTYPE` inputs)."""
+    """
+    Check that image shifts fit the signed range of :data:`SHIFT_DTYPE`.
+
+    Parameters
+    ----------
+    shifts : Tensor
+        Integer shifts of any shape.
+    what : str, optional
+        What is checked, for the error message. Defaults to ``"image shift"``.
+
+    Returns
+    -------
+    tuple[int, int] | None
+        Smallest and largest entry, or ``None`` if there is nothing to check
+        (empty shifts, or shifts already in :data:`SHIFT_DTYPE`).
+
+    Raises
+    ------
+    ValueError
+        An entry lies outside the range.
+    """
     if shifts.numel() == 0 or shifts.dtype == SHIFT_DTYPE:
         return None
 
@@ -219,13 +301,40 @@ def check_shift_range(
 
 
 def shift_base(max_shift: int) -> int:
-    """Odd shift-code radix with room for the difference of two shifts."""
+    """
+    Odd shift-code radix with room for the difference of two shifts.
+
+    Parameters
+    ----------
+    max_shift : int
+        Largest magnitude of a shift component.
+
+    Returns
+    -------
+    int
+        The base of :func:`encode_shift`.
+    """
     return 4 * max_shift + 1
 
 
 def encode_shift(shift: Tensor, base: int) -> Tensor:
-    """Linear integer code ``(s0 * base + s1) * base + s2`` for ``(n, 3)``
-    integer shifts."""
+    """
+    Encode image shifts as one integer each.
+
+    The code ``(s0 * base + s1) * base + s2`` is linear in the shift.
+
+    Parameters
+    ----------
+    shift : Tensor
+        Integer shifts of shape ``(n, 3)``.
+    base : int
+        Base of the code, see :func:`shift_base`.
+
+    Returns
+    -------
+    Tensor
+        Codes of shape ``(n,)``.
+    """
     return (shift[:, 0] * base + shift[:, 1]) * base + shift[:, 2]
 
 
@@ -236,7 +345,25 @@ def encode_pair_key(
     n_point: int,
     n_code: Tensor | int,
 ) -> Tensor:
-    """Unique canonical 64-bit key for pair ``(low, high, code)``."""
+    """
+    Unique canonical 64-bit key of each pair.
+
+    Parameters
+    ----------
+    low, high : Tensor
+        Points of each pair, shape ``(n,)``.
+    code : Tensor | None
+        Shift code of each pair, ``None`` for a molecule.
+    n_point : int
+        Number of points.
+    n_code : Tensor | int
+        Number of shift codes.
+
+    Returns
+    -------
+    Tensor
+        Keys that sort by ``low``, then ``high``, then ``code``.
+    """
     key = low * n_point + high
     if code is None:
         return key
@@ -252,12 +379,34 @@ def convert_broadcast_child(
     *,
     zero_trailing: tuple[int, ...] | None = None,
 ) -> Any:
-    """Convert one child field for :meth:`Node.to`, preserving zero-stride
-    broadcast storage on all-zero molecular shift/code fields.
+    """
+    Convert one child field for :meth:`Node.to`.
 
-    When `zero_trailing` is provided, moving to another device creates a fresh
-    zero-stride view of shape ``value.shape`` directly (even if `value` was
-    previously materialized by ``torch.stack``).
+    Zero-stride broadcast storage of all-zero molecular shift and code fields is
+    preserved.
+
+    Parameters
+    ----------
+    node : Node
+        Node that owns the field.
+    name : str
+        Name of the field.
+    value : Any
+        Value of the field.
+    device : torch.device | str | None
+        Target device, ``None`` to keep the current one.
+    dtype : torch.dtype | None
+        Target dtype, ``None`` to keep the current one.
+    zero_trailing : tuple[int, ...] | None, optional
+        Trailing shape of an all-zero field. Moving it to another device creates
+        a fresh zero-stride view of shape ``value.shape`` (even if ``value`` was
+        previously materialized by ``torch.stack``). Defaults to ``None``, i.e.,
+        the field is converted like any other.
+
+    Returns
+    -------
+    Any
+        The converted value.
     """
     if (
         zero_trailing is not None
@@ -274,9 +423,11 @@ def convert_broadcast_child(
 
 
 class _BuildSnapshot(Protocol):
-    """Read-only structural view of the 8 build-snapshot fields shared by
+    """
+    Read-only structural view of the 8 build-snapshot fields shared by
     :class:`~tad_mctc.neighbor.list.NeighborList` and
-    :class:`~tad_mctc.neighbor.tile_triangles.TileTriangles`."""
+    :class:`~tad_mctc.neighbor.tile_triangles.TileTriangles`.
+    """
 
     @property
     def build_positions(self) -> Tensor:
@@ -312,7 +463,21 @@ class _BuildSnapshot(Protocol):
 
 
 def validate_build_snapshot(index: _BuildSnapshot, *, label: str) -> None:
-    """Validate structural invariants of the 8 build-snapshot fields."""
+    """
+    Validate the build snapshot of an index.
+
+    Parameters
+    ----------
+    index : _BuildSnapshot
+        Index to validate.
+    label : str
+        Name of the index class, for error messages.
+
+    Raises
+    ------
+    ValueError
+        Fields of the snapshot contradict each other.
+    """
     if index.periodic != (index.build_lattice is not None):
         raise ValueError(
             f"`periodic` is {index.periodic}, but `build_lattice` is "
@@ -351,8 +516,27 @@ def check_snapshot_compatible(
     label: str,
     kind: str,
 ) -> None:
-    """Raise ``ValueError`` unless `index`'s build snapshot is compatible with
-    `structure` and `cutoff`."""
+    """
+    Check that an index can be used for a structure and a cutoff.
+
+    Parameters
+    ----------
+    index : _BuildSnapshot
+        Index to check.
+    structure : Structure
+        Structure the index is used with.
+    cutoff : float
+        Real-space cutoff of the consumer.
+    label : str
+        Name of the index class, for error messages.
+    kind : str
+        Kind of the index, for error messages.
+
+    Raises
+    ------
+    ValueError
+        The index does not match the structure or does not cover the cutoff.
+    """
     if tuple(structure.numbers.shape) != index.numbers_shape:
         raise ValueError(
             f"`{label}` was built for atoms of shape {index.numbers_shape}, "
@@ -424,7 +608,28 @@ def check_snapshot_compatible(
 def snapshot_stale(
     index: _BuildSnapshot, structure: Structure, *, label: str
 ) -> Tensor:
-    """Whether `index` should be rebuilt for `structure`."""
+    """
+    Whether an index should be rebuilt for a structure.
+
+    Parameters
+    ----------
+    index : _BuildSnapshot
+        Index to check.
+    structure : Structure
+        Current state of the structure the index was built from.
+    label : str
+        Name of the index class, for error messages.
+
+    Returns
+    -------
+    Tensor
+        Scalar boolean tensor.
+
+    Raises
+    ------
+    ValueError
+        Only one of the index and the structure is periodic.
+    """
     positions = structure.positions
     if index.skin == 0.0:
         return torch.tensor(True, device=positions.device)

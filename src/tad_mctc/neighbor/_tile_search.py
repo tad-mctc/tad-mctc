@@ -133,8 +133,10 @@ class TileClusters(NamedTuple):
 
 
 class TilePairs(NamedTuple):
-    """Active tile pairs in canonical order, see
-    :class:`~tad_mctc.neighbor.tile_triangles.TileTriangles`."""
+    """
+    Active tile pairs in canonical order, see
+    :class:`~tad_mctc.neighbor.tile_triangles.TileTriangles`.
+    """
 
     a: Tensor
     b: Tensor
@@ -148,8 +150,25 @@ class TilePairs(NamedTuple):
     def unshifted(
         cls, a: Tensor, b: Tensor, mask: Tensor, n_tiles: int
     ) -> TilePairs:
-        """Pairs within one image, whose shifts and codes are zero-stride
-        views of a single zero."""
+        """
+        Tile pairs within one image.
+
+        Their shifts and codes are zero-stride views of a single zero.
+
+        Parameters
+        ----------
+        a, b : Tensor
+            Clusters of each pair, shape ``(n_pair,)``.
+        mask : Tensor
+            Atom pairs within the cutoff, shape ``(n_pair, 8, 8)``.
+        n_tiles : int
+            Number of clusters.
+
+        Returns
+        -------
+        TilePairs
+            The tile pairs.
+        """
         n_pair = a.shape[0]
         zero_shift = torch.zeros(1, 3, dtype=SHIFT_DTYPE, device=a.device)
         zero_code = torch.zeros(1, dtype=torch.int64, device=a.device)
@@ -165,14 +184,28 @@ class TilePairs(NamedTuple):
 
     @classmethod
     def empty(cls, device: torch.device) -> TilePairs:
-        """No pairs at all."""
+        """
+        No pairs at all.
+
+        Parameters
+        ----------
+        device : torch.device
+            Device to store the tensor on.
+
+        Returns
+        -------
+        TilePairs
+            Tile pairs of length zero.
+        """
         none = torch.empty(0, dtype=IDX_DTYPE, device=device)
         return cls.unshifted(none, none, _empty_mask(device), 0)
 
 
 class TileTripleTable(Node):
-    """Materialized active tile triples ``(ab, ac, bc)`` for generic
-    three-body sums (:mod:`~tad_mctc.neighbor.trisum`)."""
+    """
+    Materialized active tile triples ``(ab, ac, bc)`` for generic
+    three-body sums (:mod:`~tad_mctc.neighbor.trisum`).
+    """
 
     ab: Tensor = child()
     ac: Tensor = child()
@@ -180,7 +213,19 @@ class TileTripleTable(Node):
 
     @classmethod
     def empty(cls, device: torch.device) -> TileTripleTable:
-        """Empty tile-triple table on `device`."""
+        """
+        A table without any tile triples.
+
+        Parameters
+        ----------
+        device : torch.device
+            Device to store the tensor on.
+
+        Returns
+        -------
+        TileTripleTable
+            Table of length zero.
+        """
         z = torch.empty(0, dtype=IDX_DTYPE, device=device)
         return cls(ab=z, ac=z, bc=z)
 
@@ -200,8 +245,21 @@ def _empty_mask(device: torch.device) -> Tensor:
 @torch.no_grad()
 def cluster_frame(structure: Structure, real_mask: Tensor) -> ClusterFrame:
     """
-    Flatten the atoms of a plain (unwrapped) single or batched `structure`,
-    and wrap those of a cell into its size-reduced central cell.
+    Flatten the atoms of a plain (unwrapped) structure.
+
+    The atoms of a cell are wrapped into its size-reduced central cell.
+
+    Parameters
+    ----------
+    structure : Structure
+        Single or batched structure.
+    real_mask : Tensor
+        Mask of the real atoms, with the shape of ``structure.numbers``.
+
+    Returns
+    -------
+    ClusterFrame
+        The coordinates in which the clusters are cut.
     """
     positions = structure.positions.detach()
     nat = structure.numbers.shape[-1]
@@ -267,8 +325,10 @@ def _unit_box_coordinates(positions: Tensor) -> Tensor:
 
 
 def _halve_segments(seg_atoms: list[int]) -> list[int]:
-    """Atom counts after cutting every segment of more than one cluster in
-    two, the left part holding full clusters only."""
+    """
+    Atom counts after cutting every segment of more than one cluster in
+    two, the left part holding full clusters only.
+    """
     halved: list[int] = []
     for n_atoms in seg_atoms:
         n_tiles = _n_tiles_for(n_atoms)
@@ -328,9 +388,22 @@ def _rcb_order(
 @torch.no_grad()
 def rcb_clusters(frame: ClusterFrame, real_mask: Tensor) -> TileClusters:
     """
-    Partition the real atoms of each system independently into spatially
-    compact ``TILE_SIZE``-atom clusters via recursive coordinate bisection
-    (RCB). `real_mask` has shape ``(n_point,)``.
+    Partition the real atoms into spatially compact clusters.
+
+    The atoms of each system are cut independently into clusters of
+    ``TILE_SIZE`` atoms via recursive coordinate bisection (RCB).
+
+    Parameters
+    ----------
+    frame : ClusterFrame
+        Flattened atoms of all systems.
+    real_mask : Tensor
+        Mask of the real atoms, shape ``(n_point,)``.
+
+    Returns
+    -------
+    TileClusters
+        The clusters, ordered by system.
     """
     device = frame.positions.device
     n_point = int(frame.positions.shape[0])
@@ -480,8 +553,10 @@ def _screen_system_boxes(
     *,
     t0: int,
 ) -> tuple[list[Tensor], list[Tensor]]:
-    """Screen upper-triangle cluster boxes within one contiguous system slice
-    starting at global tile offset `t0`."""
+    """
+    Screen upper-triangle cluster boxes within one contiguous system slice
+    starting at global tile offset `t0`.
+    """
     device = box_lo.device
     nt = int(box_lo.shape[0])
     cand_a_parts: list[Tensor] = []
@@ -519,8 +594,10 @@ def _screen_batched_boxes(
     *,
     t0: int,
 ) -> tuple[Tensor, Tensor] | None:
-    """Screen upper-triangle cluster boxes across a contiguous group of
-    systems in one padded vectorized pass (one `.nonzero()` sync)."""
+    """
+    Screen upper-triangle cluster boxes across a contiguous group of
+    systems in one padded vectorized pass (one `.nonzero()` sync).
+    """
     device = box_lo.device
     m = len(counts)
     n_sub = int(box_lo.shape[0])
@@ -815,7 +892,28 @@ def _sort_periodic_pairs(
 def search_tile_pairs(
     frame: ClusterFrame, clusters: TileClusters, search_cutoff: float
 ) -> TilePairs:
-    """All tile pairs with an atom pair within `search_cutoff`."""
+    """
+    All tile pairs with an atom pair within `search_cutoff`.
+
+    Parameters
+    ----------
+    frame : ClusterFrame
+        Flattened atoms of all systems.
+    clusters : TileClusters
+        Clusters of the atoms.
+    search_cutoff : float
+        Search radius, including skin.
+
+    Returns
+    -------
+    TilePairs
+        The tile pairs, in canonical order for cells.
+
+    Raises
+    ------
+    ValueError
+        The pairs cannot be numbered with the integer types used.
+    """
     if clusters.n_tiles == 0 or search_cutoff == 0.0:
         return TilePairs.empty(frame.positions.device)
 
@@ -827,8 +925,22 @@ def search_tile_pairs(
 
 @torch.no_grad()
 def pair_lookup_table(pairs: TilePairs, n_tiles: int) -> Tensor | None:
-    """The dense ``(n_tiles, n_tiles)`` table of the index of each molecular
-    tile pair (``-1`` for none), or ``None`` for too many tiles."""
+    """
+    Dense table of the index of each molecular tile pair.
+
+    Parameters
+    ----------
+    pairs : TilePairs
+        The tile pairs.
+    n_tiles : int
+        Number of clusters.
+
+    Returns
+    -------
+    Tensor | None
+        Table of shape ``(n_tiles, n_tiles)`` with ``-1`` for clusters that are
+        not a pair, or ``None`` for too many clusters.
+    """
     if n_tiles > _LUT_MAX_TILES:
         return None
 
@@ -849,9 +961,11 @@ def pair_lookup_table(pairs: TilePairs, n_tiles: int) -> Tensor | None:
 
 
 class _TilePairIndex(Protocol):
-    """Read-only structural view of the tile pairs of a
+    """
+    Read-only structural view of the tile pairs of a
     :class:`~tad_mctc.neighbor.tile_triangles.TileTriangles`, which is built
-    from this module and so cannot be imported here."""
+    from this module and so cannot be imported here.
+    """
 
     @property
     def device(self) -> torch.device:
@@ -901,8 +1015,19 @@ class _TilePairIndex(Protocol):
 @torch.no_grad()
 def enumerate_tile_triples(index: _TilePairIndex) -> TileTripleTable:
     """
-    Enumerate all active canonical tile triples ``(ab, ac, bc)`` in chunks so
-    peak memory stays bounded for large systems.
+    Enumerate all active canonical tile triples ``(ab, ac, bc)``.
+
+    This is done in chunks so peak memory stays bounded for large systems.
+
+    Parameters
+    ----------
+    index : _TilePairIndex
+        Index of the tile pairs.
+
+    Returns
+    -------
+    TileTripleTable
+        The tile triples.
     """
     device = index.device
     n_tp = index.n_tile_pairs

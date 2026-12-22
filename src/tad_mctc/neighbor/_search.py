@@ -195,6 +195,25 @@ def _tiles_of_separated_systems(
     The systems are shifted apart (see :func:`_separate_systems`) and the
     tiles are built on the shifted cloud; the exact distance filter that
     follows must still use the original ``positions``.
+
+    Parameters
+    ----------
+    positions : Tensor
+        Cartesian coordinates of all systems concatenated, shape ``(nat, 3)``.
+    system : Tensor
+        System index of each atom, shape ``(nat,)``.
+    search_cutoff : float
+        The largest cutoff of the search, including skin.
+    tile : int
+        Maximum number of atoms per tile.
+    is_primary : Tensor | None, optional
+        Passed to :class:`.Tiles` so periodic batches keep primary and ghost
+        atoms in separate tiles. Defaults to ``None``.
+
+    Returns
+    -------
+    Tiles
+        The tiles of all systems.
     """
     separated_positions, gap = _separate_systems(
         positions, system, search_cutoff
@@ -239,6 +258,22 @@ def _ghost_shift_in_original_coordinates(
     The narrow dtype makes the per-pair gathers and the range check in
     :func:`.list._neighbor_list` several times cheaper than in ``int64``.
     An atom written thousands of cells away keeps the input's dtype.
+
+    Parameters
+    ----------
+    ghost_shift : Tensor
+        Integer image shift of each ghost between wrapped atoms, shape
+        ``(n_ghost, 3)``.
+    owner : Tensor
+        Atom each ghost is an image of, shape ``(n_ghost,)``.
+    cell_shift : Tensor
+        Integer cell offset the fold applied to each atom, shape ``(n_atoms,
+        3)``.
+
+    Returns
+    -------
+    Tensor
+        Integer shifts of shape ``(n_ghost, 3)``.
     """
     shift = ghost_shift + cell_shift.index_select(0, owner)
     if shift.numel() == 0:
@@ -268,6 +303,20 @@ def _split_cells_by_pair_budget(
     has about ``n * (n / V_d) * B_d(cutoff) / 2`` pairs. Using the active
     subspace covolume works uniformly for 3D bulks, 2D slabs, 1D wires and
     0D cells with zero or placeholder inactive rows.
+
+    Parameters
+    ----------
+    is_real : Tensor
+        Mask of the real atoms, shape ``(n_systems, nat)``.
+    cell : ActiveCell
+        Validated geometry of the cells.
+    cutoff : float
+        Search radius, including skin.
+
+    Returns
+    -------
+    list[tuple[int, int]]
+        ``(first, stop)`` system index ranges covering the batch.
     """
     covolume = cell.covolume
     n_real = is_real.sum(-1).to(dtype=covolume.dtype)
@@ -514,7 +563,8 @@ def _ghost_pool(
 
 
 def _tile_screen_cutoff(cutoff: float, dtype: torch.dtype) -> float:
-    """A conservative radius for the tile screen preceding the pair filter.
+    """
+    A conservative radius for the tile screen preceding the pair filter.
 
     The first squared-threshold margin matches the pair filter. A second
     covers rounding in its squared-distance sum, which the tile-box test
@@ -539,6 +589,31 @@ def _search_molecules(
     """
     The atom pairs within each threshold, for one molecule or several
     independent ones concatenated in ``positions``.
+
+    Parameters
+    ----------
+    positions : Tensor
+        Cartesian coordinates of shape ``(nat, 3)``.
+    thresholds : tuple[float, ...]
+        One cutoff (already including any skin) per requested list.
+    tile : int
+        Maximum number of atoms per tile.
+    distance_kernel : SearchKernelName | None
+        Kernel of the exact distance filter, see
+        :func:`~tad_mctc.neighbor.list.build_neighborlists`.
+    stage : StageHook
+        Wraps each step of the search, see
+        :func:`~tad_mctc.neighbor.list.build_neighborlists`.
+    system : Tensor | None, optional
+        System index of each atom, shape ``(nat,)``. Defaults to ``None``, which
+        treats ``positions`` as one system.
+    padding : Padding | None, optional
+        How to pad each list. Defaults to ``None``, i.e., no padding.
+
+    Returns
+    -------
+    list[FoundPairs]
+        The pairs of each threshold, indexing ``positions``.
     """
     search_cutoff = max(thresholds)
     with stage("tiles"):
@@ -581,6 +656,34 @@ def _search_cells(
     """
     The pairs within each threshold and their image shifts, for one cell
     or several independent ones, from one ghost pool and one tile search.
+
+    Parameters
+    ----------
+    is_real : Tensor
+        Mask of the real atoms, shape ``(n_systems, nat)``.
+    positions : Tensor
+        Cartesian coordinates of shape ``(n_systems, nat, 3)``, not necessarily
+        inside the cell.
+    thresholds : tuple[float, ...]
+        One cutoff (already including any skin) per requested list.
+    cell : ActiveCell
+        Validated geometry of the cells.
+    tile : int
+        Maximum number of atoms per tile.
+    distance_kernel : SearchKernelName | None
+        Kernel of the exact distance filter, see
+        :func:`~tad_mctc.neighbor.list.build_neighborlists`.
+    stage : StageHook
+        Wraps each step of the search, see
+        :func:`~tad_mctc.neighbor.list.build_neighborlists`.
+    padding : Padding | None, optional
+        How to pad each list. Defaults to ``None``, i.e., no padding.
+
+    Returns
+    -------
+    list[FoundPairs]
+        The pairs of each threshold with their image shifts, with atoms numbered
+        ``b * nat + i`` as in :class:`~tad_mctc.neighbor.list.NeighborList`.
     """
     n_systems, nat = is_real.shape
     search_cutoff = max(thresholds)
@@ -654,7 +757,24 @@ def _search_cells(
 def check_search_arguments(
     cutoffs: tuple[float, ...], skin: float, tile: int
 ) -> None:
-    """Reject invalid cutoffs or skin, and a tile of fewer than one atom."""
+    """
+    Validate the arguments of a neighbour search.
+
+    Parameters
+    ----------
+    cutoffs : tuple[float, ...]
+        Real-space cutoffs.
+    skin : float
+        Extra radius searched beyond each cutoff.
+    tile : int
+        Maximum number of atoms per tile.
+
+    Raises
+    ------
+    ValueError
+        A cutoff or the skin is not finite and non-negative, or a tile holds
+        fewer than one atom.
+    """
     check_cutoff(skin, "skin")
     for cutoff in cutoffs:
         check_cutoff(cutoff)
@@ -840,12 +960,39 @@ def search_structure(
     stage: StageHook,
 ) -> tuple[list[FoundPairs], Tensor]:
     """
-    Run the full construction search for a plain (unwrapped) single or
-    batched structure.
+    Run the full construction search for a plain (unwrapped) structure.
 
-    Returns the padded :class:`FoundPairs` per threshold and the boolean
-    real-atom mask, of shape ``(nat,)`` or ``(batch, nat)``. A single system
-    is searched as a batch of one.
+    A single system is searched as a batch of one.
+
+    Parameters
+    ----------
+    structure : Structure
+        Single or batched structure.
+    thresholds : tuple[float, ...]
+        One cutoff (already including any skin) per requested list.
+    tile : int
+        Maximum number of atoms per tile.
+    capacity : int | None
+        Fixed capacity of every list, ``None`` to round up the pair count.
+    min_capacity : tuple[int, ...]
+        Least capacity of each list, empty for none.
+    distance_kernel : SearchKernelName | None
+        Kernel of the exact distance filter, see
+        :func:`~tad_mctc.neighbor.list.build_neighborlists`.
+    stage : StageHook
+        Wraps each step of the search, see
+        :func:`~tad_mctc.neighbor.list.build_neighborlists`.
+
+    Returns
+    -------
+    tuple[list[FoundPairs], Tensor]
+        The padded pairs of each threshold, and the boolean mask of the real
+        atoms, shape ``(nat,)`` or ``(batch, nat)``.
+
+    Raises
+    ------
+    ValueError
+        A batch is searched with a zero radius.
     """
     is_real = real_atoms(structure.numbers)
     nat = structure.numbers.shape[-1]

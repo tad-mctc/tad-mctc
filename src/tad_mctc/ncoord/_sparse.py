@@ -267,6 +267,34 @@ def cn_sparse(
     Consumption is fixed-shape tensor algebra (no ``nonzero`` or ``.item()``),
     so it composes with autograd to any order, ``vmap``, and
     ``torch.compile(fullgraph=True)`` (``mode="graph"``).
+
+    Parameters
+    ----------
+    structure : Structure
+        Single or batched structure.
+    nbl : NeighborList
+        The neighbour list to sum over.
+    rcov : Tensor
+        Covalent radii, one per element.
+    en : Tensor | None
+        Electronegativities, one per element; ``None`` unless ``pair_weight`` is
+        set.
+    count : CountingFunction
+        Pair counting function.
+    pair_weight : PairWeightFunction | None
+        Weight of each pair, see :class:`~tad_mctc.ncoord.common.CNModel`.
+    cutoff : float
+        Real-space cutoff. Masked here even though ``nbl`` already truncated the
+        search, because a list built with a skin (or shared across variants at a
+        larger cutoff) may hold pairs beyond it.
+    mode : NeighborListMode
+        How the list is evaluated, ``"graph"`` or ``"recompute"``, see
+        :class:`~tad_mctc.ncoord.common.CNModel`.
+
+    Returns
+    -------
+    Tensor
+        Coordination numbers of shape ``(..., nat)``.
     """
     # A batch is summed as one flat system: the list indexes atom `i` of system
     # `b` as `b * atoms_per_system + i` (see `NeighborList`).

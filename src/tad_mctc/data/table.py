@@ -80,7 +80,19 @@ _TABLE_CACHE: weakref.WeakKeyDictionary[
 
 
 def default_table_dtype(dtype: torch.dtype) -> Callable[[_F], _F]:
-    """Tag a table factory with its default dtype for :func:`lookup_table`."""
+    """
+    Tag a table factory with its default dtype for :func:`lookup_table`.
+
+    Parameters
+    ----------
+    dtype : torch.dtype
+        Data type of the table when none is requested.
+
+    Returns
+    -------
+    Callable[[_F], _F]
+        Decorator that tags the factory and returns it unchanged.
+    """
 
     def mark(fn: _F) -> _F:
         setattr(fn, "_default_dtype", dtype)
@@ -109,6 +121,23 @@ def build_table(
 
     Used by all module-level atomic data tables in :mod:`tad_mctc.data` so they
     share one ``(device, dtype)`` contract and ``dtype=None`` fallback.
+
+    Parameters
+    ----------
+    values : Sequence[Any] | Tensor
+        Reference data: a Python sequence or a base CPU tensor.
+    device : torch.device | str | None, optional
+        Device to store the tensor on. Defaults to ``None``.
+    dtype : torch.dtype | None, optional
+        Data type of the table. Defaults to ``None``, which resolves to
+        ``default_dtype``.
+    default_dtype : torch.dtype, optional
+        Data type if ``dtype`` is ``None``. Defaults to ``torch.double``.
+
+    Returns
+    -------
+    Tensor
+        A new tensor, which does not share memory with ``values``.
     """
     resolved_dtype = default_dtype if dtype is None else dtype
     if isinstance(values, Tensor):
@@ -126,8 +155,10 @@ def _resolve_cached(
     device: torch.device,
     dtype: torch.dtype,
 ) -> Tensor:
-    """Resolve ``table`` to ``(device, dtype)`` using ``_TABLE_CACHE`` when
-    safe (non-compiling and weakly referenceable)."""
+    """
+    Resolve ``table`` to ``(device, dtype)`` using ``_TABLE_CACHE`` when
+    safe (non-compiling and weakly referenceable).
+    """
     if isinstance(table, Tensor):
         return table.to(device=device, dtype=dtype)
 
@@ -214,8 +245,10 @@ def table_max_z(table: Tensor | TableFunction) -> int:
 def _check_table_bounds(
     resolved: Tensor, numbers: Tensor, table: Tensor | TableFunction
 ) -> None:
-    """Validate ``0 <= numbers <= max_z`` eagerly (skipped under transforms,
-    ``torch.compile``, and on ``meta`` tensors to avoid host syncs)."""
+    """
+    Validate ``0 <= numbers <= max_z`` eagerly (skipped under transforms,
+    ``torch.compile``, and on ``meta`` tensors to avoid host syncs).
+    """
     if (
         is_compiling()
         or in_transform()

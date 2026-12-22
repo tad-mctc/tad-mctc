@@ -56,9 +56,11 @@ _ALPHA0 = 1.0e-8
 """Start of the search."""
 
 _DOUBLINGS = 64
-"""Doublings of :data:`_ALPHA0` searched for the bracket. The Fortran code
+"""
+Doublings of :data:`_ALPHA0` searched for the bracket. The Fortran code
 doubles until overflow; 64 doublings reach about ``1e11``, i.e., a cell
-of about ``1e-10`` Bohr."""
+of about ``1e-10`` Bohr.
+"""
 
 _BISECTIONS = 30
 """Bisection steps (``niter`` of the Fortran code), see :func:`get_alpha`."""
@@ -97,7 +99,7 @@ def _decline_difference(
 
 
 def _first(condition: Tensor) -> Tensor:
-    """Index of the first ``True`` along the last axis, its size if none"""
+    """Index of the first ``True`` along the last axis, its size if none."""
     size = condition.shape[-1]
     index = torch.arange(size, device=condition.device)
     return torch.where(condition, index, size).amin(-1)

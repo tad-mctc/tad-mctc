@@ -83,8 +83,10 @@ class LinearSolveResult(NamedTuple):
     """Solution ``x``, same shape as the right-hand side."""
 
     residual: Tensor
-    """Norm of the true residual ``b - A x``, recomputed after the
-    iteration (batch shape)."""
+    """
+    Norm of the true residual ``b - A x``, recomputed after the
+    iteration (batch shape).
+    """
 
     target: Tensor
     """Residual norm required for convergence (batch shape)."""
@@ -93,10 +95,12 @@ class LinearSolveResult(NamedTuple):
     """Number of iterations each system took (batch shape, ``int64``)."""
 
     status: Tensor
-    """Status code of each system (batch shape, ``int64``), one of
+    """
+    Status code of each system (batch shape, ``int64``), one of
     :data:`STATUS_CONVERGED`, :data:`STATUS_NOT_CONVERGED`,
     :data:`STATUS_BREAKDOWN`, :data:`STATUS_NONFINITE` or
-    :data:`STATUS_STAGNATED`."""
+    :data:`STATUS_STAGNATED`.
+    """
 
     @property
     def converged(self) -> Tensor:
@@ -130,21 +134,27 @@ class ConstrainedSolveResult(NamedTuple):
     """Norm of the true residual of the bordered system (batch shape)."""
 
     target: Tensor
-    """Combined norm of the stationarity and constraint block targets (batch
-    shape); convergence requires each block to meet its own target."""
+    """
+    Combined norm of the stationarity and constraint block targets (batch
+    shape); convergence requires each block to meet its own target.
+    """
 
     iterations: Tensor
     """Number of iterations each system took (batch shape, ``int64``)."""
 
     status: Tensor
-    """Status code of each system (batch shape, ``int64``), see
-    :attr:`LinearSolveResult.status`."""
+    """
+    Status code of each system (batch shape, ``int64``), see
+    :attr:`LinearSolveResult.status`.
+    """
 
     constraint_residual: Tensor
-    """Norm of the constraint violation ``C x - d`` (batch shape). It is
+    """
+    Norm of the constraint violation ``C x - d`` (batch shape). It is
     part of :attr:`residual`, and on its own at the level of rounding (the
     iterates are feasible): e.g. a check of a total charge independent of
-    the stationarity block."""
+    the stationarity block.
+    """
 
     @property
     def converged(self) -> Tensor:
@@ -164,7 +174,21 @@ _STATUS_NAMES = {
 
 
 def converged_mask(status: Tensor, vdims: int = 0) -> Tensor:
-    """Convergence mask broadcastable to vector tensors (Dynamo-safe)."""
+    """
+    Convergence mask broadcastable to vector tensors (Dynamo-safe).
+
+    Parameters
+    ----------
+    status : Tensor
+        Status code of each system.
+    vdims : int, optional
+        Number of vector dimensions of size one to append. Defaults to ``0``.
+
+    Returns
+    -------
+    Tensor
+        Boolean mask, ``True`` for converged systems.
+    """
     # Avoid `LinearSolveResult.converged`, which Dynamo (PyTorch 2.7) does
     # not trace.
     mask = status == STATUS_CONVERGED

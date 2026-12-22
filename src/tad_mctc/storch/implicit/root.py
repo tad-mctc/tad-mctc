@@ -339,9 +339,22 @@ def implicit_fixed_point(
         The fixed point :math:`x^*`, found by any solver. It is detached.
     *params : Any
         Arguments of ``fixed_point_map``.
-    method, preconditioner, transpose_preconditioner, rtol, atol, maxiter, vdims
-        See :func:`implicit_root`. Preconditioners approximate
-        :math:`(I - G_x)^{-1}`.
+    method : {"gmres", "cg"} | Callable[..., LinearSolveResult], optional
+        Solver of the response equations, see :func:`implicit_root`. Defaults
+        to ``"gmres"``.
+    preconditioner : Callable[..., Tensor] | None, optional
+        Approximation of :math:`(I - G_x)^{-1}`, see :func:`implicit_root`.
+    transpose_preconditioner : Callable[..., Tensor] | None, optional
+        Approximation of :math:`(I - G_x)^{-T}`, see :func:`implicit_root`.
+    rtol : float, optional
+        Relative tolerance. Defaults to ``1e-10``.
+    atol : float, optional
+        Absolute tolerance. Defaults to ``1e-12``.
+    maxiter : int | None, optional
+        Iteration limit, see :func:`implicit_root`.
+    vdims : int | None, optional
+        Number of trailing dimensions forming the vector, see
+        :func:`implicit_root`.
 
     Returns
     -------
@@ -412,9 +425,20 @@ def implicit_argmin(
         The minimizer :math:`z^*`, found by any optimizer. It is detached.
     *params : Any
         Arguments of ``objective``.
-    method, preconditioner, rtol, atol, maxiter, vdims
-        See :func:`implicit_root`. The preconditioner approximates the
-        inverse Hessian.
+    method : {"gmres", "cg"} | Callable[..., LinearSolveResult], optional
+        Solver of the response equations, see :func:`implicit_root`. Defaults
+        to ``"cg"``.
+    preconditioner : Callable[..., Tensor] | None, optional
+        Approximation of the inverse Hessian, see :func:`implicit_root`.
+    rtol : float, optional
+        Relative tolerance. Defaults to ``1e-10``.
+    atol : float, optional
+        Absolute tolerance. Defaults to ``1e-12``.
+    maxiter : int | None, optional
+        Iteration limit, see :func:`implicit_root`.
+    vdims : int | None, optional
+        Number of trailing dimensions forming the vector, see
+        :func:`implicit_root`.
 
     Returns
     -------

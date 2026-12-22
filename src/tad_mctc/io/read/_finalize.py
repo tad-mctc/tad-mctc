@@ -102,9 +102,49 @@ def finalize_geometry(
     **extra: Any,
 ) -> Tensor:
     """
-    Validate a single parsed geometry frame (used by multi-frame XYZ before
-    packing; single-structure readers use :func:`finalize_structure` so
-    ``structure_check`` runs only once).
+    Validate a single parsed geometry frame.
+
+    Used by the multi-frame XYZ reader before packing; single-structure readers
+    use :func:`finalize_structure` so that ``structure_check`` runs only once.
+
+    Parameters
+    ----------
+    numbers : Tensor
+        Atomic numbers of shape ``(nat,)``.
+    positions : Tensor
+        Cartesian coordinates of shape ``(nat, 3)``.
+    fileobj : IO[Any]
+        The file-like object that is read (only for error messages).
+    padding_value : float | int, optional
+        Padding value the positions are checked against. Defaults to ``0``.
+    raise_padding_exception : bool, optional
+        Raise if the positions clash with the padding value. Defaults to
+        ``False``.
+    raise_padding_warning : bool, optional
+        Warn if the positions clash with the padding value. Defaults to
+        ``True``.
+    shift_for_last : bool, optional
+        Shift the positions by ``shift_value`` if they clash with the padding
+        value. Defaults to ``False``.
+    shift_value : float | int, optional
+        Constant added to the positions. Defaults to ``1.0``.
+    **extra : Any
+        Unknown reader options, which are rejected.
+
+    Returns
+    -------
+    Tensor
+        The positions; a shifted copy if ``shift_for_last`` resolves a clash.
+
+    Raises
+    ------
+    TypeError
+        A keyword argument is not a reader option.
+    RuntimeError
+        A tensor has the wrong shape.
+    StructureError
+        An atomic number is invalid, or the positions clash with the padding
+        value and ``raise_padding_exception`` is set.
     """
     _reject_unknown_options(extra)
     structure_check(numbers, positions, allow_batched=False)
@@ -146,6 +186,55 @@ def finalize_structure(
     :class:`Structure`), fills an all-``True`` ``periodic`` mask whenever
     ``lattice`` is given without ``periodic`` (via ``Structure._normalize``),
     and validates element numbers and padding clashes.
+
+    Parameters
+    ----------
+    numbers : Tensor
+        Atomic numbers of shape ``(nat,)``.
+    positions : Tensor
+        Cartesian coordinates of shape ``(nat, 3)``.
+    fileobj : IO[Any]
+        The file-like object that is read (only for error messages).
+    lattice : Tensor | None, optional
+        Lattice vectors as rows, shape ``(3, 3)``. Defaults to ``None``.
+    periodic : Tensor | None, optional
+        Boolean periodicity mask of shape ``(3,)``. Defaults to ``None``.
+    bonds : Tensor | None, optional
+        Bonded atom pairs, see :class:`~tad_mctc.io.structure.Structure`.
+        Defaults to ``None``.
+    bond_orders : Tensor | None, optional
+        Order of each bond, see :class:`~tad_mctc.io.structure.Structure`.
+        Defaults to ``None``.
+    padding_value : float | int, optional
+        Padding value the positions are checked against. Defaults to ``0``.
+    raise_padding_exception : bool, optional
+        Raise if the positions clash with the padding value. Defaults to
+        ``False``.
+    raise_padding_warning : bool, optional
+        Warn if the positions clash with the padding value. Defaults to
+        ``True``.
+    shift_for_last : bool, optional
+        Shift the positions by ``shift_value`` if they clash with the padding
+        value. Defaults to ``False``.
+    shift_value : float | int, optional
+        Constant added to the positions. Defaults to ``1.0``.
+    **extra : Any
+        Unknown reader options, which are rejected.
+
+    Returns
+    -------
+    Structure
+        The validated structure.
+
+    Raises
+    ------
+    TypeError
+        A keyword argument is not a reader option.
+    RuntimeError
+        A tensor has the wrong shape, or ``numbers`` is batched.
+    StructureError
+        An atomic number is invalid, or the positions clash with the padding
+        value and ``raise_padding_exception`` is set.
     """
     _reject_unknown_options(extra)
 

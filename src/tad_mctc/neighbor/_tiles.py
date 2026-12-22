@@ -177,8 +177,10 @@ class _Grid(NamedTuple):
 def _bounding_grid(
     positions: Tensor, tile: int, max_bin_width: Tensor | None
 ) -> _Grid:
-    """Grid over the bounding box of all atoms, whose bins are no wider than
-    `max_bin_width`."""
+    """
+    Grid over the bounding box of all atoms, whose bins are no wider than
+    `max_bin_width`.
+    """
     lo, hi = torch.aminmax(positions, dim=0)
     extent = hi - lo
     extent_for_volume = extent.clamp_min(_MIN_EXTENT)

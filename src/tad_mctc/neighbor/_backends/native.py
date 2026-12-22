@@ -287,20 +287,28 @@ class BuildInfo(NamedTuple):
     """Path of the loaded shared library."""
 
     compiled_now: bool = False
-    """JIT only: whether this process compiled the library, instead of
-    reusing the cached build."""
+    """
+    JIT only: whether this process compiled the library, instead of
+    reusing the cached build.
+    """
 
     ninja: str | None = None
-    """JIT only: the ``ninja`` that decided whether to recompile, with its
-    version."""
+    """
+    JIT only: the ``ninja`` that decided whether to recompile, with its
+    version.
+    """
 
     cflags: tuple[str, ...] = ()
-    """JIT only: the compiler flags of the build, including those added by
-    ``TAD_MCTC_NATIVE_CFLAGS``."""
+    """
+    JIT only: the compiler flags of the build, including those added by
+    ``TAD_MCTC_NATIVE_CFLAGS``.
+    """
 
     error: str | None = None
-    """Why loading or compiling failed, if it did. For a JIT build, why the
-    pre-built module could not be used, if one was installed."""
+    """
+    Why loading or compiling failed, if it did. For a JIT build, why the
+    pre-built module could not be used, if one was installed.
+    """
 
     compiler: str | None = None
     """JIT only: the C++ compiler of the build, with its version."""
@@ -356,8 +364,10 @@ def _default_stale_lock(name: str) -> str | None:
 
 
 _STALE_LOCK_SECONDS = 600.0
-"""Age of the lock file of a JIT build beyond which it is taken to be left
-behind by an interrupted build (a build takes well under a minute)."""
+"""
+Age of the lock file of a JIT build beyond which it is taken to be left
+behind by an interrupted build (a build takes well under a minute).
+"""
 
 
 @dataclass(frozen=True)
@@ -692,7 +702,20 @@ def reset_cache() -> None:
 
 
 def load(selected: bool = False) -> tuple[Any | None, BuildInfo]:
-    """Return ``(module, BuildInfo)`` for the native extension (loading once)."""
+    """
+    Load the native extension once per process.
+
+    Parameters
+    ----------
+    selected : bool, optional
+        Whether the caller selects the extension explicitly, instead of it being
+        requested by the environment. Defaults to ``False``.
+
+    Returns
+    -------
+    tuple[Any | None, BuildInfo]
+        The module, or ``None`` if it is not available, and how it was obtained.
+    """
     return _LOADER.load(selected=selected)
 
 
@@ -704,15 +727,36 @@ def _load(selected: bool = False) -> Any | None:
 
 @torch.compiler.assume_constant_result
 def is_available() -> bool:
-    """Whether the native CPU extension is requested and loaded
-    successfully. Treated as a trace-time constant under ``torch.compile``."""
+    """
+    Whether the native CPU extension is requested and loaded successfully.
+
+    Treated as a trace-time constant under ``torch.compile``.
+
+    Returns
+    -------
+    bool
+        ``True`` if the extension can be used.
+    """
     return _load() is not None
 
 
 def build_info(selected: bool = False) -> BuildInfo:
-    """How this process obtained the native extension, or why it does not
-    use it; with ``selected``, for a caller that selects it explicitly.
-    Loads it (and may compile it) if it is requested and that has not
-    happened yet."""
+    """
+    How this process obtained the native extension, or why it does not use it.
+
+    Loads the extension (and may compile it) if it is requested and that has not
+    happened yet.
+
+    Parameters
+    ----------
+    selected : bool, optional
+        Whether the caller selects the extension explicitly, instead of it being
+        requested by the environment. Defaults to ``False``.
+
+    Returns
+    -------
+    BuildInfo
+        Origin and build options of the extension.
+    """
     _, info = _LOADER.load(selected=selected)
     return info

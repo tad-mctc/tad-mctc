@@ -167,8 +167,10 @@ _DEFAULT_VMAP_ERROR = (
 
 
 def _check_not_vmapped(leaves: Iterable[Any], message: str | None) -> None:
-    """Raise ``RuntimeError(message)`` if ``message`` is set and any tensor
-    leaf is ``vmap``-batched outside ``torch.compile`` tracing."""
+    """
+    Raise ``RuntimeError(message)`` if ``message`` is set and any tensor
+    leaf is ``vmap``-batched outside ``torch.compile`` tracing.
+    """
     if message is None or is_compiling():
         return
     for leaf in leaves:
@@ -268,6 +270,16 @@ def host_any(mask: Tensor) -> bool:
     """
     Whether any element of ``mask`` is set, read on the host across all
     ``torch.func`` transform layers (including ``vmap``).
+
+    Parameters
+    ----------
+    mask : Tensor
+        Boolean mask.
+
+    Returns
+    -------
+    bool
+        ``True`` if any element, in any lane of a ``vmap``, is set.
     """
     with without_transforms():
         return bool(unwrap_all(mask).any())
@@ -277,6 +289,16 @@ def host_all(mask: Tensor) -> bool:
     """
     Whether all elements of ``mask`` are set, read on the host across all
     ``torch.func`` transform layers (including ``vmap``).
+
+    Parameters
+    ----------
+    mask : Tensor
+        Boolean mask.
+
+    Returns
+    -------
+    bool
+        ``True`` if all elements, in every lane of a ``vmap``, are set.
     """
     with without_transforms():
         return bool(unwrap_all(mask).all())

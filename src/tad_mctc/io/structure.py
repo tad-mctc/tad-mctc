@@ -471,8 +471,10 @@ _CELL_FIELDS = ("lattice", "periodic")
 
 
 def _stack_with_zero_default(values: list[Tensor | None]) -> Tensor:
-    """Stack `values`, replacing each unset entry with a zero shaped like
-    the set ones. At least one entry must be set."""
+    """
+    Stack `values`, replacing each unset entry with a zero shaped like
+    the set ones. At least one entry must be set.
+    """
     template = next(value for value in values if value is not None)
     zero = torch.zeros_like(template)
     return torch.stack([zero if value is None else value for value in values])

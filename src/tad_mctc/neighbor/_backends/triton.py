@@ -62,10 +62,16 @@ def _has_c_compiler() -> bool:
 
 @functools.lru_cache(maxsize=1)
 def is_available() -> bool:
-    """Whether the optional ``triton`` package can import and compile.
+    """
+    Whether the optional ``triton`` package can import and compile.
 
     Probed lazily on first call so CPU-only imports never pay ``triton``'s
     import cost.
+
+    Returns
+    -------
+    bool
+        ``True`` if a C compiler, Python's headers and ``triton`` are installed.
     """
     if not _has_c_compiler():
         return False
@@ -84,7 +90,22 @@ def is_available() -> bool:
 def triton_atm_applicable(
     index: tuple[Tensor, ...], factors: tuple[Tensor, ...]
 ) -> bool:
-    """Whether an atomic CUDA Triton ATM kernel runs for `index`/`factors`."""
+    """
+    Whether an atomic CUDA Triton ATM kernel runs for `index`/`factors`.
+
+    Parameters
+    ----------
+    index : tuple[Tensor, ...]
+        Index tensors of the triangles.
+    factors : tuple[Tensor, ...]
+        Factors of the entries.
+
+    Returns
+    -------
+    bool
+        ``True`` if all tensors are on a CUDA device, the dtype is supported,
+        ``triton`` is available and deterministic algorithms are not enforced.
+    """
     dtypes = {t.dtype for t in factors}
     return (
         len(dtypes) == 1

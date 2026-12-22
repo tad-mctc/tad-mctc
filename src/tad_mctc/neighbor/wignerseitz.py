@@ -76,32 +76,42 @@ __all__ = ["WignerSeitzCell", "wignerseitz_cell"]
 
 
 _THRESHOLD = math.sqrt(torch.finfo(torch.float64).eps)
-"""Squared distance below which an image is the atom itself, and not a
-neighbour (``thr`` of mctc-lib's ``wignerseitz.f90``)."""
+"""
+Squared distance below which an image is the atom itself, and not a
+neighbour (``thr`` of mctc-lib's ``wignerseitz.f90``).
+"""
 
 _TOLERANCE = 0.3
-"""Squared-distance interval, in Bohr², over which the weight of a
-competing image goes to zero (``tol`` of mctc-lib's ``wignerseitz.f90``)."""
+"""
+Squared-distance interval, in Bohr², over which the weight of a
+competing image goes to zero (``tol`` of mctc-lib's ``wignerseitz.f90``).
+"""
 
 _MAX_WSC_TRANS = 100_000
-"""Maximum number of candidate translations, matching ``max_wsc_trans`` of
-mctc-lib's ``wignerseitz.f90``."""
+"""
+Maximum number of candidate translations, matching ``max_wsc_trans`` of
+mctc-lib's ``wignerseitz.f90``.
+"""
 
 
 class WignerSeitzCell(NamedTuple):
     """The nearest periodic images of all pairs of atoms."""
 
     shifts: Tensor
-    """Integer lattice shifts searched in the caller's original ``lattice``
+    """
+    Integer lattice shifts searched in the caller's original ``lattice``
     basis, shape ``(..., n_shift, 3)`` (``(n_shift, 3)`` for unbatched
     inputs), ``torch.long``, ordered by :func:`.lattice_shifts_mctclib` in
     the reduced basis. In heterogeneous batches, shorter lanes are
-    zero-padded to ``max(n_shift)`` with zero weight on padded slots."""
+    zero-padded to ``max(n_shift)`` with zero weight on padded slots.
+    """
 
     weights: Tensor
-    """Weight of each shift for pair ``(i, j)``, i.e., of the image
+    """
+    Weight of each shift for pair ``(i, j)``, i.e., of the image
     ``x_j - x_i + shift @ lattice``, shape ``(..., nat, nat, n_shift)``. The
-    weights of a pair sum to one."""
+    weights of a pair sum to one.
+    """
 
 
 def _switch(x: Tensor) -> Tensor:

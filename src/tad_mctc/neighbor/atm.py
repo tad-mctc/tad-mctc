@@ -101,10 +101,12 @@ __all__ = ["atm_angular", "atm_energy", "runs_natively"]
 def _select_backend(
     triangles: Triangles | TileTriangles | None, *tensors: Tensor
 ) -> ATMBackend[Any] | None:
-    """The fast first-order ATM backend, where one runs: the native extension
+    """
+    The fast first-order ATM backend, where one runs: the native extension
     on CPU, the CSR or cluster-tile Triton kernel on CUDA; else ``None``, and
     :func:`atm_energy` takes the general sum of :mod:`.trisum`. Without
-    `triangles`, for an index yet to be built."""
+    `triangles`, for an index yet to be built.
+    """
     if triangles is None:
         index: tuple[Tensor, ...] = ()
     elif isinstance(triangles, TileTriangles):
@@ -263,8 +265,10 @@ def _eval_with_backend(
     coefficient: float,
     backend: ATMBackend[Any],
 ) -> Tensor:
-    """Evaluate ATM through `backend`, asking it to fuse ones-weight backward
-    sums whenever any factor requires a gradient."""
+    """
+    Evaluate ATM through `backend`, asking it to fuse ones-weight backward
+    sums whenever any factor requires a gradient.
+    """
     factors = (u, g) if z is None else (u, g, z)
     need_grad = torch.is_grad_enabled() and any(
         t.requires_grad for t in factors
@@ -277,15 +281,28 @@ def _eval_with_backend(
 
 def atm_angular(u1: Tensor, u2: Tensor, u3: Tensor) -> Tensor:
     """
-    The angular factor of the ATM term of a triangle from the squared
-    lengths of its sides,
-    ``1 + 3 cos(a) cos(b) cos(c) = 1 + 3/8 L / (u1 u2 u3)``, for a formula
-    of :func:`.trisum.triangle_sum` with another damping, e.g.::
+    The angular factor of the ATM term of a triangle.
+
+    Computed from the squared lengths of its sides as ``1 + 3 cos(a) cos(b)
+    cos(c) = 1 + 3/8 L / (u1 u2 u3)``.
+
+    It serves a formula of :func:`.trisum.triangle_sum` with another damping,
+    e.g.::
 
         def fn(sides, vertices, params):
             (u1, g1, r1), (u2, g2, r2), (u3, g3, r3) = sides
             damp = my_damping(r1, r2, r3, *params)
             return g1 * g2 * g3 * atm_angular(u1, u2, u3) * damp
+
+    Parameters
+    ----------
+    u1, u2, u3 : Tensor
+        Squared lengths of the three sides, all of the same shape.
+
+    Returns
+    -------
+    Tensor
+        The angular factor, same shape as the sides.
     """
     big_l = (u1 + u2 - u3) * (u1 - u2 + u3) * (u2 + u3 - u1)
     return 1.0 + 0.375 * big_l / (u1 * u2 * u3)
@@ -294,9 +311,11 @@ def atm_angular(u1: Tensor, u2: Tensor, u3: Tensor) -> Tensor:
 def _atm_formula(
     coefficient: float, damped: bool
 ) -> tuple[Callable[..., Tensor], tuple[float, ...]]:
-    """The formula of :func:`atm_energy` for :func:`.trisum.triangle_sum`,
+    """
+    The formula of :func:`atm_energy` for :func:`.trisum.triangle_sum`,
     and the values of `u`, `g` (and `z`) the candidates that are no triangle
-    read: one for `u`, so that it is finite, zero for the others."""
+    read: one for `u`, so that it is finite, zero for the others.
+    """
 
     def fn(sides: Any, vertices: Any, params: Any) -> Tensor:
         (u1, g1, *z1), (u2, g2, *z2), (u3, g3, *z3) = sides
@@ -311,11 +330,13 @@ def _atm_formula(
 
 
 class _ATM(torch.autograd.Function):
-    """:func:`atm_energy` through an :class:`ATMBackend`, with `z` ``None``
+    """
+    :func:`atm_energy` through an :class:`ATMBackend`, with `z` ``None``
     for no damping. Where the factors need a gradient, the forward pass also
     asks the backend to form the sums of the backward pass for weights of one
     (see the module docstring); the backward pass walks the triangles again
-    only for other weights or when the backend declined fusion."""
+    only for other weights or when the backend declined fusion.
+    """
 
     @staticmethod
     def forward(

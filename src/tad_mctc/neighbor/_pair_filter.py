@@ -90,11 +90,37 @@ class Padding(NamedTuple):
     min_capacity: tuple[int, ...] = ()
 
     def minimum_for(self, index: int) -> int:
-        """Least padded capacity for threshold ``index``."""
+        """
+        Least padded capacity of a list.
+
+        Parameters
+        ----------
+        index : int
+            Position of the threshold.
+
+        Returns
+        -------
+        int
+            The minimum, zero if none is set.
+        """
         return self.min_capacity[index] if self.min_capacity else 0
 
     def capacity_for(self, index: int, n_found: int) -> int:
-        """Padded slot count for ``n_found`` pairs of threshold ``index``."""
+        """
+        Number of slots of a list.
+
+        Parameters
+        ----------
+        index : int
+            Position of the threshold.
+        n_found : int
+            Number of pairs found for the threshold.
+
+        Returns
+        -------
+        int
+            The padded capacity.
+        """
         return _capacity_for(n_found, self.capacity, self.minimum_for(index))
 
 
@@ -166,14 +192,35 @@ def join_pairs(
     fragments_shift: list[Tensor] | None = None,
 ) -> FoundPairs:
     """
-    Concatenate fragments of a list's pairs into one :class:`FoundPairs`, padded
-    to its capacity if ``padding`` is given.
+    Concatenate the fragments of a list's pairs into one :class:`FoundPairs`.
 
-    When ``fragments_shift`` is provided, the kept shifts are range-checked,
-    narrowed to :data:`SHIFT_DTYPE`, and zero-padded to ``(capacity, 3)`` in
-    one pass so :attr:`FoundPairs.shift` always matches ``len(idx_i)``. Each
-    fragment list is emptied as soon as it is joined, to lower the peak memory
-    of a large build.
+    Shifts are range-checked, narrowed to :data:`SHIFT_DTYPE`, and zero-padded
+    to ``(capacity, 3)`` in one pass so :attr:`FoundPairs.shift` always matches
+    ``len(idx_i)``. Each fragment list is emptied as soon as it is joined, to
+    lower the peak memory of a large build.
+
+    Parameters
+    ----------
+    fragments_i, fragments_j : list[Tensor]
+        Atom indices of the pairs, in :data:`IDX_DTYPE`.
+    padding : Padding | None
+        How to pad the list, ``None`` for no padding.
+    device : torch.device
+        Device of the list.
+    index : int, optional
+        Position of the threshold in ``padding``. Defaults to ``0``.
+    fragments_shift : list[Tensor] | None, optional
+        Image shifts of the pairs. Defaults to ``None`` for a molecule.
+
+    Returns
+    -------
+    FoundPairs
+        The joined pairs.
+
+    Raises
+    ------
+    ValueError
+        A shift that is kept does not fit :data:`SHIFT_DTYPE`.
     """
     # `torch.cat` promotes mixed integer dtypes without a warning, which
     # would silently rebuild the whole list as `int64` and keep its peak.
@@ -270,6 +317,23 @@ def _ghost_pairs_to_atom_pairs(
     tiles and anchor-first ordering in
     :func:`~tad_mctc.neighbor._tiles.tile_pairs`, so the entry's shift reaches
     from ``ghost_i`` to ``ghost_j``.
+
+    Parameters
+    ----------
+    ghost_i, ghost_j : Tensor
+        Indices into the ghost pool, shape ``(n_pair,)``, with ``ghost_i``
+        primary.
+    owner : Tensor
+        Atom each ghost is an image of, shape ``(n_ghost,)``.
+    shift : Tensor
+        Integer shift of each ghost relative to its atom's caller coordinates,
+        shape ``(n_ghost, 3)``.
+
+    Returns
+    -------
+    tuple[Tensor, Tensor, Tensor]
+        ``idx_i`` and ``idx_j`` of shape ``(n_pair,)``, and ``shift`` of shape
+        ``(n_pair, 3)``.
     """
     # `index_select` rather than advanced indexing: its CPU gather is about
     # twice as fast on pair-sized index tensors. `owner` is `IDX_DTYPE`, so
@@ -562,8 +626,10 @@ _BROADCAST_FILTER = _make_chunked_filter(
 def _try_select_native(
     positions: Tensor, *, selected: bool
 ) -> PairFilter | None:
-    """Return a native CPU pair filter when applicable and loaded, raise if
-    explicitly selected and unavailable, else return ``None``."""
+    """
+    Return a native CPU pair filter when applicable and loaded, raise if
+    explicitly selected and unavailable, else return ``None``.
+    """
     applicable = (
         positions.device.type == "cpu"
         and positions.dtype in _native.SUPPORTED_DTYPES
@@ -670,15 +736,54 @@ def filter_tile_pairs(
     stage: StageHook = no_stage_hook,
 ) -> list[FoundPairs]:
     """
-    Exact atom pairs for every threshold in ``thresholds``, from one shared
-    scan over the candidate tile pairs ``(tile_a, tile_b)``.
+    Exact atom pairs for every threshold, from one scan over the tile pairs.
 
-    Every threshold is checked against the same distances so candidate
-    traversal is shared across cutoffs. When ``owner`` and ``shift`` are
-    passed (for a periodic ghost pool), pairs are remapped to atom indices
-    and relative image shifts, fused into the native/Triton write pass where
-    supported or performed afterwards under ``stage("ghost pairs to atoms")``
-    on the chunked PyTorch path.
+    Every threshold is checked against the same distances so candidate traversal
+    is shared across cutoffs. When ``owner`` and ``shift`` are passed (for a
+    periodic ghost pool), pairs are remapped to atom indices and relative image
+    shifts, fused into the native/Triton write pass where supported or performed
+    afterwards under ``stage("ghost pairs to atoms")`` on the chunked PyTorch
+    path.
+
+    Parameters
+    ----------
+    tiles : Tiles
+        Tiles of the atoms or ghosts.
+    tile_a, tile_b : Tensor
+        Candidate tile pairs, shape ``(n_tile_pair,)``.
+    positions : Tensor
+        Cartesian coordinates of the atoms or ghosts, shape ``(n, 3)``.
+    thresholds : tuple[float, ...]
+        One cutoff (already including any skin) per requested list.
+    max_block : int, optional
+        Maximum number of atom pairs per chunk of the PyTorch path. Defaults to
+        ``2000000``.
+    distance_kernel : SearchKernelName | None, optional
+        Kernel of the exact distance filter, see
+        :func:`~tad_mctc.neighbor.list.build_neighborlists`. Defaults to
+        ``None``, i.e., the automatic choice.
+    padding : Padding | None, optional
+        How to pad each list. Defaults to ``None``, i.e., no padding.
+    owner : Tensor | None, optional
+        Atom each ghost is an image of, shape ``(n,)``. Defaults to ``None`` for
+        a molecule.
+    shift : Tensor | None, optional
+        Integer image shift of each ghost, shape ``(n, 3)``. Defaults to
+        ``None`` for a molecule.
+    stage : StageHook, optional
+        Wraps each step of the search, see
+        :func:`~tad_mctc.neighbor.list.build_neighborlists`. Defaults to no
+        wrapping.
+
+    Returns
+    -------
+    list[FoundPairs]
+        The pairs of each threshold.
+
+    Raises
+    ------
+    ValueError
+        Only one of ``owner`` and ``shift`` is given.
     """
     if (owner is None) != (shift is None):
         raise ValueError("`owner` and `shift` must be passed together.")

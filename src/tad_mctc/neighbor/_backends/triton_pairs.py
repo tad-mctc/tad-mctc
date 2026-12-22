@@ -60,13 +60,17 @@ __all__ = ["MAX_TILE", "applicable", "filter_pairs"]
 
 
 MAX_TILE = TRITON_MAX_TILE
-"""The widest tile the kernels take: a program holds a square block of
-``tile * tile`` candidates (rounded up to a power of two) in registers."""
+"""
+The widest tile the kernels take: a program holds a square block of
+``tile * tile`` candidates (rounded up to a power of two) in registers.
+"""
 
 _WARPS = 4
-"""Warps per program (one tile pair); kept at 4 even for ``BLOCK == 64``
+"""
+Warps per program (one tile pair); kept at 4 even for ``BLOCK == 64``
 because live SM 8.6 benchmarks show higher CTA occupancy and lower
-``tl.cumsum`` sync cost than 8 warps (+14-28%)."""
+``tl.cumsum`` sync cost than 8 warps (+14-28%).
+"""
 
 
 if _triton.is_available():  # pragma: no cover - needs CUDA and triton
@@ -199,9 +203,20 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
 
 def applicable(positions: Tensor, tile_width: int) -> bool:
     """
-    Whether :func:`filter_pairs` runs for `positions` and tiles of
-    `tile_width` atoms: CUDA with ``triton``, float32 or float64, and at
-    most :data:`MAX_TILE` atoms per tile.
+    Whether :func:`filter_pairs` runs for the given positions and tiles.
+
+    Parameters
+    ----------
+    positions : Tensor
+        Cartesian coordinates of the search.
+    tile_width : int
+        Number of atoms per tile.
+
+    Returns
+    -------
+    bool
+        ``True`` for float32 or float64 positions on a CUDA device with
+        ``triton`` and at most :data:`MAX_TILE` atoms per tile.
     """
     return (
         positions.device.type == "cuda"

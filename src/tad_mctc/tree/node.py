@@ -300,8 +300,10 @@ class Node:
         device: torch.device | str | None,
         dtype: torch.dtype | None,
     ) -> Any:
-        """Convert one child field for `to()`. Subclasses may override for
-        a specific field and call `super()` for all others."""
+        """
+        Convert one child field for `to()`. Subclasses may override for
+        a specific field and call `super()` for all others.
+        """
         keep = name in self._keep_dtype_names
         return _convert_value(value, device, None if keep else dtype)
 
@@ -745,8 +747,10 @@ def _register(cls: type[Node]) -> None:
 
 
 def _leaf_fields_from_values(node: Node) -> tuple[str, ...]:
-    """Child fields whose values become pytree leaves. Called once, when a
-    node is constructed; afterwards the result is stored on the node."""
+    """
+    Child fields whose values become pytree leaves. Called once, when a
+    node is constructed; afterwards the result is stored on the node.
+    """
     return tuple(
         name
         for name in node._child_names

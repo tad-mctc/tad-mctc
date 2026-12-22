@@ -240,9 +240,11 @@ def _load_entry(module: str, attr: str) -> Any:
 def _source_name(
     filepath: PathLike | None = None, fileobj: IO[Any] | None = None
 ) -> str | None:
-    """Extract a filename string from ``filepath`` or ``fileobj.name``,
+    """
+    Extract a filename string from ``filepath`` or ``fileobj.name``,
     returning ``None`` for nameless streams (e.g. ``io.StringIO``) or
-    integer file descriptors."""
+    integer file descriptors.
+    """
     if filepath is not None:
         return os.fspath(filepath)
     if fileobj is not None:
@@ -259,12 +261,27 @@ def resolve_format(
     fileobj: IO[Any] | None = None,
 ) -> FormatSpec:
     """
-    Resolve a :class:`FormatSpec` from an explicit ``ftype`` or, when
-    ``ftype`` is omitted or empty, from ``filepath`` or ``fileobj.name``.
+    Resolve the :class:`FormatSpec` of a file.
 
     An explicit ``ftype`` always takes precedence over the filename; bare
     filenames (``coord``, ``geometry.in``, ``POSCAR``, ``CONTCAR``) are only
     consulted when inferring the format.
+
+    Parameters
+    ----------
+    ftype : str | None, optional
+        File type. Defaults to ``None``, i.e., inferred from the filename, like
+        an empty string.
+    filepath : PathLike | None, optional
+        Path of the file. Defaults to ``None``.
+    fileobj : IO[Any] | None, optional
+        Open file, whose ``name`` is used if ``filepath`` is not given. Defaults
+        to ``None``.
+
+    Returns
+    -------
+    FormatSpec
+        Description of the format.
 
     Raises
     ------
@@ -305,8 +322,31 @@ def resolve_reader(
     filepath: PathLike | None = None,
     fileobj: IO[Any] | None = None,
 ) -> StructureStreamReader:
-    """Resolve the stream reader for a format, raising
-    :exc:`NotImplementedError` for recognized read-unsupported formats."""
+    """
+    Resolve the stream reader of a format.
+
+    Parameters
+    ----------
+    ftype : str | None, optional
+        File type. Defaults to ``None``, i.e., inferred from the filename.
+    filepath : PathLike | None, optional
+        Path of the file. Defaults to ``None``.
+    fileobj : IO[Any] | None, optional
+        Open file, whose ``name`` is used if ``filepath`` is not given. Defaults
+        to ``None``.
+
+    Returns
+    -------
+    StructureStreamReader
+        The reader function.
+
+    Raises
+    ------
+    ValueError
+        The file type is unknown or cannot be inferred.
+    NotImplementedError
+        The file type is recognized, but no reader is available.
+    """
     spec = resolve_format(ftype, filepath=filepath, fileobj=fileobj)
     if spec.reader is None:
         shown = ftype if ftype else spec.name
@@ -323,8 +363,31 @@ def resolve_writer(
     filepath: PathLike | None = None,
     fileobj: IO[Any] | None = None,
 ) -> StructureStreamWriter:
-    """Resolve the stream writer for a format, raising
-    :exc:`NotImplementedError` for recognized read-only formats."""
+    """
+    Resolve the stream writer of a format.
+
+    Parameters
+    ----------
+    ftype : str | None, optional
+        File type. Defaults to ``None``, i.e., inferred from the filename.
+    filepath : PathLike | None, optional
+        Path of the file. Defaults to ``None``.
+    fileobj : IO[Any] | None, optional
+        Open file, whose ``name`` is used if ``filepath`` is not given. Defaults
+        to ``None``.
+
+    Returns
+    -------
+    StructureStreamWriter
+        The writer function.
+
+    Raises
+    ------
+    ValueError
+        The file type is unknown or cannot be inferred.
+    NotImplementedError
+        The file type is recognized, but no writer is available.
+    """
     spec = resolve_format(ftype, filepath=filepath, fileobj=fileobj)
     if spec.writer is None:
         shown = ftype if ftype else spec.name

@@ -55,7 +55,7 @@ def pargsort(
     ----------
     tensor : Tensor
         The input tensor to be sorted.
-    mask : Tensor, optional
+    mask : Tensor | None, optional
         A boolean tensor where ``True`` indicates real values and ``False``
         indicates padding values. If not provided, the function will redirect to ``torch.argsort``. Default is None.
     dim : int, optional
@@ -98,7 +98,7 @@ def psort(
     ----------
     tensor : Tensor
         The input tensor to be sorted.
-    mask : Tensor, optional
+    mask : Tensor | None, optional
         A boolean tensor where ``True`` indicates real values and ``False``
         indicates padding values. If not provided, the function will redirect
         to ``torch.sort``. Default is ``None``.

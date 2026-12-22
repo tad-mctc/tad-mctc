@@ -165,10 +165,12 @@ class CustomFunction:
     """
 
     differentiable_forward: ClassVar[bool] = False
-    """Whether ``forward`` is plain differentiable PyTorch expressing the
+    """
+    Whether ``forward`` is plain differentiable PyTorch expressing the
     exact forward-mode derivative. Defaults to ``False`` (fail-closed): under
     ``torch.compile``, forward-mode transforms raise ``NotImplementedError``
-    and differentiable tensor inputs are aliased with ``.view_as(...)``."""
+    and differentiable tensor inputs are aliased with ``.view_as(...)``.
+    """
 
     generate_vmap_rule: ClassVar[bool] = False
     """Let PyTorch generate the ``vmap`` rule (as ``torch.autograd.Function``)."""
@@ -195,7 +197,26 @@ class CustomFunction:
 
     @classmethod
     def apply(cls, *args: Any) -> Any:
-        """Evaluate the custom autograd function, adapting for ``torch.compile``."""
+        """
+        Evaluate the custom autograd function, adapting for ``torch.compile``.
+
+        Parameters
+        ----------
+        *args : Any
+            Arguments of ``forward``.
+
+        Returns
+        -------
+        Any
+            Output of ``forward``, with the custom derivatives attached.
+
+        Raises
+        ------
+        NotImplementedError
+            The class does not define ``forward``, or a compiled call is
+            differentiated in forward mode without
+            :attr:`differentiable_forward`.
+        """
         if not hasattr(cls, "_full"):
             raise NotImplementedError(
                 f"{cls.__qualname__} must define `forward`."
@@ -218,6 +239,13 @@ class CustomFunction:
         Tensor leaves are saved via both ``save_for_backward`` and
         ``save_for_forward`` so higher-order derivatives preserve graph
         dependencies. Reconstruct with :meth:`saved`.
+
+        Parameters
+        ----------
+        ctx : Any
+            Context of the autograd function.
+        *objects : Any
+            Objects to save.
         """
         if all(isinstance(x, Tensor) for x in objects):
             ctx.save_for_backward(*objects)
@@ -234,7 +262,19 @@ class CustomFunction:
 
     @staticmethod
     def saved(ctx: Any) -> tuple[Any, ...]:
-        """Reconstruct the objects saved by :meth:`save`."""
+        """
+        Reconstruct the objects saved by :meth:`save`.
+
+        Parameters
+        ----------
+        ctx : Any
+            Context of the autograd function.
+
+        Returns
+        -------
+        tuple[Any, ...]
+            The objects in the order in which they were passed to :meth:`save`.
+        """
         meta = ctx._tad_saved  # pylint: disable=protected-access
         if meta is None:
             return tuple(ctx.saved_tensors)
@@ -246,7 +286,23 @@ class CustomFunction:
 
 
 def vmap_to_front(tensor: Tensor, dim: int | None, size: int) -> Tensor:
-    """Move a ``vmap`` batch dimension to axis 0, expanding unmapped tensors."""
+    """
+    Move a ``vmap`` batch dimension to axis 0, expanding unmapped tensors.
+
+    Parameters
+    ----------
+    tensor : Tensor
+        Tensor to rearrange.
+    dim : int | None
+        Position of the batch dimension, ``None`` for an unmapped tensor.
+    size : int
+        Size of the batch dimension.
+
+    Returns
+    -------
+    Tensor
+        Tensor of shape ``(size, ...)``.
+    """
     if dim is None:
         return tensor.expand(size, *tensor.shape)
 
@@ -254,7 +310,19 @@ def vmap_to_front(tensor: Tensor, dim: int | None, size: int) -> Tensor:
 
 
 def is_differentiable(value: Any) -> TypeGuard[Tensor]:
-    """Whether ``value`` is a floating-point or complex tensor."""
+    """
+    Whether ``value`` is a floating-point or complex tensor.
+
+    Parameters
+    ----------
+    value : Any
+        Object to check.
+
+    Returns
+    -------
+    TypeGuard[Tensor]
+        ``True`` if ``value`` can carry a derivative.
+    """
     return isinstance(value, Tensor) and (
         value.is_floating_point() or value.is_complex()
     )
@@ -307,6 +375,20 @@ def jvp_tangent(
     forward-AD level (which ``torch.func.jvp`` cannot nest), the JVP is
     evaluated as the pullback of the pullback without detaching so outer
     dual levels remain intact.
+
+    Parameters
+    ----------
+    fn : Callable[..., _T]
+        Function to differentiate.
+    primals : tuple[Any, ...]
+        Arguments of ``fn``.
+    tangents : tuple[Any, ...]
+        Direction of the derivative, with the structure of ``primals``.
+
+    Returns
+    -------
+    _T
+        Tangent of the output, with the structure of the output.
     """
     if not in_eager_forward_ad():
         return torch.func.jvp(fn, primals, tangents)[1]

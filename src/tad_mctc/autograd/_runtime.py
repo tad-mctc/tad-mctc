@@ -84,12 +84,23 @@ class TransformStackGuard:
         self._popped: list[Any] | None = None
 
     def pop_above(self, level: int | None = None) -> Any:
-        """Pop layers strictly above ``level`` (all layers if ``None``) and
-        return the new top interpreter, or ``None`` if the stack is empty.
+        """
+        Pop all layers of the transform stack above a level.
 
-        Negative levels (``-1`` for unwrapped tensors, ``-2`` for dead
-        wrappers) do not correspond to an active dynamic layer and leave the
-        stack untouched.
+        Negative levels (``-1`` for unwrapped tensors, ``-2`` for dead wrappers)
+        do not correspond to an active dynamic layer and leave the stack
+        untouched.
+
+        Parameters
+        ----------
+        level : int | None, optional
+            Level to stop at: only layers strictly above it are popped. Defaults
+            to ``None``, which pops all layers.
+
+        Returns
+        -------
+        Any
+            The new top interpreter, or ``None`` if the stack is empty.
         """
         top = _ft.peek_interpreter_stack()
         if level is not None and level < 0:
@@ -120,28 +131,59 @@ class TransformStackGuard:
 
 
 def has_functorch_stack() -> bool:
-    """Whether any ``torch.func`` interpreter layer is currently active."""
+    """
+    Whether any ``torch.func`` interpreter layer is currently active.
+
+    Returns
+    -------
+    bool
+        ``True`` inside at least one ``torch.func`` transform.
+    """
     return _ft.peek_interpreter_stack() is not None
 
 
 def has_eager_forward_ad() -> bool:
-    """Whether an eager ``torch.autograd.forward_ad`` dual level is open."""
+    """
+    Whether an eager ``torch.autograd.forward_ad`` dual level is open.
+
+    Returns
+    -------
+    bool
+        ``True`` inside a ``torch.autograd.forward_ad`` level.
+    """
     # pylint: disable=protected-access
     return bool(torch.autograd.forward_ad._current_level >= 0)
 
 
 def has_legacy_vmap() -> bool:
-    """Whether legacy ``VmapMode`` is active in dispatch TLS (used by
-    ``torch.autograd.functional.jacobian(..., vectorize=True)`` and
-    ``torch.autograd.grad(..., is_grads_batched=True)``)."""
+    """
+    Whether legacy ``VmapMode`` is active in the dispatch TLS.
+
+    It is used by ``torch.autograd.functional.jacobian(..., vectorize=True)``
+    and ``torch.autograd.grad(..., is_grads_batched=True)``.
+
+    Returns
+    -------
+    bool
+        ``True`` inside the legacy ``vmap``.
+    """
     # pylint: disable=protected-access
     return bool(torch._C._dispatch_tls_is_dispatch_key_included(_VMAP_MODE_KEY))
 
 
 def in_eager_forward_ad() -> bool:
-    """Whether an eager ``torch.autograd.forward_ad`` level is active outside
-    ``torch.compile`` tracing and outside any ``torch.func`` transform
-    (which ``torch.func.jvp`` cannot nest)."""
+    """
+    Whether only an eager ``torch.autograd.forward_ad`` level is active.
+
+    This excludes ``torch.compile`` tracing and any ``torch.func`` transform,
+    since ``torch.func.jvp`` cannot be nested in such an eager level.
+
+    Returns
+    -------
+    bool
+        ``True`` in an eager forward-mode level outside of tracing and
+        transforms.
+    """
     return (
         not is_compiling()
         and has_eager_forward_ad()
@@ -150,75 +192,214 @@ def in_eager_forward_ad() -> bool:
 
 
 def is_wrapped(x: Tensor) -> bool:
-    """Whether ``x`` carries any ``torch.func`` wrapper."""
+    """
+    Whether ``x`` carries any ``torch.func`` wrapper.
+
+    Parameters
+    ----------
+    x : Tensor
+        Tensor to check.
+
+    Returns
+    -------
+    bool
+        ``True`` for a tensor of an active or exited transform.
+    """
     return bool(_ft.is_functorch_wrapped_tensor(x))
 
 
 def is_batched(x: Tensor) -> bool:
-    """Whether ``x``'s outermost wrapper is a ``vmap`` ``BatchedTensor``."""
+    """
+    Whether ``x``'s outermost wrapper is a ``vmap`` ``BatchedTensor``.
+
+    Parameters
+    ----------
+    x : Tensor
+        Tensor to check.
+
+    Returns
+    -------
+    bool
+        ``True`` if the outermost wrapper is a batched one.
+    """
     return bool(_ft.is_batchedtensor(x))
 
 
 def is_legacy_batched(x: Tensor) -> bool:
-    """Whether ``x`` carries the legacy ``Batched`` dispatch key (used by
-    ``torch.autograd.functional.jacobian(..., vectorize=True)``)."""
+    """
+    Whether ``x`` carries the legacy ``Batched`` dispatch key.
+
+    The key is used by ``torch.autograd.functional.jacobian(...,
+    vectorize=True)``.
+
+    Parameters
+    ----------
+    x : Tensor
+        Tensor to check.
+
+    Returns
+    -------
+    bool
+        ``True`` for a tensor batched by the legacy ``vmap``.
+    """
     # pylint: disable=protected-access
     return bool(torch._C._dispatch_keys(x).has("Batched"))
 
 
 def is_grad_tracking(x: Tensor) -> bool:
-    """Whether ``x``'s outermost wrapper is a grad-tracking tensor."""
+    """
+    Whether ``x``'s outermost wrapper is a grad-tracking tensor.
+
+    Parameters
+    ----------
+    x : Tensor
+        Tensor to check.
+
+    Returns
+    -------
+    bool
+        ``True`` if the outermost wrapper tracks gradients or tangents.
+    """
     return bool(_ft.is_gradtrackingtensor(x))
 
 
 def is_zerotensor(x: Tensor) -> bool:
-    """Whether ``x`` is a PyTorch symbolic ``ZeroTensor``."""
+    """
+    Whether ``x`` is a PyTorch symbolic ``ZeroTensor``.
+
+    Parameters
+    ----------
+    x : Tensor
+        Tensor to check.
+
+    Returns
+    -------
+    bool
+        ``True`` for a symbolic zero without storage.
+    """
     return bool(x._is_zerotensor())  # pylint: disable=protected-access
 
 
 def unwrap_one(x: Tensor) -> Tensor:
-    """Peel one ``torch.func`` wrapper layer off ``x``."""
+    """
+    Peel one ``torch.func`` wrapper layer off ``x``.
+
+    Parameters
+    ----------
+    x : Tensor
+        Wrapped tensor.
+
+    Returns
+    -------
+    Tensor
+        The tensor one level below.
+    """
     return _ft.get_unwrapped(x)
 
 
 def unwrap_if_dead(x: Tensor) -> Tensor:
-    """Strip outermost dead ``torch.func`` wrappers (e.g. from an exited
-    ``vjp`` whose pullback runs under an enclosing transform)."""
+    """
+    Strip the outermost dead ``torch.func`` wrappers.
+
+    A wrapper is dead once its transform has exited, e.g. that of a ``vjp``
+    whose pullback runs under an enclosing transform.
+
+    Parameters
+    ----------
+    x : Tensor
+        Tensor, wrapped or not.
+
+    Returns
+    -------
+    Tensor
+        The tensor without dead wrappers.
+    """
     return _ft.unwrap_if_dead(x)
 
 
 def wrapper_level(x: Tensor) -> int:
-    """Return the dynamic transform level of ``x``'s outermost wrapper."""
+    """
+    Dynamic transform level of the outermost wrapper of ``x``.
+
+    Parameters
+    ----------
+    x : Tensor
+        Tensor, wrapped or not.
+
+    Returns
+    -------
+    int
+        The level; ``-1`` for an unwrapped tensor and ``-2`` for a dead wrapper.
+    """
     return int(_ft.maybe_get_level(x))
 
 
 def is_jvp_interpreter(interpreter: Any) -> bool:
-    """Whether ``interpreter`` is a ``torch.func`` forward-mode JVP layer."""
+    """
+    Whether ``interpreter`` is a ``torch.func`` forward-mode JVP layer.
+
+    Parameters
+    ----------
+    interpreter : Any
+        Interpreter of a transform layer, or ``None``.
+
+    Returns
+    -------
+    bool
+        ``True`` for a forward-mode layer.
+    """
     return (
         interpreter is not None and interpreter.key() == _ft.TransformType.Jvp
     )
 
 
 def unpack_dual(x: Tensor) -> tuple[Tensor, Tensor | None]:
-    """Return ``(primal, tangent)`` from eager ``torch.autograd.forward_ad``."""
+    """
+    Split a dual tensor of eager ``torch.autograd.forward_ad``.
+
+    Parameters
+    ----------
+    x : Tensor
+        Tensor, dual or not.
+
+    Returns
+    -------
+    tuple[Tensor, Tensor | None]
+        The primal and the tangent, which is ``None`` for a tensor that is not
+        dual.
+    """
     dual = torch.autograd.forward_ad.unpack_dual(x)
     return dual.primal, dual.tangent
 
 
 def has_forward_dual_tangent(x: Tensor) -> bool:
-    """Whether ``x`` carries a non-``None`` forward-AD tangent at the current
-    level."""
+    """
+    Whether ``x`` carries a forward-mode tangent at the current level.
+
+    Parameters
+    ----------
+    x : Tensor
+        Tensor to check.
+
+    Returns
+    -------
+    bool
+        ``True`` if the tangent is not ``None``.
+    """
     return torch.autograd.forward_ad.unpack_dual(x).tangent is not None
 
 
 def current_jvp_interpreter() -> tuple[Any | None, bool]:
-    """Return ``(interpreter, blocked)`` for nested JVP lowering.
+    """
+    Find the JVP layer that a nested JVP must be lowered to.
 
-    ``interpreter`` is the active top-of-stack JVP interpreter when the current
-    functorch interpreter is a ``TransformType.Jvp`` layer, else ``None``.
-    When ``interpreter`` is ``None``, ``blocked`` is ``True`` if more than one
-    JVP layer sits on the stack (meaning an outer JVP cannot see through a
-    generated ``vmap`` layer).
+    Returns
+    -------
+    tuple[Any | None, bool]
+        ``(interpreter, blocked)``. ``interpreter`` is the active interpreter if
+        it is a JVP layer, else ``None``. In the latter case, ``blocked`` is
+        ``True`` if more than one JVP layer sits on the stack, meaning an outer
+        JVP cannot see through a generated ``vmap`` layer.
     """
     stack = _ft.get_interpreter_stack()
     if not stack:
@@ -234,27 +415,73 @@ def current_jvp_interpreter() -> tuple[Any | None, bool]:
 
 @contextlib.contextmanager
 def lowered_jvp(interpreter: Any) -> Generator[int, None, None]:
-    """Run one level below ``interpreter`` with forward-mode AD enabled,
-    yielding ``interpreter.level()``."""
+    """
+    Run one level below ``interpreter`` with forward-mode AD enabled.
+
+    Parameters
+    ----------
+    interpreter : Any
+        Interpreter of the JVP layer to leave.
+
+    Yields
+    ------
+    int
+        The level of ``interpreter``.
+    """
     with interpreter.lower(), _set_fwd_grad_enabled(True):
         yield int(interpreter.level())
 
 
 def unwrap_for_grad(value: Tensor, level: int) -> Tensor:
-    """Unwrap ``value`` from the functorch grad/jvp layer at ``level``."""
+    """
+    Unwrap ``value`` from the functorch grad/jvp layer at ``level``.
+
+    Parameters
+    ----------
+    value : Tensor
+        Tensor of the layer.
+    level : int
+        Level of the grad/jvp layer.
+
+    Returns
+    -------
+    Tensor
+        The tensor below the layer.
+    """
     return _ft._unwrap_for_grad(
         _ft.unwrap_if_dead(value), level
     )  # pylint: disable=protected-access
 
 
 def wrap_for_grad(value: Tensor, level: int) -> Tensor:
-    """Re-wrap ``value`` into the functorch grad/jvp layer at ``level``."""
+    """
+    Re-wrap ``value`` into the functorch grad/jvp layer at ``level``.
+
+    Parameters
+    ----------
+    value : Tensor
+        Tensor below the layer.
+    level : int
+        Level of the grad/jvp layer.
+
+    Returns
+    -------
+    Tensor
+        The tensor of the layer.
+    """
     return _ft._wrap_for_grad(value, level)  # pylint: disable=protected-access
 
 
 @contextlib.contextmanager
 def disable_vmap_fallback() -> Generator[None, None, None]:
-    """Temporarily disable PyTorch's silent ``vmap`` loop fallback."""
+    """
+    Temporarily disable PyTorch's silent ``vmap`` loop fallback.
+
+    Yields
+    ------
+    None
+        Nothing; the previous setting is restored on exit.
+    """
     # pylint: disable=protected-access
     previous = _ft._is_vmap_fallback_enabled()  # type: ignore[attr-defined]
     _ft._set_vmap_fallback_enabled(False)  # type: ignore[attr-defined]

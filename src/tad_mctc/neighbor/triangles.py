@@ -494,8 +494,10 @@ class Triangles(Node):
     def _raw_fields(
         self,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor, Tensor]:
-        """Raw index tensors ``(first, centre, other, code, key, base)``
-        with ``code`` set to ``None`` for non-periodic indices."""
+        """
+        Raw index tensors ``(first, centre, other, code, key, base)``
+        with ``code`` set to ``None`` for non-periodic indices.
+        """
         return (
             self.first,
             self.centre,
@@ -552,8 +554,10 @@ class Triangles(Node):
         return begin, most
 
     def _pair_weights(self, grad: Tensor) -> Tensor | None:
-        """Per-entry weights ``(n_entry,)`` when every pair's two endpoints
-        share one finite weight in `grad`, else ``None``."""
+        """
+        Per-entry weights ``(n_entry,)`` when every pair's two endpoints
+        share one finite weight in `grad`, else ``None``.
+        """
         if self.centre.numel() == 0:
             return grad.new_ones((0,))
 
@@ -578,15 +582,40 @@ class Triangles(Node):
 
     def check_compatible(self, structure: Structure, cutoff: float) -> None:
         """
-        Raise unless the list is compatible with `structure` and a
-        consumer's `cutoff`, see
-        :meth:`~tad_mctc.neighbor.list.NeighborList.check_compatible`.
+        Check that the list can be used for a structure and a cutoff.
+
+        See :meth:`~tad_mctc.neighbor.list.NeighborList.check_compatible`.
+
+        Parameters
+        ----------
+        structure : Structure
+            Structure the list is used with.
+        cutoff : float
+            Real-space cutoff of the consumer.
+
+        Raises
+        ------
+        ValueError
+            The list does not match the structure or does not cover the cutoff.
         """
         self._list().check_compatible(structure, cutoff)
 
     def stale(self, structure: Structure) -> Tensor:
-        """Whether the list, and with it this index, should be rebuilt, see
-        :meth:`~tad_mctc.neighbor.list.NeighborList.stale`."""
+        """
+        Whether the list, and with it this index, should be rebuilt.
+
+        See :meth:`~tad_mctc.neighbor.list.NeighborList.stale`.
+
+        Parameters
+        ----------
+        structure : Structure
+            Current state of the structure the list was built from.
+
+        Returns
+        -------
+        Tensor
+            Scalar boolean tensor.
+        """
         return self._list().stale(structure)
 
     def _list(self) -> NeighborList:
@@ -652,7 +681,19 @@ def _shift_code_count(base: Tensor, code: Tensor | None) -> int:
 
 
 def native_decode_available(first: Tensor) -> bool:
-    """Whether native CPU triangle decoding can run for ``first``."""
+    """
+    Whether native CPU triangle decoding can run for ``first``.
+
+    Parameters
+    ----------
+    first : Tensor
+        First candidate of each entry, see :attr:`Triangles.first`.
+
+    Returns
+    -------
+    bool
+        ``True`` on the CPU with the native extension loaded.
+    """
     return first.device.type == "cpu" and _native.is_available()
 
 
@@ -668,8 +709,10 @@ def _triangles_native(
     start: int,
     size: int,
 ) -> Tensor | None:
-    """Native OpenMP compact triangle decoding, or ``None`` to fall back to
-    PyTorch (off CPU, under ``vmap``, or when the extension is unavailable)."""
+    """
+    Native OpenMP compact triangle decoding, or ``None`` to fall back to
+    PyTorch (off CPU, under ``vmap``, or when the extension is unavailable).
+    """
     if first.device.type != "cpu" or is_vmapped(first):
         return None
 
@@ -803,14 +846,43 @@ def decode_candidates(
     use_native: bool | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
     """
-    Decode candidate triangles ``start`` to ``start + size`` from raw
-    :class:`Triangles` index tensors.
+    Decode a range of candidate triangles from raw index tensors.
 
-    With ``compact=True``, returns only valid triangles with ``valid=None``
-    (data-dependent length, eager only). With ``compact=False``, returns all
-    ``size`` candidates and their boolean ``valid`` mask (fixed shape, safe
-    under ``vmap`` and ``torch.compile``). Uses the native CPU extension when
-    available.
+    Uses the native CPU extension when available.
+
+    Parameters
+    ----------
+    first : Tensor
+        First candidate of each entry, see :class:`Triangles`.
+    centre, other : Tensor
+        Atoms of each entry, see :class:`Triangles`.
+    code : Tensor | None
+        Shift code of each entry, ``None`` for a molecule.
+    key : Tensor
+        Sorted key of each entry.
+    base : Tensor
+        Base of the shift codes.
+    n_point : int
+        Number of points.
+    start : int
+        First candidate.
+    size : int
+        Number of candidates.
+    compact : bool, optional
+        Return only the triangles instead of all candidates. The length then
+        depends on the data, so this works eagerly only; otherwise the shapes
+        are fixed, which is safe under ``vmap`` and ``torch.compile``. Defaults
+        to ``False``.
+    use_native : bool | None, optional
+        Whether to use the native extension. Defaults to ``None``, i.e.,
+        whenever it is available.
+
+    Returns
+    -------
+    tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]
+        Points ``c``, ``j`` and ``k`` of each triangle, the entries of its sides
+        ``cj``, ``ck`` and ``jk``, and the boolean mask of the candidates that
+        are triangles (``None`` if ``compact``).
     """
     native_ok = (
         native_decode_available(first) if use_native is None else use_native
@@ -855,9 +927,11 @@ def decode_candidates(
 def _check_points(
     idx_i: Tensor, idx_j: Tensor, shift: Tensor | None, n_point: int
 ) -> None:
-    """Raise unless bare pairs are integers, between points below
+    """
+    Raise unless bare pairs are integers, between points below
     `n_point`: the key of a pair to a larger point could be that of
-    another pair."""
+    another pair.
+    """
     for name, values in (("idx_i", idx_i), ("idx_j", idx_j), ("shift", shift)):
         if values is not None and (
             values.is_floating_point()

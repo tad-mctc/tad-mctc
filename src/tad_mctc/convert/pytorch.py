@@ -109,10 +109,10 @@ def any_to_tensor(
     x : Any
         The input to convert. Can be of type Tensor, float, int, bool, or str,
         or a list containing float, int, or bool.
-    device : :class:`torch.device`, optional
+    device : :class:`torch.device` | None, optional
         The device on which to place the created tensor. If None, the default
         device is used.
-    dtype : :class:`torch.dtype`, optional
+    dtype : :class:`torch.dtype` | None, optional
         The desired data type for the tensor. If None, the default data type is
         used or inferred from the input.
 

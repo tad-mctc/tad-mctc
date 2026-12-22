@@ -101,7 +101,22 @@ class _NativeATM:
 def atm_backend(
     index: tuple[Tensor, ...], factors: tuple[Tensor, ...]
 ) -> _NativeATM | None:
-    """CPU native ATM backend if applicable and loaded, else ``None``."""
+    """
+    Select the native CPU backend of the ATM kernel.
+
+    Parameters
+    ----------
+    index : tuple[Tensor, ...]
+        Index tensors of the triangles.
+    factors : tuple[Tensor, ...]
+        Factors of the entries.
+
+    Returns
+    -------
+    _NativeATM | None
+        The backend, or ``None`` if a tensor is not on the CPU, the dtype is not
+        supported or the extension is not loaded.
+    """
     if not all(t.device.type == "cpu" for t in (*index, *factors)):
         return None
 

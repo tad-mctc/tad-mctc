@@ -76,8 +76,10 @@ def _place_zmatrix_atom(
     zm: list[float],
     fileobj: IO[Any],
 ) -> list[float]:
-    """Place one Z-matrix atom, given the reference indices (1-based) and
-    distance/angle/dihedral values already collected for it."""
+    """
+    Place one Z-matrix atom, given the reference indices (1-based) and
+    distance/angle/dihedral values already collected for it.
+    """
     i1 = ij[0] - 1
     ref1 = positions[i1]
 
@@ -150,6 +152,9 @@ def read_qchem_fileobj(
         Floating point data type of the tensor. Defaults to `None`.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------

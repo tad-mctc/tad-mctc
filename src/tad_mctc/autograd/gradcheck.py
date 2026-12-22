@@ -90,6 +90,8 @@ def dgradcheck(
         Forward function.
     diffvars : TensorOrTensors
         Variables w.r.t. which we differentiate.
+    **kwargs : Any
+        Additional arguments of :func:`torch.autograd.gradcheck`.
 
     Returns
     -------
@@ -114,6 +116,8 @@ def dgradgradcheck(
         Forward function.
     diffvars : TensorOrTensors
         Variables w.r.t. which we differentiate.
+    **kwargs : Any
+        Additional arguments of :func:`torch.autograd.gradgradcheck`.
 
     Returns
     -------

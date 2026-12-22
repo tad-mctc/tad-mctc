@@ -55,8 +55,10 @@ if TYPE_CHECKING:
 __all__ = ["atm_backend"]
 
 _WARPS = 1
-"""Single warp (32 lanes) per tile pair: `(8, 8)` reductions stay in warp
-shuffles without shared memory or inter-warp barriers."""
+"""
+Single warp (32 lanes) per tile pair: `(8, 8)` reductions stay in warp
+shuffles without shared memory or inter-warp barriers.
+"""
 
 if _triton.is_available():  # pragma: no cover - needs CUDA and triton
     import triton
@@ -347,9 +349,11 @@ def _prepare_factors(
     *,
     need_inv_u: bool,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Contiguous ``(u, g, z_scaled, inv_u)`` with safe values on inactive or
+    """
+    Contiguous ``(u, g, z_scaled, inv_u)`` with safe values on inactive or
     ``g == 0`` slots so dead entries inside a tile slice cannot contribute or
-    create ``NaN``s."""
+    create ``NaN``s.
+    """
     live = pair_mask & (g != 0)
     u_safe = torch.where(live, u, 1.0).contiguous()
     g_c = torch.where(live, g, 0.0).contiguous()
@@ -493,8 +497,23 @@ _TRITON_TILE_BACKEND = _TritonTileATM()
 def atm_backend(
     index: tuple[Tensor, ...], factors: tuple[Tensor, ...]
 ) -> _TritonTileATM | None:
-    """CUDA Triton cluster-tile ATM backend when applicable and
-    non-deterministic, else ``None``."""
+    """
+    Select the CUDA Triton backend of the cluster-tile ATM kernel.
+
+    Parameters
+    ----------
+    index : tuple[Tensor, ...]
+        Index tensors of the tile triangles.
+    factors : tuple[Tensor, ...]
+        Factors of the tile pairs.
+
+    Returns
+    -------
+    _TritonTileATM | None
+        The backend, or ``None`` if
+        :func:`~tad_mctc.neighbor._backends.triton.triton_atm_applicable`
+        rejects the tensors.
+    """
     return (
         _TRITON_TILE_BACKEND if triton_atm_applicable(index, factors) else None
     )

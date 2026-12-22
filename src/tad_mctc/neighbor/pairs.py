@@ -67,16 +67,30 @@ __all__ = [
 ]
 
 NeighborListMode = Literal["graph", "recompute"]
-"""How :func:`sum_over_neighborlist` evaluates chunks of a
+"""
+How :func:`sum_over_neighborlist` evaluates chunks of a
 :class:`.list.NeighborList`: ``"graph"`` keeps every chunk's intermediates for
 backward; ``"recompute"`` checkpoints each chunk so memory stays bounded by one
-chunk."""
+chunk.
+"""
 
 _VALID_MODES: tuple[NeighborListMode, ...] = ("graph", "recompute")
 
 
 def validate_neighborlist_mode(mode: NeighborListMode) -> None:
-    """Raise ``ValueError`` unless ``mode`` is ``"graph"`` or ``"recompute"``."""
+    """
+    Check how a neighbour list is to be evaluated.
+
+    Parameters
+    ----------
+    mode : NeighborListMode
+        ``"graph"`` or ``"recompute"``.
+
+    Raises
+    ------
+    ValueError
+        The mode is unknown.
+    """
     if mode not in _VALID_MODES:
         raise ValueError(
             "`mode` must be either 'graph' or 'recompute', got "
@@ -188,7 +202,15 @@ def gather_rows(table: Tensor, index: Tensor) -> Tensor:
 
 
 def gather_index_dtype() -> torch.dtype:
-    """Index dtype accepted by every gather and its backward pass."""
+    """
+    Index dtype accepted by every gather and its backward pass.
+
+    Returns
+    -------
+    torch.dtype
+        ``torch.int32`` where its backward pass is supported, else
+        ``torch.int64``.
+    """
     return torch.int32 if _INT32_INDEX_BACKWARD else torch.int64
 
 
@@ -272,6 +294,17 @@ class PairGeometry:
             Append one zero phantom atom (and phantom cell when per-system
             lattices are present) for consumers walking padded list slots.
             Defaults to ``False``.
+
+        Returns
+        -------
+        PairGeometry
+            The prepared geometry.
+
+        Raises
+        ------
+        ValueError
+            A tensor has the wrong shape, or ``lattice`` is given without
+            ``periodic``.
         """
         if positions.ndim < 2 or positions.shape[-1] != 3:
             raise ValueError(
@@ -319,7 +352,22 @@ class PairGeometry:
         *,
         pad_phantom: bool = False,
     ) -> PairGeometry:
-        """Prepare pair geometry from a :class:`~tad_mctc.io.structure.Structure`."""
+        """
+        Prepare pair geometry from a structure.
+
+        Parameters
+        ----------
+        structure : Structure
+            Single or batched structure.
+        pad_phantom : bool, optional
+            Append a zero phantom atom, see :meth:`from_positions`. Defaults to
+            ``False``.
+
+        Returns
+        -------
+        PairGeometry
+            The prepared geometry.
+        """
         return cls.from_positions(
             structure.positions,
             lattice=structure.lattice,
@@ -337,6 +385,18 @@ class PairGeometry:
         Each coordinate is gathered from its own ``(total_atoms,)`` column
         via :func:`gather_rows`, avoiding both CPU ``int32`` row-gather
         backward overhead and the slow length-3 reduction of ``.sum(-1)``.
+
+        Parameters
+        ----------
+        idx_i, idx_j : Tensor
+            Atom indices of each pair, shape ``(n,)``.
+        shift : Tensor
+            Integer image shift of each pair, shape ``(n, 3)``.
+
+        Returns
+        -------
+        Tensor
+            Squared distances of shape ``(n,)``.
         """
         # A no-op on PyTorch 2.8 and later; before, it widens the chunk (or
         # the real entries) it is handed, never a whole stored list.

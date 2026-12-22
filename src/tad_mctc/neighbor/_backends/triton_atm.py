@@ -60,10 +60,12 @@ if TYPE_CHECKING:
 __all__ = ["atm_backend"]
 
 _BLOCK = 32
-"""Candidates of an entry per step of a program. An entry has a few dozen
+"""
+Candidates of an entry per step of a program. An entry has a few dozen
 candidates (half the degree of its centre), so wider blocks leave most
 lanes idle: on an RTX 3050, 32 lanes in one warp were 1.5x faster than 64
-in two and 4x faster than 128 in four, the default launch."""
+in two and 4x faster than 128 in four, the default launch.
+"""
 
 _WARPS = 1
 """Warps per program: one lane per candidate of a block."""
@@ -329,7 +331,23 @@ _TRITON_BACKEND = _TritonATM()
 def atm_backend(
     index: tuple[Tensor, ...], factors: tuple[Tensor, ...]
 ) -> _TritonATM | None:
-    """CUDA Triton ATM backend when applicable and non-deterministic, else ``None``."""
+    """
+    Select the CUDA Triton backend of the ATM kernel.
+
+    Parameters
+    ----------
+    index : tuple[Tensor, ...]
+        Index tensors of the triangles.
+    factors : tuple[Tensor, ...]
+        Factors of the entries.
+
+    Returns
+    -------
+    _TritonATM | None
+        The backend, or ``None`` if
+        :func:`~tad_mctc.neighbor._backends.triton.triton_atm_applicable`
+        rejects the tensors.
+    """
     # The kernel adds atomically, in an order that varies from run to run:
     # deterministically, the general sum (:mod:`.trisum`) runs instead.
     return _TRITON_BACKEND if triton_atm_applicable(index, factors) else None

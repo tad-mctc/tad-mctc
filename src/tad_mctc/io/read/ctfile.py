@@ -62,10 +62,12 @@ def _next_line(lines: Iterator[str], fileobj: IO[Any], context: str) -> str:
 def _read_header(
     lines: Iterator[str], fileobj: IO[Any]
 ) -> tuple[int, int, bool]:
-    """Read the 4-line Molfile header (title, program info, comment,
+    """
+    Read the 4-line Molfile header (title, program info, comment,
     counts line) and return (number_of_atoms, number_of_bonds, is_v3000).
     The title/program-info/comment lines carry no field ``Structure`` has
-    a home for, so they are consumed but not returned."""
+    a home for, so they are consumed but not returned.
+    """
     _next_line(lines, fileobj, "the title line")
     _next_line(lines, fileobj, "the program info line")
     _next_line(lines, fileobj, "the comment line")
@@ -289,6 +291,9 @@ def read_molfile_fileobj(
         Floating point data type of the tensor. Defaults to `None`.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------
@@ -353,6 +358,9 @@ def read_sdf_fileobj(
         Floating point data type of the tensor. Defaults to `None`.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------
