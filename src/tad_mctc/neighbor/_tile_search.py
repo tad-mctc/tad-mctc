@@ -37,7 +37,7 @@ Everything here is data-dependent and runs eagerly under
 from __future__ import annotations
 
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, NamedTuple
+from typing import NamedTuple, Protocol
 
 import torch
 
@@ -57,9 +57,6 @@ from ._index import (
     squared_threshold,
 )
 from .cell import ActiveCell, _check_shift_count, _integer_box, _is_forward
-
-if TYPE_CHECKING:
-    from .tile_triangles import TileTriangles
 
 __all__ = [
     "TILE_SIZE",
@@ -847,8 +844,58 @@ def pair_lookup_table(pairs: TilePairs, n_tiles: int) -> Tensor | None:
 # ---------------------------------------------------------------------------
 
 
+class _TilePairIndex(Protocol):
+    """Read-only structural view of the tile pairs of a
+    :class:`~tad_mctc.neighbor.tile_triangles.TileTriangles`, which is built
+    from this module and so cannot be imported here."""
+
+    @property
+    def device(self) -> torch.device:
+        """Device of the index tensors."""
+
+    @property
+    def n_tiles(self) -> int:
+        """Number of tiles."""
+
+    @property
+    def n_tile_pairs(self) -> int:
+        """Number of tile pairs."""
+
+    @property
+    def periodic(self) -> bool:
+        """Whether the index was built with periodic boundary conditions."""
+
+    @property
+    def tp_a(self) -> Tensor:
+        """First tile of each pair."""
+
+    @property
+    def tp_b(self) -> Tensor:
+        """Second tile of each pair."""
+
+    @property
+    def tp_code(self) -> Tensor:
+        """Encoded image shift of each pair."""
+
+    @property
+    def tp_key(self) -> Tensor:
+        """Sorted canonical key of each pair."""
+
+    @property
+    def row_ptr(self) -> Tensor:
+        """First pair of each tile, as CSR offsets."""
+
+    @property
+    def pair_id(self) -> Tensor | None:
+        """Dense lookup table of the pairs, or ``None`` for too many tiles."""
+
+    @property
+    def _n_code(self) -> int:
+        """Shift-code radix ``base ** 3`` (``1`` for molecular indices)."""
+
+
 @torch.no_grad()
-def enumerate_tile_triples(index: TileTriangles) -> TileTripleTable:
+def enumerate_tile_triples(index: _TilePairIndex) -> TileTripleTable:
     """
     Enumerate all active canonical tile triples ``(ab, ac, bc)`` in chunks so
     peak memory stays bounded for large systems.
