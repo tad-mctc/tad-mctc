@@ -42,6 +42,7 @@ __all__ = [
     "_rng",
     "_symrng",
     "COMPILE_BACKEND",
+    "NATIVE_BACKEND",
     "assert_compiled_matches_eager",
     "compile_fullgraph",
     "hydrogens",
@@ -146,9 +147,17 @@ def load_batch(sources: Sequence[tuple[str, str]], dd: DD) -> Structure:
     return pack_structures([load_structure(*source, dd) for source in sources])
 
 
-COMPILE_BACKEND = get_compile_backend()
-"""The ``torch.compile`` backend for tests (see
-:func:`tad_mctc.tools.compile.get_compile_backend`)."""
+COMPILE_BACKEND = "aot_eager"
+"""The default ``torch.compile`` backend for tests. It traces ``fn`` and its
+derivatives like every backend, which is what can fail in this library, but
+generates no C++ code. A native compile takes 3 to 30 s per graph and a C++
+compiler process with several hundred MiB of memory."""
+
+NATIVE_BACKEND = get_compile_backend()
+"""The backend that generates native code, if possible here (see
+:func:`tad_mctc.tools.compile.get_compile_backend`). One small test per kind of
+kernel uses it: the dense and the sparse pair sum, an eigensolver, an implicit
+solve, and the exact ladder of the Ewald parameter."""
 
 
 def compile_fullgraph(

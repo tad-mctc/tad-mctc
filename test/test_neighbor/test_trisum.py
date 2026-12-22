@@ -189,7 +189,8 @@ def _geom_case(
         p0.requires_grad_(),
         torch.tensor(6.0, **dd, requires_grad=True),
     )
-    ch0 = 97 if kind == "triangles" else 512
+    # several chunks each; the cell has far more tile triples than the others
+    ch0 = 97 if kind == "triangles" else (8192 if name == "cell" else 512)
 
     def eval_ours(
         pos: Tensor, p: Tensor, b: Tensor, chunk: int | None = ch0

@@ -56,7 +56,13 @@ from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
 from ..conftest import DEVICE
-from ..utils import assert_compiled_matches_eager, compile_fullgraph, nest_jac
+from ..utils import (
+    COMPILE_BACKEND,
+    NATIVE_BACKEND,
+    assert_compiled_matches_eager,
+    compile_fullgraph,
+    nest_jac,
+)
 
 METHODS = ["cg", "gmres"]
 
@@ -469,14 +475,16 @@ def test_float32(method: str) -> None:
 @pytest.mark.parametrize("method", METHODS)
 def test_compile(method: str) -> None:
     """
-    Compiled forward and reverse mode. A fixed `maxiter` keeps the unrolled
-    loop small.
+    Compiled forward and reverse mode. A small system and a fixed `maxiter`
+    keep the unrolled loop, and with it the compile time, small. Only one
+    graph, value and backward of CG, is compiled to native code; the others
+    differ in what is traced.
     """
-    s, b = data(4)
+    s, b = data(3)
 
     def f(s: Tensor) -> tuple[Tensor, Tensor]:
         result = implicit_solve(
-            matvec, b, build(method, s), method=method, maxiter=8  # type: ignore[arg-type]
+            matvec, b, build(method, s), method=method, maxiter=4  # type: ignore[arg-type]
         )
         return (result.solution**2).sum(), result.status
 
@@ -484,15 +492,18 @@ def test_compile(method: str) -> None:
         return f(s)[0]
 
     grad = jacrev(loss_only)
-    value, status = compile_fullgraph(f)(s)
+    value, status = compile_fullgraph(f, backend="aot_eager")(s)
     assert_close(value, f(s)[0])
     assert status.item() == STATUS_CONVERGED
 
     if __tversion__ >= (2, 11, 0):
-        assert_close(compile_fullgraph(grad)(s), grad(s))
+        assert_close(compile_fullgraph(grad, backend="aot_eager")(s), grad(s))
 
     _s = s.clone().requires_grad_(True)
-    compile_fullgraph(loss_only)(_s).backward()
+    backend = NATIVE_BACKEND if method == "cg" else COMPILE_BACKEND
+    loss = compile_fullgraph(loss_only, backend=backend)(_s)
+    assert_close(loss.detach(), loss_only(s))
+    loss.backward()
     assert _s.grad is not None
     assert_close(_s.grad, grad(s))
 
@@ -681,15 +692,15 @@ def test_compile_direct_inputs() -> None:
     function: without a view in between, `jacrev` inside compiled code
     returns zero gradients for them (PyTorch 2.7 to 2.14).
     """
-    s, b = data(4)
+    s, b = data(3)
     a = build("cg", s)
 
     def f(a: Tensor, b: Tensor) -> Tensor:
-        x = implicit_solve(matvec, b, a, maxiter=8).solution
+        x = implicit_solve(matvec, b, a, maxiter=4).solution
         return (x**2).sum()
 
     grad = jacrev(f, argnums=(0, 1))
-    compiled = compile_fullgraph(grad)(a, b)
+    compiled = compile_fullgraph(grad, backend="aot_eager")(a, b)
     ref = grad(a, b)
     assert ref[0].abs().max() > 1e-3
     assert_close(compiled, ref)
@@ -707,16 +718,16 @@ def test_compile_direct_inputs() -> None:
 )
 def test_compile_hessian_is_wrong() -> None:
     """Documents the limit to first derivatives under `torch.compile`."""
-    s, b = data(4)
+    s, b = data(3)
 
     def f(s: Tensor) -> Tensor:
-        x = implicit_solve(matvec, b, build("cg", s), maxiter=8).solution
+        x = implicit_solve(matvec, b, build("cg", s), maxiter=4).solution
         return (x**2).sum()
 
     def ref(s: Tensor) -> Tensor:
         return (oracle("cg", build("cg", s), b) ** 2).sum()
 
-    hessian = compile_fullgraph(jacrev(jacrev(f)))(s)
+    hessian = compile_fullgraph(jacrev(jacrev(f)), backend="aot_eager")(s)
     assert_close(hessian, jacrev(jacrev(ref))(s))
 
 
@@ -725,7 +736,7 @@ def test_compile_hessian_is_wrong() -> None:
 @pytest.mark.parametrize("n_params", [0, 2])
 def test_compile_variadic_params(n_params: int) -> None:
     """Compiled forward, backward, and jacrev work for arbitrary arities."""
-    s, b = data(4)
+    s, b = data(3)
     a = build("cg", s)
     shifts = tuple(
         torch.tensor(0.1 * (i + 1), dtype=torch.double, device=DEVICE)
@@ -740,7 +751,7 @@ def test_compile_variadic_params(n_params: int) -> None:
         return matvec(x, mat) + sum(extra) * x
 
     def fn(rhs: Tensor, *ps: Tensor) -> Tensor:
-        res = implicit_solve(op, rhs, *ps, symmetric=True, maxiter=6)
+        res = implicit_solve(op, rhs, *ps, symmetric=True, maxiter=4)
         return (res.solution**2).sum()
 
     args = (b,) if n_params == 0 else (b, a, *shifts)

@@ -380,8 +380,14 @@ def test_argmin_vmap() -> None:
 def test_compile_jacrev_backward_and_forward_reject() -> None:
     """Compiled `jacrev` (>=2.11) and backward match eager; compiled `jacfwd`
     fails closed."""
-    root_of_p = partial(root_solution, maxiter=8)
-    root_sum = partial(_root_sum, maxiter=8)
+    # solved outside, so that only `implicit_root` is compiled
+    root = newton(P)
+
+    def root_of_p(p: Tensor) -> Tensor:
+        return implicit_root(residual, root, p, maxiter=N)
+
+    def root_sum(p: Tensor) -> Tensor:
+        return root_of_p(p).sum()
 
     compiled_rev = torch.compile(
         jacrev(root_of_p), fullgraph=True, backend="aot_eager"
@@ -418,19 +424,18 @@ def test_compile_no_grad_variadic_params() -> None:
     def res2(z: Tensor, p_: Tensor, q_: Tensor) -> Tensor:
         return residual(z, p_ + 0.0 * q_)
 
+    # solved outside, so that only `implicit_root` is compiled
+    root = newton(P)
+
     def solve0() -> Tensor:
-        return implicit_root(res0, newton(P))
+        return implicit_root(res0, root)
 
     def solve2(p: Tensor, q: Tensor) -> Tensor:
-        return implicit_root(res2, newton(p.detach()), p, q)
+        return implicit_root(res2, root, p, q)
 
     with torch.no_grad():
-        assert_close(
-            compile_fullgraph(solve0, backend="aot_eager")(), newton(P)
-        )
-        assert_close(
-            compile_fullgraph(solve2, backend="aot_eager")(P, P), newton(P)
-        )
+        assert_close(compile_fullgraph(solve0, backend="aot_eager")(), root)
+        assert_close(compile_fullgraph(solve2, backend="aot_eager")(P, P), root)
 
 
 def test_root_vmap_unbatched_root() -> None:

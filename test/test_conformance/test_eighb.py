@@ -44,7 +44,7 @@ from tad_mctc.storch import eighb
 from tad_mctc.tools.testing import requires_compile
 
 from ..conftest import DEVICE
-from ..utils import compile_fullgraph
+from ..utils import COMPILE_BACKEND, NATIVE_BACKEND, compile_fullgraph
 
 Method = Literal["cond", "lorn"] | None
 
@@ -114,6 +114,11 @@ def test_forward_matches_reverse(method: Method) -> None:
 def test_compile_matches_eager(method: Method) -> None:
     a = _symmetric()
 
-    for f in (_eigenvalues(method), _projector(method)):
-        compiled = compile_fullgraph(f)
+    # one native graph: the projector of the plain solver
+    native = NATIVE_BACKEND if method is None else COMPILE_BACKEND
+    for f, backend in (
+        (_eigenvalues(method), COMPILE_BACKEND),
+        (_projector(method), native),
+    ):
+        compiled = compile_fullgraph(f, backend=backend)
         assert torch.allclose(compiled(a), f(a), atol=1e-10)

@@ -24,10 +24,10 @@ import pytest
 import torch
 
 from tad_mctc.neighbor import smooth_cutoff
-from tad_mctc.tools import get_compile_backend
 from tad_mctc.tools.testing import requires_compile
 
 from ..conftest import DEVICE
+from ..utils import COMPILE_BACKEND
 
 
 def _switch(r: torch.Tensor) -> torch.Tensor:
@@ -123,7 +123,5 @@ def test_smooth_cutoff_functorch() -> None:
 def test_smooth_cutoff_compile() -> None:
     """Verify ``smooth_cutoff`` compiles cleanly with ``fullgraph=True``."""
     r = torch.tensor([7.5, 8.5, 9.2, 10.5], device=DEVICE, dtype=torch.float64)
-    compiled = torch.compile(
-        _switch, backend=get_compile_backend(), fullgraph=True
-    )
+    compiled = torch.compile(_switch, backend=COMPILE_BACKEND, fullgraph=True)
     torch.testing.assert_close(compiled(r), _switch(r))

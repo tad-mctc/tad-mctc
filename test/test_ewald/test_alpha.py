@@ -29,12 +29,13 @@ from torch.func import vmap
 
 from tad_mctc.autograd import no_vmap_fallback
 from tad_mctc.data.structures import get_structure
+from tad_mctc.ewald import alpha as alpha_module
 from tad_mctc.ewald import get_alpha
-from tad_mctc.tools.compile import compile_fullgraph
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
+from ..utils import NATIVE_BACKEND, compile_fullgraph
 
 dd: DD = {"device": DEVICE, "dtype": torch.float64}
 
@@ -180,11 +181,15 @@ def test_vmap() -> None:
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
-def test_compile() -> None:
+def test_compile(monkeypatch: pytest.MonkeyPatch) -> None:
     """The compiled search takes the same exact steps (a compiled power of
-    two need not be exact, see the ladder in `get_alpha`)."""
+    two need not be exact, see the ladder in `get_alpha`). Native code, but of
+    a coarse search: every bisection step is unrolled into the graph."""
+    monkeypatch.setattr(alpha_module, "_TOLERANCE", 1e-4)
+    monkeypatch.setattr(alpha_module, "_BISECTIONS", 4)
     lattices = torch.stack(
         [get_structure(*cell, **dd).lattice for cell in CELLS]  # type: ignore[misc]
     )
-    alpha = compile_fullgraph(get_alpha)(lattices)
+    alpha = compile_fullgraph(get_alpha, backend=NATIVE_BACKEND)(lattices)
     assert torch.equal(alpha, get_alpha(lattices))
+    assert (alpha != alpha_module._FALLBACK).all()

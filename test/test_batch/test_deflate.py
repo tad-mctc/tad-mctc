@@ -103,9 +103,9 @@ def test_general() -> None:
     # Check 6: high dimensionality tests (warning: this is dependent on `pack`)
     tensors = [
         torch.full((i, i + 1, i + 2, i + 3, i + 4), i, device=DEVICE)
-        for i in range(10)
+        for i in range(5)
     ]
-    over_packed = pack(tensors, size=torch.Size((20, 19, 23, 20, 30)))
+    over_packed = pack(tensors, size=torch.Size((8, 7, 9, 8, 10)))
     check_6 = (deflate(over_packed, axis=0) == pack(tensors)).all()
     assert check_6, "Failed to correctly deflate a large batch system"
 

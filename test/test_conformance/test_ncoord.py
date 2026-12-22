@@ -61,6 +61,7 @@ from tad_mctc.ncoord import (
     ErfCount,
     ExpCount,
     GFN2Count,
+    cn_d3,
 )
 from tad_mctc.ncoord.common import (
     CNModel,
@@ -74,7 +75,7 @@ from tad_mctc.typing import DD
 
 from ..conftest import DEVICE
 from ..test_ncoord._variants import PRESETS as NCOORD_PRESETS
-from ..utils import compile_fullgraph
+from ..utils import COMPILE_BACKEND, NATIVE_BACKEND, compile_fullgraph
 
 DD_DOUBLE: DD = {"device": DEVICE, "dtype": torch.float64}
 
@@ -230,7 +231,10 @@ def test_compile_matches_eager(model: CNModel, path: PathMode) -> None:
     # the closures share one code object: start from a clean cache, or
     # Dynamo's recompilation limit is reached
     torch._dynamo.reset()  # pylint: disable=protected-access
-    compiled = compile_fullgraph(f)
+    native = model is cn_d3 and path != "recompute"
+    compiled = compile_fullgraph(
+        f, backend=NATIVE_BACKEND if native else COMPILE_BACKEND
+    )
     assert torch.allclose(compiled(positions), f(positions), atol=1e-12)
 
 

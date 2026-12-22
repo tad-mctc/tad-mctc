@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import pytest
@@ -481,7 +482,7 @@ def test_invalid_shapes() -> None:
 
 
 def _solve_with_extra_inv_diag(
-    mat: Tensor, rhs: Tensor, con: Tensor, val: Tensor
+    mat: Tensor, rhs: Tensor, con: Tensor, val: Tensor, maxiter: int = 6
 ) -> Tensor:
     """
     Solve with a detached inverse diagonal passed as an extra operator param.
@@ -514,7 +515,7 @@ def _solve_with_extra_inv_diag(
         preconditioner=prec_extra,
         residual_scale=scale_extra,
         x0=torch.zeros_like(rhs),
-        maxiter=6,
+        maxiter=maxiter,
     )
     return (res.solution**2).sum()
 
@@ -541,25 +542,24 @@ def test_vmap_jacrev_extra_preconditioner_param() -> None:
 @pytest.mark.parametrize("m", [1, 2])
 def test_compile_constrained_solve(m: int) -> None:
     """`constrained_solve` compiles fullgraph (preserving `constraint_residual`)
-    for fwd/bwd/jacrev and rejects compiled `jacfwd`."""
-    n = 4
+    for fwd/bwd/jacrev and rejects compiled `jacfwd`. The system is small
+    and the solve truncated, in both modes, to limit the unrolled loop."""
+    n = 3
     a, b = spd(n), _randn(n, seed=1)
     c, d = _randn(m, n, seed=2), _randn(m, seed=3)
 
     def fn(mat: Tensor, rhs: Tensor, con: Tensor, val: Tensor) -> Tensor:
-        res = constrained_solve(matvec, rhs, con, val, mat, maxiter=6)
+        res = constrained_solve(matvec, rhs, con, val, mat, maxiter=2)
         return (res.solution**2).sum()
 
     def solve_diag(
         mat: Tensor, rhs: Tensor, con: Tensor, val: Tensor
     ) -> tuple[Tensor, Tensor]:
-        res = constrained_solve(matvec, rhs, con, val, mat, maxiter=6)
+        res = constrained_solve(matvec, rhs, con, val, mat, maxiter=2)
         return res.solution, res.constraint_residual
 
-    assert_compiled_matches_eager(fn, a, b, c, d)
-    c_sol, c_res = compile_fullgraph(solve_diag, backend="aot_eager")(
-        a, b, c, d
-    )
+    assert_compiled_matches_eager(fn, a, b, c, d, backend="aot_eager")
+    c_sol, c_res = compile_fullgraph(solve_diag)(a, b, c, d)
     e_sol, e_res = solve_diag(a, b, c, d)
     assert_close(c_sol, e_sol)
     assert_close(c_res, e_res, 1e-12)
@@ -580,9 +580,16 @@ def test_compile_constrained_solve(m: int) -> None:
 @pytest.mark.usefixtures("reset_dynamo")
 def test_compile_preconditioned_and_residual_scale() -> None:
     """Preconditioned `constrained_solve` with `residual_scale` & `x0` compiles."""
-    a, b = spd(4), _randn(4, seed=1)
-    c, d = torch.ones(1, 4, **_dd()), _randn(1, seed=3)
-    assert_compiled_matches_eager(_solve_with_extra_inv_diag, a, b, c, d)
+    a, b = spd(3), _randn(3, seed=1)
+    c, d = torch.ones(1, 3, **_dd()), _randn(1, seed=3)
+    assert_compiled_matches_eager(
+        partial(_solve_with_extra_inv_diag, maxiter=2),
+        a,
+        b,
+        c,
+        d,
+        backend="aot_eager",
+    )
 
 
 def test_ill_conditioned_diagonal_with_jacobi() -> None:
