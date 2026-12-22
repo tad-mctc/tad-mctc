@@ -54,39 +54,34 @@ from ..typing import Tensor
 from ._backends import native as _native
 from ._backends import triton as _triton
 from ._index import (
-    _CAPACITY_BUCKET,
-    _IDX_DTYPE,
-    _SEARCH_KERNELS,
-    _SHIFT_DTYPE,
+    CAPACITY_BUCKET,
+    IDX_DTYPE,
+    SEARCH_KERNELS,
+    SHIFT_DTYPE,
     SearchKernelName,
     StageHook,
-    _check_shift_range,
-    _no_stage_hook,
+    check_shift_range,
+    no_stage_hook,
     squared_threshold,
 )
 from ._tiles import Tiles
 
 __all__ = [
+    "FoundPairs",
+    "Padding",
     "PairFilter",
-    "_Padding",
-    "_Pairs",
-    "_baddbmm_distance_squared",
-    "_broadcast_distance_squared",
-    "_capacity_for",
-    "_ghost_pairs_to_atom_pairs",
-    "_join_pairs",
-    "_select_pair_filter",
     "filter_tile_pairs",
+    "join_pairs",
 ]
 
 _DistanceFn = Callable[[Tensor, Tensor], Tensor]
 
 
-class _Padding(NamedTuple):
+class Padding(NamedTuple):
     """
     How to pad the pairs of one or more threshold lists: to ``capacity``
     slots (``None``: the pair count rounded up to a multiple of
-    :data:`_CAPACITY_BUCKET`, but to at least ``min_capacity[k]`` when
+    :data:`CAPACITY_BUCKET`, but to at least ``min_capacity[k]`` when
     given), with ``value``, the phantom atom index, in every padded slot.
     """
 
@@ -103,7 +98,7 @@ class _Padding(NamedTuple):
         return _capacity_for(n_found, self.capacity, self.minimum_for(index))
 
 
-class _Pairs(NamedTuple):
+class FoundPairs(NamedTuple):
     """
     The atom pairs of one threshold.
 
@@ -132,12 +127,12 @@ class _PairFilterFn(Protocol):
         positions: Tensor,
         thresholds: tuple[float, ...],
         *,
-        padding: _Padding | None,
+        padding: Padding | None,
         owner: Tensor | None,
         shift: Tensor | None,
         max_block: int,
         stage: StageHook,
-    ) -> list[_Pairs]:
+    ) -> list[FoundPairs]:
         """Filter candidate tile pairs within each threshold in ``thresholds``."""
 
 
@@ -153,30 +148,30 @@ def _capacity_for(n_found: int, capacity: int | None, minimum: int = 0) -> int:
     """
     Number of slots of a padded list that holds ``n_found`` pairs:
     ``capacity`` if fixed, otherwise ``n_found`` rounded up to a multiple
-    of :data:`_CAPACITY_BUCKET`, but at least ``minimum``.
+    of :data:`CAPACITY_BUCKET`, but at least ``minimum``.
     ``native_pairs.cpp`` applies the same rule.
     """
     if capacity is not None:
         return capacity
-    return max(-(-n_found // _CAPACITY_BUCKET) * _CAPACITY_BUCKET, minimum)
+    return max(-(-n_found // CAPACITY_BUCKET) * CAPACITY_BUCKET, minimum)
 
 
-def _join_pairs(
+def join_pairs(
     fragments_i: list[Tensor],
     fragments_j: list[Tensor],
-    padding: _Padding | None,
+    padding: Padding | None,
     device: torch.device,
     *,
     index: int = 0,
     fragments_shift: list[Tensor] | None = None,
-) -> _Pairs:
+) -> FoundPairs:
     """
-    Concatenate fragments of a list's pairs into one :class:`_Pairs`, padded
+    Concatenate fragments of a list's pairs into one :class:`FoundPairs`, padded
     to its capacity if ``padding`` is given.
 
     When ``fragments_shift`` is provided, the kept shifts are range-checked,
-    narrowed to :data:`_SHIFT_DTYPE`, and zero-padded to ``(capacity, 3)`` in
-    one pass so :attr:`_Pairs.shift` always matches ``len(idx_i)``. Each
+    narrowed to :data:`SHIFT_DTYPE`, and zero-padded to ``(capacity, 3)`` in
+    one pass so :attr:`FoundPairs.shift` always matches ``len(idx_i)``. Each
     fragment list is emptied as soon as it is joined, to lower the peak memory
     of a large build.
     """
@@ -184,10 +179,10 @@ def _join_pairs(
     # would silently rebuild the whole list as `int64` and keep its peak.
     for fragment in (*fragments_i, *fragments_j):
         assert (
-            fragment.dtype == _IDX_DTYPE
-        ), f"pair fragments must be {_IDX_DTYPE}, got {fragment.dtype}"
+            fragment.dtype == IDX_DTYPE
+        ), f"pair fragments must be {IDX_DTYPE}, got {fragment.dtype}"
     n_found = sum(int(fragment.shape[0]) for fragment in fragments_i)
-    empty = torch.zeros(0, dtype=_IDX_DTYPE, device=device)
+    empty = torch.zeros(0, dtype=IDX_DTYPE, device=device)
 
     if padding is None:
         capacity = n_found
@@ -196,7 +191,7 @@ def _join_pairs(
         capacity = padding.capacity_for(index, n_found)
         n_kept = min(n_found, capacity)
         tail = torch.full(
-            (capacity - n_kept,), padding.value, dtype=_IDX_DTYPE, device=device
+            (capacity - n_kept,), padding.value, dtype=IDX_DTYPE, device=device
         )
 
     def _slice_kept(fragments: list[Tensor]) -> list[Tensor]:
@@ -237,9 +232,9 @@ def _join_pairs(
         for fragment in kept_shifts:
             if fragment.shape[0] == 0:
                 continue
-            if fragment.dtype != _SHIFT_DTYPE:
-                _check_shift_range(fragment)
-                fragment = fragment.to(_SHIFT_DTYPE)
+            if fragment.dtype != SHIFT_DTYPE:
+                check_shift_range(fragment)
+                fragment = fragment.to(SHIFT_DTYPE)
             narrowed.append(fragment)
 
         tail_len = capacity - n_kept
@@ -247,18 +242,16 @@ def _join_pairs(
             shift = narrowed[0]
         else:
             parts: list[Tensor] = [
-                torch.zeros((0, 3), dtype=_SHIFT_DTYPE, device=device),
+                torch.zeros((0, 3), dtype=SHIFT_DTYPE, device=device),
                 *narrowed,
             ]
             if tail_len > 0:
                 parts.append(
-                    torch.zeros(
-                        (tail_len, 3), dtype=_SHIFT_DTYPE, device=device
-                    )
+                    torch.zeros((tail_len, 3), dtype=SHIFT_DTYPE, device=device)
                 )
             shift = torch.cat(parts)
 
-    return _Pairs(idx_i, idx_j, n_found, shift=shift)
+    return FoundPairs(idx_i, idx_j, n_found, shift=shift)
 
 
 def _ghost_pairs_to_atom_pairs(
@@ -277,7 +270,7 @@ def _ghost_pairs_to_atom_pairs(
     from ``ghost_i`` to ``ghost_j``.
     """
     # `index_select` rather than advanced indexing: its CPU gather is about
-    # twice as fast on pair-sized index tensors. `owner` is `_IDX_DTYPE`, so
+    # twice as fast on pair-sized index tensors. `owner` is `IDX_DTYPE`, so
     # `idx_i` and `idx_j` keep that dtype.
     idx_i = owner.index_select(0, ghost_i)
     idx_j = owner.index_select(0, ghost_j)
@@ -338,12 +331,12 @@ def _make_native_filter(module: Any) -> PairFilter:
         positions: Tensor,
         thresholds: tuple[float, ...],
         *,
-        padding: _Padding | None,
+        padding: Padding | None,
         owner: Tensor | None,
         shift: Tensor | None,
         max_block: int,
         stage: StageHook,
-    ) -> list[_Pairs]:
+    ) -> list[FoundPairs]:
         del max_block
         capacity = None if padding is None else padding.capacity
         pad_value = None if padding is None else padding.value
@@ -361,13 +354,13 @@ def _make_native_filter(module: Any) -> PairFilter:
                 thresholds_sq,
                 pad_value=pad_value,
                 capacity=capacity,
-                capacity_bucket=_CAPACITY_BUCKET,
+                capacity_bucket=CAPACITY_BUCKET,
                 owner=owner,
                 shift=shift,
                 min_capacity=min_capacity,
             )
         return [
-            _Pairs(idx_i, idx_j, n_found, pair_shift)
+            FoundPairs(idx_i, idx_j, n_found, pair_shift)
             for idx_i, idx_j, pair_shift, n_found in native_result
         ]
 
@@ -381,12 +374,12 @@ def _filter_triton(
     positions: Tensor,
     thresholds: tuple[float, ...],
     *,
-    padding: _Padding | None,
+    padding: Padding | None,
     owner: Tensor | None,
     shift: Tensor | None,
     max_block: int,
     stage: StageHook,
-) -> list[_Pairs]:  # pragma: no cover - needs CUDA
+) -> list[FoundPairs]:  # pragma: no cover - needs CUDA
     """CUDA fused Triton pair filter (count, prefix sum, write in place)."""
     del max_block
     dtype, device = positions.dtype, positions.device
@@ -411,7 +404,7 @@ def _filter_triton(
             owner=owner,
             shift=shift,
         )
-    return [_Pairs(*item) for item in found]
+    return [FoundPairs(*item) for item in found]
 
 
 def _filter_chunks(
@@ -423,8 +416,8 @@ def _filter_chunks(
     thresholds: tuple[float, ...],
     *,
     max_block: int,
-    padding: _Padding | None,
-) -> list[_Pairs]:
+    padding: Padding | None,
+) -> list[FoundPairs]:
     """Chunked PyTorch pair scan evaluated with `distance_fn`."""
     tile_width = tiles.tile
     pairs_per_tile_pair = tile_width * tile_width
@@ -448,7 +441,7 @@ def _filter_chunks(
     collected_j: list[list[Tensor]] = [[] for _ in thresholds]
 
     # One chunk per call so its temporaries are freed on return rather than
-    # kept alive by loop variables into `_join_pairs`.
+    # kept alive by loop variables into `join_pairs`.
     def filter_chunk(start: int) -> None:
         chunk_a = tile_a[start : start + chunk_size]
         chunk_b = tile_b[start : start + chunk_size]
@@ -475,16 +468,16 @@ def _filter_chunks(
         for k, threshold_squared in enumerate(thresholds_squared):
             keep = candidate & (distance_squared <= threshold_squared)
             block_sel, row_sel, col_sel = keep.nonzero(as_tuple=True)
-            # Stored as `_IDX_DTYPE` from the start so `torch.cat` in
-            # `_join_pairs` never widens the list to `int64`.
-            collected_i[k].append(atoms_a[block_sel, row_sel].to(_IDX_DTYPE))
-            collected_j[k].append(atoms_b[block_sel, col_sel].to(_IDX_DTYPE))
+            # Stored as `IDX_DTYPE` from the start so `torch.cat` in
+            # `join_pairs` never widens the list to `int64`.
+            collected_i[k].append(atoms_a[block_sel, row_sel].to(IDX_DTYPE))
+            collected_j[k].append(atoms_b[block_sel, col_sel].to(IDX_DTYPE))
 
     for start in range(0, tile_a.shape[0], chunk_size):
         filter_chunk(start)
 
     return [
-        _join_pairs(
+        join_pairs(
             fragments_i,
             fragments_j,
             padding,
@@ -509,12 +502,12 @@ def _make_chunked_filter(
         positions: Tensor,
         thresholds: tuple[float, ...],
         *,
-        padding: _Padding | None,
+        padding: Padding | None,
         owner: Tensor | None,
         shift: Tensor | None,
         max_block: int,
         stage: StageHook,
-    ) -> list[_Pairs]:
+    ) -> list[FoundPairs]:
         # When remapping a ghost pool afterwards, pad ghost pairs with a
         # phantom ghost one past the pool so remapping writes final padded
         # slots in one pass.
@@ -544,14 +537,14 @@ def _make_chunked_filter(
             shift = torch.cat([shift, shift.new_zeros(1, 3)])
 
         with stage("ghost pairs to atoms"):
-            remapped: list[_Pairs] = []
+            remapped: list[FoundPairs] = []
             while raw_pairs:
                 ghost_pairs = raw_pairs.pop(0)
                 idx_i, idx_j, pair_shift = _ghost_pairs_to_atom_pairs(
                     ghost_pairs.idx_i, ghost_pairs.idx_j, owner, shift
                 )
                 remapped.append(
-                    _Pairs(idx_i, idx_j, ghost_pairs.n_found, pair_shift)
+                    FoundPairs(idx_i, idx_j, ghost_pairs.n_found, pair_shift)
                 )
             return remapped
 
@@ -619,10 +612,10 @@ def _select_pair_filter(
     ``ValueError`` if unknown or not applicable; it never silently substitutes
     another kernel.
     """
-    if distance_kernel is not None and distance_kernel not in _SEARCH_KERNELS:
+    if distance_kernel is not None and distance_kernel not in SEARCH_KERNELS:
         raise ValueError(
             f"distance_kernel={distance_kernel!r} is not a known kernel; "
-            f"must be one of {sorted(_SEARCH_KERNELS)}"
+            f"must be one of {sorted(SEARCH_KERNELS)}"
         )
 
     if distance_kernel in (None, "native"):
@@ -670,11 +663,11 @@ def filter_tile_pairs(
     *,
     max_block: int = 2_000_000,
     distance_kernel: SearchKernelName | None = None,
-    padding: _Padding | None = None,
+    padding: Padding | None = None,
     owner: Tensor | None = None,
     shift: Tensor | None = None,
-    stage: StageHook = _no_stage_hook,
-) -> list[_Pairs]:
+    stage: StageHook = no_stage_hook,
+) -> list[FoundPairs]:
     """
     Exact atom pairs for every threshold in ``thresholds``, from one shared
     scan over the candidate tile pairs ``(tile_a, tile_b)``.

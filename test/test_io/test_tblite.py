@@ -98,6 +98,7 @@ def test_read_tblite_engrad(dtype: torch.dtype, file: str) -> None:
     [
         "{bad json",
         "[]",
+        '{"gradient": [1.0, 2.0, 3.0]}',
         '{"energies": [0.1]}',
         '{"energies": [0.1], "gradient": [1.0, 2.0]}',
         '{"energies": [0.1, 0.2], "gradient": [1.0, 2.0, 3.0]}',

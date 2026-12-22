@@ -65,7 +65,7 @@ import torch
 from ..autograd.unwrap import outside_transforms
 from ..io.structure import Structure
 from ..typing import Tensor
-from ._search import _VMAP_BUILD_ERROR
+from ._index import VMAP_BUILD_ERROR
 from .list import SearchKernelName, build_neighborlist
 from .pairs import PairGeometry
 
@@ -220,7 +220,7 @@ def _pairs_within_radii(
     # Everything below runs outside the transforms: in older PyTorch (2.7),
     # operations on plain tensors inside `jacrev` return wrapped ones.
     with outside_transforms(
-        (structure, radii), vmap_error=_VMAP_BUILD_ERROR
+        (structure, radii), vmap_error=VMAP_BUILD_ERROR
     ) as (plain, plain_radii):
         real_radii = plain_radii[plain.numbers != 0]
         if not torch.all(torch.isfinite(real_radii) & (real_radii >= 0)):

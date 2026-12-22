@@ -546,8 +546,7 @@ def _extract_node_defaults(cls: type[Node]) -> None:
                     metadata=dict(value.metadata),
                 ),
             )
-            if name not in names:
-                names.append(name)
+            names.append(name)
 
     cls._node_default_names = tuple(names)
 

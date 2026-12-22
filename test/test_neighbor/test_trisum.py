@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -29,6 +30,7 @@ from torch.utils import _pytree as pytree
 
 from tad_mctc._version import __tversion__
 from tad_mctc.io.structure import Structure, pack_structures
+from tad_mctc.neighbor import _trisum_walkers
 from tad_mctc.neighbor.atm import atm_angular
 from tad_mctc.neighbor.list import (
     NeighborList,
@@ -38,7 +40,11 @@ from tad_mctc.neighbor.list import (
 from tad_mctc.neighbor.pairs import PairGeometry
 from tad_mctc.neighbor.tile_triangles import TileTriangles
 from tad_mctc.neighbor.triangles import Triangles
-from tad_mctc.neighbor.trisum import triangle_sum, triangle_sum_vjp
+from tad_mctc.neighbor.trisum import (
+    _TriangleReduce,
+    triangle_sum,
+    triangle_sum_vjp,
+)
 from tad_mctc.tools.compile import is_compile_supported
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD, Tensor
@@ -769,3 +775,76 @@ def test_tile_unmaterialized_eager_forward_ad_and_legacy_vmap() -> None:
         is_grads_batched=True,
     )
     _close(got_bat, ref_jac)
+
+
+def test_formula_without_differentiable_inputs() -> None:
+    """A formula that ignores its inputs has zero derivatives."""
+    idx = _geom_case("triangles", "small")[0]
+    u = torch.full(idx.entry_shape, 5.0, **DD64).requires_grad_()
+
+    def count(sides: Any, vertices: Any, params: Any) -> Tensor:
+        del vertices, params
+        return torch.ones_like(sides[0][0]).detach()
+
+    out = triangle_sum(idx, count, (u,), fill=1.0)
+    assert out.sum() > 0
+    (grad,) = autograd.grad(out.sum(), u)
+    assert torch.equal(grad, torch.zeros_like(u))
+
+
+def test_global_derivative_over_chunks_in_transform() -> None:
+    """Sums for a global parameter accumulate over chunks out of place inside
+    a transform, as in place outside."""
+    idx, (pos, p, b), eval_ours, _ = _geom_case("triangles", "molecule")
+    del idx
+    pos, p = pos.detach(), p.detach()
+
+    def energy(b: Tensor) -> Tensor:
+        return eval_ours(pos, p, b).sum()
+
+    (want,) = autograd.grad(energy(b), b)
+    _close(func.grad(energy)(b.detach()), want)
+    _close(
+        func.jacfwd(func.grad(energy))(b.detach()),
+        func.hessian(energy)(b.detach()),
+    )
+
+
+def test_default_chunk_while_compiling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default chunk while compiling has its own size; a given one is
+    kept."""
+    cpu = torch.device("cpu")
+    monkeypatch.setattr(_trisum_walkers, "is_compiling", lambda: True)
+    assert (
+        _trisum_walkers._resolve_chunk(cpu, None)
+        == _trisum_walkers._CHUNK_COMPILED
+    )
+    assert _trisum_walkers._resolve_chunk(cpu, 7) == 7
+
+
+def test_reduction_without_active_inputs() -> None:
+    """The derivative rules return zeros and ``None`` if no input takes part,
+    without walking the index."""
+    idx = _geom_case("triangles", "small")[0]
+    u = torch.full(idx.entry_shape, 5.0, **DD64).requires_grad_()
+
+    def product(sides: Any, vertices: Any, params: Any) -> Tensor:
+        del vertices, params
+        return sides[0][0] * sides[1][0] * sides[2][0]
+
+    # The saved tensors of the node are freed together with its output.
+    energy = triangle_sum(idx, product, (u,), fill=1.0)
+    node: Any = energy.grad_fn
+    n_input = len(node.needs_input_grad)
+
+    out = _TriangleReduce.jvp(node, *[None] * n_input)
+    assert torch.equal(out, torch.zeros(idx.n_point, **DD64))
+
+    ctx = SimpleNamespace(
+        spec=node.spec,
+        _tad_saved=node._tad_saved,
+        saved_tensors=node.saved_tensors,
+        needs_input_grad=(False,) * n_input,
+    )
+    grads = _TriangleReduce.backward(ctx, torch.ones(idx.n_point, **DD64))
+    assert grads == (None,) * n_input

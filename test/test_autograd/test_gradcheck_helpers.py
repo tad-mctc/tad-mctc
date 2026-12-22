@@ -272,3 +272,16 @@ def test_vmap_matches_loop_reports_mismatch() -> None:
 
     with pytest.raises(AssertionError, match="Mismatched elements: 12 / 12"):
         vmap_matches_loop(f, torch.rand(4, 3, dtype=torch.float64))
+
+
+def test_dgradcheck_accepts_non_tensor_inputs() -> None:
+    """Inputs that are no tensors are passed on and need no detaching."""
+
+    def scaled_square(x: torch.Tensor, scale: float) -> torch.Tensor:
+        return scale * x**2
+
+    x = torch.tensor(
+        [1.0, 2.0], dtype=torch.double, device=DEVICE, requires_grad=True
+    )
+    assert dgradcheck(scaled_square, (x, 3.0))  # type: ignore[arg-type]
+    assert not x.requires_grad

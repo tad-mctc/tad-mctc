@@ -8,8 +8,8 @@
    getters
    hardness
    mass
-   molecules
    pse
+   r4r2
    radii
    structures/index
    table

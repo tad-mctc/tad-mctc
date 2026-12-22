@@ -5,5 +5,6 @@
 .. toctree::
 
    mask
-   pack
-   unpack
+   packing
+   sorting
+   unpacking

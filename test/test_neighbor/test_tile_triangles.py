@@ -24,6 +24,7 @@ CUDA ATM kernel tests live in ``test_atm_gpu.py``).
 from __future__ import annotations
 
 import dataclasses
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -31,8 +32,7 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from tad_mctc.io.structure import Structure, pack_structures
-from tad_mctc.neighbor import _index
-from tad_mctc.neighbor import tile_triangles as _tile_triangles
+from tad_mctc.neighbor import _index, _tile_search
 from tad_mctc.neighbor.atm import atm_angular, atm_energy, runs_natively
 from tad_mctc.neighbor.list import NeighborList, build_neighborlist
 from tad_mctc.neighbor.pairs import PairGeometry
@@ -406,7 +406,7 @@ def test_vertex_singular_trisum_partial_tile() -> None:
 
 def test_build_inside_transforms() -> None:
     """``TileTriangles.build`` succeeds inside ``jacrev`` and raises
-    ``_VMAP_BUILD_ERROR`` under ``vmap`` over ``numbers``."""
+    ``VMAP_BUILD_ERROR`` under ``vmap`` over ``numbers``."""
     cutoff = 7.5
     s = _random_molecule(10, seed=19)
     tiles_ref = TileTriangles.build(s, cutoff, materialize_triples=True)
@@ -484,20 +484,20 @@ def test_periodic_empty_batch_displacements_and_atm() -> None:
 
 
 def test_tile_pair_index_range_guard(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``TileTriangles.build`` rejects ``n_tile_pairs > _IDX_MAX`` on both
+    """``TileTriangles.build`` rejects ``n_tile_pairs > IDX_MAX`` on both
     molecular and periodic builds."""
     cell = _skewed_cell()
     assert TileTriangles.build(cell, cutoff=6.5).n_tile_pairs > 2
 
-    monkeypatch.setattr(_index, "_IDX_MAX", 2)
+    monkeypatch.setattr(_index, "IDX_MAX", 2)
     with pytest.raises(ValueError, match="tile pair"):
         TileTriangles.build(cell, cutoff=6.5)
 
     # 130 atoms in a unit box -> 17 tiles -> 17 * 18 // 2 = 153 tile pairs,
-    # exceeding `_IDX_MAX = 140` while `n_point = 130` stays in range.
+    # exceeding `IDX_MAX = 140` while `n_point = 130` stays in range.
     mol = _random_molecule(130, seed=11)
     mol_tight = mol.replace(positions=mol.positions * 0.1)
-    monkeypatch.setattr(_index, "_IDX_MAX", 140)
+    monkeypatch.setattr(_index, "IDX_MAX", 140)
     with pytest.raises(ValueError, match="tile pair"):
         TileTriangles.build(mol_tight, cutoff=5.0)
 
@@ -646,7 +646,7 @@ def test_molecular_box_screening_modes_match_reference(
     t_single_ref = TileTriangles.build(single, cutoff)
     assert_canonical(t_single_ref)
     with monkeypatch.context() as mp:
-        mp.setattr(_tile_triangles, "_BOX_SHIFT_BUDGET", 4)
+        mp.setattr(_tile_search, "_BOX_SHIFT_BUDGET", 4)
         t_single_chunked = TileTriangles.build(single, cutoff)
     assert torch.equal(t_single_chunked.tp_a, t_single_ref.tp_a)
     assert torch.equal(t_single_chunked.tp_b, t_single_ref.tp_b)
@@ -701,7 +701,7 @@ def test_molecular_box_screening_modes_match_reference(
 
     # Force multi-group + singleton `_screen_system_boxes` fallback.
     with monkeypatch.context() as mp:
-        mp.setattr(_tile_triangles, "_BOX_SHIFT_BUDGET", 10)
+        mp.setattr(_tile_search, "_BOX_SHIFT_BUDGET", 10)
         t_het_split = TileTriangles.build(het, cutoff)
     assert torch.equal(t_het_split.tp_a, t_het_batched.tp_a)
     assert torch.equal(t_het_split.tp_b, t_het_batched.tp_b)
@@ -742,7 +742,7 @@ def test_rcb_nonfinite_coords_preserve_system_isolation() -> None:
 def test_rcb_and_batched_box_screen_pass_repeat_interleave_output_size() -> (
     None
 ):
-    """`_rcb_clusters` and `_screen_batched_boxes` pass `output_size` to every
+    """`rcb_clusters` and `_screen_batched_boxes` pass `output_size` to every
     `repeat_interleave` call so CUDA incurs no hidden host syncs."""
     mols = [_random_molecule(n, seed=40 + i) for i, n in enumerate((12, 9, 15))]
     batch = pack_structures(mols)
@@ -767,3 +767,109 @@ def test_rcb_and_batched_box_screen_pass_repeat_interleave_output_size() -> (
     with _RepeatCheck():
         TileTriangles.build(batch, cutoff=6.5)
     assert seen_calls > 0 and missing_output_size == 0
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+def test_nonfinite_structures_have_no_pairs(periodic: bool) -> None:
+    """Positions that are all ``NaN`` give an empty index, for one system and
+    for a batch screened together."""
+    lattice = 9.0 * torch.eye(3, **DD64) if periodic else None
+    single = hydrogens(torch.full((9, 3), float("nan"), **DD64), lattice)
+    batch = Structure(
+        numbers=torch.ones((2, 9), dtype=torch.long),
+        positions=torch.full((2, 9, 3), float("nan"), **DD64),
+        lattice=lattice,
+    )
+    for structure in (single, batch):
+        tiles = TileTriangles.build(structure, 5.0, materialize_triples=True)
+        assert tiles.n_tiles > 0 and tiles.n_tile_pairs == 0
+
+
+def test_periodic_batch_with_empty_and_isolated_systems(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Systems without atoms or without neighbours leave the tile pairs of
+    the others unchanged, also with one image shift screened at a time."""
+    cell = _single_atom_crystal()
+    assert cell.lattice is not None
+    alone = TileTriangles.build(cell, 3.5)
+    batch = Structure(
+        numbers=torch.tensor([[0], [6], [6]]),
+        positions=cell.positions.expand(3, 1, 3).clone(),
+        lattice=torch.stack([cell.lattice, 10.0 * cell.lattice, cell.lattice]),
+    )
+
+    for budget in (_tile_search._BOX_SHIFT_BUDGET, 1):
+        monkeypatch.setattr(_tile_search, "_BOX_SHIFT_BUDGET", budget)
+        tiles = TileTriangles.build(batch, 3.5)
+        assert torch.equal(tiles.tp_shift, alone.tp_shift)
+        assert torch.equal(tiles.pair_mask, alone.pair_mask)
+        assert bool((tiles.tp_a == 1).all() and (tiles.tp_b == 1).all())
+
+    # Neighbours along the axes only: pairs, but no triangle closes.
+    assert alone.n_tile_pairs == 3
+    triples = alone.materialize_triples().triples
+    assert triples is not None and triples.ab.numel() == 0
+
+
+def test_periodic_atoms_at_infinity_along_different_axes() -> None:
+    """Two tiles at infinity along different axes have no neighbours, not even
+    themselves, although the box around both is not empty."""
+    positions = torch.zeros((2 * TILE_SIZE, 3), **DD64)
+    positions[::2, 0] = positions[1::2, 1] = float("inf")
+    lattice = 9.0 * torch.eye(3, **DD64)
+    tiles = TileTriangles.build(hydrogens(positions, lattice), 4.0)
+    assert tiles.n_tile_pairs == 0
+
+
+def test_periodic_pair_key_overflow() -> None:
+    """Tile pairs whose key exceeds 64 bits are rejected."""
+    index = torch.zeros(1, dtype=torch.long)
+    with pytest.raises(ValueError, match="64-bit"):
+        _tile_search._sort_periodic_pairs(
+            index,
+            index,
+            torch.tensor([[1, 0, 0]]),
+            torch.ones((1, TILE_SIZE, TILE_SIZE), dtype=torch.bool),
+            2**31 - 1,
+        )
+
+
+def test_triples_without_table_and_in_small_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Too many tiles for the lookup table, and candidates enumerated one at
+    a time, give the same triples."""
+    molecule = _random_molecule(40, seed=5, density=0.01)
+    want = TileTriangles.build(molecule, 6.0).materialize_triples()
+    assert want.pair_id is not None and want.triples is not None
+    assert want.materialize_triples() is want
+
+    monkeypatch.setattr(_tile_search, "_LUT_MAX_TILES", 1)
+    monkeypatch.setattr(_tile_search, "_TRIPLE_CAND_CHUNK", 1)
+    got = TileTriangles.build(molecule, 6.0, materialize_triples=True)
+    assert got.pair_id is None and got.triples is not None
+    for name in ("ab", "ac", "bc"):
+        assert torch.equal(
+            getattr(got.triples, name), getattr(want.triples, name)
+        )
+
+
+def test_invalid_arguments() -> None:
+    """A wrong index dtype, a batch of batches, and a lattice that does not
+    match the periodicity of the index are rejected."""
+    molecule = _random_molecule(5)
+    tiles = TileTriangles.build(molecule, 5.0)
+    assert tiles.pair_id is not None
+    with pytest.raises(ValueError, match="`pair_id` must have dtype"):
+        tiles.replace(pair_id=tiles.pair_id.long())
+
+    nested: Any = SimpleNamespace(numbers=torch.ones((1, 1, 2)))
+    with pytest.raises(ValueError, match="must be 1D or 2D"):
+        TileTriangles.build(nested, 5.0)
+
+    cell = _single_atom_crystal()
+    with pytest.raises(ValueError, match="is molecular"):
+        tiles.displacements(molecule.positions, lattice=cell.lattice)
+    with pytest.raises(ValueError, match="`lattice` is required"):
+        TileTriangles.build(cell, 3.5).displacements(cell.positions)

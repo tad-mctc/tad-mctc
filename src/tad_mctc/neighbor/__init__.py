@@ -29,9 +29,9 @@ that same search, rather than changing it.
 
 from __future__ import annotations
 
-import builtins
-import importlib
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
+
+from .._lazy import lazy_exports
 
 if TYPE_CHECKING:
     from . import (
@@ -142,15 +142,19 @@ _EXPORTS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-_LAZY_ATTRS: dict[str, tuple[str, str]] = {
+_ALIASES: dict[str, tuple[str, str]] = {
     "NativeBuildInfo": ("._backends.native", "BuildInfo"),
     "native_build_info": ("._backends.native", "build_info"),
     "native_is_available": ("._backends.native", "is_available"),
-    **{name: (mod, name) for mod, names in _EXPORTS.items() for name in names},
 }
 
-_SUBMODULES: frozenset[str] = frozenset(
-    {
+__all__ = sorted(
+    [*_ALIASES, *(name for names in _EXPORTS.values() for name in names)]
+)
+
+__getattr__, __dir__ = lazy_exports(
+    globals(),
+    submodules=(
         "atm",
         "cell",
         "cutoff",
@@ -162,25 +166,7 @@ _SUBMODULES: frozenset[str] = frozenset(
         "triangles",
         "trisum",
         "wignerseitz",
-    }
+    ),
+    attributes=_EXPORTS,
+    aliases=_ALIASES,
 )
-
-__all__ = sorted(_LAZY_ATTRS)
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily load neighbour submodules and exports on first access."""
-    if name in _SUBMODULES:
-        value: Any = importlib.import_module(f".{name}", __name__)
-    elif name in _LAZY_ATTRS:
-        mod_name, attr_name = _LAZY_ATTRS[name]
-        value = getattr(importlib.import_module(mod_name, __name__), attr_name)
-    else:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-    globals()[name] = value
-    return value
-
-
-def __dir__() -> builtins.list[str]:
-    return sorted(set(globals()) | set(__all__) | _SUBMODULES)

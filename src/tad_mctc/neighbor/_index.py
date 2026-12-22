@@ -21,11 +21,11 @@ Neighbour search: shared index schema, shift coding, and build snapshots
 Internal leaf helpers shared across :mod:`.list`, :mod:`.triangles`,
 :mod:`.tile_triangles`, :mod:`._search`, and :mod:`._pair_filter`:
 
-* Narrow integer storage schema (:data:`_IDX_DTYPE`, :data:`_IDX_MAX`,
-  :data:`_SHIFT_DTYPE`, derived bytes-per-slot, range guards, and build hook
+* Narrow integer storage schema (:data:`IDX_DTYPE`, :data:`IDX_MAX`,
+  :data:`SHIFT_DTYPE`, derived bytes-per-slot, range guards, and build hook
   types).
-* Canonical 64-bit shift and pair-key coding (:func:`_shift_base`,
-  :func:`_encode_shift`, :func:`_pair_key`).
+* Canonical 64-bit shift and pair-key coding (:func:`shift_base`,
+  :func:`encode_shift`, :func:`encode_pair_key`).
 * Rank-agnostic zero-stride :meth:`~tad_mctc.tree.Node.to` conversion
   (:func:`convert_broadcast_child`).
 * Build-snapshot validation, compatibility, and staleness helpers shared by
@@ -53,27 +53,26 @@ if TYPE_CHECKING:
     from ..io.structure import Structure
 
 __all__ = [
+    "CAPACITY_BUCKET",
+    "IDX_DTYPE",
+    "IDX_MAX",
+    "MOLECULAR_BYTES_PER_SLOT",
+    "PERIODIC_BYTES_PER_SLOT",
+    "SEARCH_KERNELS",
+    "SHIFT_DTYPE",
     "SearchKernelName",
     "StageHook",
-    "_BuildSnapshot",
-    "_CAPACITY_BUCKET",
-    "_IDX_DTYPE",
-    "_IDX_MAX",
-    "_MOLECULAR_BYTES_PER_SLOT",
-    "_PERIODIC_BYTES_PER_SLOT",
-    "_SEARCH_KERNELS",
-    "_SHIFT_DTYPE",
-    "_THRESHOLD_SLACK",
-    "_bucket_capacity",
-    "_check_index_range",
-    "_check_shift_range",
-    "_encode_shift",
-    "_no_stage_hook",
-    "_pair_key",
-    "_shift_base",
+    "VMAP_BUILD_ERROR",
     "box_distance_squared",
+    "bucket_capacity",
+    "check_index_range",
+    "check_shift_range",
     "check_snapshot_compatible",
     "convert_broadcast_child",
+    "encode_pair_key",
+    "encode_shift",
+    "no_stage_hook",
+    "shift_base",
     "snapshot_stale",
     "squared_threshold",
     "validate_build_snapshot",
@@ -89,7 +88,7 @@ see :mod:`._backends.triton_pairs`), or the chunked PyTorch filters
 (``"baddbmm"`` and ``"broadcast"``, see :mod:`._pair_filter`).
 """
 
-_SEARCH_KERNELS: tuple[SearchKernelName, ...] = (
+SEARCH_KERNELS: tuple[SearchKernelName, ...] = (
     "native",
     "triton",
     "baddbmm",
@@ -99,28 +98,28 @@ _SEARCH_KERNELS: tuple[SearchKernelName, ...] = (
 # Pair counts are rounded up to a multiple of this many slots, so that a
 # trajectory whose pair count wobbles from step to step reuses one
 # compiled graph instead of recompiling on every rebuild.
-_CAPACITY_BUCKET = 4096
+CAPACITY_BUCKET = 4096
 
 # Dtype in which atom and pair indices are stored (`int32`, 4 B per index
 # instead of 8, taking a molecular list from 17 to 9 bytes per capacity slot).
 # Consumers widen slices lazily via `gather_index` on PyTorch < 2.8.
-_IDX_DTYPE = torch.int32
+IDX_DTYPE = torch.int32
 
-# Largest value stored in `_IDX_DTYPE`: the phantom atom index (flattened atom
-# count) or periodic ghost-pool size. Read at call time by `_check_index_range`
+# Largest value stored in `IDX_DTYPE`: the phantom atom index (flattened atom
+# count) or periodic ghost-pool size. Read at call time by `check_index_range`
 # so tests can lower it without allocating a huge system.
-_IDX_MAX = torch.iinfo(_IDX_DTYPE).max
+IDX_MAX = torch.iinfo(IDX_DTYPE).max
 
 # Dtype of stored periodic image shifts (`int16`, covering [-32768, 32767]
-# cells). Checked by `_check_shift_range` before narrowing so unwrapped cells
+# cells). Checked by `check_shift_range` before narrowing so unwrapped cells
 # never wrap silently.
-_SHIFT_DTYPE = torch.int16
+SHIFT_DTYPE = torch.int16
 
 # Exact bytes per padded `NeighborList` capacity slot: `idx_i` + `idx_j` +
-# `mask`, plus 3 x `_SHIFT_DTYPE` for periodic lists (molecular lists store a
+# `mask`, plus 3 x `SHIFT_DTYPE` for periodic lists (molecular lists store a
 # zero-stride single-row shift view).
-_MOLECULAR_BYTES_PER_SLOT = 2 * _IDX_DTYPE.itemsize + torch.bool.itemsize
-_PERIODIC_BYTES_PER_SLOT = _MOLECULAR_BYTES_PER_SLOT + 3 * _SHIFT_DTYPE.itemsize
+MOLECULAR_BYTES_PER_SLOT = 2 * IDX_DTYPE.itemsize + torch.bool.itemsize
+PERIODIC_BYTES_PER_SLOT = MOLECULAR_BYTES_PER_SLOT + 3 * SHIFT_DTYPE.itemsize
 
 # Relative slack, in units of the machine epsilon of the positions' dtype,
 # on a squared distance threshold. Different distance kernels (the `baddbmm`
@@ -128,6 +127,13 @@ _PERIODIC_BYTES_PER_SLOT = _MOLECULAR_BYTES_PER_SLOT + 3 * _SHIFT_DTYPE.itemsize
 # a threshold to either side; the slack makes all of them keep such a pair,
 # while consumers wanting an exact cutoff re-mask with their own distances.
 _THRESHOLD_SLACK: float = 8.0
+
+# Raised by every index build whose structure is batched by `vmap`.
+VMAP_BUILD_ERROR = (
+    "A neighbour list cannot be built inside `torch.func.vmap`: its size "
+    "depends on the data. Build the list(s) outside `vmap` (at a common "
+    "`capacity` for lists that are stacked) and pass them in."
+)
 
 
 def squared_threshold(threshold: float, dtype: torch.dtype) -> float:
@@ -159,45 +165,45 @@ class StageHook(Protocol):
         """Return a context manager wrapping build stage ``label``."""
 
 
-def _no_stage_hook(label: str) -> contextlib.AbstractContextManager[None]:
+def no_stage_hook(label: str) -> contextlib.AbstractContextManager[None]:
     """The default stage hook: runs each step as it is."""
     del label
     return contextlib.nullcontext()
 
 
-def _bucket_capacity(n: int) -> int:
+def bucket_capacity(n: int) -> int:
     """`n` rounded up to a sixteenth of its power of two, so that a count
     that varies by a few percent between rebuilds keeps its capacity."""
     step = max(1, 1 << max(0, n.bit_length() - 5))
     return -(-n // step) * step
 
 
-def _check_index_range(max_index: int, what: str = "atom") -> None:
+def check_index_range(max_index: int, what: str = "atom") -> None:
     """
-    Raise ``ValueError`` if ``max_index`` does not fit :data:`_IDX_DTYPE`.
+    Raise ``ValueError`` if ``max_index`` does not fit :data:`IDX_DTYPE`.
 
-    Reads :data:`_IDX_MAX` at call time so tests can exercise the guard
+    Reads :data:`IDX_MAX` at call time so tests can exercise the guard
     without allocating a billion-atom system.
     """
-    if max_index > _IDX_MAX:
+    if max_index > IDX_MAX:
         raise ValueError(
             f"The largest {what} index of this index would be {max_index}, "
-            f"above the 32-bit int32 maximum ({_IDX_MAX}) that `{_IDX_DTYPE}` "
+            f"above the 32-bit int32 maximum ({IDX_MAX}) that `{IDX_DTYPE}` "
             "can store."
         )
 
 
-def _check_shift_range(
+def check_shift_range(
     shifts: Tensor, what: str = "image shift"
 ) -> tuple[int, int] | None:
     """Raise ``ValueError`` unless every entry of `shifts` fits the signed
-    range of :data:`_SHIFT_DTYPE`. Returns ``(low, high)`` when evaluated,
-    else ``None`` (for empty or already-`_SHIFT_DTYPE` inputs)."""
-    if shifts.numel() == 0 or shifts.dtype == _SHIFT_DTYPE:
+    range of :data:`SHIFT_DTYPE`. Returns ``(low, high)`` when evaluated,
+    else ``None`` (for empty or already-`SHIFT_DTYPE` inputs)."""
+    if shifts.numel() == 0 or shifts.dtype == SHIFT_DTYPE:
         return None
 
-    shift_min = torch.iinfo(_SHIFT_DTYPE).min
-    shift_max = torch.iinfo(_SHIFT_DTYPE).max
+    shift_min = torch.iinfo(SHIFT_DTYPE).min
+    shift_max = torch.iinfo(SHIFT_DTYPE).max
     # Both bounds are checked in one device sync because signed `int16` is
     # asymmetric: `-32768` fits, `+32768` does not.
     lowest, highest = torch.aminmax(shifts)
@@ -205,7 +211,7 @@ def _check_shift_range(
     if low < shift_min or high > shift_max:
         bad = low if low < shift_min else high
         raise ValueError(
-            f"Periodic {what} {bad} lies outside what `{_SHIFT_DTYPE}` "
+            f"Periodic {what} {bad} lies outside what `{SHIFT_DTYPE}` "
             f"(range [{shift_min}, {shift_max}]) can hold. Wrap `positions` "
             "into the cell or check `lattice` and `cutoff`."
         )
@@ -213,18 +219,18 @@ def _check_shift_range(
     return int(low), int(high)
 
 
-def _shift_base(max_shift: int) -> int:
+def shift_base(max_shift: int) -> int:
     """Odd shift-code radix with room for the difference of two shifts."""
     return 4 * max_shift + 1
 
 
-def _encode_shift(shift: Tensor, base: int) -> Tensor:
+def encode_shift(shift: Tensor, base: int) -> Tensor:
     """Linear integer code ``(s0 * base + s1) * base + s2`` for ``(n, 3)``
     integer shifts."""
     return (shift[:, 0] * base + shift[:, 1]) * base + shift[:, 2]
 
 
-def _pair_key(
+def encode_pair_key(
     low: Tensor,
     high: Tensor,
     code: Tensor | None,

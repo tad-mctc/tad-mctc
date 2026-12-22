@@ -313,6 +313,7 @@ def test_table_max_z_and_bounds_check() -> None:
     """``table_max_z`` reports domain ceilings and ``lookup_table`` rejects
     out-of-range or negative atomic numbers explicitly."""
     assert table_max_z(hardness.GAM) == 103
+    assert table_max_z(_table()) == 9
     assert table_max_z(mass.ATOMIC_MASS) == 86
     assert table_max_z(radii.VDW_D3) == 94
 

@@ -30,8 +30,12 @@ from tad_mctc.batch import real_atoms
 from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.ncoord import cn_d3
-from tad_mctc.neighbor._index import convert_broadcast_child
-from tad_mctc.neighbor._pair_filter import _join_pairs, _Padding, _Pairs
+from tad_mctc.neighbor._index import (
+    IDX_DTYPE,
+    SHIFT_DTYPE,
+    convert_broadcast_child,
+)
+from tad_mctc.neighbor._pair_filter import FoundPairs, Padding, join_pairs
 from tad_mctc.neighbor._search import (
     _ghost_pool,
     _ghost_shift_in_original_coordinates,
@@ -1256,15 +1260,15 @@ def test_periodic_shift_beyond_its_dtype_names_unwrapped_positions() -> None:
 def test_shift_range_is_checked_only_for_the_pairs_kept() -> None:
     """A pair dropped by a too-small `capacity` is not stored, so a shift
     out of `NeighborList.shift`'s range on it must not raise and hide
-    `overflow`, and `_join_pairs` always emits `(capacity, 3)` `int16`."""
+    `overflow`, and `join_pairs` always emits `(capacity, 3)` `int16`."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     idx_i = torch.tensor([0, 0], dtype=torch.int32, device=DEVICE)
     idx_j = torch.tensor([1, 1], dtype=torch.int32, device=DEVICE)
     shift = torch.tensor([[0, 0, 0], [40000, 0, 0]], device=DEVICE)
-    pairs = _join_pairs(
+    pairs = join_pairs(
         [idx_i],
         [idx_j],
-        _Padding(capacity=1, value=2, min_capacity=()),
+        Padding(capacity=1, value=2, min_capacity=()),
         idx_i.device,
         fragments_shift=[shift],
     )
@@ -1292,7 +1296,7 @@ def test_shift_at_both_ends_of_its_dtype_is_stored() -> None:
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     idx = torch.tensor([0, 0], dtype=torch.int32, device=DEVICE)
     shift = torch.tensor([[-32768, 0, 0], [0, 32767, 0]], device=DEVICE)
-    pairs = _Pairs(idx_i=idx, idx_j=idx + 1, n_found=2, shift=shift)
+    pairs = FoundPairs(idx_i=idx, idx_j=idx + 1, n_found=2, shift=shift)
 
     nbl = _neighbor_list(
         pairs,
@@ -1318,7 +1322,7 @@ def test_shift_just_beyond_either_end_of_its_dtype_raises() -> None:
         torch.tensor([[-32769, 0, 0]], device=DEVICE),
         torch.tensor([[0, 0, 32768]], device=DEVICE),
     ):
-        pairs = _Pairs(idx_i=idx, idx_j=idx + 1, n_found=1, shift=shift)
+        pairs = FoundPairs(idx_i=idx, idx_j=idx + 1, n_found=1, shift=shift)
         with pytest.raises(ValueError, match="lies outside"):
             _neighbor_list(
                 pairs,
@@ -2556,3 +2560,23 @@ def test_ghost_pool_strongly_skewed_float32_boundary() -> None:
     ).to(shift.dtype)
     present = (owner == 1) & (shift == target_shift).all(-1)
     assert bool(present.any())
+
+
+def test_empty_periodic_pairs_with_wide_shifts() -> None:
+    """Without any pair, unused wide shifts are narrowed without a check."""
+    empty = torch.zeros(2, dtype=IDX_DTYPE)
+    pairs = FoundPairs(
+        empty, empty, 0, shift=torch.full((2, 3), 2**40, dtype=torch.long)
+    )
+    dd: DD = {"device": torch.device("cpu"), "dtype": torch.double}
+    nbl = _neighbor_list(
+        pairs,
+        dd=dd,
+        build_positions=torch.zeros((1, 3), **dd),
+        build_real_mask=torch.ones(1, dtype=torch.bool),
+        cutoff=1.0,
+        skin=0.0,
+        lattice=torch.eye(3, **dd),
+    )
+    assert nbl.shift.dtype == SHIFT_DTYPE
+    assert not bool(nbl.mask.any()) and not nbl.overflow

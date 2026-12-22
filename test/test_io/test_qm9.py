@@ -42,7 +42,14 @@ def test_read_fail_empty_and_malformed() -> None:
     with pytest.raises(EmptyFileError):
         read.xyz.read_xyz_qm9_fileobj(io.StringIO(""))
 
-    for bad in ("notanint\n\n", "1\n\nH 0.0\n", "1\n\nH 0.0 bad 0.0\n"):
+    for bad in (
+        "notanint\n\n",
+        "0\n\n",
+        "1\n",
+        "2\n\nH 0.0 0.0 0.0\n",
+        "1\n\nH 0.0\n",
+        "1\n\nH 0.0 bad 0.0\n",
+    ):
         with pytest.raises(FormatErrorXYZ):
             read.xyz.read_xyz_qm9_fileobj(io.StringIO(bad))
 

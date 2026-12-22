@@ -107,9 +107,9 @@ tensor([[2.6886, 2.6886, 2.6314, 2.6314, 0.8595, 0.9231, 0.8605, 0.8605, 0.8595,
 
 from __future__ import annotations
 
-import importlib
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
+from ._lazy import lazy_exports
 from ._version import __version__
 
 if TYPE_CHECKING:
@@ -162,34 +162,30 @@ __all__ = [
     "write",
 ]
 
-_LAZY_ATTRS: dict[str, str] = {
-    "Structure": ".io.structure",
-    "read": ".io.read",
-    "read_chrg": ".io.read",
-    "read_uhf": ".io.read",
-    "write": ".io.write",
-}
-
-_SUBMODULES: frozenset[str] = frozenset(__all__) - {
-    "__version__",
-    *_LAZY_ATTRS,
-}
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily load subpackages and top-level I/O helpers on first access."""
-    if name in _SUBMODULES:
-        value: Any = importlib.import_module(f".{name}", __name__)
-    elif name in _LAZY_ATTRS:
-        value = getattr(
-            importlib.import_module(_LAZY_ATTRS[name], __name__), name
-        )
-    else:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-    globals()[name] = value
-    return value
-
-
-def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(__all__))
+__getattr__, __dir__ = lazy_exports(
+    globals(),
+    submodules=(
+        "autograd",
+        "batch",
+        "convert",
+        "data",
+        "ewald",
+        "exceptions",
+        "io",
+        "kpoints",
+        "math",
+        "ncoord",
+        "neighbor",
+        "properties",
+        "storch",
+        "tools",
+        "tree",
+        "typing",
+        "units",
+    ),
+    attributes={
+        ".io.structure": ("Structure",),
+        ".io.read": ("read", "read_chrg", "read_uhf"),
+        ".io.write": ("write",),
+    },
+)

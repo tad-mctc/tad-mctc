@@ -41,11 +41,13 @@ import torch.utils.cpp_extension
 
 from tad_mctc.io.structure import pack_structures
 from tad_mctc.neighbor._backends import native as _native
+from tad_mctc.neighbor._backends import native_atm as _native_atm
 from tad_mctc.neighbor._backends import native_flags as _native_flags
 from tad_mctc.neighbor._backends.native import _NativeLoader, _Probe
-from tad_mctc.neighbor._pair_filter import _Padding, filter_tile_pairs
+from tad_mctc.neighbor._pair_filter import Padding, filter_tile_pairs
 from tad_mctc.neighbor._tiles import Tiles, tile_pairs
 from tad_mctc.neighbor.list import build_neighborlist, build_neighborlists
+from tad_mctc.neighbor.triangles import _triangles_native
 from tad_mctc.typing import DD
 
 from ..utils import hydrogens, load_structure
@@ -628,7 +630,7 @@ def test_padded_output_matches_python_path(
     torch.manual_seed(3)
     positions = torch.randn(300, 3, dtype=torch.float64, device="cpu") * 12.0
     thresholds = (3.0, 4.0)
-    padding = _Padding(capacity=capacity, value=300, min_capacity=minimum)
+    padding = Padding(capacity=capacity, value=300, min_capacity=minimum)
 
     tiles = Tiles(positions, tile=16)
     tile_a, tile_b = tile_pairs(tiles, max(thresholds))
@@ -688,7 +690,7 @@ def test_padded_output_without_candidates() -> None:
         positions,
         (2.0,),
         distance_kernel="native",
-        padding=_Padding(capacity=None, value=2),
+        padding=Padding(capacity=None, value=2),
     )
 
     assert pairs.n_found == 0
@@ -1076,3 +1078,47 @@ def test_periodic_neighborlists_multi_threshold_native_matches_python(
         assert torch.equal(nbl_nat.idx_j, nbl_py.idx_j)
         assert torch.equal(nbl_nat.shift, nbl_py.shift)
         assert torch.equal(nbl_nat.mask, nbl_py.mask)
+
+
+def test_default_probe_without_module_or_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The default probe finds and imports the pre-built module by its name
+    and reports a source file that is not installed as ``None``."""
+    monkeypatch.setattr(_native, "_PRECOMPILED", "json")
+    assert _native._default_has_precompiled()
+    assert _native._default_import_precompiled().__name__ == "json"
+
+    monkeypatch.setattr(_native, "_PRECOMPILED", "no_such_extension")
+    assert not _native._default_has_precompiled()
+    with pytest.raises(ImportError):
+        _native._default_import_precompiled()
+
+    monkeypatch.setattr(_native, "_SOURCE", "/no/such/native_pairs.cpp")
+    assert _native._default_read_source() is None
+
+
+def test_no_compiler_to_suggest() -> None:
+    """Without a versioned GCC on the path, none is suggested."""
+    loader = _NativeLoader(_Probe(which=lambda _name: None))
+    assert loader._compiler_suggestion("-std=c++20") == ""
+
+
+def test_atm_and_triangle_kernels_step_aside(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The native ATM sum needs CPU tensors, and the native decoding of
+    triangles falls back where the extension is not loaded."""
+    meta = torch.empty(2, dtype=torch.float64, device="meta")
+    assert _native_atm.atm_backend((), (meta,)) is None
+
+    monkeypatch.setattr(
+        _native, "load", lambda **_: (None, _native.BuildInfo("off"))
+    )
+    index = torch.zeros(1, dtype=torch.long)
+    assert (
+        _triangles_native(
+            index, index, index, None, index, index, n_point=1, start=0, size=1
+        )
+        is None
+    )

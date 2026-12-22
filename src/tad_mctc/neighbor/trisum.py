@@ -79,8 +79,8 @@ from ..autograd._function import CustomFunction, jvp_tangent
 from ..autograd.checks import in_transform, is_functorch_tensor
 from ..typing import Tensor
 from ._trisum_walkers import (
-    _IndexTensors,
-    _IndexWalker,
+    IndexTensors,
+    IndexWalker,
     mask_candidates,
     prepare_index,
 )
@@ -117,7 +117,7 @@ class _Spec:
     flattened as a pytree by ``vmap``, and the spec must stay one leaf.
     """
 
-    walker: _IndexWalker
+    walker: IndexWalker
     fn: Callable[..., Any]
     n_entry: int
     n_point: int
@@ -177,10 +177,8 @@ def _merge_active(
 
 
 def _unpack_active(
-    active_vals: Sequence[Tensor], active: tuple[bool, ...] | None
+    active_vals: Sequence[Tensor], active: tuple[bool, ...]
 ) -> tuple[Tensor | None, ...]:
-    if active is None:
-        return tuple(active_vals)
     it = iter(active_vals)
     return tuple(next(it) if keep else None for keep in active)
 
@@ -462,7 +460,7 @@ def _jvp_spec(spec: _Spec, active: tuple[bool, ...] | None = None) -> _Spec:
     )
 
 
-def _index_device(index: _IndexTensors) -> torch.device:
+def _index_device(index: IndexTensors) -> torch.device:
     """Device of a flat index tuple (slot 0 is always a non-``None`` tensor)."""
     first = index[0]
     assert first is not None
@@ -471,7 +469,7 @@ def _index_device(index: _IndexTensors) -> torch.device:
 
 def _unpack_index(
     spec: _Spec, flat: Sequence[Any]
-) -> tuple[_IndexTensors, Sequence[Any]]:
+) -> tuple[IndexTensors, Sequence[Any]]:
     """Split flat autograd inputs into ``(index, value_inputs)``."""
     n = spec.walker.n_index
     return tuple(flat[:n]), flat[n:]
@@ -479,7 +477,7 @@ def _unpack_index(
 
 def _apply(
     spec: _Spec,
-    index: _IndexTensors,
+    index: IndexTensors,
     inputs: Sequence[Tensor],
     *,
     fuse: bool = False,
@@ -567,6 +565,7 @@ class _TriangleReduce(CustomFunction):
         if spec.fused:
             n_out = spec.n_entry_out + spec.n_point_out + spec.n_global_out
             active_ones = output[n_out:]
+            assert spec.active is not None
             ctx.mark_non_differentiable(*active_ones)
             ctx.ones = _unpack_active(active_ones, spec.active)
 
@@ -668,7 +667,7 @@ class _TriangleReduce(CustomFunction):
 
 def _shapes(
     spec: _Spec,
-    index: _IndexTensors,
+    index: IndexTensors,
     entry: tuple[Tensor, ...],
     point: tuple[Tensor, ...],
     globals_: tuple[Tensor, ...],
@@ -687,7 +686,7 @@ def _setup(
     params: Sequence[Tensor],
     fill: float | Sequence[float],
     chunk: int | None,
-) -> tuple[_Spec, _IndexTensors]:
+) -> tuple[_Spec, IndexTensors]:
     """The reduction of :func:`triangle_sum` and the flat index tensors."""
     fills = (
         (float(fill),) * len(entry)

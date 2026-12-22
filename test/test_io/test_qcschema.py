@@ -723,6 +723,10 @@ _WATER_SYM = ["O", "H", "H"]
             id="invalid_root_array",
         ),
         pytest.param(
+            {"symbols": "H", "geometry": [0.0, 0.0, 0.0]},
+            id="symbols_no_list",
+        ),
+        pytest.param(
             {"symbols": [], "geometry": []},
             id="empty_atoms",
         ),

@@ -409,3 +409,17 @@ def test_dead_wrappers_unwrap_and_stack_guard() -> None:
 
     jacfwd(fn)(a)
     assert seen == [(True, False, False, False)]
+
+
+def test_unwrap_primal_of_batched_tensor_outside_the_stack() -> None:
+    """With the transform stack suspended, a ``BatchedTensor`` cannot run any
+    operation, so ``unwrap_primal`` returns it as it is."""
+    seen: list[bool] = []
+
+    def probe(x: torch.Tensor) -> torch.Tensor:
+        with without_transforms():
+            seen.append(unwrap_primal(x) is x)
+        return x
+
+    vmap(probe)(torch.ones((2, 3), dtype=torch.double))
+    assert seen == [True]

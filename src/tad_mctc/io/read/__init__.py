@@ -43,8 +43,9 @@ tensor([8, 1, 1])
 
 from __future__ import annotations
 
-import importlib
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
+
+from ..._lazy import lazy_exports
 
 if TYPE_CHECKING:
     from . import (
@@ -85,36 +86,49 @@ if TYPE_CHECKING:
     from .vasp import read_poscar
     from .xyz import read_xyz, read_xyz_qm9
 
-_EXPORTS: dict[str, str] = {
-    "read": ".reader",
-    "read_aims": ".aims",
-    "read_chrg": ".dotfiles",
-    "read_cjson": ".cjson",
-    "read_coord": ".turbomole",
-    "read_from_fileobj": ".reader",
-    "read_gaussian": ".gaussian",
-    "read_genformat": ".genformat",
-    "read_json": ".json",
-    "read_molfile": ".ctfile",
-    "read_orca_engrad": ".orca",
-    "read_pdb": ".pdbfile",
-    "read_poscar": ".vasp",
-    "read_pymatgen": ".pymatgen",
-    "read_qchem": ".qchem",
-    "read_qcschema": ".qcschema",
-    "read_sdf": ".ctfile",
-    "read_spin": ".dotfiles",
-    "read_structure": ".reader",
-    "read_tblite_engrad": ".tblite",
-    "read_turbomole": ".turbomole",
-    "read_turbomole_energy": ".turbomole",
-    "read_uhf": ".dotfiles",
-    "read_xyz": ".xyz",
-    "read_xyz_qm9": ".xyz",
+_EXPORTS: dict[str, tuple[str, ...]] = {
+    ".aims": ("read_aims",),
+    ".cjson": ("read_cjson",),
+    ".ctfile": (
+        "read_molfile",
+        "read_sdf",
+    ),
+    ".dotfiles": (
+        "read_chrg",
+        "read_spin",
+        "read_uhf",
+    ),
+    ".gaussian": ("read_gaussian",),
+    ".genformat": ("read_genformat",),
+    ".json": ("read_json",),
+    ".orca": ("read_orca_engrad",),
+    ".pdbfile": ("read_pdb",),
+    ".pymatgen": ("read_pymatgen",),
+    ".qchem": ("read_qchem",),
+    ".qcschema": ("read_qcschema",),
+    ".reader": (
+        "read",
+        "read_from_fileobj",
+        "read_structure",
+    ),
+    ".tblite": ("read_tblite_engrad",),
+    ".turbomole": (
+        "read_coord",
+        "read_turbomole",
+        "read_turbomole_energy",
+    ),
+    ".vasp": ("read_poscar",),
+    ".xyz": (
+        "read_xyz",
+        "read_xyz_qm9",
+    ),
 }
 
-_SUBMODULES: frozenset[str] = frozenset(
-    {
+__all__ = sorted(name for names in _EXPORTS.values() for name in names)
+
+__getattr__, __dir__ = lazy_exports(
+    globals(),
+    submodules=(
         "aims",
         "cjson",
         "ctfile",
@@ -133,26 +147,6 @@ _SUBMODULES: frozenset[str] = frozenset(
         "turbomole",
         "vasp",
         "xyz",
-    }
+    ),
+    attributes=_EXPORTS,
 )
-
-__all__ = sorted(_EXPORTS)
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily load format readers so importing ``tad_mctc.io.read`` only loads
-    the requested format parser."""
-    module_name = _EXPORTS.get(name)
-    if module_name is not None:
-        value = getattr(importlib.import_module(module_name, __name__), name)
-        globals()[name] = value
-        return value
-    if name in _SUBMODULES:
-        module = importlib.import_module(f".{name}", __name__)
-        globals()[name] = module
-        return module
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(_EXPORTS) | _SUBMODULES)

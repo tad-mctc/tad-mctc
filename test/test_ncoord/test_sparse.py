@@ -29,7 +29,7 @@ from torch.func import vmap
 
 from tad_mctc.autograd import dgradcheck
 from tad_mctc.io.structure import Structure, pack_structures
-from tad_mctc.ncoord import ErfCount, cn_d3, cn_d4, cn_eeq_en
+from tad_mctc.ncoord import ErfCount, _sparse, cn_d3, cn_d4, cn_eeq_en
 from tad_mctc.ncoord.common import CNModel
 from tad_mctc.neighbor.images import build_periodic_shifts
 from tad_mctc.neighbor.list import build_neighborlist
@@ -254,3 +254,19 @@ def test_sparse_multichunk_gradcheck(
 
     positions = structure.positions.clone().requires_grad_(True)
     assert dgradcheck(cn_of_positions, positions)
+
+
+def test_lookup_table_sentinel_while_compiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The entry appended to the lookup tables while compiling is never read:
+    the coordination numbers stay the same."""
+    structure = load_structure(
+        "mb16_43", "01", {"device": DEVICE, "dtype": torch.double}
+    )
+    nbl = build_neighborlist(structure, 30.0)
+    want = cn_d4(structure, nbl)
+
+    monkeypatch.setattr(_sparse, "is_compiling", lambda: True)
+    assert _sparse._materialize_lut(torch.ones(4)).shape == (5,)
+    torch.testing.assert_close(cn_d4(structure, nbl), want)

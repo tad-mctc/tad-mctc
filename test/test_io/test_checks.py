@@ -49,6 +49,7 @@ def test_coldfusion() -> None:
     close = _molecule([1, 2], [[0.0, 0.0, 0.0], [0.0, 0.0, 0.1]])
     with pytest.raises(StructureError):
         checks.coldfusion_check(close, threshold=0.5)
+    assert checks.coldfusion_check(close, threshold=0.0)
 
 
 def test_coldfusion_default_threshold() -> None:

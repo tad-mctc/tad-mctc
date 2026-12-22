@@ -82,13 +82,13 @@ from ..tree.utils import combine
 from ..typing import Tensor
 from ._backends import native as _native
 from ._index import (
-    _IDX_DTYPE,
-    _bucket_capacity,
-    _check_index_range,
-    _encode_shift,
-    _pair_key,
-    _shift_base,
+    IDX_DTYPE,
+    bucket_capacity,
+    check_index_range,
     convert_broadcast_child,
+    encode_pair_key,
+    encode_shift,
+    shift_base,
 )
 from .list import NeighborList
 
@@ -406,7 +406,7 @@ class Triangles(Node):
             slot = rank_in_groups(system, counts)
 
         if n_slot is None:
-            n_slot = _bucket_capacity(most)
+            n_slot = bucket_capacity(most)
         elif n_slot < most:
             raise ValueError(
                 f"{most} pairs (of a system) do not fit into {n_slot} slots."
@@ -630,7 +630,7 @@ def _decode_candidates_torch(
         if code is not None
         else None
     )
-    want = _pair_key(j, k, shift, n_point, base**3)
+    want = encode_pair_key(j, k, shift, n_point, base**3)
     s = torch.searchsorted(key, want).clamp(0, last)
     valid = valid & (key.index_select(0, s) == want)
     if compact:
@@ -914,12 +914,12 @@ def _index(
     if shift is not None:
         shift = shift.long()
         # Room for the difference of two shifts of the list.
-        base = _shift_base(int(shift.abs().max().item())) if n_pair else 1
-        code = _encode_shift(shift, base)
+        base = shift_base(int(shift.abs().max().item())) if n_pair else 1
+        code = encode_shift(shift, base)
 
     n_code = base**3
     span = n_point * n_point * n_code
-    _check_index_range(max(n_point, n_slot), "point/slot")
+    check_index_range(max(n_point, n_slot), "point/slot")
     if n_system * span >= 2**63:
         raise ValueError(
             f"The pairs of {n_point} atoms with shifts of up to "
@@ -938,7 +938,7 @@ def _index(
     other = torch.where(flip, idx_i, idx_j)
 
     # By system, then by key; the systems are already in order.
-    key = _pair_key(centre, other, code, n_point, n_code)
+    key = encode_pair_key(centre, other, code, n_point, n_code)
     order = torch.argsort(system * span + key)
     key, centre, other, slot = (
         values[order] for values in (key, centre, other, slot)
@@ -976,7 +976,7 @@ def _index(
 
     total = int(first[:, -1].max().item())
     if capacity is None:
-        capacity = _bucket_capacity(total)
+        capacity = bucket_capacity(total)
     elif capacity < total:
         raise ValueError(
             f"The list has {total} candidate triangles, more than the "
@@ -984,9 +984,9 @@ def _index(
         )
 
     fields = {
-        "slot": padded(slot.to(_IDX_DTYPE), 0),
-        "centre": padded(centre.to(_IDX_DTYPE), 0),
-        "other": padded(other.to(_IDX_DTYPE), 0),
+        "slot": padded(slot.to(IDX_DTYPE), 0),
+        "centre": padded(centre.to(IDX_DTYPE), 0),
+        "other": padded(other.to(IDX_DTYPE), 0),
         "code": (
             padded(code, 0)
             if code is not None

@@ -44,8 +44,8 @@ from .count import CountingFunction
 
 __all__ = [
     "PairWeightFunction",
-    "_masked_distance",
-    "_species",
+    "masked_distance",
+    "table_index",
     "cn_dense",
 ]
 
@@ -54,7 +54,7 @@ __all__ = [
 PairWeightFunction = Callable[[Tensor, Tensor], Tensor]
 
 
-def _species(numbers: Tensor) -> Tensor:
+def table_index(numbers: Tensor) -> Tensor:
     """
     Map atomic numbers to per-element table indices, treating padding as
     atomic number 1.
@@ -67,7 +67,7 @@ def _species(numbers: Tensor) -> Tensor:
     return torch.where(numbers == 0, 1, numbers)
 
 
-def _masked_distance(
+def masked_distance(
     distance_squared: Tensor,
     valid: Tensor,
     cutoff: float,
@@ -133,7 +133,7 @@ def cn_dense(
     """
     images = _dense_images(structure, shifts, cutoff=cutoff)
     numbers = structure.numbers
-    species = _species(numbers)
+    species = table_index(numbers)
     rcov_species = rcov[species]
     rcov_pair_sum = (
         rcov_species[..., :, None] + rcov_species[..., None, :]
@@ -151,7 +151,7 @@ def cn_dense(
     distance_squared = squared_norm(difference)
     del pair_vector, difference
 
-    within_cutoff, distance = _masked_distance(
+    within_cutoff, distance = masked_distance(
         distance_squared, images.valid, cutoff
     )
     del distance_squared

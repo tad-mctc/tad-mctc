@@ -27,11 +27,12 @@ import itertools
 
 import pytest
 import torch
-from torch.func import jacfwd, jacrev, vmap
+from torch.func import jacfwd, jacrev, jvp, vmap
 
 from tad_mctc._version import __tversion__
 from tad_mctc.exceptions import DtypeError
 from tad_mctc.storch.linsolve import dense_solve
+from tad_mctc.storch.linsolve.dense import _DenseSolve
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
@@ -382,3 +383,18 @@ def test_rhs_only_derivatives(method) -> None:
 
     tangent = torch.func.jvp(lambda b: dense_solve(a, b, method), (b,), (ones,))
     torch.testing.assert_close(tangent[1], (inv @ ones), atol=1e-12, rtol=1e-6)
+
+
+def test_factor_has_no_derivative() -> None:
+    """The factorization only evaluates the solution: a tangent of it alone
+    gives a zero tangent, the derivatives come from the matrix."""
+    a0, _, m = _system(symmetric=True)
+    a, b = a0[0], m[0]
+    factor = torch.linalg.cholesky(a)
+
+    def solve(chol: Tensor) -> Tensor:
+        return _DenseSolve.apply(a, b, chol, None, False)
+
+    x, x_dot = jvp(solve, (factor,), (torch.ones_like(factor),))
+    torch.testing.assert_close(x, _inv(a, b))
+    assert torch.equal(x_dot, torch.zeros_like(x))

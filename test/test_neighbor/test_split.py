@@ -185,3 +185,18 @@ def test_not_a_batch() -> None:
     single = load_structure("mb16_43", "SiH4", DD64)
     with pytest.raises(ValueError, match="list of a batch"):
         split_by_system(build_neighborlist(single, CUTOFF))
+
+
+def test_spacious_capacity_and_unknown_axes() -> None:
+    """A capacity above the largest system pads the lists, and a periodic
+    list that does not name its axes gives lists that do not either."""
+    nbl = build_neighborlist(_batch("cells"), CUTOFF)
+    reference = split_by_system(nbl)
+    assert reference.periodic_axes is not None
+
+    capacity = int(reference.mask.sum(-1).max()) + 5
+    split = split_by_system(nbl.replace(periodic_axes=None), capacity=capacity)
+    assert split.periodic_axes is None and not split.overflow
+    assert split.idx_i.shape == (2, capacity)
+    for b in range(2):
+        assert _pairs(_system(split, b)) == _pairs(_system(reference, b))

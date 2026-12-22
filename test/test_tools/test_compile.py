@@ -196,6 +196,13 @@ def test_has_python_headers(
     (win_plat / "Python.h").write_text("", encoding="utf-8")
     assert has_python_headers() is True
 
+    # A macOS build without any known path.
+    monkeypatch.setattr(compile_module.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        compile_module.sysconfig, "get_path", lambda name, scheme=None: None
+    )
+    assert has_python_headers() is False
+
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")

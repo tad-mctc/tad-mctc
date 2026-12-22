@@ -43,8 +43,8 @@ from .result import (
 )
 
 __all__ = [
+    "EPS_MULTIPLIER",
     "Operator",
-    "_EPS_MULTIPLIER",
     "any2_host",
     "check_image",
     "convergence_target",
@@ -62,7 +62,7 @@ __all__ = [
 Operator = Callable[..., Tensor]
 """Linear operator ``matvec(x, *params) -> A x``."""
 
-_EPS_MULTIPLIER = 10.0
+EPS_MULTIPLIER = 10.0
 """
 A relative tolerance below roundoff rejects useful solutions in low
 precision. The relative tolerance is therefore never smaller than this
@@ -179,7 +179,7 @@ def convergence_target(
 
     with the machine epsilon :math:`\epsilon` of the dtype of ``rhs``.
     """
-    effective_rtol = max(rtol, _EPS_MULTIPLIER * torch.finfo(rhs.dtype).eps)
+    effective_rtol = max(rtol, EPS_MULTIPLIER * torch.finfo(rhs.dtype).eps)
     return atol + effective_rtol * vnorm(rhs, vdims)
 
 

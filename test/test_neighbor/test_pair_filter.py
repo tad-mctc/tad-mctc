@@ -30,16 +30,23 @@ import types
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from tad_mctc.neighbor import atm as _atm
 from tad_mctc.neighbor._backends import native as _native
 from tad_mctc.neighbor._backends import triton as _triton
-from tad_mctc.neighbor._index import squared_threshold
+from tad_mctc.neighbor._index import (
+    IDX_DTYPE,
+    SHIFT_DTYPE,
+    squared_threshold,
+)
 from tad_mctc.neighbor._pair_filter import (
+    Padding,
     _baddbmm_distance_squared,
     _broadcast_distance_squared,
     _select_pair_filter,
     filter_tile_pairs,
+    join_pairs,
 )
 from tad_mctc.neighbor._tiles import Tiles, tile_pairs
 from tad_mctc.neighbor.list import NeighborList, build_neighborlist
@@ -249,6 +256,11 @@ def test_probe_triton_handles_missing_package_headers_and_compiler(
             ),
         )
         assert _triton._has_c_compiler() is True
+
+        # Windows builds are not probed for a compiler.
+        monkeypatch.setattr(os, "name", "nt")
+        monkeypatch.setattr(shutil, "which", lambda _name: None)
+        assert _triton._has_c_compiler() is True
     finally:
         _triton.is_available.cache_clear()
 
@@ -366,3 +378,81 @@ def test_triton_unavailable_falls_back_cleanly_on_cuda(
     assert not _atm.runs_natively(tiles, u, g)
     e = _atm.atm_energy(tiles, u, g)
     assert e.device.type == "cuda" and torch.isfinite(e).all()
+
+
+def test_join_pairs_truncates_across_fragments() -> None:
+    """A too-small capacity cuts the fragments of the indices and the shifts
+    at the same slot and drops the fragments behind it."""
+
+    def index(*values: int) -> torch.Tensor:
+        return torch.tensor(values, dtype=IDX_DTYPE)
+
+    def shift(*values: int) -> torch.Tensor:
+        return torch.tensor([[v, 0, -v] for v in values], dtype=torch.long)
+
+    pairs = join_pairs(
+        [index(0, 1), index(2, 3), index(4)],
+        [index(5, 6), index(7, 8), index(9)],
+        Padding(value=10, capacity=3),
+        torch.device("cpu"),
+        fragments_shift=[shift(1, 2), shift(3, 4), shift(5)],
+    )
+
+    assert pairs.n_found == 5
+    assert pairs.idx_i.tolist() == [0, 1, 2]
+    assert pairs.idx_j.tolist() == [5, 6, 7]
+    assert pairs.shift is not None and pairs.shift.dtype == SHIFT_DTYPE
+    assert pairs.shift[:, 0].tolist() == [1, 2, 3]
+
+
+def test_triton_dispatch_on_fake_cuda_tensors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With Triton, CUDA tensors select its kernels for the pair filter and
+    both ATM indices, unless the tile is too wide or algorithms must be
+    deterministic. ``FakeTensor``s need no GPU for that decision."""
+    # Import before `is_available` is patched: the kernels themselves are
+    # only defined where Triton really is.
+    from tad_mctc.neighbor._backends import (
+        triton_atm,
+        triton_pairs,
+        triton_tile_atm,
+    )
+
+    monkeypatch.setattr(_triton, "is_available", lambda: True)
+    with FakeTensorMode():
+        pos = torch.empty((16, 3), dtype=torch.float64, device="cuda")
+        half = torch.empty((16, 3), dtype=torch.float16, device="cuda")
+        first = torch.empty(4, dtype=IDX_DTYPE, device="cuda")
+        meta = torch.empty(4, dtype=torch.float64, device="meta")
+
+    assert _select_pair_filter(pos, 8).name == "triton"
+    assert _select_pair_filter(pos, 8, "triton").name == "triton"
+    too_wide = triton_pairs.MAX_TILE + 1
+    assert _select_pair_filter(pos, too_wide).name == "broadcast"
+
+    molecule = hydrogens(torch.rand(16, 3, dtype=torch.float64) * 8.0)
+    tiles = TileTriangles.build(molecule, cutoff=6.0)
+    object.__setattr__(tiles, "tp_a", first)
+
+    csr_backend, tile_backend = (
+        triton_atm._TRITON_BACKEND,
+        triton_tile_atm._TRITON_TILE_BACKEND,
+    )
+    deterministic = torch.are_deterministic_algorithms_enabled()
+    try:
+        torch.use_deterministic_algorithms(False)
+        assert _atm._select_backend(None, pos) is csr_backend
+        assert _atm._select_backend(tiles, pos) is tile_backend
+        assert _atm._select_backend(None, half) is None
+        assert _atm._select_backend(None, meta) is None
+
+        torch.use_deterministic_algorithms(True)
+        assert _atm._select_backend(None, pos) is None
+        assert _atm._select_backend(tiles, pos) is None
+    finally:
+        torch.use_deterministic_algorithms(deterministic)
+
+    monkeypatch.setattr(_triton, "is_available", lambda: False)
+    assert _atm._select_backend(None, pos) is None
+    assert _atm._select_backend(tiles, pos) is None

@@ -33,15 +33,15 @@ import torch
 from torch import Tensor
 
 # Python 3.12
-if sys.version_info >= (3, 12):
+if sys.version_info >= (3, 12):  # pragma: >=3.12 cover
     from typing import override
-else:
+else:  # pragma: <3.12 cover
     from typing_extensions import override
 
 # Python 3.11
-if sys.version_info >= (3, 11):
+if sys.version_info >= (3, 11):  # pragma: >=3.11 cover
     from typing import NotRequired, Self, Unpack
-else:
+else:  # pragma: <3.11 cover
     from typing_extensions import NotRequired, Self, Unpack
 
 __all__ = [

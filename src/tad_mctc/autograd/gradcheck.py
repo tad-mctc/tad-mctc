@@ -67,7 +67,7 @@ def _wrap_gradcheck(
     finally:
         if isinstance(diffvars, Tensor):
             diffvars.detach_()
-        elif isinstance(diffvars, (list, tuple)):
+        else:
             for diffvar in diffvars:
                 if isinstance(diffvar, Tensor):
                     diffvar.detach_()

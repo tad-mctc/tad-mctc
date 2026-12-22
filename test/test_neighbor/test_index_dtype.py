@@ -38,12 +38,17 @@ from tad_mctc.neighbor import (
     PairGeometry,
     _index,
     gather_index,
-    sum_over_neighborlist,
 )
 from tad_mctc.neighbor import pairs as pairs_module
+from tad_mctc.neighbor import sum_over_neighborlist
 from tad_mctc.neighbor._backends import native as _native
-from tad_mctc.neighbor._index import _IDX_DTYPE, _check_index_range
-from tad_mctc.neighbor._pair_filter import _Padding, filter_tile_pairs
+from tad_mctc.neighbor._index import (
+    IDX_DTYPE,
+    SHIFT_DTYPE,
+    check_index_range,
+    check_shift_range,
+)
+from tad_mctc.neighbor._pair_filter import Padding, filter_tile_pairs
 from tad_mctc.neighbor._tiles import Tiles, tile_pairs
 from tad_mctc.neighbor.list import NeighborList, build_neighborlist
 from tad_mctc.neighbor.tile_triangles import TileTriangles
@@ -121,7 +126,7 @@ def test_a_build_stores_int32() -> None:
     cell = build_neighborlist(_cell(), cutoff=6.0)
 
     for nbl in (molecule, cell):
-        assert nbl.idx_i.dtype == torch.int32 == _IDX_DTYPE
+        assert nbl.idx_i.dtype == torch.int32 == IDX_DTYPE
         assert nbl.idx_j.dtype == torch.int32
         assert nbl.mask.dtype == torch.bool
     assert molecule.shift.dtype == torch.int16
@@ -451,41 +456,41 @@ def test_batched_cn_matches_the_single_systems() -> None:
 
 
 def test_check_index_range_is_a_pure_size_check() -> None:
-    _check_index_range(0)
-    _check_index_range(_INT32_MAX)
+    check_index_range(0)
+    check_index_range(_INT32_MAX)
 
     with pytest.raises(ValueError, match=str(_INT32_MAX + 1)) as info:
-        _check_index_range(_INT32_MAX + 1)
+        check_index_range(_INT32_MAX + 1)
     assert str(_INT32_MAX) in str(info.value)
 
     with pytest.raises(ValueError, match="ghost pool"):
-        _check_index_range(2**40, "ghost pool")
+        check_index_range(2**40, "ghost pool")
 
 
 def test_index_range_guards_on_builds(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Lowering `_index._IDX_MAX` guards single, batched, and periodic builds
+    """Lowering `_index.IDX_MAX` guards single, batched, and periodic builds
     for both `NeighborList` and `TileTriangles`, while accepting exact fits."""
     st = _molecule()
     n_mol = int(st.numbers.numel())
     assert n_mol > 10
 
-    monkeypatch.setattr(_index, "_IDX_MAX", 10)
+    monkeypatch.setattr(_index, "IDX_MAX", 10)
     with pytest.raises(ValueError, match="int32 maximum"):
         build_neighborlist(st, cutoff=6.0)
     with pytest.raises(ValueError, match="int32 maximum"):
         TileTriangles.build(st, cutoff=6.0)
 
     batch = _molecule_batch()
-    monkeypatch.setattr(_index, "_IDX_MAX", 2 * batch.numbers.shape[-1])
+    monkeypatch.setattr(_index, "IDX_MAX", 2 * batch.numbers.shape[-1])
     with pytest.raises(ValueError, match=str(batch.numbers.numel())):
         build_neighborlist(batch, cutoff=6.0)
 
     cell = _cell()
-    monkeypatch.setattr(_index, "_IDX_MAX", int(cell.numbers.numel()) + 1)
+    monkeypatch.setattr(_index, "IDX_MAX", int(cell.numbers.numel()) + 1)
     with pytest.raises(ValueError, match="ghost pool"):
         build_neighborlist(cell, cutoff=12.0)
 
-    monkeypatch.setattr(_index, "_IDX_MAX", n_mol)
+    monkeypatch.setattr(_index, "IDX_MAX", n_mol)
     nbl = build_neighborlist(st, cutoff=6.0)
     assert int(nbl.idx_i.max()) == n_mol
 
@@ -506,7 +511,7 @@ def test_the_native_kernel_refuses_a_padding_value_beyond_int32() -> None:
             positions,
             (4.0,),
             distance_kernel="native",
-            padding=_Padding(capacity=4096, value=_INT32_MAX + 1),
+            padding=Padding(capacity=4096, value=_INT32_MAX + 1),
         )
 
 
@@ -525,7 +530,7 @@ def test_the_native_kernel_writes_int32() -> None:
         positions,
         (4.0,),
         distance_kernel="native",
-        padding=_Padding(capacity=4096, value=40),
+        padding=Padding(capacity=4096, value=40),
     )
 
     assert pairs.shift is None
@@ -562,7 +567,7 @@ def test_an_int64_list_beyond_the_range_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     built = build_neighborlist(_molecule(), cutoff=6.0)
-    monkeypatch.setattr(_index, "_IDX_MAX", 5)
+    monkeypatch.setattr(_index, "IDX_MAX", 5)
 
     with pytest.raises(ValueError, match="int32 maximum"):
         NeighborList.create(
@@ -600,3 +605,10 @@ def test_hydrogens_helper_still_builds_int32() -> None:
     nbl = build_neighborlist(hydrogens(positions), cutoff=3.0, tile=4)
 
     assert nbl.idx_i.dtype == torch.int32
+
+
+def test_shift_range_of_nothing_to_check() -> None:
+    """An empty tensor and one already stored as ``SHIFT_DTYPE`` always fit."""
+    assert check_shift_range(torch.zeros((0, 3), dtype=torch.long)) is None
+    assert check_shift_range(torch.ones((2, 3), dtype=SHIFT_DTYPE)) is None
+    assert check_shift_range(torch.tensor([[-2, 0, 5]])) == (-2, 5)

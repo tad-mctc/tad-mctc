@@ -371,7 +371,9 @@ def _run(
     z: Tensor | None,
     coefficient: float,
     w: Tensor | None,
-) -> tuple[Tensor | None, tuple[Tensor, Tensor, Tensor | None] | None]:
+) -> tuple[
+    Tensor | None, tuple[Tensor, Tensor, Tensor | None] | None
+]:  # pragma: no cover - needs CUDA
     """Launch ``_tile8_atm_kernel`` for forward (0), backward (1), or fused (2)."""
     damped = z is not None
     dtype = u.dtype

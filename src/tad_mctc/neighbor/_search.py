@@ -39,38 +39,23 @@ from ..batch import real_atoms
 from ..io.structure import Structure
 from ..typing import Tensor
 from ._index import (
-    _IDX_DTYPE,
-    _SHIFT_DTYPE,
+    IDX_DTYPE,
+    SHIFT_DTYPE,
     SearchKernelName,
     StageHook,
-    _check_index_range,
+    check_index_range,
     squared_threshold,
 )
 from ._pair_filter import (
-    _join_pairs,
-    _Padding,
-    _Pairs,
+    FoundPairs,
+    Padding,
     filter_tile_pairs,
+    join_pairs,
 )
 from ._tiles import Tiles, tile_pairs
 from .cell import _MAX_SHIFTS, ActiveCell, _check_shift_count, check_cutoff
 
-__all__ = [
-    "_GHOST_SHELL_SLACK",
-    "_PAIRS_PER_CELL_SEARCH",
-    "_VMAP_BUILD_ERROR",
-    "_check_batched_search_radius",
-    "_check_search_arguments",
-    "_ghost_pool",
-    "_ghost_shift_in_original_coordinates",
-    "_search_cells",
-    "_search_molecules",
-    "_separate_systems",
-    "_split_cells_by_pair_budget",
-    "_tile_screen_cutoff",
-    "_tiles_of_separated_systems",
-    "search_structure",
-]
+__all__ = ["check_search_arguments", "search_structure"]
 
 
 # A batch of cells is searched in chunks of systems whose estimated pair
@@ -257,12 +242,12 @@ def _ghost_shift_in_original_coordinates(
     """
     shift = ghost_shift + cell_shift.index_select(0, owner)
     if shift.numel() == 0:
-        return shift.to(_SHIFT_DTYPE)
+        return shift.to(SHIFT_DTYPE)
 
-    half_of_range = torch.iinfo(_SHIFT_DTYPE).max // 2
+    half_of_range = torch.iinfo(SHIFT_DTYPE).max // 2
     lowest, highest = torch.stack(torch.aminmax(shift)).tolist()
     if max(abs(lowest), abs(highest)) <= half_of_range:
-        return shift.to(_SHIFT_DTYPE)
+        return shift.to(SHIFT_DTYPE)
 
     return shift
 
@@ -339,13 +324,13 @@ def _expand_extra_forward_shifts(
     if total_extra == 0:
         return n_extra.new_empty((0,)), lo_s.new_empty((0, 3))
 
-    _check_index_range(lo_s.shape[0] + total_extra, "ghost pool")
+    check_index_range(lo_s.shape[0] + total_extra, "ghost pool")
 
     extra_atom = torch.repeat_interleave(n_extra, output_size=total_extra)
 
     # Combine `skip + 1 - run_start` at atom length so only one pair-sized
     # gather is needed for `rank`. Both `skip + 1` and `total_extra` fit in
-    # `int32` (`_MAX_SHIFTS` and `_check_index_range` above).
+    # `int32` (`_MAX_SHIFTS` and `check_index_range` above).
     run_offset = (skip + 1) - (ends - n_extra).to(torch.int32)
     rank = torch.arange(total_extra, dtype=torch.int32, device=n_extra.device)
     rank.add_(run_offset.index_select(0, extra_atom))
@@ -463,7 +448,7 @@ def _ghost_pool(
         atom_rings = atom_rings.index_select(0, primary_sys)
 
     n_primary = primary_owner.shape[0]
-    _check_index_range(n_primary, "ghost pool")
+    check_index_range(n_primary, "ghost pool")
 
     lo_s = (
         torch.ceil(lo_bound - f_real)
@@ -549,8 +534,8 @@ def _search_molecules(
     distance_kernel: SearchKernelName | None,
     stage: StageHook,
     system: Tensor | None = None,
-    padding: _Padding | None = None,
-) -> list[_Pairs]:
+    padding: Padding | None = None,
+) -> list[FoundPairs]:
     """
     The atom pairs within each threshold, for one molecule or several
     independent ones concatenated in ``positions``.
@@ -591,8 +576,8 @@ def _search_cells(
     tile: int,
     distance_kernel: SearchKernelName | None,
     stage: StageHook,
-    padding: _Padding | None = None,
-) -> list[_Pairs]:
+    padding: Padding | None = None,
+) -> list[FoundPairs]:
     """
     The pairs within each threshold and their image shifts, for one cell
     or several independent ones, from one ghost pool and one tile search.
@@ -624,7 +609,7 @@ def _search_cells(
         shift_from_original = _ghost_shift_in_original_coordinates(
             ghost_shift, owner, cell_shift
         )
-        owner = owner.to(_IDX_DTYPE)
+        owner = owner.to(IDX_DTYPE)
         del ghost_shift, cell_shift
 
     with stage("tiles"):
@@ -666,7 +651,7 @@ def _search_cells(
     )
 
 
-def _check_search_arguments(
+def check_search_arguments(
     cutoffs: tuple[float, ...], skin: float, tile: int
 ) -> None:
     """Reject invalid cutoffs or skin, and a tile of fewer than one atom."""
@@ -695,222 +680,151 @@ def _check_batched_search_radius(search_cutoff: float) -> None:
         )
 
 
-_VMAP_BUILD_ERROR = (
-    "A neighbour list cannot be built inside `torch.func.vmap`: its size "
-    "depends on the data. Build the list(s) outside `vmap` (at a common "
-    "`capacity` for lists that are stacked) and pass them in."
-)
-
-
-def _search_single(
-    structure: Structure,
+def _search_molecular(
+    positions: Tensor,
+    is_real: Tensor,
+    system: Tensor | None,
     thresholds: tuple[float, ...],
     *,
-    is_real: Tensor,
     tile: int,
-    capacity: int | None,
-    min_capacity: tuple[int, ...],
     distance_kernel: SearchKernelName | None,
     stage: StageHook,
-) -> list[_Pairs]:
-    """Search a single-system structure and return padded :class:`_Pairs` per
-    threshold."""
-    positions = structure.positions
-    nat = positions.shape[0]
-
-    if structure.lattice is None:
-        if bool(is_real.all()):
-            # The search pads each list itself, so its pairs are copied
-            # into their final buffers only once.
-            return _search_molecules(
-                positions,
-                thresholds,
-                tile=tile,
-                distance_kernel=distance_kernel,
-                stage=stage,
-                padding=_Padding(capacity, nat, min_capacity),
-            )
-
-        # Search the real atoms only and renumber their pairs back into
-        # `positions`. The phantom index `nat` of a padded slot has no
-        # entry in `real_atom_index`, so the lists are padded only after
-        # renumbering.
-        real_atom_index = is_real.nonzero().squeeze(-1).to(_IDX_DTYPE)
-        raw = _search_molecules(
-            positions[is_real],
+    padding: Padding,
+) -> list[FoundPairs]:
+    """
+    Padded pairs of a batch of molecules, with `positions` ``(b, nat, 3)``
+    and `is_real` ``(b, nat)``, numbered in the flattened ``b * nat + i``
+    layout. `system`, the system index of every atom slot, keeps the
+    molecules of a batch apart; ``None`` for a single molecule.
+    """
+    if bool(is_real.all()):
+        # Atom indices already match the flattened layout, so the search
+        # pads each list itself and its pairs are copied only once.
+        return _search_molecules(
+            positions.reshape(-1, 3),
             thresholds,
             tile=tile,
             distance_kernel=distance_kernel,
             stage=stage,
+            system=None if system is None else system.reshape(-1),
+            padding=padding,
         )
-        padding = _Padding(capacity, nat, min_capacity)
-        with stage("pad to capacity"):
-            return [
-                _join_pairs(
-                    [real_atom_index.index_select(0, pairs.idx_i)],
-                    [real_atom_index.index_select(0, pairs.idx_j)],
-                    padding,
-                    positions.device,
-                    index=k,
-                )
-                for k, pairs in enumerate(raw)
-            ]
 
-    # `Structure` fills in a mask whenever it has a lattice.
-    assert structure.periodic is not None
-
-    # A singular cell would fail its inversion in `wrap_to_central_cell`
-    # with an opaque linear-algebra error.
-    cell = ActiveCell.from_lattice(structure.lattice, structure.periodic)
-
-    # The cell search takes a batch of cells, here a batch of one.
-    return _search_cells(
-        is_real.unsqueeze(0),
-        positions.unsqueeze(0),
+    # Search the real atoms only and renumber their pairs back into the
+    # flattened layout. The phantom index of a padded slot has no entry in
+    # `real_atom_index`, so the lists are padded only after renumbering.
+    real_atom_index = is_real.reshape(-1).nonzero().squeeze(-1).to(IDX_DTYPE)
+    found = _search_molecules(
+        positions[is_real],
         thresholds,
-        cell=cell.unsqueeze_batch(),
         tile=tile,
         distance_kernel=distance_kernel,
         stage=stage,
-        padding=_Padding(capacity, nat, min_capacity),
+        system=None if system is None else system[is_real],
     )
+    with stage("pad to capacity"):
+        return [
+            join_pairs(
+                [real_atom_index.index_select(0, pairs.idx_i)],
+                [real_atom_index.index_select(0, pairs.idx_j)],
+                padding,
+                positions.device,
+                index=k,
+            )
+            for k, pairs in enumerate(found)
+        ]
 
 
-def _search_batched(
-    structure: Structure,
+def _search_periodic(
+    positions: Tensor,
+    is_real: Tensor,
+    cell: ActiveCell,
     thresholds: tuple[float, ...],
     *,
-    is_real: Tensor,
     tile: int,
-    capacity: int | None,
-    min_capacity: tuple[int, ...],
     distance_kernel: SearchKernelName | None,
     stage: StageHook,
-) -> list[_Pairs]:
-    """Search a batched structure, numbering pairs in the flattened ``b * nat + i``
-    layout and padding each threshold to its capacity."""
-    nat = structure.numbers.shape[-1]
-    positions = structure.positions.reshape(-1, nat, 3)
-    n_systems = positions.shape[0]
-    _check_batched_search_radius(max(thresholds))
+    padding: Padding,
+) -> list[FoundPairs]:
+    """
+    Padded pairs of a batch of cells, laid out as in
+    :func:`_search_molecular`.
 
-    padding = _Padding(capacity, n_systems * nat, min_capacity)
-
-    # The indices stay in fragments, which `_join_pairs` joins with the
-    # padding in a single copy.
-    per_threshold_fragments: list[
-        tuple[list[Tensor], list[Tensor], list[Tensor] | None]
-    ] = []
-    if structure.lattice is None:
-        system = torch.arange(n_systems, device=positions.device)
-        system_of_atom = system.unsqueeze(-1).expand(n_systems, nat)
-
-        if bool(is_real.all()):
-            # Unpadded batch: atom indices already match the flattened
-            # `b * nat + i` layout, so `_search_molecules` can pad directly.
-            return _search_molecules(
-                positions.reshape(-1, 3),
-                thresholds,
-                tile=tile,
-                distance_kernel=distance_kernel,
-                stage=stage,
-                system=system_of_atom.reshape(-1),
-                padding=padding,
-            )
-
-        # One search over the real atoms of every system, kept apart by
-        # their system index, then renumbered into the padded layout.
-        flat_index = torch.arange(
-            n_systems * nat, dtype=_IDX_DTYPE, device=positions.device
-        )
-        real_atom_index = flat_index.reshape(n_systems, nat)[is_real]
-
-        for pairs in _search_molecules(
-            positions[is_real],
-            thresholds,
-            tile=tile,
-            distance_kernel=distance_kernel,
-            stage=stage,
-            system=system_of_atom[is_real],
-        ):
-            per_threshold_fragments.append(
-                (
-                    [real_atom_index.index_select(0, pairs.idx_i)],
-                    [real_atom_index.index_select(0, pairs.idx_j)],
-                    None,
-                )
-            )
-    else:
-        assert structure.periodic is not None
-        batch_shape = structure.numbers.shape[:-1]
-        lattices = structure.lattice.expand(*batch_shape, 3, 3)
-        lattices = lattices.reshape(n_systems, 3, 3)
-        periodics = structure.periodic.expand(*batch_shape, 3)
-        periodics = periodics.reshape(n_systems, 3)
-        # Before the split, whose pair estimate divides by the volume, and
-        # the cell search, whose inversion fails on a singular cell.
-        cell = ActiveCell.from_lattice(lattices, periodics)
-
-        # Cells are searched in chunks, each with one shared ghost pool, to
-        # bound the peak memory (see `_PAIRS_PER_CELL_SEARCH`).
+    The cells are searched in chunks, each with one shared ghost pool, to
+    bound the peak memory (see :data:`_PAIRS_PER_CELL_SEARCH`).
+    """
+    n_systems, nat = is_real.shape
+    cell_chunks = [(0, n_systems)]
+    if n_systems > 1:
         cell_chunks = _split_cells_by_pair_budget(
             is_real, cell, max(thresholds)
         )
-        if len(cell_chunks) == 1:
-            return _search_cells(
-                is_real,
-                positions,
-                thresholds,
-                cell=cell,
-                tile=tile,
-                distance_kernel=distance_kernel,
-                stage=stage,
-                padding=padding,
-            )
 
-        per_threshold_chunks: list[list[tuple[Tensor, Tensor, Tensor]]] = [
-            [] for _ in thresholds
-        ]
-        for first, stop in cell_chunks:
-            searched = _search_cells(
-                is_real[first:stop],
-                positions[first:stop],
-                thresholds,
-                cell=cell.slice_batch(first, stop),
-                tile=tile,
-                distance_kernel=distance_kernel,
-                stage=stage,
-            )
-            # The chunk numbers its atoms from zero. `idx + offset` stays in
-            # `_IDX_DTYPE`, which cannot wrap: `build_neighborlists` has
-            # checked that the flattened atom count fits it.
-            offset = first * nat
-            for chunks, pairs in zip(per_threshold_chunks, searched):
-                assert pairs.shift is not None
-                if offset:
-                    pairs.idx_i.add_(offset)
-                    pairs.idx_j.add_(offset)
-                chunks.append((pairs.idx_i, pairs.idx_j, pairs.shift))
+    if len(cell_chunks) == 1:
+        return _search_cells(
+            is_real,
+            positions,
+            thresholds,
+            cell=cell,
+            tile=tile,
+            distance_kernel=distance_kernel,
+            stage=stage,
+            padding=padding,
+        )
 
-        for chunks in per_threshold_chunks:
-            fragments_i, fragments_j, shifts = map(list, zip(*chunks))
-            # Only the fragment lists hold the pairs, so that joining them
-            # frees each one.
-            chunks.clear()
-            per_threshold_fragments.append((fragments_i, fragments_j, shifts))
+    # The indices stay in fragments, one per chunk and threshold, which
+    # `join_pairs` joins with the padding in a single copy.
+    chunks_per_threshold: list[list[tuple[Tensor, Tensor, Tensor]]] = [
+        [] for _ in thresholds
+    ]
+    for first, stop in cell_chunks:
+        found = _search_cells(
+            is_real[first:stop],
+            positions[first:stop],
+            thresholds,
+            cell=cell.slice_batch(first, stop),
+            tile=tile,
+            distance_kernel=distance_kernel,
+            stage=stage,
+        )
+
+        # The chunk numbers its atoms from zero. `idx + offset` stays in
+        # `IDX_DTYPE`, which cannot wrap: `build_neighborlists` has checked
+        # that the flattened atom count fits it.
+        offset = first * nat
+        for chunks, pairs in zip(chunks_per_threshold, found):
+            assert pairs.shift is not None
+            if offset:
+                pairs.idx_i.add_(offset)
+                pairs.idx_j.add_(offset)
+
+            chunks.append((pairs.idx_i, pairs.idx_j, pairs.shift))
+
+    fragments_per_threshold: list[
+        tuple[list[Tensor], list[Tensor], list[Tensor]]
+    ] = []
+    for chunks in chunks_per_threshold:
+        fragments_i, fragments_j, fragments_shift = map(list, zip(*chunks))
+        fragments_per_threshold.append(
+            (fragments_i, fragments_j, fragments_shift)
+        )
+
+        # Only the fragment lists hold the pairs, so that joining them
+        # frees each one.
+        chunks.clear()
 
     with stage("pad to capacity"):
         return [
-            _join_pairs(
+            join_pairs(
                 fragments_i,
                 fragments_j,
                 padding,
                 positions.device,
                 index=k,
-                fragments_shift=shifts,
+                fragments_shift=fragments_shift,
             )
-            for k, (fragments_i, fragments_j, shifts) in enumerate(
-                per_threshold_fragments
+            for k, (fragments_i, fragments_j, fragments_shift) in enumerate(
+                fragments_per_threshold
             )
         ]
 
@@ -924,34 +838,62 @@ def search_structure(
     min_capacity: tuple[int, ...],
     distance_kernel: SearchKernelName | None,
     stage: StageHook,
-) -> tuple[list[_Pairs], Tensor]:
-    """Run the full construction search for a plain (unwrapped) single or
-    batched structure, returning padded :class:`_Pairs` per threshold and the
-    boolean real-atom mask ``is_real``."""
+) -> tuple[list[FoundPairs], Tensor]:
+    """
+    Run the full construction search for a plain (unwrapped) single or
+    batched structure.
+
+    Returns the padded :class:`FoundPairs` per threshold and the boolean
+    real-atom mask, of shape ``(nat,)`` or ``(batch, nat)``. A single system
+    is searched as a batch of one.
+    """
     is_real = real_atoms(structure.numbers)
-    if structure.numbers.ndim > 1:
-        nat = structure.numbers.shape[-1]
-        is_real_2d = is_real.reshape(-1, nat)
-        pairs = _search_batched(
-            structure,
+    nat = structure.numbers.shape[-1]
+    batched = structure.numbers.ndim > 1
+    if batched:
+        _check_batched_search_radius(max(thresholds))
+
+    is_real_2d = is_real.reshape(-1, nat) if batched else is_real.unsqueeze(0)
+    n_systems = is_real_2d.shape[0]
+    positions = structure.positions.reshape(n_systems, nat, 3)
+    padding = Padding(capacity, n_systems * nat, min_capacity)
+
+    if structure.lattice is None:
+        system: Tensor | None = None
+        if batched:
+            system = torch.arange(n_systems, device=positions.device)
+            system = system.unsqueeze(-1).expand(n_systems, nat)
+
+        pairs = _search_molecular(
+            positions,
+            is_real_2d,
+            system,
             thresholds,
-            is_real=is_real_2d,
             tile=tile,
-            capacity=capacity,
-            min_capacity=min_capacity,
             distance_kernel=distance_kernel,
             stage=stage,
+            padding=padding,
         )
-        return pairs, is_real_2d
+        return pairs, is_real
 
-    pairs = _search_single(
-        structure,
+    # `Structure` fills in a mask whenever it has a lattice.
+    assert structure.periodic is not None
+
+    # Built, and thereby validated, up front: a singular cell would fail
+    # its inversion with an opaque linear-algebra error, and the pair
+    # estimate of the chunks divides by the volume.
+    cell = ActiveCell.from_lattice(
+        structure.lattice.expand(n_systems, 3, 3),
+        structure.periodic.expand(n_systems, 3),
+    )
+    pairs = _search_periodic(
+        positions,
+        is_real_2d,
+        cell,
         thresholds,
-        is_real=is_real,
         tile=tile,
-        capacity=capacity,
-        min_capacity=min_capacity,
         distance_kernel=distance_kernel,
         stage=stage,
+        padding=padding,
     )
     return pairs, is_real

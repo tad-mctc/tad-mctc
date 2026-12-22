@@ -43,7 +43,7 @@ from ..neighbor import (
 from ..neighbor.list import NeighborList
 from ..tools import is_compiling
 from ..typing import Tensor
-from ._dense import PairWeightFunction, _masked_distance, _species
+from ._dense import PairWeightFunction, masked_distance, table_index
 from .count import CountingFunction, _CountLUT
 
 __all__ = ["cn_sparse"]
@@ -159,7 +159,7 @@ class _PairTable:
         rc_mat = _materialize_lut(rc_sum)
 
         # Append the phantom atom (species 1) at index `total_atoms`.
-        atom_species = _species(numbers.to(dtype=gather_index_dtype()))
+        atom_species = table_index(numbers.to(dtype=gather_index_dtype()))
         species = torch.cat([atom_species, atom_species.new_ones(1)])
 
         weights: _PairWeightLUT | _DirectPairWeight | None = None
@@ -240,7 +240,7 @@ def _sparse_pair_contributions(
 ) -> tuple[Tensor, Tensor]:
     """Per-pair amounts added to atom ``idx_i`` and atom ``idx_j``."""
     distance_squared = geometry.distance_squared(idx_i, idx_j, shift)
-    within_cutoff, distance = _masked_distance(distance_squared, mask, cutoff)
+    within_cutoff, distance = masked_distance(distance_squared, mask, cutoff)
     pair_key = table.pair_key(idx_i, idx_j)
     raw_counts = table.evaluate_count(distance, pair_key)
     counts = torch.where(within_cutoff, raw_counts, 0.0)

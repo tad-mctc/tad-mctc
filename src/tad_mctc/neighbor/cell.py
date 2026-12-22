@@ -505,17 +505,6 @@ class ActiveCell(NamedTuple):
             periodic,
         )
 
-    def unsqueeze_batch(self) -> ActiveCell:
-        """Prepend a leading batch dimension of size 1."""
-        return ActiveCell(
-            self.a_act.unsqueeze(0),
-            self.pinv.unsqueeze(0),
-            self.spacing.unsqueeze(0),
-            self.inv_spacing.unsqueeze(0),
-            self.covolume.unsqueeze(0),
-            self.periodic.unsqueeze(0),
-        )
-
     def rings(self, cutoff: float) -> Tensor:
         """Image rings along each axis from precomputed interplanar spacings."""
         extent = cutoff / self.spacing

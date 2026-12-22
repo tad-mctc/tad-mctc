@@ -41,11 +41,9 @@ from .triangles import Triangles, decode_candidates, native_decode_available
 
 __all__ = [
     "CSR_WALKER",
+    "IndexTensors",
+    "IndexWalker",
     "TILE_WALKER",
-    "_IndexTensors",
-    "_IndexWalker",
-    "_PreparedIndex",
-    "_WalkSpec",
     "mask_candidates",
     "prepare_index",
 ]
@@ -59,7 +57,7 @@ over the chunks into its graph."""
 
 _TILE_TRIPLE_VOLUME = TILE_SIZE**3
 
-_IndexTensors = tuple[Tensor | None, ...]
+IndexTensors = tuple[Tensor | None, ...]
 """Flat index tensor tuple passed through ``_TriangleReduce``. Invariant:
 slot ``0`` is always a non-``None`` :class:`Tensor` on the index device."""
 
@@ -108,7 +106,7 @@ class _WalkSpec(Protocol):
 _WalkFn = Callable[
     [
         _WalkSpec,
-        _IndexTensors,
+        IndexTensors,
         tuple[Tensor, ...],
         tuple[Tensor, ...],
         tuple[Tensor, ...],
@@ -118,7 +116,7 @@ _WalkFn = Callable[
 
 
 @dataclasses.dataclass(frozen=True)
-class _IndexWalker:
+class IndexWalker:
     """Static, hashable layout adapter stored on :class:`trisum._Spec`."""
 
     n_index: int
@@ -129,8 +127,8 @@ class _IndexWalker:
 class _PreparedIndex:
     """Validated flat index tensors and static walk parameters for one call."""
 
-    walker: _IndexWalker
-    tensors: _IndexTensors
+    walker: IndexWalker
+    tensors: IndexTensors
     capacity: int
     points: int
     chunk: int
@@ -198,7 +196,7 @@ def _accumulate_globals(
             global_out[m] = acc + val
 
 
-def _unpack_csr_index(tensors: _IndexTensors) -> _Index:
+def _unpack_csr_index(tensors: IndexTensors) -> _Index:
     """Narrow a 6-slot flat CSR index tuple to :class:`_Index`."""
     first, centre, other, code, key, base = tensors
     assert (
@@ -211,7 +209,7 @@ def _unpack_csr_index(tensors: _IndexTensors) -> _Index:
     return _Index(first, centre, other, code, key, base)
 
 
-def _unpack_tile_index(tensors: _IndexTensors) -> _TileIndex:
+def _unpack_tile_index(tensors: IndexTensors) -> _TileIndex:
     """Narrow a 7-slot flat cluster-tile index tuple to :class:`_TileIndex`."""
     ab, ac, bc, tp_a, tp_b, cluster_atoms, pair_mask = tensors
     assert (
@@ -234,7 +232,7 @@ def mask_candidates(valid: Tensor, values: Tensor, fill: float = 0.0) -> Tensor:
 
 def _walk_csr(
     spec: _WalkSpec,
-    raw_index: _IndexTensors,
+    raw_index: IndexTensors,
     entry: tuple[Tensor, ...],
     point: tuple[Tensor, ...],
     globals_: tuple[Tensor, ...],
@@ -321,7 +319,7 @@ def _walk_csr(
 
 def _walk_tiles(
     spec: _WalkSpec,
-    raw_index: _IndexTensors,
+    raw_index: IndexTensors,
     entry: tuple[Tensor, ...],
     point: tuple[Tensor, ...],
     globals_: tuple[Tensor, ...],
@@ -468,8 +466,8 @@ def _walk_tiles(
     return out
 
 
-CSR_WALKER = _IndexWalker(n_index=len(_Index._fields), walk=_walk_csr)
-TILE_WALKER = _IndexWalker(n_index=len(_TileIndex._fields), walk=_walk_tiles)
+CSR_WALKER = IndexWalker(n_index=len(_Index._fields), walk=_walk_csr)
+TILE_WALKER = IndexWalker(n_index=len(_TileIndex._fields), walk=_walk_tiles)
 
 
 def _check_devices(

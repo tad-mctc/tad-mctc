@@ -1,0 +1,917 @@
+# This file is part of tad-mctc.
+#
+# SPDX-Identifier: Apache-2.0
+# Copyright (C) 2024 Grimme Group
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""
+Cluster-tile triangles: construction pipeline
+=============================================
+
+Construction-side machinery behind
+:meth:`tad_mctc.neighbor.tile_triangles.TileTriangles.build`:
+
+* Placement of the atoms in a size-reduced central cell
+  (:func:`cluster_frame`).
+* Partition of each system into spatially compact clusters by recursive
+  coordinate bisection (:func:`rcb_clusters`).
+* Bounding-box screen and exact distance filter for the tile pairs
+  (:func:`search_tile_pairs`).
+* Enumeration of the tile triples for generic three-body sums
+  (:func:`enumerate_tile_triples`).
+
+Everything here is data-dependent and runs eagerly under
+``torch.no_grad()``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import TYPE_CHECKING, NamedTuple
+
+import torch
+
+from ..io.structure import Structure
+from ..math import squared_norm
+from ..tree import Node, child
+from ..typing import Tensor
+from ._index import (
+    IDX_DTYPE,
+    SHIFT_DTYPE,
+    box_distance_squared,
+    check_index_range,
+    check_shift_range,
+    encode_pair_key,
+    encode_shift,
+    shift_base,
+    squared_threshold,
+)
+from .cell import ActiveCell, _check_shift_count, _integer_box, _is_forward
+
+if TYPE_CHECKING:
+    from .tile_triangles import TileTriangles
+
+__all__ = [
+    "TILE_SIZE",
+    "ClusterFrame",
+    "TileClusters",
+    "TilePairs",
+    "TileTripleTable",
+    "cluster_frame",
+    "enumerate_tile_triples",
+    "pair_lookup_table",
+    "rcb_clusters",
+    "search_tile_pairs",
+]
+
+TILE_SIZE = 8
+"""Number of atoms per spatial cluster."""
+
+_LUT_MAX_TILES = 2048
+"""Maximum tile count for an O(1) dense ``(n_tiles, n_tiles)`` pair-id LUT."""
+
+_FILTER_CHUNK = 65_536
+"""Candidate tile pairs filtered per chunk during exact distance screening."""
+
+_TRIPLE_CAND_CHUNK = 1_048_576
+"""Candidate tile triples checked per chunk in :func:`enumerate_tile_triples`."""
+
+_BOX_SHIFT_BUDGET = 500_000
+"""Maximum ``(shift_chunk * row_chunk * col_count)`` entries screened at once."""
+
+
+class ClusterFrame(NamedTuple):
+    """
+    The atoms of all systems, flattened, where the clusters are cut.
+
+    A molecule stays where it is; the atoms of a cell are wrapped into its
+    size-reduced central cell.
+    """
+
+    positions: Tensor
+    """``(n_point, 3)`` coordinates in the dtype of the structure."""
+
+    n_system: int
+    """Number of systems."""
+
+    nat_per_system: int
+    """Atom slots per system, including padding."""
+
+    cell: ActiveCell | None = None
+    """Reduced cells, one per system; ``None`` for molecules."""
+
+    cell_shift: Tensor | None = None
+    """``(n_point, 3)`` reduced-basis wrap offset, zero on padding atoms."""
+
+    basis_transform: Tensor | None = None
+    """``(n_system, 3, 3)`` unimodular lattice reduction."""
+
+
+class TileClusters(NamedTuple):
+    """Spatially compact clusters of ``TILE_SIZE`` atoms."""
+
+    atoms: Tensor
+    """``(n_tiles, 8)`` flat atom indices, ``n_point`` in unused slots."""
+
+    valid: Tensor
+    """``(n_tiles, 8)`` mask of the real atoms."""
+
+    system: Tensor
+    """``(n_tiles,)`` system each cluster belongs to."""
+
+    @property
+    def n_tiles(self) -> int:
+        """Number of clusters."""
+        return int(self.atoms.shape[0])
+
+
+class TilePairs(NamedTuple):
+    """Active tile pairs in canonical order, see
+    :class:`~tad_mctc.neighbor.tile_triangles.TileTriangles`."""
+
+    a: Tensor
+    b: Tensor
+    shift: Tensor
+    code: Tensor
+    key: Tensor
+    mask: Tensor
+    base: int
+
+    @classmethod
+    def unshifted(
+        cls, a: Tensor, b: Tensor, mask: Tensor, n_tiles: int
+    ) -> TilePairs:
+        """Pairs within one image, whose shifts and codes are zero-stride
+        views of a single zero."""
+        n_pair = a.shape[0]
+        zero_shift = torch.zeros(1, 3, dtype=SHIFT_DTYPE, device=a.device)
+        zero_code = torch.zeros(1, dtype=torch.int64, device=a.device)
+        return cls(
+            a=a,
+            b=b,
+            shift=zero_shift.expand(n_pair, 3),
+            code=zero_code.expand(n_pair),
+            key=encode_pair_key(a.long(), b.long(), None, n_tiles, 1),
+            mask=mask,
+            base=1,
+        )
+
+    @classmethod
+    def empty(cls, device: torch.device) -> TilePairs:
+        """No pairs at all."""
+        none = torch.empty(0, dtype=IDX_DTYPE, device=device)
+        return cls.unshifted(none, none, _empty_mask(device), 0)
+
+
+class TileTripleTable(Node):
+    """Materialized active tile triples ``(ab, ac, bc)`` for generic
+    three-body sums (:mod:`~tad_mctc.neighbor.trisum`)."""
+
+    ab: Tensor = child()
+    ac: Tensor = child()
+    bc: Tensor = child()
+
+    @classmethod
+    def empty(cls, device: torch.device) -> TileTripleTable:
+        """Empty tile-triple table on `device`."""
+        z = torch.empty(0, dtype=IDX_DTYPE, device=device)
+        return cls(ab=z, ac=z, bc=z)
+
+
+def _empty_mask(device: torch.device) -> Tensor:
+    """The ``(0, 8, 8)`` pair mask of no tile pairs."""
+    return torch.empty(
+        (0, TILE_SIZE, TILE_SIZE), dtype=torch.bool, device=device
+    )
+
+
+# ---------------------------------------------------------------------------
+# Clusters
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def cluster_frame(structure: Structure, real_mask: Tensor) -> ClusterFrame:
+    """
+    Flatten the atoms of a plain (unwrapped) single or batched `structure`,
+    and wrap those of a cell into its size-reduced central cell.
+    """
+    positions = structure.positions.detach()
+    nat = structure.numbers.shape[-1]
+    n_system = 1 if structure.numbers.ndim == 1 else structure.numbers.shape[0]
+    n_point = n_system * nat
+    if structure.lattice is None:
+        return ClusterFrame(positions.reshape(n_point, 3), n_system, nat)
+
+    assert structure.periodic is not None
+    cell, basis_transform = ActiveCell.from_reduced_lattice(
+        structure.lattice.detach().expand(n_system, 3, 3),
+        structure.periodic.detach().expand(n_system, 3),
+    )
+    wrapped, cell_shift = cell.wrap(
+        positions.reshape(n_system, nat, 3).to(torch.float64)
+    )
+
+    # Zero cell shifts on padding atoms so they stay deterministic.
+    cell_shift = torch.where(
+        real_mask.reshape(n_point, 1), cell_shift.reshape(n_point, 3), 0
+    )
+    return ClusterFrame(
+        positions=wrapped.to(positions.dtype).reshape(n_point, 3),
+        n_system=n_system,
+        nat_per_system=nat,
+        cell=cell,
+        cell_shift=cell_shift,
+        basis_transform=basis_transform,
+    )
+
+
+def _n_tiles_for(n_atoms: int) -> int:
+    """Number of clusters that hold `n_atoms` atoms."""
+    return (n_atoms + TILE_SIZE - 1) // TILE_SIZE
+
+
+def _unit_box_coordinates(positions: Tensor) -> Tensor:
+    """
+    Coordinates scaled into ``[0, 1]`` in float64, as sorting keys only.
+
+    Non-finite coordinates are mapped into the interval too, and the values
+    are halved before subtracting, so extreme or NaN/inf coordinates never
+    cross the segment boundaries of :func:`_rcb_order`.
+    """
+    pos64 = positions.to(torch.float64)
+    finite = torch.isfinite(pos64)
+    any_finite = finite.any(dim=0)
+    p_min = torch.where(
+        any_finite,
+        torch.where(finite, pos64, float("inf")).amin(dim=0),
+        0.0,
+    )
+    p_max = torch.where(
+        any_finite,
+        torch.where(finite, pos64, float("-inf")).amax(dim=0),
+        0.0,
+    )
+    half_span = (0.5 * p_max - 0.5 * p_min).clamp_min(0.5e-12)
+    scaled = (0.5 * pos64 - 0.5 * p_min) / half_span
+    return torch.nan_to_num(scaled, nan=0.0, posinf=1.0, neginf=0.0).clamp_(
+        0.0, 1.0
+    )
+
+
+def _halve_segments(seg_atoms: list[int]) -> list[int]:
+    """Atom counts after cutting every segment of more than one cluster in
+    two, the left part holding full clusters only."""
+    halved: list[int] = []
+    for n_atoms in seg_atoms:
+        n_tiles = _n_tiles_for(n_atoms)
+        if n_tiles <= 1:
+            halved.append(n_atoms)
+            continue
+
+        left = (n_tiles // 2) * TILE_SIZE
+        halved.extend((left, n_atoms - left))
+
+    return halved
+
+
+def _rcb_order(
+    positions: Tensor, real_idx: Tensor, sys_counts: list[int]
+) -> Tensor:
+    """
+    `real_idx` reordered such that consecutive runs of ``TILE_SIZE`` atoms
+    of each system are spatially compact: every level sorts each segment
+    along its longest axis and cuts it in two.
+    """
+    n_real = int(real_idx.shape[0])
+    max_tiles = _n_tiles_for(max(sys_counts))
+    n_levels = max(0, (max_tiles - 1).bit_length())
+    if n_levels == 0:
+        return real_idx
+
+    device = positions.device
+    order = real_idx
+    seg_atoms = sys_counts
+    coords = _unit_box_coordinates(positions.index_select(0, real_idx))
+    for level in range(n_levels):
+        counts = torch.tensor(seg_atoms, device=device, dtype=torch.int64)
+        seg_id = torch.repeat_interleave(counts, output_size=n_real)
+
+        lo = coords.new_full((len(seg_atoms), 3), float("inf"))
+        hi = coords.new_full((len(seg_atoms), 3), float("-inf"))
+        seg_id3 = seg_id.unsqueeze(1).expand(-1, 3)
+        lo.scatter_reduce_(0, seg_id3, coords, reduce="amin")
+        hi.scatter_reduce_(0, seg_id3, coords, reduce="amax")
+        axis = (hi - lo).argmax(dim=1)
+
+        # The coordinates lie in [0, 1], so `2 * seg_id + coord` sorts all
+        # segments at once without mixing them.
+        atom_axis = axis.index_select(0, seg_id)
+        coord = coords.gather(1, atom_axis.unsqueeze(1)).squeeze(1)
+        perm = torch.argsort(seg_id.to(torch.float64) * 2.0 + coord)
+        order = order.index_select(0, perm)
+        if level + 1 < n_levels:
+            coords = coords.index_select(0, perm)
+            seg_atoms = _halve_segments(seg_atoms)
+
+    return order
+
+
+@torch.no_grad()
+def rcb_clusters(frame: ClusterFrame, real_mask: Tensor) -> TileClusters:
+    """
+    Partition the real atoms of each system independently into spatially
+    compact ``TILE_SIZE``-atom clusters via recursive coordinate bisection
+    (RCB). `real_mask` has shape ``(n_point,)``.
+    """
+    device = frame.positions.device
+    n_point = int(frame.positions.shape[0])
+    real_idx = real_mask.nonzero().squeeze(-1)
+    n_real = int(real_idx.shape[0])
+    if n_real == 0:
+        return TileClusters(
+            torch.empty((0, TILE_SIZE), dtype=IDX_DTYPE, device=device),
+            torch.empty((0, TILE_SIZE), dtype=torch.bool, device=device),
+            torch.empty((0,), dtype=IDX_DTYPE, device=device),
+        )
+
+    # Atom counts of the systems that hold any atom.
+    if frame.n_system == 1:
+        sys_ids, sys_counts = [0], [n_real]
+    else:
+        atom_sys = torch.div(
+            real_idx, frame.nat_per_system, rounding_mode="floor"
+        )
+        counts = torch.bincount(atom_sys, minlength=frame.n_system).tolist()
+        sys_ids = [b for b, c in enumerate(counts) if c > 0]
+        sys_counts = [c for c in counts if c > 0]
+
+    order = _rcb_order(frame.positions, real_idx, sys_counts)
+
+    # Pack each system's ordered atoms into clusters. Only the last cluster
+    # of a system is padded, with the phantom index `n_point`.
+    sys_tiles = [_n_tiles_for(c) for c in sys_counts]
+    n_tiles = sum(sys_tiles)
+    atoms = torch.full(
+        (n_tiles * TILE_SIZE,), n_point, dtype=IDX_DTYPE, device=device
+    )
+    valid = torch.zeros(n_tiles * TILE_SIZE, dtype=torch.bool, device=device)
+    sys_tiles_t = torch.tensor(sys_tiles, dtype=torch.int64, device=device)
+    if len(sys_counts) == 1:
+        atoms[:n_real] = order.to(IDX_DTYPE)
+        valid[:n_real] = True
+    else:
+        sys_counts_t = torch.tensor(
+            sys_counts, dtype=torch.int64, device=device
+        )
+        sys_slots_t = sys_tiles_t * TILE_SIZE
+        atom_starts = sys_counts_t.cumsum(0) - sys_counts_t
+        slot_starts = sys_slots_t.cumsum(0) - sys_slots_t
+        offset = torch.repeat_interleave(
+            slot_starts - atom_starts, sys_counts_t, output_size=n_real
+        )
+        slot = torch.arange(n_real, dtype=torch.int64, device=device) + offset
+        atoms.scatter_(0, slot, order.to(IDX_DTYPE))
+        valid.scatter_(0, slot, True)
+
+    system = torch.repeat_interleave(
+        torch.tensor(sys_ids, dtype=IDX_DTYPE, device=device),
+        sys_tiles_t,
+        output_size=n_tiles,
+    )
+    return TileClusters(
+        atoms.view(n_tiles, TILE_SIZE), valid.view(n_tiles, TILE_SIZE), system
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tile pairs
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def _cluster_boxes(
+    positions: Tensor,
+    cluster_atoms: Tensor,
+    cluster_valid: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Return ``(cpos, box_lo, box_hi)`` in ``positions.dtype``."""
+    device = positions.device
+    padded = torch.cat([positions, positions.new_zeros(1, 3)], dim=0)
+    cpos = padded.index_select(0, cluster_atoms.reshape(-1).long()).reshape(
+        cluster_atoms.shape[0], TILE_SIZE, 3
+    )
+    inf = torch.tensor(float("inf"), device=device, dtype=positions.dtype)
+    v3 = cluster_valid.unsqueeze(-1)
+    box_lo = torch.where(v3, cpos, inf).amin(dim=1)
+    box_hi = torch.where(v3, cpos, -inf).amax(dim=1)
+    return cpos, box_lo, box_hi
+
+
+@torch.no_grad()
+def _filter_pair_candidates(
+    cpos: Tensor,
+    cluster_valid: Tensor,
+    cand_a: Tensor,
+    cand_b: Tensor,
+    search_cutoff: float,
+    *,
+    cand_sh: Tensor | None = None,
+    trans_all: Tensor | None = None,
+    is_zero: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """
+    Exact ``(n_cand, 8, 8)`` distance screen in chunks of ``_FILTER_CHUNK``.
+
+    Returns ``(keep_indices, pair_mask)`` where ``pair_mask`` has shape
+    ``(n_keep, 8, 8)`` in ``[p, col(B), row(A)]`` layout.
+    """
+    device = cpos.device
+    n_cand = int(cand_a.shape[0])
+    rc2 = squared_threshold(search_cutoff, cpos.dtype)
+    slot = torch.arange(TILE_SIZE, device=device)
+    strict_ut = slot[None, :] < slot[:, None]  # (s, r): True iff r < s
+
+    keep_parts: list[Tensor] = []
+    mask_parts: list[Tensor] = []
+    for s0 in range(0, n_cand, _FILTER_CHUNK):
+        e0 = min(s0 + _FILTER_CHUNK, n_cand)
+        ca = cand_a[s0:e0]
+        cb = cand_b[s0:e0]
+        pa = cpos.index_select(0, ca)
+        pb = cpos.index_select(0, cb)
+        diag = ca == cb
+        if cand_sh is not None:
+            assert trans_all is not None and is_zero is not None
+            sh = cand_sh[s0:e0]
+            pb = pb + trans_all.index_select(0, sh).unsqueeze(1)
+            diag = diag & is_zero.index_select(0, sh)
+
+        diff = pb.unsqueeze(2) - pa.unsqueeze(1)
+        u = squared_norm(diff)
+        valid_a = cluster_valid.index_select(0, ca).unsqueeze(1)
+        valid_b = cluster_valid.index_select(0, cb).unsqueeze(2)
+        pm = valid_a & valid_b & (u <= rc2) & (~diag[:, None, None] | strict_ut)
+        has = pm.flatten(1).any(dim=1)
+        local_keep = has.nonzero().squeeze(-1)
+        if local_keep.numel() > 0:
+            keep_parts.append(local_keep + s0)
+            mask_parts.append(pm.index_select(0, local_keep))
+
+    if not keep_parts:
+        return cand_a.new_empty(0), _empty_mask(device)
+
+    return torch.cat(keep_parts), torch.cat(mask_parts).contiguous()
+
+
+@torch.no_grad()
+def _screen_system_boxes(
+    box_lo: Tensor,
+    box_hi: Tensor,
+    rc2: float,
+    *,
+    t0: int,
+) -> tuple[list[Tensor], list[Tensor]]:
+    """Screen upper-triangle cluster boxes within one contiguous system slice
+    starting at global tile offset `t0`."""
+    device = box_lo.device
+    nt = int(box_lo.shape[0])
+    cand_a_parts: list[Tensor] = []
+    cand_b_parts: list[Tensor] = []
+    r0 = 0
+    while r0 < nt:
+        n_cols = nt - r0
+        row_step = max(1, min(n_cols, _BOX_SHIFT_BUDGET // n_cols))
+        r1 = r0 + row_step
+        n_rows = r1 - r0
+        box_d2 = box_distance_squared(
+            box_lo[r0:r1, None, :],
+            box_hi[r0:r1, None, :],
+            box_lo[None, r0:, :],
+            box_hi[None, r0:, :],
+        )
+        rows = torch.arange(n_rows, device=device)[:, None]
+        cols = torch.arange(n_cols, device=device)[None, :]
+        ok = (rows <= cols) & (box_d2 <= rc2)
+        la, lb = ok.nonzero(as_tuple=True)
+        if la.numel() > 0:
+            base = t0 + r0
+            cand_a_parts.append(la + base)
+            cand_b_parts.append(lb + base)
+        r0 = r1
+    return cand_a_parts, cand_b_parts
+
+
+@torch.no_grad()
+def _screen_batched_boxes(
+    box_lo: Tensor,
+    box_hi: Tensor,
+    rc2: float,
+    counts: list[int],
+    *,
+    t0: int,
+) -> tuple[Tensor, Tensor] | None:
+    """Screen upper-triangle cluster boxes across a contiguous group of
+    systems in one padded vectorized pass (one `.nonzero()` sync)."""
+    device = box_lo.device
+    m = len(counts)
+    n_sub = int(box_lo.shape[0])
+    max_nt = max(counts)
+
+    lo_pad = box_lo.new_zeros((m, max_nt, 3))
+    hi_pad = box_hi.new_zeros((m, max_nt, 3))
+    valid_pad = torch.zeros((m, max_nt), dtype=torch.bool, device=device)
+
+    counts_t = torch.tensor(counts, dtype=torch.int64, device=device)
+    offsets_t = counts_t.cumsum(0) - counts_t
+    sys_idx = torch.repeat_interleave(counts_t, output_size=n_sub)
+    local_idx = torch.arange(
+        n_sub, dtype=torch.int64, device=device
+    ) - offsets_t.index_select(0, sys_idx)
+    lo_pad[sys_idx, local_idx] = box_lo
+    hi_pad[sys_idx, local_idx] = box_hi
+    valid_pad[sys_idx, local_idx] = True
+
+    box_d2 = box_distance_squared(
+        lo_pad[:, :, None, :],
+        hi_pad[:, :, None, :],
+        lo_pad[:, None, :, :],
+        hi_pad[:, None, :, :],
+    )
+    tri = torch.arange(max_nt, device=device)
+    ok = (
+        valid_pad[:, :, None]
+        & valid_pad[:, None, :]
+        & (tri[None, :, None] <= tri[None, None, :])
+        & (box_d2 <= rc2)
+    )
+    ls, la, lb = ok.nonzero(as_tuple=True)
+    if ls.numel() == 0:
+        return None
+    base = offsets_t.index_select(0, ls) + t0
+    return base + la, base + lb
+
+
+def _group_systems(counts: list[int]) -> Iterator[tuple[int, int]]:
+    """
+    Greedily group consecutive systems of `counts` clusters into ranges
+    ``(first, stop)`` whose padded box screen stays within
+    :data:`_BOX_SHIFT_BUDGET`; a larger system is a group of its own.
+    """
+    first = 0
+    while first < len(counts):
+        stop = first + 1
+        widest = counts[first]
+        while stop < len(counts):
+            widest = max(widest, counts[stop])
+            if (stop - first + 1) * widest * widest > _BOX_SHIFT_BUDGET:
+                break
+            stop += 1
+
+        yield first, stop
+        first = stop
+
+
+@torch.no_grad()
+def _molecular_pairs(
+    frame: ClusterFrame, clusters: TileClusters, search_cutoff: float
+) -> TilePairs:
+    """Screen and filter molecular cluster pairs ``A <= B`` (same system)."""
+    device = frame.positions.device
+    cpos, box_lo, box_hi = _cluster_boxes(
+        frame.positions, clusters.atoms, clusters.valid
+    )
+    rc2 = squared_threshold(search_cutoff, frame.positions.dtype)
+
+    counts = [clusters.n_tiles]
+    if frame.n_system > 1:
+        per_system = torch.bincount(clusters.system, minlength=frame.n_system)
+        counts = [c for c in per_system.tolist() if c > 0]
+
+    # Many small systems share one padded, vectorized screen; a large one is
+    # screened in row chunks. This avoids both O(B^2) cross-system work and
+    # one `.nonzero()` sync per system.
+    cand_a_parts: list[Tensor] = []
+    cand_b_parts: list[Tensor] = []
+    t0 = 0
+    for first, stop in _group_systems(counts):
+        group = counts[first:stop]
+        t1 = t0 + sum(group)
+        lo, hi = box_lo[t0:t1], box_hi[t0:t1]
+        if len(group) == 1:
+            parts_a, parts_b = _screen_system_boxes(lo, hi, rc2, t0=t0)
+            cand_a_parts.extend(parts_a)
+            cand_b_parts.extend(parts_b)
+        else:
+            batched = _screen_batched_boxes(lo, hi, rc2, group, t0=t0)
+            if batched is not None:
+                cand_a_parts.append(batched[0])
+                cand_b_parts.append(batched[1])
+
+        t0 = t1
+
+    if not cand_a_parts:
+        return TilePairs.empty(device)
+
+    cand_a = torch.cat(cand_a_parts)
+    cand_b = torch.cat(cand_b_parts)
+    keep, mask = _filter_pair_candidates(
+        cpos, clusters.valid, cand_a, cand_b, search_cutoff
+    )
+    return TilePairs.unshifted(
+        cand_a.index_select(0, keep).to(IDX_DTYPE),
+        cand_b.index_select(0, keep).to(IDX_DTYPE),
+        mask,
+        clusters.n_tiles,
+    )
+
+
+@torch.no_grad()
+def _screen_shifted_boxes(
+    box_lo: Tensor,
+    box_hi: Tensor,
+    translations: Tensor,
+    allow_diagonal: Tensor,
+    rc2: float,
+) -> tuple[Tensor, Tensor, Tensor] | None:
+    """
+    Screen the cluster boxes of one cell against their images at every
+    shift. Returns the candidates ``(a, b, shift)`` with ``a <= b``, all
+    counted from zero, where ``a == b`` needs `allow_diagonal` of the shift.
+    """
+    device = box_lo.device
+    n_tiles = int(box_lo.shape[0])
+    n_shift = int(translations.shape[0])
+    a_parts: list[Tensor] = []
+    b_parts: list[Tensor] = []
+    shift_parts: list[Tensor] = []
+
+    # Chunk both tile rows `r0:r1` (against `cols >= r0`, skipping the
+    # strict lower triangle) and shifts `k0:k1` so peak box-screen memory
+    # stays within `_BOX_SHIFT_BUDGET`.
+    r0 = 0
+    while r0 < n_tiles:
+        n_cols = n_tiles - r0
+        n_rows = max(1, min(n_cols, _BOX_SHIFT_BUDGET // (n_cols * n_shift)))
+        r1 = r0 + n_rows
+        shift_step = max(1, _BOX_SHIFT_BUDGET // (n_rows * n_cols))
+        rows = torch.arange(n_rows, device=device)[:, None]
+        cols = torch.arange(n_cols, device=device)[None, :]
+        upper = rows < cols
+        diagonal = rows == cols
+
+        for k0 in range(0, n_shift, shift_step):
+            k1 = min(k0 + shift_step, n_shift)
+            offset = translations[k0:k1, None, :]  # (n_k, 1, 3)
+            distance_squared = box_distance_squared(
+                box_lo[None, r0:r1, None, :],
+                box_hi[None, r0:r1, None, :],
+                (box_lo[None, r0:, :] + offset)[:, None, :, :],
+                (box_hi[None, r0:, :] + offset)[:, None, :, :],
+            )  # (n_k, n_rows, n_cols)
+            canonical = upper | (diagonal & allow_diagonal[k0:k1, None, None])
+            within = canonical & (distance_squared <= rc2)
+            shift, a, b = within.nonzero(as_tuple=True)
+            if shift.numel() > 0:
+                a_parts.append(a + r0)
+                b_parts.append(b + r0)
+                shift_parts.append(shift + k0)
+
+        r0 = r1
+
+    if not a_parts:
+        return None
+
+    return torch.cat(a_parts), torch.cat(b_parts), torch.cat(shift_parts)
+
+
+@torch.no_grad()
+def _periodic_pairs(
+    frame: ClusterFrame, clusters: TileClusters, search_cutoff: float
+) -> TilePairs:
+    """
+    Screen and filter periodic cluster pairs ``((A, 0), (B, S))`` in
+    reduced-basis integer coordinates, sorted by canonical key.
+    """
+    assert frame.cell is not None
+    device = frame.positions.device
+    dtype = frame.positions.dtype
+    cpos, box_lo, box_hi = _cluster_boxes(
+        frame.positions, clusters.atoms, clusters.valid
+    )
+    rc2 = squared_threshold(search_cutoff, dtype)
+
+    # Image rings and contiguous tile slice of each system.
+    rings: list[list[int]] = frame.cell.image_rings(search_cutoff).tolist()
+    counts = [clusters.n_tiles]
+    if frame.n_system > 1:
+        counts = torch.bincount(
+            clusters.system, minlength=frame.n_system
+        ).tolist()
+
+    found: list[tuple[Tensor, Tensor, Tensor, Tensor]] = []
+    t1 = 0
+    for sys_id, n_tiles in enumerate(counts):
+        t0, t1 = t1, t1 + n_tiles
+        if n_tiles == 0:
+            continue
+
+        ring0, ring1, ring2 = rings[sys_id]
+        rep = (int(ring0), int(ring1), int(ring2))
+        _check_shift_count(rep)
+        shifts = _integer_box(rep, device=device)  # (n_shift, 3)
+        translations = shifts.to(dtype) @ frame.cell.a_act[sys_id].to(dtype)
+
+        # Pre-screen shifts against the system's overall bounding box.
+        lo, hi = box_lo[t0:t1], box_hi[t0:t1]
+        sys_lo = lo.amin(dim=0, keepdim=True)
+        sys_hi = hi.amax(dim=0, keepdim=True)
+        sys_distance_squared = box_distance_squared(
+            sys_lo, sys_hi, sys_lo + translations, sys_hi + translations
+        )
+        live = (sys_distance_squared <= rc2).nonzero().squeeze(-1)
+        if live.numel() == 0:
+            continue
+
+        shifts = shifts.index_select(0, live)
+        translations = translations.index_select(0, live)
+        candidates = _screen_shifted_boxes(
+            lo, hi, translations, _is_forward(shifts), rc2
+        )
+        if candidates is None:
+            continue
+
+        cand_a, cand_b, cand_shift = candidates
+        cand_a, cand_b = cand_a + t0, cand_b + t0
+        keep, mask = _filter_pair_candidates(
+            cpos,
+            clusters.valid,
+            cand_a,
+            cand_b,
+            search_cutoff,
+            cand_sh=cand_shift,
+            trans_all=translations,
+            is_zero=(shifts == 0).all(dim=-1),
+        )
+        if keep.numel() > 0:
+            found.append(
+                (
+                    cand_a.index_select(0, keep),
+                    cand_b.index_select(0, keep),
+                    shifts.index_select(0, cand_shift.index_select(0, keep)),
+                    mask,
+                )
+            )
+
+    if not found:
+        return TilePairs.empty(device)
+
+    a, b, shift, mask = (torch.cat(parts) for parts in zip(*found))
+    return _sort_periodic_pairs(a, b, shift, mask, clusters.n_tiles)
+
+
+def _sort_periodic_pairs(
+    a: Tensor, b: Tensor, shift: Tensor, mask: Tensor, n_tiles: int
+) -> TilePairs:
+    """Number the periodic pairs by their canonical key and sort by it."""
+    bounds = check_shift_range(shift, "reduced image shift")
+    assert bounds is not None
+    max_shift = max(abs(bounds[0]), abs(bounds[1]))
+
+    base = shift_base(max_shift)
+    n_code = base**3
+    if n_tiles * n_tiles * n_code >= 2**63:
+        raise ValueError(
+            f"Periodic tile pairs ({n_tiles} tiles, max shift {max_shift}) "
+            "cannot be keyed with 64-bit integers."
+        )
+
+    code = encode_shift(shift, base)
+    key = encode_pair_key(a, b, code, n_tiles, n_code)
+    order = torch.argsort(key)
+    return TilePairs(
+        a=a.index_select(0, order).to(IDX_DTYPE),
+        b=b.index_select(0, order).to(IDX_DTYPE),
+        shift=shift.index_select(0, order).to(SHIFT_DTYPE).contiguous(),
+        code=code.index_select(0, order).contiguous(),
+        key=key.index_select(0, order).contiguous(),
+        mask=mask.index_select(0, order).contiguous(),
+        base=base,
+    )
+
+
+@torch.no_grad()
+def search_tile_pairs(
+    frame: ClusterFrame, clusters: TileClusters, search_cutoff: float
+) -> TilePairs:
+    """All tile pairs with an atom pair within `search_cutoff`."""
+    if clusters.n_tiles == 0 or search_cutoff == 0.0:
+        return TilePairs.empty(frame.positions.device)
+
+    search = _molecular_pairs if frame.cell is None else _periodic_pairs
+    pairs = search(frame, clusters, search_cutoff)
+    check_index_range(int(pairs.a.shape[0]), "tile pair")
+    return pairs
+
+
+@torch.no_grad()
+def pair_lookup_table(pairs: TilePairs, n_tiles: int) -> Tensor | None:
+    """The dense ``(n_tiles, n_tiles)`` table of the index of each molecular
+    tile pair (``-1`` for none), or ``None`` for too many tiles."""
+    if n_tiles > _LUT_MAX_TILES:
+        return None
+
+    device = pairs.a.device
+    table = torch.full((n_tiles, n_tiles), -1, dtype=IDX_DTYPE, device=device)
+    n_pair = int(pairs.a.shape[0])
+    if n_pair > 0:
+        table[pairs.a.long(), pairs.b.long()] = torch.arange(
+            n_pair, dtype=IDX_DTYPE, device=device
+        )
+
+    return table
+
+
+# ---------------------------------------------------------------------------
+# Tile triples
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def enumerate_tile_triples(index: TileTriangles) -> TileTripleTable:
+    """
+    Enumerate all active canonical tile triples ``(ab, ac, bc)`` in chunks so
+    peak memory stays bounded for large systems.
+    """
+    device = index.device
+    n_tp = index.n_tile_pairs
+    n_tiles = index.n_tiles
+    if n_tp == 0:
+        return TileTripleTable.empty(device)
+
+    tp_a_l = index.tp_a.long()
+    tp_b_l = index.tp_b.long()
+    a_end = index.row_ptr.index_select(0, tp_a_l + 1).long()
+    p_idx = torch.arange(n_tp, dtype=torch.int64, device=device)
+    deg = (a_end - p_idx).clamp_min(0)
+    cum = deg.cumsum(0)
+    total_cand = int(cum[-1].item())
+
+    use_lut = index.pair_id is not None
+    n_code = index._n_code
+
+    ab_parts: list[Tensor] = []
+    ac_parts: list[Tensor] = []
+    bc_parts: list[Tensor] = []
+
+    # Process candidates in flat slices of `_TRIPLE_CAND_CHUNK`.
+    starts = cum - deg
+    for c0 in range(0, total_cand, _TRIPLE_CAND_CHUNK):
+        c1 = min(c0 + _TRIPLE_CAND_CHUNK, total_cand)
+        flat = torch.arange(c0, c1, dtype=torch.int64, device=device)
+        ab_c = torch.searchsorted(cum, flat, right=True)
+        ac_c = ab_c + (flat - starts.index_select(0, ab_c))
+        b_c = tp_b_l.index_select(0, ab_c)
+        c_c = tp_b_l.index_select(0, ac_c)
+
+        if use_lut:
+            assert index.pair_id is not None
+            bc_c = index.pair_id.reshape(-1).index_select(
+                0, b_c * n_tiles + c_c
+            )
+            keep = bc_c >= 0
+        else:
+            code_diff = (
+                index.tp_code.index_select(0, ac_c)
+                - index.tp_code.index_select(0, ab_c)
+                if index.periodic
+                else None
+            )
+            want = encode_pair_key(b_c, c_c, code_diff, n_tiles, n_code)
+            pos = torch.searchsorted(index.tp_key, want).clamp(0, n_tp - 1)
+            keep = index.tp_key.index_select(0, pos) == want
+            bc_c = pos
+
+        idx_k = keep.nonzero().squeeze(-1)
+        if idx_k.numel() > 0:
+            ab_parts.append(ab_c.index_select(0, idx_k).to(IDX_DTYPE))
+            ac_parts.append(ac_c.index_select(0, idx_k).to(IDX_DTYPE))
+            bc_parts.append(bc_c.index_select(0, idx_k).to(IDX_DTYPE))
+
+    if not ab_parts:
+        return TileTripleTable.empty(device)
+
+    ab = torch.cat(ab_parts)
+    ac = torch.cat(ac_parts)
+    bc = torch.cat(bc_parts)
+    return TileTripleTable(ab=ab, ac=ac, bc=bc)

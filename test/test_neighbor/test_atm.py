@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable, Generator
+from typing import Any
 
 import pytest
 import torch
@@ -592,3 +593,72 @@ def test_tile_atm_unmaterialized_forward_ad_and_legacy_vmap(
         vectorize=True,
     )
     _assert_close_to_scale(got_jac, ref_jac)
+
+
+@pytest.mark.parametrize("damped", [True, False])
+def test_triton_adapters_map_the_kernel_passes(
+    damped: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both Triton adapters launch the forward (0), backward (1) and fused (2)
+    pass and hand on its sums; the kernel launch itself needs CUDA."""
+    from tad_mctc.neighbor._backends import triton_atm, triton_tile_atm
+
+    u, g, z = (torch.full((4,), v, **DD64) for v in (4.0, 0.5, 2.0))
+    factors = (u, g, z if damped else None, 6.0)
+    grad, energy = torch.ones(3, **DD64), torch.arange(3.0, **DD64)
+    n_sums = 3 if damped else 2
+    columns = torch.arange(4.0 * n_sums, **DD64).reshape(4, n_sums)
+    want = (*columns.unbind(-1), *(() if damped else (None,)))
+    launched: list[tuple[int, bool]] = []
+
+    def run_csr(
+        mode: int, _idx: Any, packed: Tensor, w: Tensor | None, damp: bool
+    ) -> tuple[Tensor | None, Tensor | None]:
+        assert packed.shape[0] == 4 and damp is damped
+        launched.append((mode, w is grad))
+        return energy if mode != 1 else None, columns if mode != 0 else None
+
+    def run_tile(mode: int, _idx: Any, *args: Any) -> tuple[Tensor | None, Any]:
+        launched.append((mode, args[-1] is grad))
+        return energy if mode != 1 else None, want if mode != 0 else None
+
+    monkeypatch.setattr(triton_atm, "_run", run_csr)
+    monkeypatch.setattr(triton_tile_atm, "_run", run_tile)
+    index: Any = None
+    backends: tuple[ATMBackend[Any], ...] = (
+        triton_atm._TRITON_BACKEND,
+        triton_tile_atm._TRITON_TILE_BACKEND,
+    )
+    for backend in backends:
+        launched.clear()
+        assert backend.forward(index, *factors, fuse=False) == (energy, None)
+        e, fused = backend.forward(index, *factors, fuse=True)
+        sums = backend.backward(index, *factors, grad)
+        assert e is energy and fused is not None
+        assert launched == [(0, False), (2, False), (1, True)]
+        for got in (fused, sums):
+            for x, y in zip(got, want):
+                assert (x is None and y is None) or torch.equal(x, y)
+
+
+def test_triton_tile_factors_are_safe_on_dead_slots() -> None:
+    """Slots outside the pair mask or with ``g == 0`` cannot bring ``NaN``
+    into the kernel, whatever their factors hold."""
+    from tad_mctc.neighbor._backends.triton_tile_atm import _prepare_factors
+
+    nan = float("nan")
+    u = torch.tensor([4.0, nan, 0.0], **DD64)
+    g = torch.tensor([0.5, nan, 0.0], **DD64)
+    z = torch.tensor([3.0, nan, nan], **DD64)
+    mask = torch.tensor([True, False, True])
+
+    got = _prepare_factors(u, g, z, mask, 8.0, need_inv_u=True)
+    want = ([4.0, 1.0, 1.0], [0.5, 0.0, 0.0], [6.0, 0.0, 0.0], [0.25, 1.0, 1.0])
+    for x, y in zip(got, want):
+        torch.testing.assert_close(x, torch.tensor(y, **DD64))
+
+    # Undamped and without a backward pass, `u` stands in for both.
+    u_safe, _, z_scaled, inv_u = _prepare_factors(
+        u, g, None, mask, 0.0, need_inv_u=False
+    )
+    assert z_scaled is u_safe and inv_u is u_safe

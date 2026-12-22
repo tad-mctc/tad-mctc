@@ -38,8 +38,8 @@ from tad_mctc.ncoord.common import CNModel
 
 _DISCOVERED_PRESETS = {
     name
-    for name, obj in vars(ncoord).items()
-    if not name.startswith("_") and isinstance(obj, CNModel)
+    for name in ncoord.__all__
+    if isinstance(getattr(ncoord, name), CNModel)
 }
 assert (
     set(PRESETS) == _DISCOVERED_PRESETS

@@ -35,6 +35,7 @@ from tad_mctc.cli import (
     Timings,
     main,
     parse_config,
+    print_timings,
     render_report,
     run,
 )
@@ -671,3 +672,35 @@ def test_render_report_handles_zero_real_atoms() -> None:
     out = buf.getvalue()
     assert "atoms     0" in out
     assert "(no real atoms)" in out
+
+
+def test_timings_live_stream_and_report() -> None:
+    """A live ``Timings`` prints each step as it finishes and widens for a
+    long label; ``report`` prints the table only if a step was recorded."""
+    buf = io.StringIO()
+    timings = Timings(True, stream=buf, label_width=4)
+    timings.report(stream=buf)
+    assert buf.getvalue() == ""
+
+    label = "a label wider than the column"
+    with timings.stage(label):
+        pass
+    live = buf.getvalue()
+    assert f"  {label} ..." in live
+    assert "... done (" in live
+
+    timings.report(stream=buf)
+    table = buf.getvalue().removeprefix(live)
+    assert "Timing" in table and label in table
+
+    disabled = Timings(False, stream=buf)
+    with disabled.stage("not recorded"):
+        pass
+    assert disabled.entries == ()
+
+
+def test_print_timings_without_entries() -> None:
+    """``print_timings`` prints no empty table."""
+    buf = io.StringIO()
+    print_timings([], stream=buf)
+    assert buf.getvalue() == ""

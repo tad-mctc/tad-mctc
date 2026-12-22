@@ -70,13 +70,13 @@ tensor([[2.6886, 2.6886, 2.6314, 2.6314, 0.8595, 0.9231, 0.8605, 0.8605, 0.8595,
 
 from __future__ import annotations
 
-import importlib
-from collections.abc import Mapping
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
+
+from .._lazy import lazy_exports
 
 if TYPE_CHECKING:
     from . import common, count, d3, d4, defaults, eeq, eeqbc, gfn2
+    from ._presets import PRESETS
     from .common import (
         CNModel,
         NeighborListMode,
@@ -96,9 +96,8 @@ if TYPE_CHECKING:
     )
     from .gfn2 import cn_gfn2
 
-    PRESETS: Mapping[str, CNModel]
-
 _EXPORTS: dict[str, tuple[str, ...]] = {
+    "._presets": ("PRESETS",),
     ".common": (
         "CNModel",
         "NeighborListMode",
@@ -124,47 +123,19 @@ _EXPORTS: dict[str, tuple[str, ...]] = {
     ".gfn2": ("cn_gfn2",),
 }
 
-_PRESET_NAMES: tuple[str, ...] = (
-    "cn_d3",
-    "cn_d4",
-    "cn_eeq",
-    "cn_eeq_en",
-    "cn_eeqbc2025",
-    "cn_eeqbc2025_en",
-    "cn_eeqbc_gxtb",
-    "cn_eeqbc_gxtb_en",
-    "cn_gfn2",
+__all__ = sorted(name for names in _EXPORTS.values() for name in names)
+
+__getattr__, __dir__ = lazy_exports(
+    globals(),
+    submodules=(
+        "common",
+        "count",
+        "d3",
+        "d4",
+        "defaults",
+        "eeq",
+        "eeqbc",
+        "gfn2",
+    ),
+    attributes=_EXPORTS,
 )
-
-_LAZY_ATTRS: dict[str, str] = {
-    name: mod for mod, names in _EXPORTS.items() for name in names
-}
-
-_SUBMODULES: frozenset[str] = frozenset(
-    {"common", "count", "d3", "d4", "defaults", "eeq", "eeqbc", "gfn2"}
-)
-
-__all__ = sorted(["PRESETS", *_LAZY_ATTRS])
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily load coordination-number submodules, presets, and exports."""
-    if name == "PRESETS":
-        value: Any = MappingProxyType(
-            {preset: __getattr__(preset) for preset in _PRESET_NAMES}
-        )
-    elif name in _SUBMODULES:
-        value = importlib.import_module(f".{name}", __name__)
-    elif name in _LAZY_ATTRS:
-        value = getattr(
-            importlib.import_module(_LAZY_ATTRS[name], __name__), name
-        )
-    else:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-    globals()[name] = value
-    return value
-
-
-def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(__all__) | _SUBMODULES)

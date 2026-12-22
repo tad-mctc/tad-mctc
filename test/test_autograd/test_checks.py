@@ -531,3 +531,36 @@ def test_tracks_derivatives_and_zerotensor_under_compile() -> None:
     x = torch.zeros(3)
     assert torch.equal(compile_fullgraph(fn)(x), torch.ones(3))
     assert torch.equal(fn(x), torch.zeros(3))
+
+
+def test_leaked_and_functionalized_wrappers() -> None:
+    """A wrapper that outlives its transforms tracks nothing, one of an
+    active ``functionalize`` counts as an active transform."""
+    leaked: list[torch.Tensor] = []
+
+    def square_sum(x: torch.Tensor) -> torch.Tensor:
+        leaked.append(x)
+        return (x**2).sum()
+
+    def grad_sum(x: torch.Tensor) -> torch.Tensor:
+        return torch.func.grad(square_sum)(x).sum()
+
+    x = torch.ones(2, dtype=torch.double)
+    torch.func.grad(square_sum)(x)
+    torch.func.grad(grad_sum)(x)
+    assert len(leaked) == 2
+    for wrapper in leaked:
+        assert checks.is_functorch_tensor(wrapper)
+        assert not checks.is_active_transform(wrapper)
+        assert not checks.tracks_derivatives(wrapper)
+
+    seen: list[tuple[bool, bool]] = []
+
+    def probe(x: torch.Tensor) -> torch.Tensor:
+        seen.append(
+            (checks.is_active_transform(x), checks.tracks_derivatives(x))
+        )
+        return 2.0 * x
+
+    torch.func.functionalize(probe)(x)
+    assert seen == [(True, True)]

@@ -20,6 +20,7 @@ Test the general file reader.
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import tempfile
 from pathlib import Path
@@ -667,3 +668,35 @@ def test_finalize_structure_validates_before_deflatable_check() -> None:
     assert torch.equal(
         shifted.positions, torch.ones((1, 3), dtype=torch.double)
     )
+
+
+@pytest.mark.parametrize("field", ["extensions", "filenames"])
+def test_format_registry_rejects_duplicates(
+    field: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two formats must not claim the same extension or filename."""
+    from tad_mctc.io import _formats
+
+    first = _formats.FormatSpec(
+        name="first", label="First", extensions=("a",), filenames=("same",)
+    )
+    second = dataclasses.replace(first, extensions=("b",))
+    if field == "extensions":
+        second = dataclasses.replace(first, filenames=("other",))
+    monkeypatch.setattr(_formats, "_FORMAT_SPECS", (first, second))
+
+    # `__wrapped__` leaves the cached registry of the package alone.
+    with pytest.raises(RuntimeError, match="Duplicate format"):
+        _formats._registry.__wrapped__()
+
+
+def test_finalize_structure_rejects_a_batch() -> None:
+    """A single-structure reader must not hand over batched ``numbers``."""
+    from tad_mctc.io.read._finalize import finalize_structure
+
+    with pytest.raises(RuntimeError, match="unbatched 1D"):
+        finalize_structure(
+            torch.ones((2, 1), dtype=torch.long),
+            torch.zeros((2, 1, 3), dtype=torch.double),
+            io.StringIO(""),
+        )

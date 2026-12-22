@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import partial
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -46,9 +47,10 @@ from tad_mctc.storch.linsolve import (
     LinearSolveResult,
     cg,
     gmres,
-    implicit_solve,
-    mask_converged,
 )
+from tad_mctc.storch.linsolve import implicit as implicit_module
+from tad_mctc.storch.linsolve import implicit_solve, mask_converged
+from tad_mctc.storch.linsolve.implicit import attach_implicit
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
@@ -868,3 +870,26 @@ def test_transpose_preconditioner() -> None:
     ref = jacrev(ref_loss, argnums=(0, 1))(a, b)
     assert calls["primal"] > 0 and calls["transpose"] > 0
     assert_close(got, ref)
+
+
+def test_attach_implicit_ignores_solution_tangent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The equation alone defines the solution: a tangent of the detached
+    primal gives zero. While compiling, forward mode is rejected by name."""
+    s, b = data(4)
+    a = build("cg", s)
+    x = torch.linalg.solve(a, b)
+    spec: Any = SimpleNamespace(compile_name="my_solver", residual=matvec)
+
+    def attach(solution: Tensor) -> Tensor:
+        return attach_implicit(solution, spec, (a,), rhs=b)
+
+    value, tangent = jvp(attach, (x,), (torch.ones_like(x),))
+    assert torch.equal(value, x)
+    assert torch.equal(tangent, torch.zeros_like(x))
+
+    monkeypatch.setattr(implicit_module, "is_compiling", lambda: True)
+    assert torch.equal(attach(x), x)
+    with pytest.raises(NotImplementedError, match="my_solver"):
+        jvp(attach, (x,), (torch.ones_like(x),))

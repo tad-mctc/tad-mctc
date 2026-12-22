@@ -30,7 +30,7 @@ from torch.autograd import forward_ad
 from torch.func import jvp, vmap
 
 from tad_mctc._version import __tversion__
-from tad_mctc.autograd import reject_forward_mode
+from tad_mctc.autograd import _function, reject_forward_mode
 from tad_mctc.autograd._function import CustomFunction, jvp_tangent
 from tad_mctc.autograd.nested import nested_jvp
 from tad_mctc.tools.testing import requires_compile
@@ -349,3 +349,18 @@ def test_jvp_tangent_pytree_and_eager_forward_ad() -> None:
             forward_ad.unpack_dual(got_dual[0]).tangent,
             2.0 * y * tx**2 + 2.0 * x * tx * ty,
         )
+
+
+def test_differentiable_forward_while_compiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A differentiable ``forward`` needs no forward-mode rejection while
+    compiling and keeps its reverse-mode derivative."""
+    monkeypatch.setattr(_function, "is_compiling", lambda: True)
+
+    x = torch.tensor([1.0, 2.0], **DD, requires_grad=True)
+    out = _DifferentiableCube.apply(x)
+    torch.testing.assert_close(out, x.detach() ** 3)
+
+    (grad,) = torch.autograd.grad(out.sum(), x)
+    torch.testing.assert_close(grad, 3.0 * x.detach() ** 2)

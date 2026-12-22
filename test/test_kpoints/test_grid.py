@@ -25,7 +25,7 @@ import pytest
 import torch
 from torch.func import jacfwd, jacrev, vmap
 
-from tad_mctc.kpoints import make_kpoints, to_fractional
+from tad_mctc.kpoints import grid, make_kpoints, to_fractional
 from tad_mctc.typing import Tensor
 
 from ..utils import compile_fullgraph
@@ -215,3 +215,19 @@ def test_compile() -> None:
         atol=1e-12,
         rtol=1e-12,
     )
+
+
+def test_periodic_mask_while_compiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While compiling, the values of a ``periodic`` tensor cannot be read, so
+    the mesh is not checked against them; the points stay the same."""
+    periodic = torch.tensor([True, True, False], device=LATTICE.device)
+    want = make_kpoints(LATTICE, (2, 2, 1), periodic=periodic)
+    with pytest.raises(ValueError, match="not periodic"):
+        make_kpoints(LATTICE, (2, 2, 2), periodic=periodic)
+
+    monkeypatch.setattr(grid, "is_compiling", lambda: True)
+    got = make_kpoints(LATTICE, (2, 2, 1), periodic=periodic)
+    torch.testing.assert_close(got.points, want.points)
+    make_kpoints(LATTICE, (2, 2, 2), periodic=periodic)

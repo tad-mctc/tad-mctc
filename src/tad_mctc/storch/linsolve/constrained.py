@@ -58,7 +58,7 @@ import torch
 from ...autograd.unwrap import host_any
 from ...typing import Tensor
 from ._common import (
-    _EPS_MULTIPLIER,
+    EPS_MULTIPLIER,
     Operator,
     any2_host,
     check_image,
@@ -261,7 +261,7 @@ def _projected_cg_core(
             y = torch.einsum("...ij,...j->...i", factor, v)
             return torch.einsum("...ji,...j->...i", factor, y)
 
-    roundoff_factor = _EPS_MULTIPLIER * torch.finfo(b.dtype).eps
+    roundoff_factor = EPS_MULTIPLIER * torch.finfo(b.dtype).eps
     stat_base = convergence_target(b, rtol, atol, 1)
     cons_base = convergence_target(d, rtol, atol, 1)
 

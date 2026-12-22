@@ -95,27 +95,24 @@ from ..tree import Node, child, context
 from ..tree.utils import combine
 from ..typing import DD, Tensor
 from ._index import (
-    _IDX_DTYPE,
-    _MOLECULAR_BYTES_PER_SLOT,
-    _PERIODIC_BYTES_PER_SLOT,
-    _SHIFT_DTYPE,
+    IDX_DTYPE,
+    MOLECULAR_BYTES_PER_SLOT,
+    PERIODIC_BYTES_PER_SLOT,
+    SHIFT_DTYPE,
+    VMAP_BUILD_ERROR,
     SearchKernelName,
     StageHook,
-    _bucket_capacity,
-    _check_index_range,
-    _check_shift_range,
-    _no_stage_hook,
+    bucket_capacity,
+    check_index_range,
+    check_shift_range,
     check_snapshot_compatible,
     convert_broadcast_child,
+    no_stage_hook,
     snapshot_stale,
     validate_build_snapshot,
 )
-from ._pair_filter import _Pairs
-from ._search import (
-    _VMAP_BUILD_ERROR,
-    _check_search_arguments,
-    search_structure,
-)
+from ._pair_filter import FoundPairs
+from ._search import check_search_arguments, search_structure
 
 __all__ = [
     "NeighborList",
@@ -158,7 +155,7 @@ class NeighborList(Node):
     Attributes
     ----------
     idx_i : Tensor
-        ``(capacity,)``, dtype :data:`._index._IDX_DTYPE`
+        ``(capacity,)``, dtype :data:`._index.IDX_DTYPE`
         (``torch.int32``), first atom of each pair. Padding is routed to
         the index one past the last atom (``nat``, or the flattened batch's
         atom count). Stored as ``int32`` to halve the memory of the list. A
@@ -168,10 +165,10 @@ class NeighborList(Node):
         indices there. ``.long()`` on the slice is always correct, but
         copies on every version. Never widen the whole list.
     idx_j : Tensor
-        ``(capacity,)``, dtype :data:`._index._IDX_DTYPE`, second
+        ``(capacity,)``, dtype :data:`._index.IDX_DTYPE`, second
         atom of each pair. Widened per slice like ``idx_i``.
     shift : Tensor
-        ``(capacity, 3)``, dtype :data:`._index._SHIFT_DTYPE`
+        ``(capacity, 3)``, dtype :data:`._index.SHIFT_DTYPE`
         (``torch.int16``), integer image shift. For a molecular list it is
         all zeros, stored as a zero-stride view of a single row (see
         :func:`_molecular_shift`), so it takes no memory per pair. Never
@@ -332,9 +329,9 @@ class NeighborList(Node):
 
         for name in ("idx_i", "idx_j"):
             dtype = getattr(self, name).dtype
-            if dtype != _IDX_DTYPE:
+            if dtype != IDX_DTYPE:
                 raise ValueError(
-                    f"`{name}` must be a `{_IDX_DTYPE}` tensor, but dtype is "
+                    f"`{name}` must be a `{IDX_DTYPE}` tensor, but dtype is "
                     f"'{dtype}'."
                 )
 
@@ -448,7 +445,7 @@ class NeighborList(Node):
         -------
         tuple[Tensor, Tensor, Tensor]
             ``idx_i`` and ``idx_j``, both ``(n_real,)`` and in the stored
-            ``int32`` dtype (:data:`._index._IDX_DTYPE`; pass them
+            ``int32`` dtype (:data:`._index.IDX_DTYPE`; pass them
             through :func:`.gather_index` before indexing with them, see
             :class:`NeighborList`), and ``shift``,
             ``(n_real, 3)``. A molecular list's shift is again a zero-stride
@@ -474,18 +471,18 @@ def _stored_indices(idx: Tensor, name: str, build_positions: Tensor) -> Tensor:
     checked against the ``int32`` range, by its actual values and by the
     phantom index of its atom count, before it is cast.
     """
-    if idx.dtype == _IDX_DTYPE:
+    if idx.dtype == IDX_DTYPE:
         return idx
     if idx.dtype != torch.long:
         raise ValueError(
-            f"`{name}` must be a `{_IDX_DTYPE}` or `torch.long` tensor, but "
+            f"`{name}` must be a `{IDX_DTYPE}` or `torch.long` tensor, but "
             f"dtype is '{idx.dtype}'."
         )
 
     n_flat = math.prod(build_positions.shape[:-1])
     largest = max(n_flat, int(idx.max()) if idx.numel() > 0 else 0)
-    _check_index_range(largest)
-    return idx.to(_IDX_DTYPE)
+    check_index_range(largest)
+    return idx.to(IDX_DTYPE)
 
 
 def _molecular_shift(capacity: int, device: torch.device) -> Tensor:
@@ -494,7 +491,7 @@ def _molecular_shift(capacity: int, device: torch.device) -> Tensor:
     zero-stride view of one row: it reads like a full tensor but stores
     one row, instead of one per pair.
     """
-    zero_row = torch.zeros(1, 3, dtype=_SHIFT_DTYPE, device=device)
+    zero_row = torch.zeros(1, 3, dtype=SHIFT_DTYPE, device=device)
     return zero_row.expand(capacity, 3)
 
 
@@ -558,12 +555,12 @@ def estimate_neighborlist_memory(capacity: int, *, periodic: bool) -> int:
         raise ValueError(f"`capacity` must be >= 0, got {capacity}")
 
     if periodic:
-        return capacity * _PERIODIC_BYTES_PER_SLOT
-    return capacity * _MOLECULAR_BYTES_PER_SLOT
+        return capacity * PERIODIC_BYTES_PER_SLOT
+    return capacity * MOLECULAR_BYTES_PER_SLOT
 
 
 def _neighbor_list(
-    pairs: _Pairs,
+    pairs: FoundPairs,
     cutoff: float,
     skin: float,
     build_positions: Tensor,
@@ -581,10 +578,10 @@ def _neighbor_list(
     for :meth:`NeighborList.stale`; consumers receive it as a call-time
     argument instead (``tad_mctc.ncoord.common``).
     """
-    # A build produces `_IDX_DTYPE` throughout. Not cast here on purpose:
+    # A build produces `IDX_DTYPE` throughout. Not cast here on purpose:
     # that would hide a stage that built `int64` and keep its peak memory.
-    assert pairs.idx_i.dtype == _IDX_DTYPE == pairs.idx_j.dtype, (
-        f"a build must produce {_IDX_DTYPE} indices, got "
+    assert pairs.idx_i.dtype == IDX_DTYPE == pairs.idx_j.dtype, (
+        f"a build must produce {IDX_DTYPE} indices, got "
         f"{pairs.idx_i.dtype} and {pairs.idx_j.dtype}"
     )
     capacity = pairs.idx_i.shape[0]
@@ -604,15 +601,15 @@ def _neighbor_list(
         shift = _molecular_shift(capacity, pairs.idx_i.device)
     else:
         assert pairs.shift.shape == (capacity, 3), (
-            f"_Pairs.shift must have shape ({capacity}, 3), got "
+            f"FoundPairs.shift must have shape ({capacity}, 3), got "
             f"{tuple(pairs.shift.shape)}"
         )
-        if pairs.shift.dtype == _SHIFT_DTYPE:
+        if pairs.shift.dtype == SHIFT_DTYPE:
             shift = pairs.shift
         else:
             if npair > 0:
-                _check_shift_range(pairs.shift[:npair])
-            shift = pairs.shift.to(_SHIFT_DTYPE)
+                check_shift_range(pairs.shift[:npair])
+            shift = pairs.shift.to(SHIFT_DTYPE)
 
     return NeighborList.create(
         idx_i=pairs.idx_i,
@@ -640,7 +637,7 @@ def build_neighborlists(
     capacity: int | None = None,
     min_capacity: tuple[int, ...] = (),
     distance_kernel: SearchKernelName | None = None,
-    stage: StageHook = _no_stage_hook,
+    stage: StageHook = no_stage_hook,
 ) -> tuple[NeighborList, ...]:
     """
     Build one :class:`.NeighborList` per cutoff in ``cutoffs``, sharing a
@@ -744,7 +741,7 @@ def build_neighborlists(
         PyTorch returns an all-zero gradient for ``torch.compile(jacrev(f))``
         when ``f`` has any graph break; use ``grad``, or build outside.
     """
-    _check_search_arguments(cutoffs, skin, tile)
+    check_search_arguments(cutoffs, skin, tile)
     if min_capacity and len(min_capacity) != len(cutoffs):
         raise ValueError(
             f"{len(min_capacity)} least capacities given for "
@@ -758,10 +755,10 @@ def build_neighborlists(
     # The largest stored index is the phantom of the padded slots, the
     # flattened (batched) atom count, so one check covers every offset and
     # lookup table of the build.
-    _check_index_range(math.prod(structure.numbers.shape))
+    check_index_range(math.prod(structure.numbers.shape))
 
     thresholds = tuple(cutoff + skin for cutoff in cutoffs)
-    with outside_transforms(structure, vmap_error=_VMAP_BUILD_ERROR) as plain:
+    with outside_transforms(structure, vmap_error=VMAP_BUILD_ERROR) as plain:
         per_threshold_pairs, is_real = search_structure(
             plain,
             thresholds,
@@ -800,7 +797,7 @@ def build_neighborlist(
     capacity: int | None = None,
     min_capacity: int = 0,
     distance_kernel: SearchKernelName | None = None,
-    stage: StageHook = _no_stage_hook,
+    stage: StageHook = no_stage_hook,
 ) -> NeighborList:
     """
     Build a :class:`.NeighborList` for a single cutoff.
@@ -923,7 +920,7 @@ def split_by_system(
     slot = rank_in_groups(system, count)
     most = int(count.max().item())
     if capacity is None:
-        capacity = max(_bucket_capacity(most), min_capacity)
+        capacity = max(bucket_capacity(most), min_capacity)
     elif capacity < most:
         keep = slot < capacity
         system, slot, source = system[keep], slot[keep], source[keep]
@@ -933,7 +930,7 @@ def split_by_system(
         out[system, slot] = values
         return out
 
-    offset = (system * nat).to(_IDX_DTYPE)
+    offset = (system * nat).to(IDX_DTYPE)
     idx_i = scattered(nbl.idx_i.index_select(0, source) - offset, nat)
     idx_j = scattered(nbl.idx_j.index_select(0, source) - offset, nat)
     slots = torch.arange(capacity, device=device)
@@ -947,7 +944,7 @@ def split_by_system(
         if nbl.periodic_axes is not None:
             periodic_axes = nbl.periodic_axes.expand(n_system, 3).clone()
     else:
-        zero = torch.zeros(3, dtype=_SHIFT_DTYPE, device=device)
+        zero = torch.zeros(3, dtype=SHIFT_DTYPE, device=device)
         shift = zero.expand(n_system, capacity, 3)
 
     # The list of system 0 gives the layout, whose leaves are then replaced
