@@ -55,7 +55,8 @@ class ReaderFunction(Protocol[T_co]):
         fileobj: IO[Any],
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
-    ) -> T_co: ...
+    ) -> T_co:
+        """Read the structure or data in `fileobj`."""
 
 
 class FileReaderFunction(Protocol[T_co]):
@@ -69,7 +70,8 @@ class FileReaderFunction(Protocol[T_co]):
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
         **kwargs: Any,
-    ) -> T_co: ...
+    ) -> T_co:
+        """Open `filepath` and read the structure or data in it."""
 
 
 @contextmanager

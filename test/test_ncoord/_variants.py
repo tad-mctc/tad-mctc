@@ -36,6 +36,8 @@ from tad_mctc import ncoord
 from tad_mctc.ncoord import PRESETS
 from tad_mctc.ncoord.common import CNModel
 
+__all__ = ["PRESETS", "VARIANTS", "Variant"]
+
 _DISCOVERED_PRESETS = {
     name
     for name in ncoord.__all__

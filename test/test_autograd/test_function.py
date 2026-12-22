@@ -141,8 +141,7 @@ def test_abstract_and_conflicting_subclasses() -> None:
     with pytest.raises(NotImplementedError, match="must define `forward`"):
         AbstractBase.apply(torch.ones(2, **DD))
 
-    with pytest.raises(ValueError, match="generate_vmap_rule"):
-
+    def define_conflicting() -> type[CustomFunction]:
         class Conflicting(CustomFunction):
             generate_vmap_rule = True
 
@@ -154,6 +153,11 @@ def test_abstract_and_conflicting_subclasses() -> None:
             def vmap(info: Any, in_dims: Any, x: Tensor) -> tuple[Tensor, int]:
                 del info, in_dims
                 return x, 0
+
+        return Conflicting
+
+    with pytest.raises(ValueError, match="generate_vmap_rule"):
+        define_conflicting()
 
 
 def test_nested_forward_mode_automatic_and_idempotent() -> None:

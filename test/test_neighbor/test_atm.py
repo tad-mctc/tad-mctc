@@ -27,6 +27,7 @@ import torch
 from torch import autograd, func
 
 from tad_mctc.io.structure import Structure, pack_structures
+from tad_mctc.neighbor import atm as _atm
 from tad_mctc.neighbor._backends import atm_backend as _atm_backend
 from tad_mctc.neighbor._backends import native_atm as _native_atm
 from tad_mctc.neighbor._backends.atm_backend import ATMBackend, ATMSums
@@ -500,8 +501,6 @@ def test_tile_atm_unmaterialized_forward_ad_and_legacy_vmap(
     ``forward_ad.dual_level()`` and legacy ``VmapMode`` (including when
     forward ran through a custom backend without populating ``_lazy_triples``).
     """
-    import tad_mctc.neighbor.atm as atm_mod
-
     cutoff = 6.0
     pos = _random_positions(12, seed=7)
     s = hydrogens(pos)
@@ -567,7 +566,7 @@ def test_tile_atm_unmaterialized_forward_ad_and_legacy_vmap(
 
     backend = _NoLazyBackend()
     monkeypatch.setattr(
-        atm_mod,
+        _atm,
         "_select_backend",
         lambda idx, *_facs: None if idx is tiles_ref else backend,
     )

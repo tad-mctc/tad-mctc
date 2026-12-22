@@ -194,7 +194,8 @@ class _BuiltinTable(Protocol):
         self,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
-    ) -> torch.Tensor: ...
+    ) -> torch.Tensor:
+        """The table on `device` with `dtype`."""
 
 
 _ALL_TABLES: list[tuple[_BuiltinTable, torch.dtype, str]] = [

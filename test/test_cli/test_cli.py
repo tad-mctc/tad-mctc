@@ -647,9 +647,9 @@ def test_timings_stage_ends_live_line_on_exception() -> None:
     buf = io.StringIO()
     timings = Timings(True, stream=buf)
 
-    with pytest.raises(RuntimeError, match="boom"):
+    with pytest.raises(ValueError, match="boom"):
         with timings.stage("failing step"):
-            raise RuntimeError("boom")
+            int("boom")
 
     assert buf.getvalue().endswith("\n")
     assert timings.entries == ()
