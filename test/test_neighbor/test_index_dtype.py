@@ -235,8 +235,8 @@ def test_several_chunks_give_the_same_result(
     nbl = build_neighborlist(st, cutoff=cn_d3.cutoff)
     one_chunk = cn_d3(st, pairs=nbl)
 
-    set_chunk_size(monkeypatch, 1000)
-    assert nbl.idx_i.shape[0] > 3000
+    set_chunk_size(monkeypatch, 50)
+    assert int(nbl.mask.sum()) > 100, "test needs pairs in several chunks"
     many = cn_d3(st, pairs=nbl)
 
     assert torch.allclose(one_chunk, many, rtol=1e-13, atol=1e-13)
@@ -393,7 +393,7 @@ def test_batched_cells_with_offsets_stay_int32(
     batch = pack_structures(cells)
     nat = batch.numbers.shape[-1]
 
-    nbl = build_neighborlist(batch, cutoff=4.0, skin=0.5)
+    nbl = build_neighborlist(batch, cutoff=4.0, skin=0.5, min_capacity=100)
 
     assert nbl.idx_i.dtype == torch.int32
     assert nbl.idx_j.dtype == torch.int32

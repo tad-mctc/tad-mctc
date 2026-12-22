@@ -44,6 +44,7 @@ from tad_mctc.neighbor._backends import native as _native
 from tad_mctc.neighbor._backends import native_atm as _native_atm
 from tad_mctc.neighbor._backends import native_flags as _native_flags
 from tad_mctc.neighbor._backends.native import _NativeLoader, _Probe
+from tad_mctc.neighbor._index import bucket_capacity
 from tad_mctc.neighbor._pair_filter import Padding, filter_tile_pairs
 from tad_mctc.neighbor._tiles import Tiles, tile_pairs
 from tad_mctc.neighbor.list import build_neighborlist, build_neighborlists
@@ -668,7 +669,7 @@ def test_padded_output_matches_python_path(
         assert torch.equal(native.idx_i[:n_kept], unpadded.idx_i[:n_kept])
         assert bool((native.idx_i[n_kept:] == 300).all())
         if capacity is None:
-            rounded = -(-native.n_found // 4096) * 4096
+            rounded = bucket_capacity(native.n_found)
             floor = minimum[k] if minimum else 0
             assert native.idx_i.shape[0] == max(rounded, floor)
         else:

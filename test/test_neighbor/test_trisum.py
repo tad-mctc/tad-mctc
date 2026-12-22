@@ -629,6 +629,41 @@ def test_compile(kind: str, device: str) -> None:
         _close(a, c)
 
 
+@requires_compile
+@pytest.mark.parametrize("kind", ["triangles", "tile_triangles"])
+def test_compiled_graph_is_shared_by_index_sizes(kind: str) -> None:
+    """One symbolic graph serves every index size after the first."""
+    from torch._dynamo.testing import CompileCounter
+
+    s = hydrogens(_random_positions(40, seed=1))
+    weights = torch.linspace(0.5, 1.5, 40, **DD64)
+
+    def product(sides: Any, vertices: Any, params: Any) -> Tensor:
+        del sides, params
+        (w1,), (w2,), (w3,) = vertices
+        return w1 * w2 * w3
+
+    def energy(index: Triangles | TileTriangles, w: Tensor) -> Tensor:
+        return triangle_sum(index, product, point=(w,))
+
+    counter = CompileCounter()
+    compiled = torch.compile(energy, backend=counter, fullgraph=True)
+    sizes = set()
+    for cutoff in (2.0, 3.0, 4.0, 5.0):
+        index: Triangles | TileTriangles
+        if kind == "triangles":
+            index = Triangles.build(build_neighborlist(s, cutoff))
+            sizes.add(index.capacity)
+        else:
+            index = TileTriangles.build(s, cutoff).materialize_triples()
+            assert index.triples is not None
+            sizes.add(index.triples.ab.shape[0])
+        _close(compiled(index, weights), energy(index, weights))
+
+    assert len(sizes) == 4, "test needs an index of another size each time"
+    assert counter.frame_count == 2
+
+
 @pytest.mark.cuda
 def test_memory_at_second_order() -> None:
     """On a GPU, the second order needs about one chunk, not the triangles."""

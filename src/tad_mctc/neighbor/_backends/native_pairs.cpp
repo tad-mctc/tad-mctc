@@ -694,16 +694,18 @@ class NoSpinningAfterRegions {
 };
 
 // Number of slots of a padded output holding `n_found` pairs: `capacity`
-// if fixed, otherwise `n_found` rounded up to a multiple of `bucket`, but
-// at least `minimum`. The same rule as `_capacity_for` in `_pair_filter.py`.
+// if fixed, otherwise `n_found` rounded up to a sixteenth of its power of
+// two, but at least `minimum`. The same rule as `_capacity_for` in
+// `_pair_filter.py`.
 int64_t capacity_for(
   int64_t n_found,
   std::optional<int64_t> capacity,
-  int64_t bucket,
   int64_t minimum
 ) {
   if (capacity.has_value()) { return *capacity; }
-  return std::max((n_found + bucket - 1) / bucket * bucket, minimum);
+  int64_t step = 1;
+  while (n_found / step >= 32) { step *= 2; }
+  return std::max((n_found + step - 1) / step * step, minimum);
 }
 
 // Both passes, templated on the positions' scalar type. A function of its
@@ -724,7 +726,6 @@ std::vector<SearchResult> search_pairs(
   const torch::Tensor *shift_c,
   std::optional<int64_t> pad_value,
   std::optional<int64_t> capacity,
-  int64_t capacity_bucket,
   const std::vector<int64_t> &min_capacity
 ) {
   const NoSpinningAfterRegions no_spinning;
@@ -777,7 +778,6 @@ std::vector<SearchResult> search_pairs(
                              ? capacity_for(
                                  n_found[k],
                                  capacity,
-                                 capacity_bucket,
                                  min_capacity.empty() ? 0 : min_capacity[k]
                                )
                              : n_found[k];
@@ -1466,7 +1466,6 @@ std::vector<SearchResult> atom_pairs_within_thresholds_cpu(
   std::vector<double> thresholds_sq,
   std::optional<int64_t> pad_value,
   std::optional<int64_t> capacity,
-  int64_t capacity_bucket,
   std::optional<torch::Tensor> owner,
   std::optional<torch::Tensor> shift,
   std::vector<int64_t> min_capacity
@@ -1488,7 +1487,6 @@ std::vector<SearchResult> atom_pairs_within_thresholds_cpu(
   TORCH_CHECK(
     index.sizes() == valid.sizes(), "index and valid must have the same shape"
   );
-  TORCH_CHECK(capacity_bucket >= 1, "capacity_bucket must be positive");
   TORCH_CHECK(!thresholds_sq.empty(), "at least one threshold is required");
   TORCH_CHECK(
     owner.has_value() == shift.has_value(),
@@ -1565,7 +1563,6 @@ std::vector<SearchResult> atom_pairs_within_thresholds_cpu(
         shift_ptr,
         pad_value,
         capacity,
-        capacity_bucket,
         min_capacity
       );
     }
@@ -1820,7 +1817,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::arg("thresholds_sq"),
     py::arg("pad_value") = py::none(),
     py::arg("capacity") = py::none(),
-    py::arg("capacity_bucket") = 1,
     py::arg("owner") = py::none(),
     py::arg("shift") = py::none(),
     py::arg("min_capacity") = std::vector<int64_t>{}

@@ -255,7 +255,9 @@ def _walk_csr(
         else spec.capacity
     )
     # An empty walk still evaluates `fn` once, for the shapes of its outputs.
-    starts = range(0, limit, spec.chunk) if limit else [0]
+    # No `range` for a single chunk: under `torch.compile`, it would fix the
+    # capacity as a constant and recompile for every new index size.
+    starts = range(0, limit, spec.chunk) if limit > spec.chunk else [0]
     initialized = False
     for start in starts:
         size = min(spec.chunk, limit - start)
@@ -344,8 +346,9 @@ def _walk_tiles(
         torch.cat([v, v.new_ones((1, *v.shape[1:]))], dim=0) for v in point
     )
 
+    # No `range` for a single chunk, as in `_walk_csr`.
     limit = spec.capacity
-    starts = range(0, limit, spec.chunk) if limit else [0]
+    starts = range(0, limit, spec.chunk) if limit > spec.chunk else [0]
     for start in starts:
         stop = min(start + spec.chunk, limit)
         ab_i = gather_index(index.ab[start:stop])

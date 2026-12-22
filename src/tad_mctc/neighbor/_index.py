@@ -53,7 +53,6 @@ if TYPE_CHECKING:
     from ..io.structure import Structure
 
 __all__ = [
-    "CAPACITY_BUCKET",
     "IDX_DTYPE",
     "IDX_MAX",
     "MOLECULAR_BYTES_PER_SLOT",
@@ -94,11 +93,6 @@ SEARCH_KERNELS: tuple[SearchKernelName, ...] = (
     "baddbmm",
     "broadcast",
 )
-
-# Pair counts are rounded up to a multiple of this many slots, so that a
-# trajectory whose pair count wobbles from step to step reuses one
-# compiled graph instead of recompiling on every rebuild.
-CAPACITY_BUCKET = 4096
 
 # Dtype in which atom and pair indices are stored (`int32`, 4 B per index
 # instead of 8, taking a molecular list from 17 to 9 bytes per capacity slot).
@@ -172,8 +166,13 @@ def no_stage_hook(label: str) -> contextlib.AbstractContextManager[None]:
 
 
 def bucket_capacity(n: int) -> int:
-    """`n` rounded up to a sixteenth of its power of two, so that a count
-    that varies by a few percent between rebuilds keeps its capacity."""
+    """
+    Round a count up to a sixteenth of its power of two.
+
+    A count that varies by a few percent between rebuilds thereby mostly keeps
+    its capacity, whatever the size of the system, at no more than a sixteenth
+    of padding. ``native_pairs.cpp`` applies the same rule.
+    """
     step = max(1, 1 << max(0, n.bit_length() - 5))
     return -(-n // step) * step
 

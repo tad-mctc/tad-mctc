@@ -31,6 +31,7 @@ from torch.func import vmap
 from tad_mctc.io.structure import Structure
 from tad_mctc.ncoord.common import sum_over_neighborlist as ncoord_sum
 from tad_mctc.neighbor import (
+    NeighborList,
     PairGeometry,
     build_neighborlist,
     gather_rows,
@@ -179,6 +180,36 @@ def test_pair_geometry_with_phantom_and_sum(kind: str) -> None:
     torch.testing.assert_close(
         compiled, energy_ref(pos), rtol=1e-12, atol=1e-12
     )
+
+
+@requires_compile
+def test_compiled_graph_is_shared_by_list_sizes() -> None:
+    """One symbolic graph serves every capacity after the first: a rebuilt
+    list of another size does not recompile the pair sum."""
+    from torch._dynamo.testing import CompileCounter
+
+    structure = load_structure("mb16_43", "01", DD_DOUBLE)
+    npair = int(build_neighborlist(structure, cutoff=5.0).mask.sum())
+
+    def energy(positions: Tensor, nbl: NeighborList) -> Tensor:
+        geom = PairGeometry.from_positions(positions, pad_phantom=True)
+        return sum_over_neighborlist(
+            nbl, partial(_exp_pair_energy, geom), positions
+        )
+
+    counter = CompileCounter()
+    compiled = torch.compile(energy, backend=counter, fullgraph=True)
+    for extra in (0, 5, 40, 300, 5000):
+        nbl = build_neighborlist(structure, cutoff=5.0, capacity=npair + extra)
+        torch.testing.assert_close(
+            compiled(structure.positions, nbl),
+            energy(structure.positions, nbl),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+    # the first size is compiled as a constant, the second one symbolically
+    assert counter.frame_count == 2
 
 
 def test_pair_geometry_validation_and_reexport() -> None:

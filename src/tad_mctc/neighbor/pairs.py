@@ -487,8 +487,6 @@ def sum_over_neighborlist(
 
     total_atoms = positions.shape[0]
 
-    # `capacity` is a plain Python int (a tensor's shape is always static),
-    # so the chunk loop has a fixed trip count under tracing.
     capacity = nbl.idx_i.shape[0]
     chunk = _chunk_size(positions, capacity=capacity, mode=mode)
 
@@ -497,7 +495,11 @@ def sum_over_neighborlist(
 
     # At least one chunk, empty for a list without pairs, so that the result
     # is still part of the graph of `positions` (with a zero gradient).
-    for start in range(0, max(capacity, 1), chunk):
+    # A `range` over the capacity would fix it as a constant under
+    # `torch.compile`, which then recompiles for every new list size. Without
+    # one, a single chunk leaves it symbolic, and one graph serves all sizes.
+    starts = range(0, capacity, chunk) if capacity > chunk else [0]
+    for start in starts:
         stop = min(start + chunk, capacity)
 
         # The list stores `int32`. From PyTorch 2.8 the slices are used as

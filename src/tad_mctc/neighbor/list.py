@@ -689,7 +689,9 @@ def build_neighborlists(
         Extra radius searched beyond each cutoff.
     capacity : int | None, optional
         Fixed capacity for every returned list. ``None`` (default) rounds
-        each list's own pair count up to a multiple of 4096 instead.
+        each list's own pair count up to a sixteenth of its power of two
+        instead, so that it mostly keeps its value while the count varies by
+        a few percent.
     min_capacity : tuple[int, ...], optional
         The least capacity of each list, one per entry of ``cutoffs``, where
         ``capacity`` is not fixed: its pair count is rounded up as without,
@@ -819,7 +821,7 @@ def build_neighborlist(
         Extra radius searched beyond ``cutoff``.
     capacity : int | None, optional
         Fixed capacity. ``None`` (default) rounds the pair count up to a
-        multiple of 4096 instead.
+        sixteenth of its power of two instead.
     min_capacity : int, optional
         The least capacity where it is not fixed, see
         :func:`build_neighborlists`. Defaults to zero.

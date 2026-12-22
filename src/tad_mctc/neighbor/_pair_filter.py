@@ -54,12 +54,12 @@ from ..typing import Tensor
 from ._backends import native as _native
 from ._backends import triton as _triton
 from ._index import (
-    CAPACITY_BUCKET,
     IDX_DTYPE,
     SEARCH_KERNELS,
     SHIFT_DTYPE,
     SearchKernelName,
     StageHook,
+    bucket_capacity,
     check_shift_range,
     no_stage_hook,
     squared_threshold,
@@ -80,8 +80,8 @@ _DistanceFn = Callable[[Tensor, Tensor], Tensor]
 class Padding(NamedTuple):
     """
     How to pad the pairs of one or more threshold lists: to ``capacity``
-    slots (``None``: the pair count rounded up to a multiple of
-    :data:`CAPACITY_BUCKET`, but to at least ``min_capacity[k]`` when
+    slots (``None``: the pair count rounded up by
+    :func:`.bucket_capacity`, but to at least ``min_capacity[k]`` when
     given), with ``value``, the phantom atom index, in every padded slot.
     """
 
@@ -147,13 +147,13 @@ class PairFilter:
 def _capacity_for(n_found: int, capacity: int | None, minimum: int = 0) -> int:
     """
     Number of slots of a padded list that holds ``n_found`` pairs:
-    ``capacity`` if fixed, otherwise ``n_found`` rounded up to a multiple
-    of :data:`CAPACITY_BUCKET`, but at least ``minimum``.
+    ``capacity`` if fixed, otherwise ``n_found`` rounded up by
+    :func:`.bucket_capacity`, but at least ``minimum``.
     ``native_pairs.cpp`` applies the same rule.
     """
     if capacity is not None:
         return capacity
-    return max(-(-n_found // CAPACITY_BUCKET) * CAPACITY_BUCKET, minimum)
+    return max(bucket_capacity(n_found), minimum)
 
 
 def join_pairs(
@@ -356,7 +356,6 @@ def _make_native_filter(module: Any) -> PairFilter:
                 thresholds_sq,
                 pad_value=pad_value,
                 capacity=capacity,
-                capacity_bucket=CAPACITY_BUCKET,
                 owner=owner,
                 shift=shift,
                 min_capacity=min_capacity,

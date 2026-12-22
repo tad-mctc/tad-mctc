@@ -256,9 +256,12 @@ def test_padding_targets_the_phantom_row(dtype: torch.dtype) -> None:
     positions = torch.randn(30, 3, **dd) * 6.0
     nat = positions.shape[0]
 
-    nbl = build_neighborlist(hydrogens(positions), cutoff=3.0, tile=8)
+    nbl = build_neighborlist(
+        hydrogens(positions), cutoff=3.0, tile=8, min_capacity=500
+    )
     padded = ~nbl.mask
 
+    assert bool(padded.any()), "test needs a list with padded slots"
     assert bool((nbl.idx_i[padded] == nat).all())
     assert bool((nbl.idx_j[padded] == nat).all())
     assert bool((nbl.idx_i[nbl.mask] != nat).all())
@@ -1445,6 +1448,7 @@ def test_periodic_padding_targets_the_phantom_row() -> None:
         hydrogens(positions, lattice=lattice, periodic=periodic),
         cutoff=6.0,
         tile=4,
+        min_capacity=2000,
     )
     padded = ~nbl.mask
 
