@@ -326,6 +326,14 @@ def test_table_max_z_and_bounds_check() -> None:
             )
 
 
+@pytest.mark.parametrize("table", [radii.COV_D3, radii.VDW_PAIRWISE, r4r2.R4R2])
+def test_tables_follow_the_default_device(table: TableFunction) -> None:
+    """Without a `device`, a table is on PyTorch's default device, whether it
+    is built from a list or from a tensor made at import time."""
+    with torch.device("meta"):
+        assert table(dtype=torch.double).device.type == "meta"
+
+
 def test_lookup_table_and_bond_length_on_meta_device() -> None:
     """``lookup_table`` and ``guess_bond_length`` skip eager host-sync bounds
     checks on ``meta`` tensors."""

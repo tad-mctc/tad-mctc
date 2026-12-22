@@ -366,7 +366,8 @@ def read_turbomole_energy_fileobj(
     device : :class:`torch.device` | None, optional
         Device to store the tensor on. Defaults to `None`.
     dtype : :class:`torch.dtype` | None, optional
-        Floating point data type of the tensor. Defaults to `None`.
+        Floating point data type of the tensor. Defaults to `None`, which
+        resolves to ``torch.double``.
 
     Returns
     -------
@@ -390,7 +391,8 @@ def read_turbomole_energy_fileobj(
     if len(energy_line) != 4:
         raise FormatErrorTM(f"File '{fileobj}' is not in Turbomole format.")
 
-    return torch.tensor(float(energy_line[1]), device=device, dtype=dtype)
+    dd, _ = resolve_dd(device, dtype, torch.long)
+    return torch.tensor(float(energy_line[1]), **dd)
 
 
 read_turbomole_energy = create_path_reader(read_turbomole_energy_fileobj)

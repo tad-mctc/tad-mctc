@@ -70,3 +70,12 @@ def test_read_engrad(dtype: torch.dtype, file: str) -> None:
 
     torch.testing.assert_close(e, ref_e, atol=1e-12, rtol=1e-6)
     torch.testing.assert_close(g, ref_g, atol=1e-12, rtol=1e-6)
+
+
+def test_read_engrad_defaults_to_double() -> None:
+    """Without a `dtype`, the values are double, like all structures read."""
+    p = Path(__file__).parent.resolve() / "output" / "orca.engrad"
+    e, g = read.read_orca_engrad(p)
+
+    assert e.dtype == g.dtype == torch.double
+    assert e.item() == -17.271065945172

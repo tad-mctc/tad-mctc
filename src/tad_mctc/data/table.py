@@ -36,7 +36,7 @@ from ..autograd.checks import in_transform
 from ..autograd.unwrap import unwrap_primal, without_transforms
 from ..convert.pytorch import normalize_device
 from ..tools import is_compiling
-from ..typing import Tensor
+from ..typing import Tensor, get_default_device
 
 __all__ = ["TableFunction", "lookup_table", "resolve_table", "table_max_z"]
 
@@ -112,6 +112,9 @@ def build_table(
     """
     resolved_dtype = default_dtype if dtype is None else dtype
     if isinstance(values, Tensor):
+        # `Tensor.to(device=None)` keeps the device of `values`.
+        if device is None:
+            device = get_default_device()
         return values.to(device=device, dtype=resolved_dtype, copy=True)
     return torch.tensor(
         values, dtype=resolved_dtype, device=device, requires_grad=False

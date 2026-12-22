@@ -330,3 +330,12 @@ def test_read_turbomole_energy(dtype: torch.dtype, file: str) -> None:
 
     ref = torch.tensor(-291.856093690170, **dd)
     torch.testing.assert_close(e, ref, atol=1e-12, rtol=1e-6)
+
+
+def test_read_turbomole_energy_defaults_to_double() -> None:
+    """Without a `dtype`, the energy is double, like all structures read."""
+    p = Path(__file__).parent.resolve() / "output" / "energy"
+    e = read.read_turbomole_energy(p)
+
+    assert e.dtype == torch.double
+    assert e.item() == -291.856093690170
