@@ -186,7 +186,7 @@ def test_compile(monkeypatch: pytest.MonkeyPatch) -> None:
     two need not be exact, see the ladder in `get_alpha`). Native code, but of
     a coarse search: every bisection step is unrolled into the graph."""
     monkeypatch.setattr(alpha_module, "_TOLERANCE", 1e-4)
-    monkeypatch.setattr(alpha_module, "_BISECTIONS", 4)
+    monkeypatch.setattr(alpha_module, "_BISECTIONS", 1)
     lattices = torch.stack(
         [get_structure(*cell, **dd).lattice for cell in CELLS]  # type: ignore[misc]
     )

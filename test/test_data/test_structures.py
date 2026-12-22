@@ -246,14 +246,22 @@ def test_mstore_lazy_attr_not_shadowed_by_get_structure() -> None:
             "assert 'tad_mctc.data.structures.mstore.ice10' not in __import__('sys').modules\n"
         ),
     ]
-    for script in cases:
-        res = subprocess.run(
-            [sys.executable, "-c", script],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert res.returncode == 0, res.stderr
+    # One interpreter for all orders (importing PyTorch takes over a second);
+    # before each, the package is unloaded.
+    script = (
+        "import sys\n"
+        f"for case in {cases!r}:\n"
+        "    for mod in [m for m in sys.modules if m.startswith('tad_mctc')]:\n"
+        "        del sys.modules[mod]\n"
+        "    exec(case, {})\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
 
 
 def test_structure_normalizes_mstore_integer_charge() -> None:

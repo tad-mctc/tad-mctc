@@ -268,28 +268,10 @@ def test_probe_triton_handles_missing_package_headers_and_compiler(
 def test_cpu_import_and_eval_do_not_probe_or_load_triton_backends() -> None:
     """Importing `_backends.triton`, `cn_d4`, and running CPU neighbor-list
     and ATM paths never probe or import Triton backends."""
-    # 1. Importing the Triton leaf probe alone does not import `triton`.
-    probe_only = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys; "
-                "from tad_mctc.neighbor._backends import triton as _t; "
-                "assert 'triton' not in sys.modules; "
-                "info = _t.is_available.cache_info(); "
-                "assert info.hits == 0 and info.misses == 0"
-            ),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert probe_only.returncode == 0
-
-    # 2. Importing `cn_d4` and running CPU `build_neighborlist` / `atm_energy`
-    #    never probes `_backends.triton`, never imports Triton backend modules,
-    #    and never imports `triton` from `tad_mctc`.
+    # One fresh interpreter: first the import of the Triton leaf probe alone,
+    # which does not import `triton`; then `cn_d4` and the CPU paths, which
+    # never probe it, never import the Triton backend modules, and never
+    # import `triton` from `tad_mctc`.
     cpu_script = """
 import builtins, sys, traceback
 tad_triton_imports = []
@@ -306,9 +288,13 @@ def watch(name, *args, **kwargs):
 builtins.__import__ = watch
 
 import torch
+from tad_mctc.neighbor._backends import triton as _t
+assert "triton" not in sys.modules
+info = _t.is_available.cache_info()
+assert info.hits == 0 and info.misses == 0, info
+
 from tad_mctc.io.structure import Structure
 from tad_mctc.ncoord import cn_d4
-from tad_mctc.neighbor._backends import triton as _t
 from tad_mctc.neighbor.atm import atm_energy
 from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.neighbor.tile_triangles import TileTriangles

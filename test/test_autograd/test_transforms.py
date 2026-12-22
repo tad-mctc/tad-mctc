@@ -88,6 +88,7 @@ from tad_mctc.typing import DD, Callable, Tensor
 
 from ..conftest import DEVICE
 from ..utils import (
+    TRACE_BACKEND,
     compile_fullgraph,
     jacfwd,
     jacrev,
@@ -170,14 +171,14 @@ def _assert_fd(f: Callable[[Tensor], Tensor], x: Tensor) -> None:
 def _assert_compile(f: Callable[..., Tensor], *args: Tensor) -> None:
     """Compiled value equals eager value, ``fullgraph=True``."""
     torch._dynamo.reset()
-    compiled = run_compiled_or_skip(f, *args)
+    compiled = run_compiled_or_skip(f, *args, backend=TRACE_BACKEND)
     assert torch.allclose(compiled, f(*args), atol=1e-10, rtol=1e-10)
 
 
 def _assert_compile_jacrev(f: Callable[..., Tensor], *args: Tensor) -> None:
     """``torch.compile(jacrev(f))`` equals eager ``jacrev(f)``."""
     torch._dynamo.reset()
-    compiled = run_compiled_or_skip(jacrev(f), *args)
+    compiled = run_compiled_or_skip(jacrev(f), *args, backend=TRACE_BACKEND)
     assert torch.allclose(compiled, jacrev(f)(*args), atol=1e-8, rtol=1e-8)
 
 
