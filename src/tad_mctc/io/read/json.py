@@ -96,53 +96,21 @@ def read_json_fileobj(
         The file is not valid JSON or fails the matched schema reader.
     """
     data = load_json(fileobj, FormatError)
+    keys = set(data) if isinstance(data, dict) else set()
 
     # QCSchema JSON uses "schema_name" and "schema_version" keys -- checked
     # first to match mctc-lib's own precedence (json.F90) for the case
     # where an object carries keys identifying more than one schema.
-    if isinstance(data, dict) and (
-        "schema_name" in data or "schema_version" in data
-    ):
-        from .qcschema import read_qcschema_from_dict
+    if keys & {"schema_name", "schema_version"}:
+        from .qcschema import read_qcschema_from_dict as read_from_dict
+    elif keys & {"@module", "@class"}:
+        from .pymatgen import read_pymatgen_from_dict as read_from_dict
+    elif keys & {"chemicalJson", "chemical json"}:
+        from .cjson import read_cjson_from_dict as read_from_dict
+    else:
+        from .qcschema import read_qcschema_from_dict as read_from_dict
 
-        return read_qcschema_from_dict(
-            data,
-            fileobj,
-            device=device,
-            dtype=dtype,
-            dtype_int=dtype_int,
-            **kwargs,
-        )
-
-    if isinstance(data, dict) and ("@module" in data or "@class" in data):
-        from .pymatgen import read_pymatgen_from_dict
-
-        return read_pymatgen_from_dict(
-            data,
-            fileobj,
-            device=device,
-            dtype=dtype,
-            dtype_int=dtype_int,
-            **kwargs,
-        )
-
-    if isinstance(data, dict) and (
-        "chemicalJson" in data or "chemical json" in data
-    ):
-        from .cjson import read_cjson_from_dict
-
-        return read_cjson_from_dict(
-            data,
-            fileobj,
-            device=device,
-            dtype=dtype,
-            dtype_int=dtype_int,
-            **kwargs,
-        )
-
-    from .qcschema import read_qcschema_from_dict
-
-    return read_qcschema_from_dict(
+    return read_from_dict(
         data,
         fileobj,
         device=device,

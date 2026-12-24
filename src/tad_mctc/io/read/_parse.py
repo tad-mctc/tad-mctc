@@ -19,13 +19,15 @@ I/O Read: Parser Primitives (internal)
 ======================================
 
 Small parsing helpers shared across structure readers (element-symbol
-resolution, line reading with format-specific EOF errors, and JSON loading
-and type predicates). Not part of the public API.
+resolution, unpaired electrons from a multiplicity, line reading with
+format-specific EOF errors, and JSON loading and type predicates). Not part of
+the public API.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterator
 from numbers import Real
 from typing import IO, Any
@@ -79,6 +81,40 @@ def parse_symbol(
     raise error_cls(
         f"Cannot map symbol {symbol!r} to an atomic number in '{fileobj}'."
     )
+
+
+def unpaired_electrons(
+    multiplicity: int, fileobj: IO[Any], error_cls: type[Exception]
+) -> int:
+    """
+    Number of unpaired electrons of a spin multiplicity.
+
+    Parameters
+    ----------
+    multiplicity : int
+        Spin multiplicity, e.g. 1 for a singlet.
+    fileobj : IO[Any]
+        The file-like object that is read (only for error messages).
+    error_cls : type[Exception]
+        Exception raised for an impossible multiplicity.
+
+    Returns
+    -------
+    int
+        The number of unpaired electrons.
+
+    Raises
+    ------
+    error_cls
+        The multiplicity is smaller than one.
+    """
+    if multiplicity < 1:
+        raise error_cls(
+            f"Invalid spin multiplicity {multiplicity} in '{fileobj}': "
+            "expected an integer >= 1."
+        )
+
+    return multiplicity - 1
 
 
 def next_line(
@@ -190,3 +226,53 @@ def is_json_int(value: Any) -> bool:
         ``True`` for an integer.
     """
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def json_charge_and_uhf(
+    charge: Any,
+    multiplicity: Any,
+    fileobj: IO[Any],
+    error_cls: type[Exception],
+) -> tuple[float | None, int | None]:
+    """
+    Check the total charge and convert the spin multiplicity of a JSON file.
+
+    Parameters
+    ----------
+    charge, multiplicity : Any
+        Parsed JSON values, ``None`` for one that the file does not have.
+    fileobj : IO[Any]
+        The file-like object that is read (only for error messages).
+    error_cls : type[Exception]
+        Exception raised for an invalid value.
+
+    Returns
+    -------
+    tuple[float | None, int | None]
+        The charge and the number of unpaired electrons, ``None`` for one that
+        the file does not have.
+
+    Raises
+    ------
+    error_cls
+        The charge is not a finite number, or the multiplicity is not a
+        positive integer.
+    """
+    if charge is not None and not (
+        is_json_number(charge) and math.isfinite(charge)
+    ):
+        raise error_cls(
+            f"Invalid charge {charge!r} in '{fileobj}': expected a number."
+        )
+
+    if multiplicity is None:
+        return charge, None
+
+    # JSON does not distinguish 3 from 3.0.
+    if not is_json_number(multiplicity) or not float(multiplicity).is_integer():
+        raise error_cls(
+            f"Invalid spin multiplicity {multiplicity!r} in '{fileobj}': "
+            "expected an integer >= 1."
+        )
+
+    return charge, unpaired_electrons(int(multiplicity), fileobj, error_cls)

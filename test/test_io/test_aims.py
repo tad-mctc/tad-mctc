@@ -313,6 +313,8 @@ def test_read_fail_notfound() -> None:
             "lattice_vector 0.0 0.0 1.0\n"
             "atom 0.0 0.0 0.0 C\n"
         ),
+        # lattice vector with a single component
+        "lattice_vector 5.0\natom 0.0 0.0 0.0 C\n",
         # more than three lattice vectors
         (
             "lattice_vector 1.0 0.0 0.0\n"
@@ -334,6 +336,7 @@ def test_read_fail_notfound() -> None:
         "unknown-element",
         "unexpected-keyword",
         "malformed-lattice-vector",
+        "short-lattice-vector",
         "too-many-lattice-vectors",
         "no-atoms",
         "malformed-coordinate",

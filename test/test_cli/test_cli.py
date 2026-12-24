@@ -270,6 +270,45 @@ def test_non_integer_omp_is_a_usage_error(
     assert "invalid int value: 'many'" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    "content, message",
+    [
+        (None, "does not exist"),
+        (b"", "No valid data"),
+        (b"\xff\xfe", "can't decode"),
+        (b"2\n\nH 0 0 0\n", "declared number of atoms"),
+        (b"2\n\nH 0 0 0\nH 0 0 0.01\n", "Too close"),
+        (b"2\n\nH 0 0 0\nH 0 0 nan\n", "finite positions"),
+    ],
+    ids=["missing", "empty", "binary", "malformed", "fused-atoms", "nan"],
+)
+def test_unreadable_structure_is_an_error(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    content: bytes | None,
+    message: str,
+) -> None:
+    """A structure that cannot be read, or that is impossible, gives a message
+    and not a traceback."""
+    structure = tmp_path / "mol.xyz"
+    if content is not None:
+        structure.write_bytes(content)
+
+    assert main([str(structure), "--coldfusion-check"]) == 1
+    assert message in capsys.readouterr().err
+
+
+def test_unknown_file_type_is_a_usage_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The file type is checked together with the other arguments."""
+    with pytest.raises(SystemExit) as exc:
+        main(["mol.unknown"])
+
+    assert exc.value.code == 2
+    assert "Unknown filetype 'unknown'" in capsys.readouterr().err
+
+
 def test_nlist_only_cannot_be_combined_with_a_dense_run(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -374,11 +413,12 @@ def test_render_report_omits_unset_charge_and_uhf() -> None:
 
 
 def test_render_report_lists_charge_and_uhf_of_every_frame() -> None:
+    """A value that all frames share is printed only once."""
     structure = Structure(
         numbers=torch.tensor([[2, 0], [1, 1]]),
         positions=torch.zeros(2, 2, 3),
-        charge=torch.tensor([0.0, 1.0]),
-        uhf=torch.tensor([0.0, 2.0]),
+        charge=torch.tensor([0.0, 0.5]),
+        uhf=torch.tensor([1, 1]),
     )
     report = RunReport(
         source="frames.xyz", cn_name="cn_d3", structure=structure
@@ -388,8 +428,8 @@ def test_render_report_lists_charge_and_uhf_of_every_frame() -> None:
     render_report(report, stream=buf)
     out = buf.getvalue()
 
-    assert "charge    0 1" in out
-    assert "uhf       0 2" in out
+    assert "charge    0 0.5\n" in out
+    assert "uhf       1\n" in out
 
 
 @pytest.mark.parametrize(

@@ -24,6 +24,11 @@ See https://www.vasp.at/wiki/index.php/POSCAR. Mirrors mctc-lib's
 
 A POSCAR always carries a unit cell, so the returned structure is always
 periodic along all three axes, as in mctc-lib's ``new_structure``.
+
+Two parts of the format go beyond mctc-lib, which knows a single scaling factor
+and plain element symbols: a negative factor is the volume of the cell, three
+factors scale the x, y and z components, and VASP writes the name or hash of the
+pseudopotential after the element (``K_sv``, ``C/1f3a22``).
 """
 
 from __future__ import annotations
@@ -65,6 +70,27 @@ def _parse_floats(
         ) from e
 
 
+def _parse_scaling_factors(line: str, fileobj: IO[Any]) -> list[float]:
+    """
+    Parse the scaling line: one factor (negative for a cell volume), or three
+    positive ones for the x, y and z components. A comment may follow.
+    """
+    factors: list[float] = []
+    for token in line.split():
+        try:
+            factors.append(float(token))
+        except ValueError:
+            break
+
+    if len(factors) == 1 or (len(factors) == 3 and min(factors) > 0.0):
+        return factors
+
+    raise FormatErrorVASP(
+        f"Cannot read scaling factor from '{fileobj}': expected one real value "
+        f"or three positive ones in line {line!r}."
+    )
+
+
 def read_poscar_fileobj(
     fileobj: IO[Any],
     device: torch.device | None = None,
@@ -75,8 +101,8 @@ def read_poscar_fileobj(
     """
     Reads a VASP POSCAR/CONTCAR file into a periodic structure. Both VASP5+
     (element symbols on their own line) and pre-VASP5 (element symbols on
-    the comment line) formats are supported, as are ``Selective dynamics``
-    and ``Direct``/fractional coordinates.
+    the comment line) formats are supported, as are ``Selective dynamics``,
+    ``Direct``/fractional coordinates and all kinds of scaling factors.
 
     Parameters
     ----------
@@ -115,7 +141,7 @@ def read_poscar_fileobj(
 
     comment = _next_line(lines, fileobj, "comment line").strip()
     scale_line = _next_line(lines, fileobj, "scaling factor")
-    (scale,) = _parse_floats(scale_line, 1, fileobj, "scaling factor")
+    scale = torch.tensor(_parse_scaling_factors(scale_line, fileobj), **dd)
 
     lattice_rows = [
         _parse_floats(
@@ -126,7 +152,20 @@ def read_poscar_fileobj(
         )
         for _ in range(3)
     ]
-    lattice = torch.tensor(lattice_rows, **dd) * scale * length.AA2AU
+    lattice = torch.tensor(lattice_rows, **dd)
+
+    # A negative factor is the volume that the cell should have.
+    if scale[0] < 0.0:
+        volume = torch.linalg.det(lattice).abs()
+        if volume == 0.0:
+            raise FormatErrorVASP(
+                f"The lattice vectors in '{fileobj}' are linearly dependent, "
+                "so they cannot be scaled to a volume."
+            )
+        scale = (-scale / volume) ** (1.0 / 3.0)
+
+    # One factor for all components, or one for each column (x, y, z).
+    lattice = lattice * scale * length.AA2AU
 
     line = _next_line(lines, fileobj, "element symbols or atom counts")
     tokens = line.split()
@@ -155,8 +194,11 @@ def read_poscar_fileobj(
             f"Cannot read atom counts from '{fileobj}': {counts_tokens}."
         ) from e
 
+    # Without the suffix, whose letters would be read as part of the symbol
+    # (`C/1f3a22` as Cf, `O_s` as Os).
     numbers_per_symbol = [
-        parse_symbol(s, fileobj, FormatErrorVASP) for s in symbols
+        parse_symbol(s.split("/")[0].split("_")[0], fileobj, FormatErrorVASP)
+        for s in symbols
     ]
 
     line = _next_line(lines, fileobj, "selective dynamics or coordinate type")
@@ -192,7 +234,7 @@ def read_poscar_fileobj(
     )
 
     return finalize_structure(
-        numbers, positions, fileobj, lattice=lattice, **kwargs
+        numbers, positions, fileobj, kwargs, lattice=lattice
     )
 
 

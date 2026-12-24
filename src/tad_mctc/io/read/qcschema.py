@@ -34,6 +34,10 @@ Reader for JSON/QCSchema files. Mirrors mctc-lib's ``mctc_io_read_qcschema``
 - ``extras.periodic.lattice`` (a flat 9-element array), if present, makes
   the structure periodic in all 3 dimensions, since QCSchema has no
   partial-periodicity concept. Without it, the structure has no lattice.
+- ``molecular_charge`` and ``molecular_multiplicity`` give the charge and the
+  number of unpaired electrons.
+- Ghost atoms (``"real": false``) are rejected, since a structure cannot
+  represent them; mctc-lib reads them as real atoms.
 """
 
 from __future__ import annotations
@@ -45,7 +49,12 @@ import torch
 from ...exceptions import FormatError
 from ..structure import Structure
 from ._finalize import finalize_structure, resolve_dd
-from ._parse import is_json_number, load_json, parse_symbol
+from ._parse import (
+    is_json_number,
+    json_charge_and_uhf,
+    load_json,
+    parse_symbol,
+)
 from .frompath import create_path_reader
 
 __all__ = ["read_qcschema"]
@@ -203,6 +212,20 @@ def read_qcschema_from_dict(
             f"QCSchema molecule in '{fileobj}' must contain at least one atom."
         )
 
+    real = mol.get("real")
+    if real is not None and real != [True] * len(numbers_list):
+        raise FormatError(
+            f"Invalid 'real' in '{fileobj}': expected 'true' for every atom, "
+            "ghost atoms are not supported."
+        )
+
+    charge, uhf = json_charge_and_uhf(
+        mol.get("molecular_charge"),
+        mol.get("molecular_multiplicity"),
+        fileobj,
+        FormatError,
+    )
+
     numbers = torch.tensor(numbers_list, **ddi)
     positions = torch.tensor(coords, **dd)
 
@@ -224,7 +247,13 @@ def read_qcschema_from_dict(
             lattice = torch.tensor([float(v) for v in lat], **dd).reshape(3, 3)
 
     return finalize_structure(
-        numbers, positions, fileobj, lattice=lattice, **kwargs
+        numbers,
+        positions,
+        fileobj,
+        kwargs,
+        charge=charge,
+        uhf=uhf,
+        lattice=lattice,
     )
 
 
@@ -257,9 +286,10 @@ def read_qcschema_fileobj(
     Returns
     -------
     Structure
-        Atomic numbers and positions (shape ``(nat, 3)``, bohr). If the
-        file declares ``extras.periodic.lattice``, also the lattice (bohr)
-        and an all-True periodicity mask.
+        Atomic numbers and positions (shape ``(nat, 3)``, bohr), and the
+        charge and number of unpaired electrons if the file has them. If it
+        declares ``extras.periodic.lattice``, also the lattice (bohr) and an
+        all-True periodicity mask.
 
     Raises
     ------

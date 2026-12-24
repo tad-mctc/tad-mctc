@@ -33,12 +33,38 @@ from typing import IO, Any, Protocol, overload
 
 from ...typing import PathLike, Tensor
 from .._formats import StructureStreamWriter
+from .._wrap import describe_path_function
 from ..structure import Structure
 
 __all__ = ["DEFAULT_COORD_FMT", "create_path_writer", "open_for_write"]
 
 DEFAULT_COORD_FMT = "%22.15f"
 """Default printf-style format string for written Cartesian coordinates."""
+
+_PATH_ENTRIES = {
+    "fileobj": """\
+filepath : PathLike
+    Path of the file to write.""",
+    "structure": """\
+numbers : Structure | Tensor
+    Either a :class:`~tad_mctc.io.structure.Structure` or a tensor of
+    atomic numbers.
+positions : Tensor | None, optional
+    Cartesian coordinates (in atomic units) when ``numbers`` is a
+    tensor. Omit when passing a ``Structure``.
+mode : str, optional
+    Mode in which the file is opened. Defaults to ``"w"``.""",
+    "fmt": """\
+fmt : str, optional
+    Format string for the position coordinates. Defaults to
+    :data:`~tad_mctc.io.write.topath.DEFAULT_COORD_FMT`.
+overwrite : bool, optional
+    Allow overwriting an existing file in write mode. Defaults to
+    ``False``.
+encoding : str, optional
+    Encoding of the output file. Defaults to ``"utf-8"``.""",
+}
+"""What the writer to a path takes instead of ``fileobj`` and ``structure``."""
 
 
 def to_structure(
@@ -109,6 +135,10 @@ def require_molecular(structure: Structure) -> None:
 
 def _check_overwrite(filepath: PathLike, mode: str, overwrite: bool) -> Path:
     """Reject truncating writes to an existing file unless ``overwrite=True``."""
+    # "r+" overwrites the beginning of a file and keeps the rest
+    if "r" in mode:
+        raise ValueError(f"Files are not written in mode '{mode}'.")
+
     path = Path(filepath)
 
     # Check if the file already exists
@@ -156,6 +186,8 @@ def open_for_write(
     FileExistsError
         If ``mode`` would overwrite an existing file and ``overwrite`` is
         ``False``.
+    ValueError
+        If ``mode`` is for reading, which includes ``"r+"``.
     """
     path = _check_overwrite(filepath, mode, overwrite)
     open_kwargs: dict[str, Any] = {} if "b" in mode else {"encoding": encoding}
@@ -203,12 +235,14 @@ def write_via_buffer(
     FileExistsError
         The file exists, ``mode`` would truncate it and ``overwrite`` is
         ``False``.
+    ValueError
+        ``mode`` is for reading or for binary files.
     """
+    if "b" in mode:
+        raise ValueError(f"Structures are text, but the mode is '{mode}'.")
     _check_overwrite(filepath, mode, overwrite)
 
-    buf: io.BytesIO | io.StringIO = (
-        io.BytesIO() if "b" in mode else io.StringIO()
-    )
+    buf = io.StringIO()
     writer_function(buf, structure, **kwargs)
 
     with open_for_write(
@@ -280,32 +314,6 @@ def create_path_writer(
         encoding: str = "utf-8",
         **kwargs: Any,
     ) -> None:
-        """
-        Write a structure or ``(numbers, positions)`` pair to ``filepath``.
-
-        Parameters
-        ----------
-        filepath : PathLike
-            Destination file path.
-        numbers : Structure | Tensor
-            Either a :class:`~tad_mctc.io.structure.Structure` or a tensor of
-            atomic numbers.
-        positions : Tensor | None, optional
-            Cartesian coordinates (in atomic units) when ``numbers`` is a
-            tensor. Omit when passing a ``Structure``.
-        mode : str, optional
-            Mode in which the file is opened. Defaults to ``"w"``.
-        fmt : str, optional
-            Format string for coordinates. Defaults to
-            :data:`DEFAULT_COORD_FMT` (``"%22.15f"``).
-        overwrite : bool, optional
-            Allow overwriting an existing file in write mode. Defaults to
-            ``False``.
-        encoding : str, optional
-            Encoding of the output file. Defaults to ``"utf-8"``.
-        **kwargs : Any
-            Additional keyword arguments forwarded to the stream writer.
-        """
         structure = to_structure(numbers, positions)
         write_via_buffer(
             filepath,
@@ -318,4 +326,5 @@ def create_path_writer(
             **kwargs,
         )
 
+    describe_path_function(write_to_path, writer_function, _PATH_ENTRIES)
     return write_to_path

@@ -30,7 +30,6 @@ Example
 
 from __future__ import annotations
 
-import functools
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -39,9 +38,19 @@ from typing import IO, Any, Protocol, TypeVar
 import torch
 
 from ...typing import PathLike
+from .._wrap import describe_path_function
 
 __all__ = ["create_path_reader", "open_for_read"]
 
+
+_PATH_ENTRIES = """\
+filepath : PathLike
+    Path of the file to read.
+mode : str, optional
+    Mode in which the file is opened: ``"r"`` (the default) or ``"rt"``.
+encoding : str, optional
+    Encoding of the file. Defaults to ``"utf-8"``."""
+"""What the reader of a path takes instead of ``fileobj``."""
 
 T_co = TypeVar("T_co", covariant=True)
 """What the wrapped reader returns (a `Structure`, a `Tensor`, ...)."""
@@ -89,7 +98,7 @@ def open_for_read(
     filepath : PathLike
         Path of the file to open.
     mode : str, optional
-        Mode in which the file is opened. Defaults to ``"r"``.
+        Mode in which the file is opened: ``"r"`` (the default) or ``"rt"``.
     encoding : str, optional
         Encoding of the file. Defaults to ``"utf-8"``.
 
@@ -102,7 +111,12 @@ def open_for_read(
     ------
     FileNotFoundError
         The file specified in ``filepath`` does not exist.
+    ValueError
+        ``mode`` is not for reading text.
     """
+    if mode not in ("r", "rt"):
+        raise ValueError(f"Files are read in mode 'r', not in '{mode}'.")
+
     path = Path(filepath)
 
     # Check if the file exists
@@ -133,7 +147,6 @@ def create_path_reader(
         accepts.
     """
 
-    @functools.wraps(reader_function)
     def read_from_path(
         filepath: PathLike,
         mode: str = "r",
@@ -145,4 +158,7 @@ def create_path_reader(
         with open_for_read(filepath, mode=mode, encoding=encoding) as fileobj:
             return reader_function(fileobj, device, dtype, **kwargs)
 
+    describe_path_function(
+        read_from_path, reader_function, {"fileobj": _PATH_ENTRIES}
+    )
     return read_from_path

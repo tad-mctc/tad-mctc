@@ -25,10 +25,11 @@ See https://en.wikipedia.org/wiki/XYZ_file_format.
 from __future__ import annotations
 
 from typing import IO, Any
+from warnings import warn
 
 from ...batch import real_atoms
 from ...data import pse
-from ...exceptions import StructureError
+from ...exceptions import StructureError, StructureWarning
 from ...typing import Tensor
 from ...units import length
 from ..checks import content_checks
@@ -46,14 +47,18 @@ def write_xyz_fileobj(
     comment: str = "",
 ) -> None:
     """
-    Write a molecular :class:`~tad_mctc.io.structure.Structure` in XYZ format
-    to a file object. Positions are expected in atomic units (bohrs) and are
-    written in Angstrom.
+    Write a molecular :class:`~tad_mctc.io.structure.Structure` in XYZ format,
+    a batch with one frame per molecule. Positions are expected in atomic units
+    (bohrs) and are written in Angstrom.
+
+    The format has no place for the charge and the number of unpaired
+    electrons. If one is not zero, a
+    :class:`~tad_mctc.exceptions.StructureWarning` is issued.
 
     Parameters
     ----------
     fileobj : IO[Any]
-        The file-like object to which the XYZ data will be written.
+        The file-like object to write to.
     structure : Structure
         Single or batched molecular structure (positions in bohrs).
     fmt : str, optional
@@ -77,6 +82,20 @@ def write_xyz_fileobj(
     clean_comment = comment.rstrip()
     if "\n" in clean_comment:
         raise ValueError("Comment line should not have line breaks.")
+
+    electrons = {"charge": structure.charge, "uhf": structure.uhf}
+    lost = {
+        name: value.tolist()
+        for name, value in electrons.items()
+        if value is not None and bool(value.any())
+    }
+    if lost:
+        warn(
+            f"The XYZ format cannot store {lost}. `read_structure` reads the "
+            "charge and the number of unpaired electrons from `.CHRG` and "
+            "`.UHF` files next to the XYZ file.",
+            StructureWarning,
+        )
 
     numbers = structure.numbers
     pos_aa = structure.positions * length.AU2AA

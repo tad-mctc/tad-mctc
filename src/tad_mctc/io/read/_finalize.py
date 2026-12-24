@@ -76,30 +76,45 @@ def resolve_dd(
     return dd, ddi
 
 
-def _reject_unknown_options(extra: dict[str, Any]) -> None:
-    if not extra:
-        return
-    unknown = sorted(extra)
-    raise TypeError(
-        f"Unknown reader option(s): {unknown}. The reader options are "
-        f"{sorted(_READER_OPTIONS)}. The interatomic distance check "
-        "needs the whole structure: pass `check_coldfusion=True` to "
-        "`read`/`read_structure`, or call "
-        "`tad_mctc.io.checks.coldfusion_check` on the structure."
-    )
+def _check_content(
+    numbers: Tensor,
+    positions: Tensor,
+    fileobj: IO[Any],
+    options: dict[str, Any],
+) -> Tensor:
+    """
+    Check the atomic numbers of one structure and its positions for a clash
+    with the padding value.
+
+    ``options`` are the keyword arguments of
+    :func:`~tad_mctc.io.checks.deflatable_check`. Returns the positions, or a
+    copy of them if the check may shift them.
+    """
+    unknown = sorted(set(options) - _READER_OPTIONS)
+    if unknown:
+        raise TypeError(
+            f"Unknown reader option(s): {unknown}. The reader options are "
+            f"{sorted(_READER_OPTIONS)}. The interatomic distance check "
+            "needs the whole structure: pass `check_coldfusion=True` to "
+            "`read`/`read_structure`, or call "
+            "`tad_mctc.io.checks.coldfusion_check` on the structure."
+        )
+
+    content_checks(numbers, allow_batched=False)
+
+    # The check shifts in place, but the tensor belongs to the caller.
+    if options.get("shift_for_last", False):
+        positions = positions.clone()
+    deflatable_check(positions, fileobj, **options)
+
+    return positions
 
 
 def finalize_geometry(
     numbers: Tensor,
     positions: Tensor,
     fileobj: IO[Any],
-    *,
-    padding_value: float | int = 0,
-    raise_padding_exception: bool = False,
-    raise_padding_warning: bool = True,
-    shift_for_last: bool = False,
-    shift_value: float | int = 1.0,
-    **extra: Any,
+    options: dict[str, Any],
 ) -> Tensor:
     """
     Validate a single parsed geometry frame.
@@ -115,21 +130,9 @@ def finalize_geometry(
         Cartesian coordinates of shape ``(nat, 3)``.
     fileobj : IO[Any]
         The file-like object that is read (only for error messages).
-    padding_value : float | int, optional
-        Padding value the positions are checked against. Defaults to ``0``.
-    raise_padding_exception : bool, optional
-        Raise if the positions clash with the padding value. Defaults to
-        ``False``.
-    raise_padding_warning : bool, optional
-        Warn if the positions clash with the padding value. Defaults to
-        ``True``.
-    shift_for_last : bool, optional
-        Shift the positions by ``shift_value`` if they clash with the padding
-        value. Defaults to ``False``.
-    shift_value : float | int, optional
-        Constant added to the positions. Defaults to ``1.0``.
-    **extra : Any
-        Unknown reader options, which are rejected.
+    options : dict[str, Any]
+        Reader options, the keyword arguments of
+        :func:`~tad_mctc.io.checks.deflatable_check`.
 
     Returns
     -------
@@ -139,45 +142,30 @@ def finalize_geometry(
     Raises
     ------
     TypeError
-        A keyword argument is not a reader option.
+        A key of ``options`` is not a reader option.
     RuntimeError
         A tensor has the wrong shape.
     StructureError
         An atomic number is invalid, or the positions clash with the padding
         value and ``raise_padding_exception`` is set.
     """
-    _reject_unknown_options(extra)
     structure_check(numbers, positions, allow_batched=False)
-    content_checks(numbers, allow_batched=False)
 
-    checked_positions = positions.clone() if shift_for_last else positions
-    deflatable_check(
-        checked_positions,
-        fileobj,
-        padding_value=padding_value,
-        raise_padding_exception=raise_padding_exception,
-        raise_padding_warning=raise_padding_warning,
-        shift_for_last=shift_for_last,
-        shift_value=shift_value,
-    )
-    return checked_positions
+    return _check_content(numbers, positions, fileobj, options)
 
 
 def finalize_structure(
     numbers: Tensor,
     positions: Tensor,
     fileobj: IO[Any],
+    options: dict[str, Any],
     *,
+    charge: float | None = None,
+    uhf: int | None = None,
     lattice: Tensor | None = None,
     periodic: Tensor | None = None,
     bonds: Tensor | None = None,
     bond_orders: Tensor | None = None,
-    padding_value: float | int = 0,
-    raise_padding_exception: bool = False,
-    raise_padding_warning: bool = True,
-    shift_for_last: bool = False,
-    shift_value: float | int = 1.0,
-    **extra: Any,
 ) -> Structure:
     """
     Validate a single parsed structure and assemble :class:`Structure` once.
@@ -195,6 +183,15 @@ def finalize_structure(
         Cartesian coordinates of shape ``(nat, 3)``.
     fileobj : IO[Any]
         The file-like object that is read (only for error messages).
+    options : dict[str, Any]
+        Reader options, the keyword arguments of
+        :func:`~tad_mctc.io.checks.deflatable_check`. They come from the user
+        and thus stay separate from what the reader found in the file.
+    charge : float | None, optional
+        Total charge. Defaults to ``None``, for a file that states none.
+    uhf : int | None, optional
+        Number of unpaired electrons. Defaults to ``None``, for a file that
+        states none.
     lattice : Tensor | None, optional
         Lattice vectors as rows, shape ``(3, 3)``. Defaults to ``None``.
     periodic : Tensor | None, optional
@@ -205,21 +202,6 @@ def finalize_structure(
     bond_orders : Tensor | None, optional
         Order of each bond, see :class:`~tad_mctc.io.structure.Structure`.
         Defaults to ``None``.
-    padding_value : float | int, optional
-        Padding value the positions are checked against. Defaults to ``0``.
-    raise_padding_exception : bool, optional
-        Raise if the positions clash with the padding value. Defaults to
-        ``False``.
-    raise_padding_warning : bool, optional
-        Warn if the positions clash with the padding value. Defaults to
-        ``True``.
-    shift_for_last : bool, optional
-        Shift the positions by ``shift_value`` if they clash with the padding
-        value. Defaults to ``False``.
-    shift_value : float | int, optional
-        Constant added to the positions. Defaults to ``1.0``.
-    **extra : Any
-        Unknown reader options, which are rejected.
 
     Returns
     -------
@@ -229,18 +211,20 @@ def finalize_structure(
     Raises
     ------
     TypeError
-        A keyword argument is not a reader option.
+        A key of ``options`` is not a reader option.
     RuntimeError
         A tensor has the wrong shape, or ``numbers`` is batched.
     StructureError
         An atomic number is invalid, or the positions clash with the padding
         value and ``raise_padding_exception`` is set.
     """
-    _reject_unknown_options(extra)
-
+    # The charge is a real number like the positions, the number of unpaired
+    # electrons an integer like the atomic numbers.
     structure = Structure(
         numbers=numbers,
         positions=positions,
+        charge=None if charge is None else positions.new_tensor(charge),
+        uhf=None if uhf is None else numbers.new_tensor(uhf),
         lattice=lattice,
         periodic=periodic,
         bonds=bonds,
@@ -252,22 +236,10 @@ def finalize_structure(
             f"got shape {tuple(structure.numbers.shape)}."
         )
 
-    content_checks(structure.numbers, allow_batched=False)
-
-    checked_positions = (
-        structure.positions.clone() if shift_for_last else structure.positions
+    checked_positions = _check_content(
+        structure.numbers, structure.positions, fileobj, options
     )
-    deflatable_check(
-        checked_positions,
-        fileobj,
-        padding_value=padding_value,
-        raise_padding_exception=raise_padding_exception,
-        raise_padding_warning=raise_padding_warning,
-        shift_for_last=shift_for_last,
-        shift_value=shift_value,
-    )
+    if checked_positions is structure.positions:
+        return structure
 
-    if shift_for_last:
-        return structure.replace(positions=checked_positions)
-
-    return structure
+    return structure.replace(positions=checked_positions)

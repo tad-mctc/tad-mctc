@@ -409,27 +409,33 @@ def test_valid3_xyz_lowercase_and_extra_column() -> None:
     assert (numbers == ref_numbers).all()
 
 
-def test_valid4_xyz_trajectory() -> None:
+@pytest.mark.parametrize(
+    "blank, tail", [("", ""), ("\n \n", "\n1 2 1\n1 3 1\n")]
+)
+def test_valid4_xyz_trajectory(blank: str, tail: str) -> None:
     """mctc-lib's ``test_valid4_xyz``: three literal, hand-written water
     frames read back-to-back from the same stream (unlike
     ``test_write_and_read_batch``, which round-trips through ``write_xyz``
-    and so cannot catch a symmetric symbol<->number bug)."""
+    and so cannot catch a symmetric symbol<->number bug). Blank lines
+    between the frames do not end the trajectory, unlike text such as a bond
+    list behind a blank line."""
     text = (
         "3\n"
         "WATER27, H2O\n"
         "O     1.1847029    1.1150792   -0.0344641 \n"
         "H     0.4939088    0.9563767    0.6340089 \n"
         "H     2.0242676    1.0811246    0.4301417 \n"
-        "3\n"
+        f"{blank}3\n"
         "WATER27, H2O\n"
         "O    -1.1469443    0.0697649    1.1470196 \n"
         "H    -1.2798308   -0.5232169    1.8902833 \n"
         "H    -1.0641398   -0.4956693    0.3569250 \n"
-        "3\n"
+        f"{blank}3\n"
         "WATER27, H2O\n"
         "O    -0.1633508   -1.0289346   -1.2401808 \n"
         "H     0.4914771   -0.3248733   -1.0784838 \n"
         "H    -0.5400907   -0.8496512   -2.1052499 \n"
+        f"{tail}"
     )
 
     structure = _read(text)
@@ -484,11 +490,13 @@ def test_valid5_xyz_numeric_symbol() -> None:
     assert (numbers == ref_numbers).all()
 
 
-def test_invalid1_xyz_atom_count_mismatch() -> None:
+@pytest.mark.parametrize("natoms", [9, 5])
+def test_invalid1_xyz_atom_count_mismatch(natoms: int) -> None:
     """mctc-lib's ``test_invalid1_xyz``: declared atom count (9) exceeds the
-    number of atom lines actually present (6)."""
+    number of atom lines actually present (6). Neither may a line be left
+    over, since it would be lost."""
     text = (
-        "9\n"
+        f"{natoms}\n"
         "WATER27, (H2O)3\n"
         "O     1.1847029    1.1150792   -0.0344641 \n"
         "H     0.4939088    0.9563767    0.6340089 \n"
@@ -504,9 +512,8 @@ def test_invalid1_xyz_atom_count_mismatch() -> None:
 
 def test_invalid2_xyz_blank_first_line() -> None:
     """mctc-lib's ``test_invalid2_xyz``: the very first (natoms) line is
-    blank. Unlike a *trailing* blank line (a legitimate end-of-trajectory
-    marker for this reader), a blank line before any frame was read means no
-    usable data was found at all."""
+    blank. Unlike the blank lines behind a frame, which are skipped, a blank
+    line before any frame was read means no usable data was found at all."""
     text = (
         "\n"
         "WATER27, (H2O)3\n"

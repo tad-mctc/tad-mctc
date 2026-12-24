@@ -21,15 +21,20 @@ Test the general file reader.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import io
+import json
+import pickle
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
 
 from tad_mctc.exceptions import StructureWarning
-from tad_mctc.io import read
+from tad_mctc.io import read, write
 from tad_mctc.io.structure import Structure
 from tad_mctc.typing import DD
 from tad_mctc.units import length
@@ -553,6 +558,158 @@ def test_read_structure_chrg_uhf_sidecars() -> None:
     assert structure.uhf.item() == 2
 
 
+@pytest.mark.parametrize(
+    "ftype, content, uhf",
+    [
+        (
+            "cjson",
+            json.dumps(
+                {
+                    "chemicalJson": 1,
+                    "atoms": {
+                        "elements": {"number": [8, 8]},
+                        "coords": {"3d": [0.0, 0.0, 0.0, 0.0, 0.0, 1.33]},
+                        # only used without a total charge
+                        "formalCharges": [1, 0],
+                    },
+                    "properties": {
+                        "totalCharge": -1,
+                        "totalSpinMultiplicity": 2,
+                    },
+                }
+            ),
+            1,
+        ),
+        (
+            "gaussian",
+            "         2         1        -1         2\n"
+            "         8      0.000000000000      0.000000000000"
+            "      0.000000000000      0.000000000000\n"
+            "         8      0.000000000000      0.000000000000"
+            "      2.513000000000      0.000000000000\n",
+            1,
+        ),
+        (
+            "mol",
+            "\n\n\n"
+            "  2  1  0  0  0  0            999 V2000\n"
+            "    0.0000    0.0000    0.0000 O   0  0  0\n"
+            "    0.0000    0.0000    1.3300 O   0  5  0\n"
+            "  1  2  1  0\n"
+            "M  END\n",
+            None,
+        ),
+        (
+            "mol",
+            "\n\n\n"
+            "  0  0  0     0  0            999 V3000\n"
+            "M  V30 BEGIN CTAB\n"
+            "M  V30 COUNTS 2 0 0 0 0\n"
+            "M  V30 BEGIN ATOM\n"
+            "M  V30 1 O 0.0 0.0 0.0 0\n"
+            "M  V30 2 O 0.0 0.0 1.33 0 CHG=-1\n"
+            "M  V30 END ATOM\n"
+            "M  V30 END CTAB\n"
+            "M  END\n",
+            None,
+        ),
+        (
+            "pdb",
+            "HETATM    1  O1  OXY A   1       0.000   0.000   0.000"
+            "  1.00  0.00           O\n"
+            "HETATM    2  O2  OXY A   1       0.000   0.000   1.330"
+            "  1.00  0.00           O1-\n",
+            None,
+        ),
+        (
+            "pymatgen",
+            json.dumps(
+                {
+                    "@module": "pymatgen.core.structure",
+                    "@class": "Molecule",
+                    "charge": -1,
+                    "spin_multiplicity": 2,
+                    "sites": [
+                        {"label": "O", "xyz": [0.0, 0.0, 0.0]},
+                        {"label": "O", "xyz": [0.0, 0.0, 1.33]},
+                    ],
+                }
+            ),
+            1,
+        ),
+        (
+            "qchem",
+            "$molecule\n-1 2\nO 0.0 0.0 0.0\nO 0.0 0.0 1.33\n$end\n",
+            1,
+        ),
+        (
+            "qcschema",
+            json.dumps(
+                {
+                    "symbols": ["O", "O"],
+                    "geometry": [0.0, 0.0, 0.0, 0.0, 0.0, 2.513],
+                    "molecular_charge": -1,
+                    # Some programs write every number as a float.
+                    "molecular_multiplicity": 2.0,
+                }
+            ),
+            1,
+        ),
+        (
+            "tmol",
+            "$coord\n0.0 0.0 0.0 o\n0.0 0.0 2.513 o\n"
+            "$eht charge=-1, unpaired=1\n$end\n",
+            1,
+        ),
+    ],
+    ids=[
+        "cjson",
+        "gaussian",
+        "mol-v2000",
+        "mol-v3000",
+        "pdb",
+        "pymatgen",
+        "qchem",
+        "qcschema",
+        "tmol",
+    ],
+)
+def test_read_charge_and_unpaired_electrons(
+    ftype: str, content: str, uhf: int | None
+) -> None:
+    """A superoxide ion keeps its charge in every format that stores it, and
+    its unpaired electron if the format stores the multiplicity."""
+    structure = read.read_from_fileobj(io.StringIO(content), ftype)
+
+    assert structure.numbers.tolist() == [8, 8]
+    assert structure.charge is not None
+    assert structure.charge.item() == -1
+    unpaired = None if structure.uhf is None else structure.uhf.item()
+    assert unpaired == uhf
+
+
+@pytest.mark.parametrize(
+    "sidecar, charge, uhf", [(".CHRG", 3, 1), (".UHF", -1, 3)]
+)
+def test_read_structure_prefers_sidecars_over_the_file(
+    tmp_path: Path, sidecar: str, charge: int, uhf: int
+) -> None:
+    """A ``.CHRG`` or ``.UHF`` file overrides its value in the structure file,
+    which keeps the other one."""
+    filepath = tmp_path / "coord"
+    filepath.write_text(
+        "$coord\n0.0 0.0 1.0 o\n$eht charge=-1 unpaired=1\n$end\n",
+        encoding="utf-8",
+    )
+    (tmp_path / sidecar).write_text("3\n", encoding="utf-8")
+
+    structure = read.read_structure(filepath)
+    assert structure.charge is not None
+    assert structure.charge.item() == charge
+    assert structure.uhf is not None
+    assert structure.uhf.item() == uhf
+
+
 def test_read_structure_multiframe_vmap_safe_sidecars(tmp_path: Path) -> None:
     """``read_structure`` attaches batched floating ``charge`` and integer
     ``uhf`` on multi-frame XYZ so ``torch.func.vmap`` works directly."""
@@ -582,6 +739,34 @@ def test_read_structure_multiframe_vmap_safe_sidecars(tmp_path: Path) -> None:
 
 
 ################################################################################
+
+
+@pytest.mark.parametrize(
+    "name, function",
+    [("read_xyz", read.read_xyz), ("write_xyz", write.write_xyz)],
+)
+def test_path_function_describes_itself(
+    name: str, function: Callable[..., Any]
+) -> None:
+    """A function that takes a path has its own name and signature, and its
+    docstring lists its own parameters instead of the open file."""
+    assert function.__name__ == name
+    assert pickle.loads(pickle.dumps(function)) is function
+
+    assert "filepath" in inspect.signature(function, eval_str=True).parameters
+    assert "filepath : PathLike" in str(function.__doc__)
+    assert "fileobj" not in str(function.__doc__)
+
+
+def test_read_fail_mode(tmp_path: Path) -> None:
+    """A mode for writing raises before it can truncate the file."""
+    filepath = tmp_path / "he.xyz"
+    filepath.write_text("1\n\nHe 0.0 0.0 1.0\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="read in mode 'r'"):
+        read.read(filepath, mode="w")
+
+    assert filepath.stat().st_size > 0
 
 
 def test_read_from_fileobj_nameless_stream() -> None:
@@ -641,7 +826,7 @@ def test_finalize_structure_validates_before_deflatable_check() -> None:
                 torch.tensor([1, 1], dtype=torch.long),
                 torch.zeros((2, 2), dtype=torch.double),
                 stream,
-                raise_padding_exception=True,
+                {"raise_padding_exception": True},
             )
     assert caught == []
 
@@ -652,7 +837,7 @@ def test_finalize_structure_validates_before_deflatable_check() -> None:
                 torch.tensor([1, 1], dtype=torch.uint8),
                 torch.zeros((2, 3), dtype=torch.double),
                 stream,
-                raise_padding_exception=True,
+                {"raise_padding_exception": True},
             )
     assert caught == []
 
@@ -661,8 +846,7 @@ def test_finalize_structure_validates_before_deflatable_check() -> None:
         torch.tensor([1], dtype=torch.long),
         origin,
         stream,
-        shift_for_last=True,
-        shift_value=1.0,
+        {"shift_for_last": True, "shift_value": 1.0},
     )
     assert torch.equal(origin, torch.zeros((1, 3), dtype=torch.double))
     assert torch.equal(
@@ -699,4 +883,5 @@ def test_finalize_structure_rejects_a_batch() -> None:
             torch.ones((2, 1), dtype=torch.long),
             torch.zeros((2, 1, 3), dtype=torch.double),
             io.StringIO(""),
+            {},
         )

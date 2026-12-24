@@ -22,12 +22,14 @@ from __future__ import annotations
 
 import io
 import tempfile
+import warnings
 from pathlib import Path
 
 import pytest
 import torch
 
 from tad_mctc.batch import pack
+from tad_mctc.exceptions import StructureWarning
 from tad_mctc.io import read, write
 from tad_mctc.io.structure import Structure
 from tad_mctc.io.write.topath import open_for_write
@@ -219,6 +221,57 @@ def test_write_structure_rejects_periodic_and_bad_args(tmp_path: Path) -> None:
         write.write(out, mol, positions)  # type: ignore[call-overload]
     with pytest.raises(TypeError):
         write.write(out, numbers)  # type: ignore[call-overload]
+
+
+@pytest.mark.parametrize("charge, uhf", [(-1, 0), (0, 2), (0, 0)])
+def test_write_charge_and_unpaired_electrons(charge: int, uhf: int) -> None:
+    """A Turbomole file keeps both. An XYZ file has no place for them, which
+    gives a warning unless they are zero. A fractional charge fits into
+    neither."""
+    structure = Structure(
+        numbers=torch.tensor([8, 8], device=DEVICE),
+        positions=torch.tensor(
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 2.513]], device=DEVICE
+        ),
+        charge=torch.tensor(charge, device=DEVICE),
+        uhf=torch.tensor(uhf, device=DEVICE),
+    )
+    is_neutral = charge == uhf == 0
+
+    buf = io.StringIO()
+    write.write_to_fileobj(buf, structure, ftype="tmol")
+    assert ("$eht" in buf.getvalue()) != is_neutral
+
+    if not is_neutral:
+        buf.seek(0)
+        loaded = read.read_from_fileobj(buf, ftype="tmol")
+        assert loaded.charge is not None and loaded.charge.item() == charge
+        assert loaded.uhf is not None and loaded.uhf.item() == uhf
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        write.write_to_fileobj(io.StringIO(), structure, ftype="xyz")
+    expected = [] if is_neutral else [StructureWarning]
+    assert [w.category for w in caught] == expected
+
+    fractional = structure.replace(charge=torch.tensor(0.5, device=DEVICE))
+    with pytest.raises(ValueError, match="not an integer"):
+        write.write_to_fileobj(io.StringIO(), fractional, ftype="tmol")
+
+
+@pytest.mark.parametrize("mode", ["r+", "wb"])
+def test_write_fail_mode(tmp_path: Path, mode: str) -> None:
+    """``r+`` would replace only the beginning of a file, and the writers have
+    no bytes for ``wb``. Both raise and leave the file alone."""
+    filepath = tmp_path / "mol.xyz"
+    filepath.write_text("original\n", encoding="utf-8")
+
+    numbers = torch.tensor([2], device=DEVICE)
+    positions = torch.ones(1, 3, device=DEVICE)
+    with pytest.raises(ValueError, match="mode"):
+        write.write(filepath, numbers, positions, mode=mode, overwrite=True)
+
+    assert filepath.read_text(encoding="utf-8") == "original\n"
 
 
 def test_write_append_mode(tmp_path: Path) -> None:

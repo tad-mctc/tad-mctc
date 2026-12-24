@@ -33,6 +33,8 @@ from typing import Any, Literal, TextIO
 
 import torch
 
+from ..exceptions import EmptyFileError, FormatError, StructureError
+from ..io._formats import resolve_reader
 from ..io.checks import coldfusion_check, coldfusion_uses_native
 from ..io.read import read_structure
 from ..io.structure import Structure
@@ -263,12 +265,14 @@ def parse_config(argv: list[str] | None = None) -> RunConfig:
     Raises
     ------
     SystemExit
-        The arguments are invalid, or ``--cuda`` is given without a CUDA device.
+        The arguments are invalid, the structure has an unknown file type, or
+        ``--cuda`` is given without a CUDA device.
     """
     parser = build_parser()
     args = parser.parse_args(argv)
 
     try:
+        resolve_reader(filepath=args.structure)
         config = RunConfig(
             structure=args.structure,
             cn=args.cn,
@@ -282,7 +286,7 @@ def parse_config(argv: list[str] | None = None) -> RunConfig:
             cuda=args.cuda,
             omp=args.omp,
         )
-    except ValueError as exc:
+    except (NotImplementedError, ValueError) as exc:
         parser.error(str(exc))
 
     if config.cuda and not torch.cuda.is_available():
@@ -313,7 +317,8 @@ def run(config: RunConfig, *, live_stream: TextIO | None = None) -> RunReport:
     RuntimeError
         CUDA is requested, but no CUDA device is available.
     StructureError
-        The cold-fusion check is requested and two atoms are too close.
+        An atom has no finite position, the lattice vectors span no cell, or
+        the requested cold-fusion check finds atoms that are too close.
     """
     if config.cuda and not torch.cuda.is_available():
         raise RuntimeError("--cuda given but no CUDA device is available.")
@@ -405,10 +410,25 @@ def main(argv: list[str] | None = None, *, stream: TextIO | None = None) -> int:
     Returns
     -------
     int
-        Exit code, ``0`` on success.
+        Exit code, ``0`` on success. For a file that cannot be read or holds
+        an impossible structure (e.g. fused atoms or a cell without volume),
+        the reason is printed to ``sys.stderr`` and the exit code is ``1``.
     """
     config = parse_config(argv)
     out = sys.stdout if stream is None else stream
-    report = run(config, live_stream=out if config.timing else None)
+
+    # The user can fix these. Any other exception is a bug, with a traceback.
+    try:
+        report = run(config, live_stream=out if config.timing else None)
+    except (
+        OSError,
+        UnicodeDecodeError,
+        EmptyFileError,
+        FormatError,
+        StructureError,
+    ) as exc:
+        print(f"tad_mctc: error: {exc}", file=sys.stderr)
+        return 1
+
     render_report(report, stream=out)
     return 0

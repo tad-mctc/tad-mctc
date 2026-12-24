@@ -28,7 +28,8 @@ from typing import IO, Any
 import torch
 
 from ...exceptions import FormatError
-from ...typing import DD, Tensor
+from ...typing import Tensor
+from ._finalize import resolve_dd
 from ._parse import is_json_number, load_json
 from .frompath import create_path_reader
 
@@ -93,10 +94,7 @@ def read_tblite_engrad_fileobj(
         If the file is not valid JSON or lacks valid ``energies``/``gradient``
         arrays.
     """
-    dd: DD = {
-        "device": device,
-        "dtype": dtype if dtype is not None else torch.double,
-    }
+    dd, _ = resolve_dd(device, dtype, torch.long)
 
     data = _read_tblite_gfn(fileobj)
 

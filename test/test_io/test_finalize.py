@@ -114,13 +114,15 @@ def test_format_reader_rejects_coldfusion_options(
 
 
 @pytest.mark.parametrize("name,ftype", FIXTURES)
+@pytest.mark.parametrize("option", ["padding_valu", "charge"])
 def test_read_rejects_unknown_reader_option(
-    name: str, ftype: str | None
+    name: str, ftype: str | None, option: str
 ) -> None:
     """A misspelled option is rejected by every reader, instead of being
-    ignored because the positions do not clash with the padding."""
-    with pytest.raises(TypeError, match="padding_valu"):
-        read.read(FILES / name, ftype=ftype, padding_valu=0.0)
+    ignored because the positions do not clash with the padding. The charge
+    comes from the file and is no option either."""
+    with pytest.raises(TypeError, match=rf"Unknown reader option.*{option}"):
+        read.read(FILES / name, ftype=ftype, **{option: 0.0})
 
 
 @pytest.mark.parametrize("name,ftype", FIXTURES)

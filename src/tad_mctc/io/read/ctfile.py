@@ -26,19 +26,23 @@ A Molfile never carries a periodic lattice, so the returned structure has
 no ``lattice``/``periodic``; ``bonds``/``bond_orders`` are always set,
 since the format always declares a bond count in its header (even if 0).
 
-V2000's per-atom isotope/charge/hydrogen-count/valence columns and
-V2000's ``M  CHG``/V3000's ``CHG=``/``VAL=``/``HCOUNT=`` atom properties
-are SDF metadata mctc-lib attaches to its own ``structure_type%sdf``
-side-table; nothing in ``Structure`` corresponds to that, so (like every
-other reader's embedded charge/multiplicity) they are skipped entirely
-rather than parsed-and-dropped -- there is no per-field validation to
-preserve, since none of it is fixed-width-critical to the fields this
-reader does propagate (coordinates, symbols, bonds).
+The total charge is the sum of the formal charges: V2000's charge column or
+``M  CHG`` lines, V3000's ``CHG=`` atom property. The number of unpaired
+electrons stays unset, since radical centers (``M  RAD``) do not define it.
+
+V2000's per-atom isotope/hydrogen-count/valence columns and V3000's
+``VAL=``/``HCOUNT=`` atom properties are SDF metadata mctc-lib attaches to
+its own ``structure_type%sdf`` side-table; nothing in ``Structure``
+corresponds to that, so they are skipped entirely rather than
+parsed-and-dropped -- there is no per-field validation to preserve, since
+none of it is fixed-width-critical to the fields this reader does propagate
+(coordinates, symbols, charges, bonds).
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from typing import IO, Any
 
 import torch
@@ -51,6 +55,24 @@ from ._parse import next_line, parse_symbol
 from .frompath import create_path_reader
 
 __all__ = ["read_molfile", "read_sdf"]
+
+# formal charge of each code in V2000's atom block (4 is a radical)
+_CHARGE_CODES = {0: 0, 1: 3, 2: 2, 3: 1, 4: 0, 5: -1, 6: -2, 7: -3}
+
+
+@dataclass
+class _ConnectionTable:
+    """Atoms and bonds of a connection table, for either format version."""
+
+    numbers: list[int] = field(default_factory=list)
+    coords: list[list[float]] = field(default_factory=list)
+    charges: list[int] = field(default_factory=list)
+    """Formal charge of each atom."""
+
+    bonds: list[list[int]] = field(default_factory=list)
+    """Atom pairs, as zero-based indices into the lists above."""
+
+    orders: list[float] = field(default_factory=list)
 
 
 def _next_line(lines: Iterator[str], fileobj: IO[Any], context: str) -> str:
@@ -96,14 +118,32 @@ def _read_header(
     return number_of_atoms, number_of_bonds, is_v3000
 
 
+def _parse_v2000_charges(
+    line: str, fileobj: IO[Any], number_of_atoms: int
+) -> dict[int, int]:
+    """Formal charges in an ``M  CHG`` line, keyed by zero-based atom index."""
+    try:
+        count, *values = (int(token) for token in line[6:].split())
+        atoms, charges = values[::2], values[1::2]
+        if len(atoms) != count or len(charges) != count:
+            raise ValueError("wrong number of values")
+        if not all(1 <= atom <= number_of_atoms for atom in atoms):
+            raise ValueError("no such atom")
+    except ValueError as e:
+        raise FormatErrorCTFile(
+            f"Cannot read charges from '{fileobj}': {line!r}."
+        ) from e
+
+    return {atom - 1: charge for atom, charge in zip(atoms, charges)}
+
+
 def _read_v2000_body(
     lines: Iterator[str],
     fileobj: IO[Any],
     number_of_atoms: int,
     number_of_bonds: int,
-) -> tuple[list[int], list[list[float]], list[list[int]], list[float]]:
-    numbers_list: list[int] = []
-    coords: list[list[float]] = []
+) -> _ConnectionTable:
+    table = _ConnectionTable()
 
     for _ in range(number_of_atoms):
         line = _next_line(lines, fileobj, "an atom record")
@@ -111,39 +151,56 @@ def _read_v2000_body(
             x = float(line[0:10])
             y = float(line[10:20])
             z = float(line[20:30])
-        except ValueError as e:
+            # trailing columns may be missing
+            charge = _CHARGE_CODES[int(line[36:39].strip() or 0)]
+        except (KeyError, ValueError) as e:
             raise FormatErrorCTFile(
                 f"Cannot read coordinates from connection table in "
                 f"'{fileobj}'."
             ) from e
         symbol = line[31:34]
-        numbers_list.append(parse_symbol(symbol, fileobj, FormatErrorCTFile))
-        coords.append([x, y, z])
+        table.numbers.append(parse_symbol(symbol, fileobj, FormatErrorCTFile))
+        table.coords.append([x, y, z])
+        table.charges.append(charge)
 
-    bonds_list: list[list[int]] = []
-    orders_list: list[float] = []
     for _ in range(number_of_bonds):
         line = _next_line(lines, fileobj, "a bond record")
         try:
             atom1 = int(line[0:3])
             atom2 = int(line[3:6])
             bond_type = int(line[6:9])
+            if not all(1 <= atom <= number_of_atoms for atom in (atom1, atom2)):
+                raise ValueError("no such atom")
         except ValueError as e:
             raise FormatErrorCTFile(
                 f"Cannot read topology from connection table in "
                 f"'{fileobj}'."
             ) from e
-        bonds_list.append([atom1 - 1, atom2 - 1])
-        orders_list.append(float(bond_type))
+        table.bonds.append([atom1 - 1, atom2 - 1])
+        table.orders.append(float(bond_type))
 
-    # properties block: only its end marker matters here (see module
-    # docstring for why per-property parsing, e.g. "M  CHG", is skipped)
+    # properties block: only the charges and its end marker matter here (see
+    # module docstring for why the other properties are skipped)
+    has_charge_lines = False
     while True:
         line = _next_line(lines, fileobj, "the properties block")
         if line.startswith("M  END"):
             break
+        if not line.startswith(("M  CHG", "M  RAD")):
+            continue
 
-    return numbers_list, coords, bonds_list, orders_list
+        # The first charge or radical line replaces all charges of the atom
+        # block, also those of atoms it does not list.
+        if not has_charge_lines:
+            table.charges = [0] * number_of_atoms
+            has_charge_lines = True
+
+        if line.startswith("M  CHG"):
+            charges = _parse_v2000_charges(line, fileobj, number_of_atoms)
+            for atom, charge in charges.items():
+                table.charges[atom] = charge
+
+    return table
 
 
 def _v30_content(line: str) -> str | None:
@@ -164,7 +221,7 @@ def _read_v3000_end(lines: Iterator[str], fileobj: IO[Any], group: str) -> None:
 
 def _read_v3000_body(
     lines: Iterator[str], fileobj: IO[Any]
-) -> tuple[list[int], list[list[float]], list[list[int]], list[float]]:
+) -> _ConnectionTable:
     while True:
         line = _next_line(lines, fileobj, "the CTAB header")
         content = _v30_content(line)
@@ -197,10 +254,10 @@ def _read_v3000_body(
             "positive integer."
         )
 
-    numbers_list: list[int] = []
-    coords: list[list[float]] = []
-    bonds_list: list[list[int]] = []
-    orders_list: list[float] = []
+    table = _ConnectionTable()
+
+    # Bonds refer to the index in an atom record, which can be any number.
+    rows: dict[int, int] = {}
 
     while True:
         line = _next_line(lines, fileobj, "the connection table")
@@ -215,15 +272,22 @@ def _read_v3000_body(
 
         group = tokens[1] if len(tokens) > 1 else ""
         if group == "ATOM":
-            for _ in range(number_of_atoms):
+            for row in range(number_of_atoms):
                 atom_content = _v30_content(
                     _next_line(lines, fileobj, "an atom record")
                 )
                 atoms_tokens = atom_content.split() if atom_content else []
                 try:
+                    if rows.setdefault(int(atoms_tokens[0]), row) != row:
+                        raise ValueError("repeated atom index")
                     symbol = atoms_tokens[1]
                     x, y, z = (float(v) for v in atoms_tokens[2:5])
                     aamap = int(atoms_tokens[5])
+                    charge = sum(
+                        int(token.removeprefix("CHG="))
+                        for token in atoms_tokens[6:]
+                        if token.startswith("CHG=")
+                    )
                 except (IndexError, ValueError) as e:
                     raise FormatErrorCTFile(
                         f"Cannot read coordinates from '{fileobj}'."
@@ -232,10 +296,11 @@ def _read_v3000_body(
                     raise FormatErrorCTFile(
                         f"Mapping atoms is not supported in '{fileobj}'."
                     )
-                numbers_list.append(
+                table.numbers.append(
                     parse_symbol(symbol, fileobj, FormatErrorCTFile)
                 )
-                coords.append([x, y, z])
+                table.coords.append([x, y, z])
+                table.charges.append(charge)
             _read_v3000_end(lines, fileobj, "ATOM")
         elif group == "BOND":
             for _ in range(number_of_bonds):
@@ -245,14 +310,14 @@ def _read_v3000_body(
                 bond_tokens = bond_content.split() if bond_content else []
                 try:
                     bond_type = int(bond_tokens[1])
-                    atom1 = int(bond_tokens[2])
-                    atom2 = int(bond_tokens[3])
-                except (IndexError, ValueError) as e:
+                    row1 = rows[int(bond_tokens[2])]
+                    row2 = rows[int(bond_tokens[3])]
+                except (IndexError, KeyError, ValueError) as e:
                     raise FormatErrorCTFile(
                         f"Cannot read bond information from '{fileobj}'."
                     ) from e
-                bonds_list.append([atom1 - 1, atom2 - 1])
-                orders_list.append(float(bond_type))
+                table.bonds.append([row1, row2])
+                table.orders.append(float(bond_type))
             _read_v3000_end(lines, fileobj, "BOND")
         elif group in ("COLLECTION", "SGROUP", "OBJ3D"):
             while True:
@@ -267,7 +332,7 @@ def _read_v3000_body(
                 f"Unknown connection table entry {group!r} in '{fileobj}'."
             )
 
-    return numbers_list, coords, bonds_list, orders_list
+    return table
 
 
 def read_molfile_fileobj(
@@ -278,8 +343,8 @@ def read_molfile_fileobj(
     **kwargs: Any,
 ) -> Structure:
     """
-    Reads an MDL Molfile (V2000 or V3000) into a structure with bond
-    indices and bond orders. Molfiles are never periodic.
+    Reads an MDL Molfile (V2000 or V3000) into a structure with total
+    charge, bond indices and bond orders. Molfiles are never periodic.
 
     Parameters
     ----------
@@ -298,7 +363,8 @@ def read_molfile_fileobj(
     Returns
     -------
     Structure
-        Atomic numbers, positions (bohr), bonds and bond orders.
+        Atomic numbers, positions (bohr), the sum of the formal charges,
+        bonds and bond orders.
 
     Raises
     ------
@@ -311,26 +377,25 @@ def read_molfile_fileobj(
     number_of_atoms, number_of_bonds, is_v3000 = _read_header(lines, fileobj)
 
     if is_v3000:
-        numbers_list, coords, bonds_list, orders_list = _read_v3000_body(
-            lines, fileobj
-        )
+        table = _read_v3000_body(lines, fileobj)
     else:
-        numbers_list, coords, bonds_list, orders_list = _read_v2000_body(
+        table = _read_v2000_body(
             lines, fileobj, number_of_atoms, number_of_bonds
         )
 
-    numbers = torch.tensor(numbers_list, **ddi)
-    positions = torch.tensor(coords, **dd) * length.AA2AU
-    bonds = torch.tensor(bonds_list, **ddi).reshape(-1, 2)
-    bond_orders = torch.tensor(orders_list, **dd)
+    numbers = torch.tensor(table.numbers, **ddi)
+    positions = torch.tensor(table.coords, **dd) * length.AA2AU
+    bonds = torch.tensor(table.bonds, **ddi).reshape(-1, 2)
+    bond_orders = torch.tensor(table.orders, **dd)
 
     return finalize_structure(
         numbers,
         positions,
         fileobj,
+        kwargs,
+        charge=sum(table.charges),
         bonds=bonds,
         bond_orders=bond_orders,
-        **kwargs,
     )
 
 

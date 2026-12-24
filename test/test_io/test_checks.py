@@ -163,7 +163,8 @@ def test_coldfusion_sparse_moderate_scale() -> None:
     jitter = 0.5 * (torch.rand((nat, 3), dtype=torch.double) - 0.5)
     positions = 2.5 * grid + jitter
     structure = Structure(numbers=numbers, positions=positions)
-    assert checks.coldfusion_uses_native(structure)
+    on_cpu = positions.device.type == "cpu"
+    assert checks.coldfusion_uses_native(structure) == on_cpu
     assert checks.coldfusion_check(structure)
 
     positions[1] = positions[0]
@@ -250,7 +251,8 @@ def test_coldfusion_large_batch_of_small_molecules_is_sparse(
     positions = torch.zeros(frames, atoms, 3, dtype=torch.double)
     positions[..., 0] = 2.0 * torch.arange(atoms, dtype=torch.double)
     ok = Structure(numbers=numbers, positions=positions)
-    assert checks.coldfusion_uses_native(ok)
+    on_cpu = positions.device.type == "cpu"
+    assert checks.coldfusion_uses_native(ok) == on_cpu
 
     def fail(*args: object, **kwargs: object) -> None:
         raise AssertionError("the dense all-pairs matrix was built")

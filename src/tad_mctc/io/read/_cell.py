@@ -33,6 +33,7 @@ import math
 
 import torch
 
+from ...exceptions import StructureError
 from ...typing import DD, Tensor
 
 __all__: list[str] = []
@@ -59,6 +60,11 @@ def cell_to_lattice(
     -------
     Tensor
         Lattice vectors as rows, shape ``(3, 3)``, in bohr.
+
+    Raises
+    ------
+    StructureError
+        A length or the angle gamma is zero.
     """
     a, b, c, alpha_deg, beta_deg, gamma_deg = cellpar
     alpha = math.radians(alpha_deg)
@@ -66,6 +72,12 @@ def cell_to_lattice(
     gamma = math.radians(gamma_deg)
     cos_a, cos_b, cos_g = math.cos(alpha), math.cos(beta), math.cos(gamma)
     sin_g = math.sin(gamma)
+
+    if 0.0 in (a, b, c, sin_g):
+        raise StructureError(
+            f"The lengths {cellpar[:3]} (in bohr) and angles {cellpar[3:]} do "
+            "not span a cell."
+        )
 
     vol2 = 1.0 - cos_a**2 - cos_b**2 - cos_g**2 + 2.0 * cos_a * cos_b * cos_g
     dvol = math.sqrt(abs(vol2)) * a * b * c

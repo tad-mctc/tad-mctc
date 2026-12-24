@@ -30,7 +30,7 @@ import torch
 from ...typing import PathLike
 from .._formats import resolve_reader
 from ..structure import Structure
-from .dotfiles import read_chrg, read_uhf
+from .dotfiles import locate_sidecar, read_chrg, read_uhf
 from .frompath import open_for_read
 
 __all__ = ["read", "read_from_fileobj", "read_structure"]
@@ -68,9 +68,9 @@ def read_from_fileobj(
     -------
     Structure
         The (possibly batched) structure, in atomic units, with a lattice
-        and periodicity mask for a periodic file and bonds for a file that
-        declares them. Charge and unpaired electrons are not read here;
-        see :func:`read_structure`.
+        and periodicity mask for a periodic file, and with bonds, charge and
+        unpaired electrons for a file that declares them. Sidecar files are
+        not read here; see :func:`read_structure`.
 
     Raises
     ------
@@ -132,9 +132,9 @@ def read(
     -------
     Structure
         The (possibly batched) structure, in atomic units, with a lattice
-        and periodicity mask for a periodic file and bonds for a file that
-        declares them. Charge and unpaired electrons are not read here;
-        see :func:`read_structure`.
+        and periodicity mask for a periodic file, and with bonds, charge and
+        unpaired electrons for a file that declares them. Sidecar files are
+        not read here; see :func:`read_structure`.
 
     Raises
     ------
@@ -198,7 +198,8 @@ def read_structure(
     -------
     Structure
         The structure from :func:`read`, with the charge and number of
-        unpaired electrons from the sidecar files (zero if absent).
+        unpaired electrons from the sidecar files. Without a sidecar file,
+        the value in the structure file is kept, or zero if it has none.
 
     Raises
     ------
@@ -219,16 +220,21 @@ def read_structure(
 
     # `charge` is always floating-point matching `positions.dtype`, while
     # `uhf` counts unpaired electrons and stays an integer tensor.
-    charge = read_chrg(
-        filepath,
-        device=structure.positions.device,
-        dtype=structure.positions.dtype,
-    )
-    uhf = read_uhf(
-        filepath,
-        device=structure.positions.device,
-        dtype=dtype_int,
-    )
+    charge = structure.charge
+    if charge is None or locate_sidecar(filepath, ".CHRG") is not None:
+        charge = read_chrg(
+            filepath,
+            device=structure.positions.device,
+            dtype=structure.positions.dtype,
+        )
+
+    uhf = structure.uhf
+    if uhf is None or locate_sidecar(filepath, ".UHF") is not None:
+        uhf = read_uhf(
+            filepath,
+            device=structure.positions.device,
+            dtype=dtype_int,
+        )
 
     batch = structure.numbers.shape[:-1]
     if batch:

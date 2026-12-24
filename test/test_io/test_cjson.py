@@ -521,8 +521,8 @@ def test_read_molecule_varied_bond_orders() -> None:
 def test_read_molecule_chemicaljson_alias() -> None:
     """mctc-lib's ``valid5``: the ``chemicalJson`` (no space) alias for the
     schema-version key, exercised here on a *successful* parse rather than
-    only via the invalid-value/invalid-type tests -- ``formalCharges`` is
-    parsed for the (dropped) total charge but otherwise unused here."""
+    only via the invalid-value/invalid-type tests -- the total charge is the
+    sum of ``formalCharges``."""
     dd: DD = {"device": None, "dtype": torch.double}
 
     data: dict[str, Any] = {
@@ -556,6 +556,8 @@ def test_read_molecule_chemicaljson_alias() -> None:
     assert numbers.shape == (2,)
     assert positions.shape == (2, 3)
     assert (numbers == torch.tensor([8, 1])).all()
+    assert result.charge is not None
+    assert result.charge.item() == -1
 
 
 def test_read_periodic_camelcase_aliases_match_spaced_keys() -> None:
@@ -765,6 +767,9 @@ _DELETE = object()
                 "coords": {"3d fractional": {}},
             },
         ),
+        _mutated(bonds={"connections": {"index": [0, 99]}}),
+        _mutated(properties={"totalCharge": "zero"}),
+        _mutated(properties={"totalSpinMultiplicity": 1.5}),
     ],
     ids=[
         "missing-schema",
@@ -786,6 +791,9 @@ _DELETE = object()
         "unit-cell-param-not-numeric",
         "atoms-not-a-dict",
         "fractional-coords-not-array",
+        "bond-to-unknown-atom",
+        "charge-not-numeric",
+        "multiplicity-not-integer",
     ],
 )
 def test_read_fail_format(data: dict[str, Any]) -> None:

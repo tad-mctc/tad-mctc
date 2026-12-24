@@ -21,9 +21,10 @@ I/O Read: Chemical JSON (cjson)
 Reader for the Chemical JSON (Avogadro) format. Mirrors mctc-lib's
 ``mctc_io_read_cjson`` (``src/mctc/io/read/cjson.F90``).
 
-A periodic lattice and bond connectivity are independently optional here:
-a cjson file can have neither, either, or both, and the returned structure
-leaves whichever it lacks unset.
+A periodic lattice, bond connectivity, charge and multiplicity are
+independently optional here: a cjson file can have none, some, or all of them,
+and the returned structure leaves whichever it lacks unset. As in mctc-lib,
+the charge is the sum of the formal charges if the file has no total charge.
 
 mctc-lib (as of writing) applies its Angstrom->bohr conversion to the raw
 coordinate array unconditionally, before the fractional->cartesian lattice
@@ -44,11 +45,17 @@ import torch
 
 from ...data import pse
 from ...exceptions import FormatErrorCJSON
+from ...typing import DD, Tensor
 from ...units import length
 from ..structure import Structure
 from ._cell import cell_to_lattice
 from ._finalize import finalize_structure, resolve_dd
-from ._parse import is_json_int, is_json_number, load_json
+from ._parse import (
+    is_json_int,
+    is_json_number,
+    json_charge_and_uhf,
+    load_json,
+)
 from .frompath import create_path_reader
 
 __all__ = ["read_cjson"]
@@ -65,6 +72,115 @@ def _get_alias(data: dict[str, Any], key1: str, key2: str) -> Any:
     return data.get(key2)
 
 
+def _read_lattice(
+    data: dict[str, Any], fileobj: IO[Any], dd: DD
+) -> Tensor | None:
+    """Lattice vectors in bohr, if the file has a unit cell."""
+    unit_cell = _get_alias(data, "unitCell", "unit cell")
+    if unit_cell is None:
+        return None
+
+    if not isinstance(unit_cell, dict):
+        raise FormatErrorCJSON(
+            f"Could not read unit cell from '{fileobj}': expected an object."
+        )
+    try:
+        a, b, c, alpha, beta, gamma = (
+            float(unit_cell[key])
+            for key in ("a", "b", "c", "alpha", "beta", "gamma")
+        )
+    except (KeyError, TypeError, ValueError) as e:
+        raise FormatErrorCJSON(
+            f"Could not read unit cell parameters from '{fileobj}': "
+            "expected float values."
+        ) from e
+
+    return cell_to_lattice(
+        (
+            a * length.AA2AU,
+            b * length.AA2AU,
+            c * length.AA2AU,
+            alpha,
+            beta,
+            gamma,
+        ),
+        dd,
+    )
+
+
+def _read_charge_and_uhf(
+    data: dict[str, Any], fileobj: IO[Any]
+) -> tuple[float | None, int | None]:
+    """Total charge and unpaired electrons, each if the file has it."""
+    properties = data.get("properties")
+    if not isinstance(properties, dict):
+        properties = {}
+
+    charge = properties.get("totalCharge")
+    formal_charges = data["atoms"].get("formalCharges")
+    if charge is None and formal_charges is not None:
+        if not isinstance(formal_charges, list) or not all(
+            is_json_number(v) for v in formal_charges
+        ):
+            raise FormatErrorCJSON(
+                f"Could not read formal charges from '{fileobj}': expected "
+                "real values."
+            )
+        charge = sum(formal_charges)
+
+    return json_charge_and_uhf(
+        charge,
+        properties.get("totalSpinMultiplicity"),
+        fileobj,
+        FormatErrorCJSON,
+    )
+
+
+def _read_bonds(
+    data: dict[str, Any], nat: int, fileobj: IO[Any]
+) -> tuple[list[int], list[float]] | None:
+    """
+    Flat list of the zero-based atom indices of all bonds and the bond orders,
+    if the file has bonds.
+    """
+    bonds = data.get("bonds")
+    if bonds is None:
+        return None
+    if not isinstance(bonds, dict):
+        raise FormatErrorCJSON(
+            f"Could not read bonds from '{fileobj}': expected an object."
+        )
+
+    connections = bonds.get("connections")
+    index = connections.get("index") if isinstance(connections, dict) else None
+    if index is None:
+        return None
+    if (
+        not isinstance(index, list)
+        or len(index) % 2 != 0
+        or not all(is_json_int(v) and 0 <= v < nat for v in index)
+    ):
+        raise FormatErrorCJSON(
+            f"Could not read bond connectivity from '{fileobj}'."
+        )
+    nbond = len(index) // 2
+
+    order = bonds.get("order")
+    if order is None:
+        order = [1] * nbond
+    if (
+        not isinstance(order, list)
+        or len(order) != nbond
+        or not all(is_json_number(v) for v in order)
+    ):
+        raise FormatErrorCJSON(
+            "Number of bond orders and connectivity indices must "
+            f"match in '{fileobj}'."
+        )
+
+    return index, [float(v) for v in order]
+
+
 def read_cjson_from_dict(
     data: Any,
     fileobj: IO[Any],
@@ -77,10 +193,11 @@ def read_cjson_from_dict(
     """
     Build a structure from an already-parsed cjson JSON object.
 
-    The structure carries a lattice, periodicity, bonds and bond orders if
-    present. Factored out of :func:`read_cjson_fileobj` so a sniff-and-dispatch
-    caller (:func:`tad_mctc.io.read.json.read_json_fileobj`) can reuse it
-    without parsing the same JSON text a second time.
+    The structure carries a charge, unpaired electrons, a lattice,
+    periodicity, bonds and bond orders if present. Factored out of
+    :func:`read_cjson_fileobj` so a sniff-and-dispatch caller
+    (:func:`tad_mctc.io.read.json.read_json_fileobj`) can reuse it without
+    parsing the same JSON text a second time.
 
     Parameters
     ----------
@@ -128,35 +245,7 @@ def read_cjson_from_dict(
             "expected 0 or 1."
         )
 
-    unit_cell = _get_alias(data, "unitCell", "unit cell")
-    lattice = None
-    if unit_cell is not None:
-        if not isinstance(unit_cell, dict):
-            raise FormatErrorCJSON(
-                f"Could not read unit cell from '{fileobj}': expected an "
-                "object."
-            )
-        try:
-            a, b, c, alpha, beta, gamma = (
-                float(unit_cell[key])
-                for key in ("a", "b", "c", "alpha", "beta", "gamma")
-            )
-        except (KeyError, TypeError, ValueError) as e:
-            raise FormatErrorCJSON(
-                f"Could not read unit cell parameters from '{fileobj}': "
-                "expected float values."
-            ) from e
-        lattice = cell_to_lattice(
-            (
-                a * length.AA2AU,
-                b * length.AA2AU,
-                c * length.AA2AU,
-                alpha,
-                beta,
-                gamma,
-            ),
-            dd,
-        )
+    lattice = _read_lattice(data, fileobj, dd)
 
     atoms = data.get("atoms")
     if not isinstance(atoms, dict):
@@ -211,53 +300,26 @@ def read_cjson_from_dict(
         assert lattice is not None
         positions = geo_t @ lattice
 
+    charge, uhf = _read_charge_and_uhf(data, fileobj)
+
     bonds = None
     bond_orders = None
-    bonds_obj = data.get("bonds")
-    if bonds_obj is not None:
-        if not isinstance(bonds_obj, dict):
-            raise FormatErrorCJSON(
-                f"Could not read bonds from '{fileobj}': expected an " "object."
-            )
-        connections = bonds_obj.get("connections")
-        index_list = (
-            connections.get("index") if isinstance(connections, dict) else None
-        )
-        if index_list is not None:
-            if (
-                not isinstance(index_list, list)
-                or len(index_list) % 2 != 0
-                or not all(is_json_int(v) for v in index_list)
-            ):
-                raise FormatErrorCJSON(
-                    f"Could not read bond connectivity from '{fileobj}'."
-                )
-            nbond = len(index_list) // 2
-
-            order = bonds_obj.get("order")
-            if order is None:
-                order = [1] * nbond
-            if (
-                not isinstance(order, list)
-                or len(order) != nbond
-                or not all(is_json_number(v) for v in order)
-            ):
-                raise FormatErrorCJSON(
-                    "Number of bond orders and connectivity indices must "
-                    f"match in '{fileobj}'."
-                )
-
-            bonds = torch.tensor(index_list, **ddi).reshape(nbond, 2)
-            bond_orders = torch.tensor([float(v) for v in order], **dd)
+    connectivity = _read_bonds(data, len(numbers_raw), fileobj)
+    if connectivity is not None:
+        index, order = connectivity
+        bonds = torch.tensor(index, **ddi).reshape(-1, 2)
+        bond_orders = torch.tensor(order, **dd)
 
     return finalize_structure(
         numbers,
         positions,
         fileobj,
+        kwargs,
+        charge=charge,
+        uhf=uhf,
         lattice=lattice,
         bonds=bonds,
         bond_orders=bond_orders,
-        **kwargs,
     )
 
 
@@ -290,8 +352,9 @@ def read_cjson_fileobj(
     Returns
     -------
     Structure
-        Atomic numbers and positions (bohr), plus lattice and periodicity
-        mask, and bonds and bond orders, each only if the file has them.
+        Atomic numbers and positions (bohr), plus charge, unpaired
+        electrons, lattice and periodicity mask, and bonds and bond orders,
+        each only if the file has them.
 
     Raises
     ------

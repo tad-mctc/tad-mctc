@@ -204,15 +204,26 @@ def test_read_selective_dynamics() -> None:
     torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
-def test_read_scaling_factor() -> None:
-    """A scaling factor other than 1.0 scales both lattice and coordinates."""
+@pytest.mark.parametrize(
+    "factors, expected",
+    [
+        ("2.0", [2.0, 2.0, 2.0]),
+        # the volume of the cell, which is 1 without scaling
+        ("-8.0", [2.0, 2.0, 2.0]),
+        # one factor for each Cartesian component
+        ("2.0 3.0 4.0 comment", [2.0, 3.0, 4.0]),
+    ],
+)
+def test_read_scaling_factor(factors: str, expected: list[float]) -> None:
+    """The scaling line scales both lattice and Cartesian coordinates."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
 
     content = (
         "scaled\n"
-        "  2.0\n"
-        "    1.0 0.0 0.0\n"
+        f"  {factors}\n"
+        # left-handed, i.e., with a negative determinant
         "    0.0 1.0 0.0\n"
+        "    1.0 1.0 0.0\n"
         "    0.0 0.0 1.0\n"
         "   C\n"
         "   1\n"
@@ -225,8 +236,10 @@ def test_read_scaling_factor() -> None:
         positions, lattice = structure.positions, structure.lattice
         assert lattice is not None
 
-    ref_lattice = torch.eye(3, **dd) * 2.0 * length.AA2AU
-    ref_positions = torch.tensor([[0.5, 0.5, 0.5]], **dd) * 2.0 * length.AA2AU
+    x, y, z = expected
+    ref_lattice = torch.tensor([[0, y, 0], [x, y, 0], [0, 0, z]], **dd)
+    ref_lattice = ref_lattice * length.AA2AU
+    ref_positions = torch.tensor([expected], **dd) * 0.5 * length.AA2AU
 
     torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
     torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
@@ -260,14 +273,16 @@ def test_read_single_char_symbol() -> None:
     assert positions.shape == (1, 3)
 
 
-def test_read_symbol_with_trailing_digit() -> None:
+@pytest.mark.parametrize("symbols", ["C2 F2", "C/1f3a22 F_s"])
+def test_read_symbol_with_suffix(symbols: str) -> None:
     """Pre-VASP5 comment-line symbols suffixed with digits (mctc-lib's
-    ``test_valid4_poscar``, e.g. site/isotope labels ``C2``/``F2``) should
-    still resolve to their element."""
+    ``test_valid4_poscar``, e.g. site/isotope labels ``C2``/``F2``), or with
+    the hash or name of the pseudopotential, should still resolve to their
+    element."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
 
     content = (
-        "C2 F2\n"
+        f"{symbols}\n"
         "1.0\n"
         "  1.291         2.23608        +0.0000000000\n"
         " -1.291         2.23608        +0.0000000000\n"
@@ -409,6 +424,19 @@ def test_read_fail_empty() -> None:
             "  0.0  0.0  0.0\n"
             "  2.3  2.3  1.5\n"
         ),
+        # three scaling factors must be positive
+        (
+            "Ti  O \n"
+            " 1.0 -1.0 1.0\n"
+            "     4.59373    0.00000    0.00000\n"
+            "     0.00000    4.59373    0.00000\n"
+            "     0.00000    0.00000    2.95812\n"
+            "   Ti  O \n"
+            "   1   1\n"
+            "Cartesian\n"
+            "  0.0  0.0  0.0\n"
+            "  2.3  2.3  1.5\n"
+        ),
         # Selective dynamics line immediately followed by coordinate data,
         # with no Cartesian/Direct line in between (mctc-lib's
         # test_invalid2_poscar)
@@ -438,6 +466,7 @@ def test_read_fail_empty() -> None:
         "mismatched-counts-pre-vasp5",
         "unknown-element",
         "shifted",
+        "negative-of-three-factors",
         "selective-no-coord-type",
     ],
 )

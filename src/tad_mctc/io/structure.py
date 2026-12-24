@@ -146,6 +146,101 @@ def dimension_check(
     return True
 
 
+def _check_per_system(
+    name: str, value: Tensor, batch: torch.Size, batch_dim: int
+) -> None:
+    """Check that the charge or the unpaired electrons fit the batch."""
+    dimension_check(value, min_ndim=0, max_ndim=batch_dim)
+    if value.shape != batch:
+        raise RuntimeError(
+            f"Shape of '{name}' ({tuple(value.shape)}) does not match "
+            f"the batch shape ({tuple(batch)})."
+        )
+
+
+def _check_lattice(lattice: Tensor, batch: torch.Size, batch_dim: int) -> None:
+    """Check the shape of the lattice vectors."""
+    dimension_check(lattice, min_ndim=2, max_ndim=2 + batch_dim)
+    if tuple(lattice.shape[-2:]) != (3, 3):
+        raise RuntimeError(
+            "Lattice vectors must be given as a '(..., 3, 3)' tensor, "
+            f"but shape is '{tuple(lattice.shape)}'."
+        )
+
+    if lattice.shape[:-2] != batch and not (
+        bool(batch) and lattice.shape[:-2] in ((), (1,))
+    ):
+        raise RuntimeError(
+            f"Batch shape of 'lattice' ({tuple(lattice.shape[:-2])}) "
+            f"does not match the batch shape ({tuple(batch)})."
+        )
+
+
+def _check_periodic(
+    periodic: Tensor, lattice: Tensor | None, batch_dim: int
+) -> None:
+    """Check shape and dtype of the periodicity mask against the lattice."""
+    dimension_check(periodic, min_ndim=1, max_ndim=1 + batch_dim)
+    if periodic.shape[-1] != 3:
+        raise RuntimeError(
+            "Periodicity mask must be given as a '(..., 3)' tensor, "
+            f"but shape is '{tuple(periodic.shape)}'."
+        )
+
+    if periodic.dtype != torch.bool:
+        raise DtypeError(
+            "Dtype of periodicity mask must be 'torch.bool', but is "
+            f"'{periodic.dtype}'."
+        )
+
+    if lattice is None:
+        raise RuntimeError(
+            "'periodic' was given without 'lattice': a periodicity mask "
+            "without the lattice vectors it refers to is meaningless."
+        )
+
+    if periodic.shape != (3,) and periodic.shape != lattice.shape[:-1]:
+        raise RuntimeError(
+            "Periodicity mask must be a '(3,)' tensor or match the "
+            f"lattice's batch shape '{tuple(lattice.shape[:-1])}', but "
+            f"shape is '{tuple(periodic.shape)}'."
+        )
+
+
+def _check_bonds(
+    bonds: Tensor, bond_orders: Tensor | None, batch: torch.Size, batch_dim: int
+) -> None:
+    """Check shape and dtype of the bonds and the shape of their orders."""
+    dimension_check(bonds, min_ndim=2, max_ndim=2 + batch_dim)
+    if bonds.shape[-1] != 2:
+        raise RuntimeError(
+            "Bonds must be given as a '(..., nbond, 2)' tensor of "
+            f"atom-index pairs, but shape is '{tuple(bonds.shape)}'."
+        )
+
+    if bonds.shape[:-2] != batch:
+        raise RuntimeError(
+            f"Batch shape of 'bonds' ({tuple(bonds.shape[:-2])}) does "
+            f"not match the batch shape ({tuple(batch)})."
+        )
+
+    if bonds.dtype not in _ALLOWED_INDEX_DTYPES:
+        raise DtypeError(
+            "Dtype of bond indices must be one of the following to "
+            f"allow indexing: "
+            f"'{', '.join(str(x) for x in _ALLOWED_INDEX_DTYPES)}', but "
+            f"is '{bonds.dtype}'."
+        )
+
+    if bond_orders is not None:
+        dimension_check(bond_orders, min_ndim=1, max_ndim=1 + batch_dim)
+        if bond_orders.shape != bonds.shape[:-1]:
+            raise RuntimeError(
+                f"Shape of 'bond_orders' ({tuple(bond_orders.shape)}) "
+                f"does not match bonds ({tuple(bonds.shape[:-1])})."
+            )
+
+
 def structure_check(
     numbers: Tensor,
     positions: Tensor,
@@ -225,63 +320,16 @@ def structure_check(
     batch = numbers.shape[:-1]
 
     if charge is not None:
-        dimension_check(charge, min_ndim=0, max_ndim=batch_dim)
-        if charge.shape != batch:
-            raise RuntimeError(
-                f"Shape of 'charge' ({tuple(charge.shape)}) does not match "
-                f"the batch shape ({tuple(batch)})."
-            )
+        _check_per_system("charge", charge, batch, batch_dim)
 
     if uhf is not None:
-        dimension_check(uhf, min_ndim=0, max_ndim=batch_dim)
-        if uhf.shape != batch:
-            raise RuntimeError(
-                f"Shape of 'uhf' ({tuple(uhf.shape)}) does not match "
-                f"the batch shape ({tuple(batch)})."
-            )
+        _check_per_system("uhf", uhf, batch, batch_dim)
 
     if lattice is not None:
-        dimension_check(lattice, min_ndim=2, max_ndim=2 + batch_dim)
-        if tuple(lattice.shape[-2:]) != (3, 3):
-            raise RuntimeError(
-                "Lattice vectors must be given as a '(..., 3, 3)' tensor, "
-                f"but shape is '{tuple(lattice.shape)}'."
-            )
-
-        if lattice.shape[:-2] != batch and not (
-            bool(batch) and lattice.shape[:-2] in ((), (1,))
-        ):
-            raise RuntimeError(
-                f"Batch shape of 'lattice' ({tuple(lattice.shape[:-2])}) "
-                f"does not match the batch shape ({tuple(batch)})."
-            )
+        _check_lattice(lattice, batch, batch_dim)
 
     if periodic is not None:
-        dimension_check(periodic, min_ndim=1, max_ndim=1 + batch_dim)
-        if periodic.shape[-1] != 3:
-            raise RuntimeError(
-                "Periodicity mask must be given as a '(..., 3)' tensor, "
-                f"but shape is '{tuple(periodic.shape)}'."
-            )
-
-        if periodic.dtype != torch.bool:
-            raise DtypeError(
-                "Dtype of periodicity mask must be 'torch.bool', but is "
-                f"'{periodic.dtype}'."
-            )
-
-        if lattice is None:
-            raise RuntimeError(
-                "'periodic' was given without 'lattice': a periodicity mask "
-                "without the lattice vectors it refers to is meaningless."
-            )
-
-        if periodic.shape != (3,) and periodic.shape != lattice.shape[:-1]:
-            raise RuntimeError(
-                "Periodicity mask must be a '(3,)' tensor or match the "
-                f"lattice's batch shape '{tuple(lattice.shape[:-1])}', but "
-                f"shape is '{tuple(periodic.shape)}'."
-            )
+        _check_periodic(periodic, lattice, batch_dim)
 
     if bond_orders is not None and bonds is None:
         raise RuntimeError(
@@ -290,34 +338,7 @@ def structure_check(
         )
 
     if bonds is not None:
-        dimension_check(bonds, min_ndim=2, max_ndim=2 + batch_dim)
-        if bonds.shape[-1] != 2:
-            raise RuntimeError(
-                "Bonds must be given as a '(..., nbond, 2)' tensor of "
-                f"atom-index pairs, but shape is '{tuple(bonds.shape)}'."
-            )
-
-        if bonds.shape[:-2] != batch:
-            raise RuntimeError(
-                f"Batch shape of 'bonds' ({tuple(bonds.shape[:-2])}) does "
-                f"not match the batch shape ({tuple(batch)})."
-            )
-
-        if bonds.dtype not in _ALLOWED_INDEX_DTYPES:
-            raise DtypeError(
-                "Dtype of bond indices must be one of the following to "
-                f"allow indexing: "
-                f"'{', '.join(str(x) for x in _ALLOWED_INDEX_DTYPES)}', but "
-                f"is '{bonds.dtype}'."
-            )
-
-        if bond_orders is not None:
-            dimension_check(bond_orders, min_ndim=1, max_ndim=1 + batch_dim)
-            if bond_orders.shape != bonds.shape[:-1]:
-                raise RuntimeError(
-                    f"Shape of 'bond_orders' ({tuple(bond_orders.shape)}) "
-                    f"does not match bonds ({tuple(bonds.shape[:-1])})."
-                )
+        _check_bonds(bonds, bond_orders, batch, batch_dim)
 
     if numbers.dtype not in _ALLOWED_INDEX_DTYPES:
         raise DtypeError(

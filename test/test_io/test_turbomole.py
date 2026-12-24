@@ -268,14 +268,7 @@ def test_read_fail_bad_coordinate_value() -> None:
 
 def test_read_scientific_notation() -> None:
     """mctc-lib's own ``valid9-coord`` fixture: coordinates given in
-    scientific notation.
-
-    mctc-lib's version of this test also checks the total charge parsed
-    from ``$eht charge=1``, but tad-mctc's ``read_turbomole`` does not
-    parse ``$eht`` at all -- charge/uhf are read separately via
-    ``read_chrg``/``read_uhf`` (see ``tad_mctc.io.read.dotfiles``) -- so
-    only the coordinate parsing is exercised here.
-    """
+    scientific notation, and only the charge in ``$eht``."""
     content = (
         "$coord\n"
         "    4.82824919102333E-02    5.71831000079710E-02    1.73514614763116E-01      C\n"
@@ -307,6 +300,8 @@ def test_read_scientific_notation() -> None:
 
     assert positions.shape[0] == 16
     assert len(torch.unique(numbers)) == 3
+    assert structure.charge is not None and structure.charge.item() == 1
+    assert structure.uhf is None
 
 
 ################################################################################

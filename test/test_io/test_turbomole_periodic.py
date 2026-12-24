@@ -610,6 +610,8 @@ def test_read_valid11_lattice_2d_two_vectors() -> None:
     [
         (1, " 7.0\n", " 7.0\n"),
         (2, " 7.0 0.0\n 0.0 9.0\n", " 7.0 9.0 90.0\n"),
+        (2, " 7.0 0.0 0.0\n 0.0 9.0 0.0\n", " 7.0 9.0 90.0\n"),
+        (2, " 7.0 0.0 # a\n 0.0 9.0 # b\n", " 7.0 9.0 90.0 # cell\n"),
     ],
 )
 def test_read_lattice_matches_cell_for_low_dim(
@@ -736,6 +738,17 @@ def test_read_lattice_matches_cell_for_low_dim(
             "$coord\n0.0 0.0 0.0 c\n$periodic 2\n$lattice\n"
             "1.0\n0.0 1.0\n$end\n"
         ),
+        # lattice vector of a slab that leaves its plane
+        (
+            "$coord\n0.0 0.0 0.0 c\n$periodic 2\n$lattice\n"
+            "1.0 0.0 1.0\n0.0 1.0 0.0\n$end\n"
+        ),
+        # unreadable charge
+        ("$coord\n0.0 0.0 0.0 c\n$eht charge=one unpaired=0\n$end\n"),
+        # negative number of unpaired electrons
+        ("$coord\n0.0 0.0 0.0 c\n$eht charge=0 unpaired=-1\n$end\n"),
+        # duplicated $eht group
+        ("$coord\n0.0 0.0 0.0 c\n$eht charge=1\n$eht charge=2\n$end\n"),
     ],
     ids=[
         "conflicting-cell-lattice",
@@ -757,6 +770,10 @@ def test_read_lattice_matches_cell_for_low_dim(
         "cell-with-no-parameter-line",
         "unparseable-lattice",
         "lattice-too-few-values",
+        "lattice-out-of-plane",
+        "unreadable-charge",
+        "negative-unpaired",
+        "duplicated-eht",
     ],
 )
 def test_read_periodic_fail(content: str) -> None:

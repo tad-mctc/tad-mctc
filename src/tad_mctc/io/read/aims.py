@@ -125,11 +125,12 @@ def read_aims_fileobj(
                     "'lattice_vector' line was found."
                 )
             try:
-                lattice_rows.append([float(v) for v in tokens[1:4]])
-            except (IndexError, ValueError) as e:
+                x, y, z = (float(v) for v in tokens[1:4])
+            except ValueError as e:
                 raise FormatErrorAIMS(
                     f"Cannot read lattice vector from '{fileobj}': {line!r}."
                 ) from e
+            lattice_rows.append([x, y, z])
 
         else:
             raise FormatErrorAIMS(
@@ -145,7 +146,7 @@ def read_aims_fileobj(
 
     periodic_dims = len(lattice_rows)
     if periodic_dims == 0:
-        return finalize_structure(numbers, cart, fileobj, **kwargs)
+        return finalize_structure(numbers, cart, fileobj, kwargs)
 
     # A non-periodic axis keeps a 1 bohr unit vector as a placeholder, as in
     # the Turbomole reader: mctc-lib leaves it zero, but that singular cell
@@ -169,9 +170,9 @@ def read_aims_fileobj(
         numbers,
         positions,
         fileobj,
+        kwargs,
         lattice=lattice,
         periodic=periodic_mask(periodic_dims, device),
-        **kwargs,
     )
 
 

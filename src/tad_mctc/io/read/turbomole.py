@@ -33,10 +33,14 @@ For a wire or slab, each non-periodic axis gets a 1 bohr placeholder
 lattice vector, so the cell always has a non-zero volume. For ``$cell``
 this is what mctc-lib does too; for ``$lattice`` mctc-lib leaves those
 rows zero.
+
+As in mctc-lib, the charge and number of unpaired electrons come from an
+``$eht charge=<int> unpaired=<int>`` line, if there is one.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import IO, Any
 
@@ -78,6 +82,12 @@ class _DataGroups:
     cell_tokens: list[str] | None = None
     """Tokens of the ``$cell`` group, if there is one."""
 
+    charge: int | None = None
+    """Total charge, if there is an ``$eht`` group with one."""
+
+    unpaired: int | None = None
+    """Unpaired electrons, if there is an ``$eht`` group with them."""
+
 
 def _read_data_groups(fileobj: IO[Any]) -> _DataGroups:
     """Collect the known data groups of a coord file, skipping all others."""
@@ -101,8 +111,8 @@ def _read_data_groups(fileobj: IO[Any]) -> _DataGroups:
             i += 1
         body = lines[start:i]
 
-        # unknown tag (e.g. $eht, $redundant, ...): skip its whole group
-        if tag not in ("$coord", "$periodic", "$lattice", "$cell"):
+        # unknown tag (e.g. $redundant, $user-defined, ...): skip its group
+        if tag not in ("$coord", "$eht", "$periodic", "$lattice", "$cell"):
             continue
         if tag in seen:
             raise FormatErrorTM(f"Duplicated {tag} data group in '{fileobj}'.")
@@ -112,6 +122,10 @@ def _read_data_groups(fileobj: IO[Any]) -> _DataGroups:
             groups.cartesian = "frac" not in options
             groups.coord_in_bohr = "angs" not in options
             groups.symbols, groups.coords = _parse_coordinates(body, fileobj)
+        elif tag == "$eht":
+            line = lines[start - 1]
+            groups.charge = _parse_eht_entry(line, "charge", fileobj)
+            groups.unpaired = _parse_eht_entry(line, "unpaired", fileobj)
         elif tag == "$periodic":
             groups.periodic_dims = _parse_periodicity(options, fileobj)
         elif tag == "$lattice":
@@ -146,6 +160,26 @@ def _parse_coordinates(
         symbols.append(symbol.title().replace("Q", "X"))
 
     return symbols, coords
+
+
+def _parse_eht_entry(line: str, key: str, fileobj: IO[Any]) -> int | None:
+    """Value of ``key=<int>`` in the ``$eht`` line, if it has this key."""
+    # a comma may separate the entries
+    entry = re.search(rf"\b{key}=\s*([^\s,]*)", line)
+    if entry is None:
+        return None
+
+    try:
+        value = int(entry.group(1))
+        if key == "unpaired" and value < 0:
+            raise ValueError("negative number of electrons")
+    except ValueError as e:
+        raise FormatErrorTM(
+            f"Cannot read '{key}' of the $eht data group from '{fileobj}': "
+            f"{line.strip()!r}."
+        ) from e
+
+    return value
 
 
 def _parse_periodicity(options: list[str], fileobj: IO[Any]) -> int:
@@ -194,9 +228,9 @@ def _check_data_groups(groups: _DataGroups, fileobj: IO[Any]) -> None:
 def _parse_reals(
     tokens: list[str], count: int, what: str, fileobj: IO[Any]
 ) -> list[float]:
-    """All `tokens` as floats, which must be at least `count`."""
+    """The first `count` tokens as floats. A comment may follow them."""
     try:
-        values = [float(token) for token in tokens]
+        values = [float(token) for token in tokens[:count]]
         if len(values) < count:
             raise ValueError("not enough values")
     except ValueError as e:
@@ -206,6 +240,14 @@ def _parse_reals(
         ) from e
 
     return values
+
+
+def _is_nonzero(token: str) -> bool:
+    """Whether a token is a number other than zero."""
+    try:
+        return float(token) != 0.0
+    except ValueError:
+        return False
 
 
 def _resolve_lattice(groups: _DataGroups, fileobj: IO[Any], dd: DD) -> Tensor:
@@ -246,14 +288,16 @@ def _resolve_lattice(groups: _DataGroups, fileobj: IO[Any], dd: DD) -> Tensor:
                 f"not match periodicity ({dims}) in '{fileobj}'."
             )
 
-        count = dims * dims
-        tokens = [token for line in groups.lattice_lines for token in line]
-        values = _parse_reals(
-            tokens[:count], count, "$lattice vectors", fileobj
-        )
-        lattice[:dims, :dims] = (
-            torch.tensor(values, **dd).reshape(dims, dims) * conv
-        )
+        for i, tokens in enumerate(groups.lattice_lines):
+            values = _parse_reals(tokens, dims, "$lattice vectors", fileobj)
+
+            # Components along the non-periodic axes may be given as zeros.
+            if any(_is_nonzero(token) for token in tokens[dims:3]):
+                raise FormatErrorTM(
+                    f"The $lattice vectors in '{fileobj}' must have {dims} "
+                    f"component(s) for periodicity {dims}: {tokens[:3]}."
+                )
+            lattice[i, :dims] = torch.tensor(values, **dd) * conv
 
     return lattice
 
@@ -280,7 +324,8 @@ def read_turbomole_fileobj(
     """
     Reads a Turbomole coord file into a structure, with lattice vectors and
     a periodicity mask if the file declares one or more periodic axes via
-    ``$periodic``.
+    ``$periodic``, and charge and unpaired electrons if it has an ``$eht``
+    group.
 
     Parameters
     ----------
@@ -302,7 +347,8 @@ def read_turbomole_fileobj(
     Structure
         Atomic numbers and positions (shape ``(nat, 3)``, bohr). If the
         file declares a periodic axis, also the lattice (rows are lattice
-        vectors, bohr) and the periodicity mask.
+        vectors, bohr) and the periodicity mask. If it has an ``$eht`` group,
+        also the charge and the number of unpaired electrons.
 
     Raises
     ------
@@ -333,23 +379,25 @@ def read_turbomole_fileobj(
             @ lattice[:periodic_dims, :periodic_dims]
         )
 
-    if periodic_dims == 0:
-        return finalize_structure(numbers, positions, fileobj, **kwargs)
+    # a molecule has no lattice
+    is_periodic = periodic_dims > 0
 
     return finalize_structure(
         numbers,
         positions,
         fileobj,
-        lattice=lattice,
-        periodic=periodic_mask(periodic_dims, device),
-        **kwargs,
+        kwargs,
+        charge=groups.charge,
+        uhf=groups.unpaired,
+        lattice=lattice if is_periodic else None,
+        periodic=periodic_mask(periodic_dims, device) if is_periodic else None,
     )
 
 
 read_turbomole = create_path_reader(read_turbomole_fileobj)
 
 
-read_coord = create_path_reader(read_turbomole_fileobj)
+read_coord = read_turbomole
 
 
 ################################################################################

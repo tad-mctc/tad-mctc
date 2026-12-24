@@ -22,6 +22,7 @@ coordinate) support.
 
 from __future__ import annotations
 
+import math
 import tempfile
 from pathlib import Path
 
@@ -30,7 +31,7 @@ import torch
 
 from tad_mctc.exceptions import FormatErrorQChem
 from tad_mctc.io import read
-from tad_mctc.typing import DD
+from tad_mctc.typing import DD, Tensor
 from tad_mctc.units import length
 
 
@@ -177,9 +178,19 @@ def test_read_cartesian_lowercase_symbols_large() -> None:
 ################################################################################
 
 
+def _dihedral(p0: Tensor, p1: Tensor, p2: Tensor, p3: Tensor) -> float:
+    """Signed dihedral angle in degrees, in the usual (IUPAC) convention."""
+    b1, b2, b3 = p1 - p0, p2 - p1, p3 - p2
+    normal = torch.linalg.cross(b2, b3)
+    x = torch.dot(torch.linalg.cross(b1, b2), normal)
+    y = torch.linalg.norm(b2) * torch.dot(b1, normal)
+    return math.degrees(math.atan2(float(y), float(x)))
+
+
 def test_read_zmatrix() -> None:
     """mctc-lib's ``valid4``: a Z-matrix mixing all three placement modes
-    (distance only, distance+angle, distance+angle+dihedral)."""
+    (distance only, distance+angle, distance+angle+dihedral). The sign of the
+    dihedrals decides which of the two mirror images it is."""
     dd: DD = {"device": None, "dtype": torch.double}
 
     content = (
@@ -209,6 +220,51 @@ def test_read_zmatrix() -> None:
         torch.testing.assert_close(
             got, dist_aa * length.AA2AU, atol=1e-10, rtol=0.0
         )
+
+    for atom, dihedral in (
+        (positions[3], 103.310033),
+        (positions[4], -128.344983),
+    ):
+        got = _dihedral(atom, positions[0], positions[1], positions[2])
+        torch.testing.assert_close(got, dihedral, atol=1e-8, rtol=0.0)
+
+
+def test_read_zmatrix_linear_molecule() -> None:
+    """In acetylene, the reference atoms of the fourth atom lie on a line. Its
+    dihedral is undefined, but not needed either."""
+    content = "$molecule\n0 1\nC\nC 1 1.2\nH 1 1.0 2 180.0\nH 2 1.0 1 180.0 3 0.0\n$end\n"
+    tmpdir, filepath = _write(content)
+    with tmpdir:
+        positions = read.read_qchem(filepath).positions
+
+    ref = torch.zeros_like(positions)
+    ref[:, 0] = torch.tensor([0.0, 1.2, -1.0, 2.2]) * length.AA2AU
+    torch.testing.assert_close(positions, ref, atol=1e-6, rtol=0.0)
+
+
+def test_read_zmatrix_collinear_references() -> None:
+    """In acetonitrile, the dihedrals of the hydrogen atoms refer to the line
+    C-C-N. They still define the angles between the hydrogen atoms."""
+    dd: DD = {"device": None, "dtype": torch.double}
+
+    # an angle of zero puts the third atom exactly on the line
+    content = (
+        "$molecule\n0 1\nC\nC 1 1.46\nN 1 2.62 2 0.0\n"
+        "H 1 1.09 2 109.5 3 0.0\n"
+        "H 1 1.09 2 109.5 3 120.0\n"
+        "H 1 1.09 2 109.5 3 -120.0\n$end\n"
+    )
+    tmpdir, filepath = _write(content)
+    with tmpdir:
+        positions = read.read_qchem(filepath, **dd).positions
+
+    # all three hydrogen atoms are equally far from each other and from N
+    radius = 1.09 * math.sin(math.radians(109.5)) * length.AA2AU
+    hydrogens = positions[3:]
+    ref = torch.full((3,), math.sqrt(3.0) * radius, dtype=torch.double)
+    torch.testing.assert_close(torch.pdist(hydrogens), ref)
+    to_n = torch.linalg.norm(hydrogens - positions[2], dim=-1)
+    torch.testing.assert_close(to_n, to_n[:1].expand(3))
 
 
 def test_read_zmatrix_non_first_reference() -> None:
@@ -296,6 +352,10 @@ def test_read_fail_notfound() -> None:
             "H  1 1.407521 2 100.786448 99 103.310033\n"
             "$end\n"
         ),
+        # z-matrix reference indices start at one
+        "$molecule\n0 1\nO\nH 1 0.96\nH 0 0.96 2 104.5\n$end\n",
+        # the same reference atom twice
+        "$molecule\n0 1\nO\nH 1 0.96\nH 1 0.96 1 104.5\n$end\n",
         # truncated z-matrix entry: reference index without a distance
         "$molecule\n0 1\nP\nH  1\n$end\n",
         # mctc-lib's invalid6: z-matrix atom with no reference data at all
@@ -337,6 +397,8 @@ def test_read_fail_notfound() -> None:
         "no-atoms",
         "non-numeric-zmatrix-refindex",
         "zmatrix-dihedral-reference-out-of-range",
+        "zmatrix-reference-zero",
+        "zmatrix-repeated-reference",
         "truncated-zmatrix-entry",
         "truncated-zmatrix-entry-no-refindex",
         "zmatrix-forward-reference",

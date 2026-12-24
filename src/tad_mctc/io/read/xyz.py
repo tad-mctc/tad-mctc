@@ -541,13 +541,20 @@ def read_xyz_fileobj(
     n_periodic_frames = 0
 
     while True:
-        # Stripping here also covers additional trailing new lines; otherwise,
-        # a blank line would be interpreted as the start of a new image. This
-        # is only a legitimate end-of-file marker once at least one image was
+        natoms_line = fileobj.readline()
+
+        # Skip blank lines between images and additional trailing new lines;
+        # otherwise, a blank line would be interpreted as the end of the file.
+        after_blank_line = False
+        while numbers_images and natoms_line.isspace():
+            natoms_line = fileobj.readline()
+            after_blank_line = True
+
+        # The end of the file is only legitimate once at least one image was
         # already read -- a blank line before any image means the file never
         # contained a usable first frame (covers both a genuinely empty file
         # and one whose very first, non-comment line is blank).
-        natoms_line = fileobj.readline().strip()
+        natoms_line = natoms_line.strip()
         if not natoms_line:
             if not numbers_images:
                 raise EmptyFileError(f"No valid data found in '{fileobj}'.")
@@ -555,6 +562,10 @@ def read_xyz_fileobj(
 
         # Check if line is a number (must strip newline character before)
         if not natoms_line.isdigit():
+            # Some programs append bonds or notes behind a blank line.
+            if after_blank_line:
+                break
+
             raise FormatErrorXYZ(
                 "The first line in an xyz file should be the number of atoms "
                 f"in the structure, but is {repr(natoms_line)}."
@@ -602,7 +613,7 @@ def read_xyz_fileobj(
         numbers = torch.tensor(numbers_np, **ddi)
         positions = torch.tensor(coords, **dd) * length.AA2AU
 
-        positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
+        positions = finalize_geometry(numbers, positions, fileobj, kwargs)
 
         numbers_images.append(numbers)
         positions_images.append(positions)
@@ -743,7 +754,7 @@ def read_xyz_qm9_fileobj(
     )
     positions = torch.tensor(coords, **dd) * length.AA2AU
 
-    return finalize_structure(numbers, positions, fileobj, **kwargs)
+    return finalize_structure(numbers, positions, fileobj, kwargs)
 
 
 read_xyz_qm9 = create_path_reader(read_xyz_qm9_fileobj)

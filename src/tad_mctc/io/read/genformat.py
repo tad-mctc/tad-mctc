@@ -174,7 +174,7 @@ def read_genformat_fileobj(
 
     if not periodic_flag:
         return finalize_structure(
-            numbers, coords_t * length.AA2AU, fileobj, **kwargs
+            numbers, coords_t * length.AA2AU, fileobj, kwargs
         )
 
     origin_tokens = _next_line(lines, fileobj, "the origin").split()
@@ -212,7 +212,7 @@ def read_genformat_fileobj(
     positions = positions - origin_t
 
     return finalize_structure(
-        numbers, positions, fileobj, lattice=lattice, **kwargs
+        numbers, positions, fileobj, kwargs, lattice=lattice
     )
 
 

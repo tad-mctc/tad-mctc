@@ -180,14 +180,16 @@ class Timings:
         print_timings(self._entries, stream=stream)
 
 
-def _format_integers(values: Tensor) -> str:
+def _format_frames(values: Tensor) -> str:
     """
     A charge or unpaired-electron count, one value per frame of a
     batch unless all frames share it.
     """
-    if values.numel() == 1:
-        return f"{values.item():.0f}"
-    return " ".join(f"{v:.0f}" for v in values.flatten().tolist())
+    frames = values.flatten().tolist()
+    if len(set(frames)) == 1:
+        frames = frames[:1]
+
+    return " ".join(f"{value:g}" for value in frames)
 
 
 def print_system_info(
@@ -224,9 +226,9 @@ def print_system_info(
     print(f"  atoms     {int(is_real.count_nonzero())}", file=out)
     print(f"  elements  {sum_formula(numbers[is_real])}", file=out)
     if structure.charge is not None:
-        print(f"  charge    {_format_integers(structure.charge)}", file=out)
+        print(f"  charge    {_format_frames(structure.charge)}", file=out)
     if structure.uhf is not None:
-        print(f"  uhf       {_format_integers(structure.uhf)}", file=out)
+        print(f"  uhf       {_format_frames(structure.uhf)}", file=out)
     print(
         f"  periodic  {'yes' if structure.lattice is not None else 'no'}",
         file=out,

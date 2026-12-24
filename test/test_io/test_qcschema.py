@@ -23,15 +23,12 @@ The additional tests below port ``mctc-lib``'s
 mctc-lib's own ``schema_name``/``schema_version`` dispatch (see the
 ``read_qcschema.qcschema`` module docstring): the ``qcschema_input``
 envelope, both the wrapped (``schema_version: 1``) and flat
-(``schema_version: 2``) ``qcschema_molecule`` layouts, and periodicity via
-``extras.periodic.lattice`` are all supported. ``molecular_charge``,
-``molecular_multiplicity`` and ``connectivity`` are read by mctc-lib but
-are simply never looked at by the Python reader (this codebase reads
-charge/UHF from separate ``.CHRG``/``.UHF`` dotfiles instead, see
-``tad_mctc.io.read.dotfiles``), so mctc-lib's malformed-charge/
-multiplicity/connectivity/comment/schema-version/schema-name tests have no
-Python equivalent to port: the reader never parses those keys, so no
-error can occur for them.
+(``schema_version: 2``) ``qcschema_molecule`` layouts, periodicity via
+``extras.periodic.lattice``, ``molecular_charge`` and
+``molecular_multiplicity`` are all supported. ``connectivity`` and
+``comment`` are read by mctc-lib but are simply never looked at by the
+Python reader, so mctc-lib's tests of malformed ones have no Python
+equivalent to port: no error can occur for them.
 """
 
 from __future__ import annotations
@@ -159,11 +156,10 @@ def test_valid2_qcschema() -> None:
     ``qcschema_molecule`` (``schema_version: 2``) with ``provenance``,
     ``molecular_charge`` and ``connectivity`` alongside ``symbols``/
     ``geometry``. The Python reader has no schema dispatch, so it just
-    reads ``data["molecule"]["symbols"]``/``["geometry"]`` directly and
-    silently ignores the other keys -- this happens to work here because
-    the inner ``molecule`` object holds ``symbols``/``geometry`` directly
-    (unlike ``test_valid4_qcschema`` below, where they sit one level
-    deeper).
+    reads ``data["molecule"]["symbols"]``/``["geometry"]`` directly -- this
+    happens to work here because the inner ``molecule`` object holds
+    ``symbols``/``geometry`` directly (unlike ``test_valid4_qcschema``
+    below, where they sit one level deeper).
     """
     data = {
         "schema_version": 1,
@@ -721,6 +717,30 @@ _WATER_SYM = ["O", "H", "H"]
                 }
             ],
             id="invalid_root_array",
+        ),
+        pytest.param(
+            {
+                "symbols": _WATER_SYM,
+                "geometry": _WATER_GEO,
+                "real": [True, True, False],
+            },
+            id="ghost_atom",
+        ),
+        pytest.param(
+            {
+                "symbols": _WATER_SYM,
+                "geometry": _WATER_GEO,
+                "molecular_charge": "zero",
+            },
+            id="invalid_charge",
+        ),
+        pytest.param(
+            {
+                "symbols": _WATER_SYM,
+                "geometry": _WATER_GEO,
+                "molecular_multiplicity": 0,
+            },
+            id="unphysical_multiplicity",
         ),
         pytest.param(
             {"symbols": "H", "geometry": [0.0, 0.0, 0.0]},

@@ -30,6 +30,7 @@ import torch
 
 from ...exceptions import EmptyFileError, FormatError
 from ...typing import PathLike, Tensor
+from .frompath import open_for_read
 
 __all__ = ["read_chrg", "read_uhf", "read_spin"]
 
@@ -80,17 +81,12 @@ def read_dotfile(
     return torch.tensor(num, device=device, dtype=dtype)
 
 
-def _read_sidecar(
-    filepath: PathLike,
-    name: Literal[".CHRG", ".UHF"],
-    mode: str = "r",
-    encoding: str = "utf-8",
-    device: torch.device | None = None,
-    dtype: torch.dtype | None = None,
-) -> Tensor:
+def locate_sidecar(
+    filepath: PathLike, name: Literal[".CHRG", ".UHF"]
+) -> Path | None:
     """
-    Locate and read a ``.CHRG``/``.UHF`` sidecar next to ``filepath``
-    (or inside it if a directory), returning zero when absent.
+    Path of the ``.CHRG``/``.UHF`` sidecar next to ``filepath`` (or inside it
+    if a directory), or ``None`` when absent.
     """
     path = Path(filepath)
 
@@ -100,11 +96,24 @@ def _read_sidecar(
     elif path.is_dir():
         path = path / name
 
-    if not path.exists():
+    return path if path.exists() else None
+
+
+def _read_sidecar(
+    filepath: PathLike,
+    name: Literal[".CHRG", ".UHF"],
+    mode: str = "r",
+    encoding: str = "utf-8",
+    device: torch.device | None = None,
+    dtype: torch.dtype | None = None,
+) -> Tensor:
+    """Read a ``.CHRG``/``.UHF`` sidecar, returning zero when absent."""
+    path = locate_sidecar(filepath, name)
+    if path is None:
         # must be an integer so that integer dtypes work (0.0 fails for long)
         return torch.tensor(0, device=device, dtype=dtype)
 
-    with open(path, mode=mode, encoding=encoding) as fileobj:
+    with open_for_read(path, mode=mode, encoding=encoding) as fileobj:
         return read_dotfile(fileobj, device, dtype)
 
 
