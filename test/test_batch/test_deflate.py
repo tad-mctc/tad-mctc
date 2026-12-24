@@ -88,9 +88,11 @@ def test_general() -> None:
     check_2 = (deflate(a, axis=0) == a[:, :-1]).all()
     assert check_2, "Failed to correctly deflate a batch system (axis=0)"
 
-    # Check 3: batch system culling (axis=1), should remove last row.
-    check_3 = (deflate(a, axis=1) == a[:-1, :]).all()
-    assert check_3, "Failed to correctly deflate a batch system (axis=1)"
+    # Check 3: batch system culling (axis=1), should remove last row. The same
+    # axis can be counted from the end.
+    for axis in (1, -1):
+        check_3 = torch.equal(deflate(a, axis=axis), a[:-1, :])
+        assert check_3, f"Failed to deflate a batch system (axis={axis})"
 
     # Check 4: Check value argument is respected, should do nothing here.
     check_4 = (deflate(a, value=-1) == a).all()

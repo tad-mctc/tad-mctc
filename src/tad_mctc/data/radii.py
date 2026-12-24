@@ -400,14 +400,17 @@ def _read_vdw_rad_pairwise() -> Tensor:
     path = Path(__file__).parent / "vdw-pairwise.pt"
     base = torch.load(path, map_location="cpu", weights_only=True)
 
+    # Every tensor is created on the device of `base`: the ambient default
+    # device may be another one (e.g. after `torch.set_default_device`).
     max_base = base.shape[0] - 1  # 103
     n_elem = len(_COV_D3)  # 119 (Z = 0..118)
-    numbers = torch.arange(n_elem, dtype=torch.long)
+    numbers = torch.arange(n_elem, dtype=torch.long, device=base.device)
     z_clamped = torch.clamp(numbers, min=0, max=max_base)
 
     # For Z > 103, mctc-lib uses cov2vdw * get_covalent_rad(Z), where
     # get_covalent_rad(Z) = 0.75 * COV_D3[Z] (unscaled covalent radius in Bohr).
-    cov_rad = torch.tensor(_COV_D3, dtype=torch.float64) * 0.75
+    cov_d3 = torch.tensor(_COV_D3, dtype=torch.float64, device=base.device)
+    cov_rad = 0.75 * cov_d3
     diag_vdw = 0.5 * torch.diagonal(base)
     atomic_vdw = torch.where(
         numbers <= max_base, diag_vdw[z_clamped], 1.45 * cov_rad

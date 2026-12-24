@@ -334,6 +334,15 @@ def test_tables_follow_the_default_device(table: TableFunction) -> None:
         assert table(dtype=torch.double).device.type == "meta"
 
 
+def test_vdw_table_is_read_on_the_cpu() -> None:
+    """Another default device at import time does not reach the table, which
+    is read from a file and extended on the CPU."""
+    with torch.device("meta"):
+        table = radii._read_vdw_rad_pairwise()
+
+    assert torch.equal(table, radii._VDW_PAIRWISE_TABLE)
+
+
 def test_lookup_table_and_bond_length_on_meta_device() -> None:
     """``lookup_table`` and ``guess_bond_length`` skip eager host-sync bounds
     checks on ``meta`` tensors."""

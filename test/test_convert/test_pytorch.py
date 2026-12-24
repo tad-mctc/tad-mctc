@@ -27,6 +27,9 @@ import pytest
 import torch
 
 from tad_mctc import convert
+from tad_mctc.tools.testing import requires_compile
+
+from ..utils import compile_fullgraph
 
 
 def test_fail() -> None:
@@ -76,6 +79,18 @@ def test_normalize_device() -> None:
                 torch.device("cuda")
             ) == torch.device("cuda", 2)
             assert convert.normalize_device("cuda:1") == torch.device("cuda", 1)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_normalize_device_under_compile() -> None:
+    """The default device is found under ``torch.compile(fullgraph=True)``."""
+
+    def to_default_device(x: torch.Tensor) -> torch.Tensor:
+        return x.to(convert.normalize_device(None))
+
+    x = torch.ones(2)
+    assert torch.equal(compile_fullgraph(to_default_device)(x), x)
 
 
 ###############################################################################

@@ -56,12 +56,17 @@ def test_sort() -> None:
         check_2 = pred.device == normalize_device(DEVICE)
         assert check_2, "Device persistence check failed"
 
+        # The same values along the first instead of the last dimension
+        pred = psort(packed.movedim(-1, 0), mask.movedim(-1, 0), dim=0).values
+        check_3 = torch.equal(pred.movedim(0, -1), ref)
+        assert check_3, "Values were incorrectly sorted along another axis"
+
     # standard sorting
     t = torch.tensor([[1.0, 4.0, 2.0, 3.0], [1.0, 4.0, 2.0, 0.0]])
     ref = torch.tensor([[1.0, 2.0, 3.0, 4.0], [0.0, 1.0, 2.0, 4.0]])
     pred = psort(t).values
-    check_3 = (pred == ref).all()
-    assert check_3, "Values were incorrectly sorted"
+    check_4 = (pred == ref).all()
+    assert check_4, "Values were incorrectly sorted"
 
 
 def test_pargsort() -> None:

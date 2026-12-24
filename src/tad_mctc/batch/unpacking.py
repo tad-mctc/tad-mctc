@@ -132,7 +132,10 @@ def deflate(
         v, c = mask.unique_consecutive(return_counts=True)
         slices.append(slice(None, -int(c[-1].item()) if v[-1] else None))
 
+    # Resolve a relative axis to its absolute equivalent to maintain expected
+    # slicing behaviour when using the insert function.
     if axis is not None:
+        axis = axis % tensor.ndim
         slices.insert(axis, slice(None))  # <- dummy index for batch-axis
 
     return tensor[tuple(slices)]

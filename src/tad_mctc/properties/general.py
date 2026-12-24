@@ -208,7 +208,8 @@ def rot_consts(masses: Tensor, positions: Tensor) -> Tensor:
         Rotational constants of shape ``(..., 3)``, in inverse bohr
         (atomic units of inverse length). Multiply by
         ``units.METER2AU * 1e-2`` to convert to the spectroscopic cm\
-        :sup:`-1` unit.
+        :sup:`-1` unit. Zero for an axis without a moment of inertia, i.e.
+        the axis of a linear molecule and all axes of an atom.
     """
     im = inertia_moment(masses, positions, center_pa=True)
 
@@ -216,7 +217,14 @@ def rot_consts(masses: Tensor, positions: Tensor) -> Tensor:
     # and the principal axes of rotation (_) of a molecule.
     w, _ = storch.eighb(im)
 
-    # rotational constant in atomic units (hbar = 1)
-    b = storch.safe_reciprocal(4 * torch.pi * units.CODATA.c_au * w)
+    # A moment of zero is only zero within the numerical noise, which grows
+    # with the largest moment. For a single atom, all moments are noise: even
+    # that of H2 is far above the lower bound (about 2e3).
+    noise = 100 * torch.finfo(w.dtype).eps * w.amax(dim=-1, keepdim=True)
+    rotates = w > noise.clamp(min=1e-3)
 
-    return torch.where(w > 1e-6, b, 0.0)
+    # rotational constant in atomic units (hbar = 1)
+    w = torch.where(rotates, w, 1.0)
+    b = 1.0 / (4 * torch.pi * units.CODATA.c_au * w)
+
+    return torch.where(rotates, b, 0.0)

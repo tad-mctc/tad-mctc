@@ -56,6 +56,23 @@ def test_rotconst_linear_diatomic(dtype: torch.dtype) -> None:
     torch.testing.assert_close(got, expected, atol=tol, rtol=tol)
 
 
+def test_rotconst_zero_moments_in_single_precision() -> None:
+    """The numerical noise of a moment that is zero gives no constant: neither
+    for the axis of a linear molecule nor for an atom far from the origin."""
+    dd: DD = {"device": DEVICE, "dtype": torch.float}
+    rotations = torch.linalg.qr(torch.randn(50, 3, 3, **dd))[0]
+
+    co2 = get_structure("other", "CO2")
+    masses = get_atomic_masses(co2.numbers.to(DEVICE), **dd)
+    got = rot_consts(masses.expand(50, -1), co2.positions.to(**dd) @ rotations)
+    assert ((got > 0).sum(-1) == 2).all()
+    assert got.amax() < 1e-8
+
+    atom = torch.tensor([[60.0, 50.0, 80.0]], **dd)
+    mass = get_atomic_masses(torch.tensor([78], device=DEVICE), **dd)
+    assert (rot_consts(mass.expand(50, -1), atom @ rotations) == 0).all()
+
+
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
 def test_rotconst_batched_matches_single(dtype: torch.dtype) -> None:
     """Batched ``rot_consts`` agrees with individual evaluations and preserves device."""

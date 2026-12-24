@@ -331,4 +331,9 @@ def lookup_table(
     is_pairwise = resolved.ndim == 2 if pairwise is None else pairwise
     if is_pairwise:
         return resolved[idx.unsqueeze(-1), idx.unsqueeze(-2)]
+
+    # A 0-dim index would select a view of the cached table, not a copy.
+    if idx.ndim == 0:
+        return resolved[idx.unsqueeze(0)].squeeze(0)
+
     return resolved[idx]

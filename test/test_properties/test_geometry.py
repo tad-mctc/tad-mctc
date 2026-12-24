@@ -53,13 +53,34 @@ samples = {
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
 @pytest.mark.parametrize("name", ["LiH", "CO2"])
 def test_linear(dtype: torch.dtype, name: str) -> None:
+    """Linear molecules are recognized in every orientation."""
     dd: DD = {"device": DEVICE, "dtype": dtype}
 
     numbers = samples[name].numbers.to(DEVICE)
     positions = samples[name].positions.to(**dd)
+    assert bool(geometry.is_linear(numbers, positions))
 
-    mask = geometry.is_linear(numbers, positions)
-    assert (mask == torch.tensor([True], device=DEVICE)).all()
+    rotations = torch.linalg.qr(torch.randn(50, 3, 3, **dd))[0]
+    mask = geometry.is_linear(numbers.expand(50, -1), positions @ rotations)
+    assert mask.shape == (50,)
+    assert mask.all()
+
+    # also without atoms
+    assert geometry.is_linear(numbers[:0], positions[:0])
+
+
+def test_linear_tolerance() -> None:
+    """The tolerance is an angle in degrees, seen from the first atom."""
+    numbers = torch.tensor([6, 8, 8], device=DEVICE)
+    bend = torch.deg2rad(torch.tensor(1.0, dtype=torch.double, device=DEVICE))
+    positions = torch.zeros(3, 3, dtype=torch.double, device=DEVICE)
+    positions[1, 2] = 2.2
+    positions[2, 1] = -2.0 * torch.sin(bend)
+    positions[2, 2] = -2.0 * torch.cos(bend)
+
+    assert not geometry.is_linear(numbers, positions)
+    assert not geometry.is_linear(numbers, positions, atol=0.9)
+    assert geometry.is_linear(numbers, positions, atol=1.1)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])

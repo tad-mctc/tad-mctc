@@ -27,7 +27,7 @@ from typing import Any
 
 import torch
 
-from ..typing import Tensor
+from ..typing import Tensor, get_default_device
 
 __all__ = ["normalize_device", "str_to_device", "any_to_tensor"]
 
@@ -42,7 +42,7 @@ def normalize_device(device: torch.device | str | None) -> torch.device:
     ----------
     device : :class:`torch.device` | str | None
         Device specifier or ``None`` (resolved via
-        :func:`torch.get_default_device`).
+        :func:`~tad_mctc.typing.get_default_device`).
 
     Returns
     -------
@@ -55,7 +55,7 @@ def normalize_device(device: torch.device | str | None) -> torch.device:
         Unknown device name is given or CUDA is requested without availability.
     """
     if device is None:
-        dev = torch.get_default_device()
+        dev = get_default_device()
     else:
         try:
             dev = torch.device(device)

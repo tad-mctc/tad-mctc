@@ -32,10 +32,11 @@ def squared_norm(vec: Tensor) -> Tensor:
     """
     Squared Euclidean norm along the trailing axis.
 
-    For 3-vectors, sums the three unbound components directly instead of
-    calling ``(vec * vec).sum(-1)``: PyTorch's generic ``.sum(-1)`` reduction
-    over a trailing axis of length 3 is 5-10x slower on CPU and allocates an
-    extra ``(..., 3)`` squared intermediate.
+    For 3-vectors on the CPU, sums the three unbound components directly instead
+    of calling ``(vec * vec).sum(-1)``: PyTorch's generic ``.sum(-1)`` reduction
+    over a trailing axis of length 3 is 5-10x slower there and allocates an
+    extra ``(..., 3)`` squared intermediate. On a GPU, the reduction is the
+    faster one.
 
     Parameters
     ----------
@@ -57,8 +58,9 @@ def squared_norm(vec: Tensor) -> Tensor:
     """
     # Avoid PyTorch's generic length-3 `.sum(-1)` reduction on CPU and the
     # full `(..., 3)` squared temporary.
-    if vec.shape[-1] == 3:
+    if vec.shape[-1] == 3 and vec.device.type == "cpu":
         x, y, z = vec.unbind(-1)
         return x * x + y * y + z * z
 
-    return (vec * vec).sum(-1)
+    # Without the dtype, integers would be summed up as `int64`.
+    return (vec * vec).sum(-1, dtype=vec.dtype)

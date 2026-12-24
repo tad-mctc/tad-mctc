@@ -75,12 +75,11 @@ def pargsort(
         return torch.argsort(tensor, dim=dim)
     else:
         # A secondary sorter is used to reorder the primary sorter so that
-        # padding values are moved to the end.
-        n = tensor.shape[dim]
+        # padding values are moved to the end. It is stable, i.e. it keeps the
+        # order of the real values.
         s1 = tensor.argsort(dim)
-        s2 = (
-            torch.arange(n, device=tensor.device) + (~mask.gather(dim, s1) * n)
-        ).argsort(dim)
+        is_padding = ~mask.gather(dim, s1)
+        s2 = is_padding.to(torch.uint8).argsort(dim=dim, stable=True)
         return s1.gather(dim, s2)
 
 

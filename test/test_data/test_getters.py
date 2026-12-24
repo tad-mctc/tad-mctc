@@ -114,8 +114,9 @@ def test_float_getters_match_tables_and_inherit_device(
 
 
 def test_get_atomic_masses_units() -> None:
-    """``atomic_units=False`` converts atomic masses back to g/mol."""
-    numbers = torch.tensor([1, 6, 8], dtype=torch.long, device=DEVICE)
+    """``atomic_units=False`` converts atomic masses back to g/mol. The mass
+    of Te is larger than that of I."""
+    numbers = torch.tensor([1, 6, 8, 52, 53], dtype=torch.long, device=DEVICE)
     in_au = get_atomic_masses(numbers, atomic_units=True)
     in_gmol = get_atomic_masses(numbers, atomic_units=False)
 
@@ -123,7 +124,9 @@ def test_get_atomic_masses_units() -> None:
     torch.testing.assert_close(
         in_gmol,
         torch.tensor(
-            [1.00797, 12.011, 15.9994], dtype=torch.double, device=DEVICE
+            [1.00797, 12.011, 15.9994, 127.60, 126.9045],
+            dtype=torch.double,
+            device=DEVICE,
         ),
     )
 
@@ -177,10 +180,13 @@ def test_get_vdw_pairwise_matches_table_and_inherits_device(
     torch.testing.assert_close(got, got.transpose(-1, -2))
 
 
-def test_getters_use_table_cache_and_return_independent_tensors() -> None:
+@pytest.mark.parametrize("elements", [[1, 6, 8], 6])
+def test_getters_use_table_cache_and_return_independent_tensors(
+    elements: list[int] | int,
+) -> None:
     """Getters populate ``_TABLE_CACHE`` and return independent tensors whose
-    in-place mutation never corrupts the cache."""
-    numbers = torch.tensor([1, 6, 8], dtype=torch.long, device=DEVICE)
+    in-place mutation never corrupts the cache, also for a 0-dim tensor."""
+    numbers = torch.tensor(elements, dtype=torch.long, device=DEVICE)
     _TABLE_CACHE.clear()
 
     first = get_hardness(numbers)
