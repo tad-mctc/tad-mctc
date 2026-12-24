@@ -34,7 +34,7 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Generator
 from types import TracebackType
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 from torch._C import _functorch as _ft  # pylint: disable=no-name-in-module
@@ -387,6 +387,103 @@ def has_forward_dual_tangent(x: Tensor) -> bool:
         ``True`` if the tangent is not ``None``.
     """
     return torch.autograd.forward_ad.unpack_dual(x).tangent is not None
+
+
+def _traced_layers() -> tuple[tuple[str, int, bool], ...]:
+    """
+    Kind and level of the active ``torch.func`` layers, outermost first, and
+    whether gradients were enabled outside of each reverse-mode layer.
+
+    Dynamo cannot trace the query of the layers, but keeps the layers of the
+    traced code active, so they are constants of the trace.
+    """
+    layers = []
+    for layer in _ft.get_interpreter_stack() or ():
+        kind = layer.key()
+        outside = (
+            _ft.CGradInterpreterPtr(layer).prevGradMode()
+            if kind == _ft.TransformType.Grad
+            else True
+        )
+        layers.append((kind.name, layer.level(), outside))
+    return tuple(layers)
+
+
+def _traces_autograd() -> bool:
+    """Whether Dynamo traces ``torch.autograd.grad`` in compiled code (opt-in)."""
+    config = torch._dynamo.config  # pylint: disable=protected-access
+    return bool(getattr(config, "trace_autograd_ops", False))
+
+
+# The mark of `torch.compiler.assume_constant_result`, which would import Dynamo.
+for _constant in (_traced_layers, _traces_autograd):
+    setattr(_constant, "_dynamo_marked_constant", True)
+
+
+class TracedDerivatives(NamedTuple):
+    """Derivatives of a call that ``torch.compile`` traces."""
+
+    tracked: bool
+    """Whether a reverse-mode derivative is taken by one of the inputs."""
+
+    nested: int
+    """
+    Number of reverse-mode derivatives around the call: every ``torch.func``
+    layer that records, and plain autograd if an input requires a gradient
+    below all layers. A layer counts even if no input depends on it, since the
+    cotangents may.
+    """
+
+    layers: tuple[str, ...]
+    """Kinds of the active ``torch.func`` layers, outermost first."""
+
+    autograd_ops: bool
+    """Whether compiled code can itself call ``torch.autograd.grad``."""
+
+
+def traced_derivatives(*tensors: Tensor) -> TracedDerivatives:
+    """
+    Find the derivatives of a call that ``torch.compile`` traces.
+
+    Parameters
+    ----------
+    *tensors : Tensor
+        Differentiable inputs of the call.
+
+    Returns
+    -------
+    TracedDerivatives
+        The derivatives by ``tensors`` and the transforms around the call.
+    """
+    layers = _traced_layers()
+    # Dynamo does not report that a differentiated input is tracked if it is
+    # passed on as it is, but only for tensors computed from it.
+    tensors = tuple(x.view_as(x) for x in tensors)
+    recording = torch.is_grad_enabled()
+    tracked = False
+    nested = 0
+
+    # pylint: disable=protected-access
+    for kind, level, enabled_outside in reversed(layers):
+        if kind == "Vmap":
+            tensors = tuple(_ft._unwrap_batched(x, level)[0] for x in tensors)
+            continue
+
+        if kind == "Grad" and recording:
+            nested += 1
+            tracked = tracked or any(x.requires_grad for x in tensors)
+
+        recording = recording and enabled_outside
+        tensors = tuple(_ft._unwrap_for_grad(x, level) for x in tensors)
+    # pylint: enable=protected-access
+
+    if recording and any(x.requires_grad for x in tensors):
+        nested += 1
+        tracked = True
+
+    return TracedDerivatives(
+        tracked, nested, tuple(kind for kind, *_ in layers), _traces_autograd()
+    )
 
 
 def current_jvp_interpreter() -> tuple[Any | None, bool]:

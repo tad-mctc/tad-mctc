@@ -59,6 +59,13 @@ candidates. A fast kernel for one formula and first order only (e.g. the
 native or Triton ATM sum of :mod:`tad_mctc.neighbor.atm`) is faster; this is
 the general case.
 
+Under ``torch.compile``, a transform inside the compiled function (e.g.
+``torch.compile(grad(f))``, to any order) differentiates the plain gathers and
+scatters of the walk instead, since Dynamo loses nested derivatives of an
+autograd function (see :mod:`tad_mctc.autograd._function`). What is then kept
+per triangle is up to the compiler. The backward pass of a compiled function
+walks the chunks again as above.
+
 Candidates that are no triangle of the list (in chunks of fixed shape, see
 :meth:`Triangles.chunk`, or inactive slots of a :class:`TileTriangles` block)
 read `fill` instead of the values of their sides, so that ``fn`` stays finite
@@ -809,7 +816,8 @@ def triangle_sum(
     Differentiable to any order by `entry`, `point` and `params`, in reverse
     and forward mode, at a memory of the inputs and one chunk; under
     ``vmap`` (also over the systems of stacked :class:`Triangles`, see
-    :func:`~tad_mctc.neighbor.list.split_by_system`) and ``torch.compile``.
+    :func:`~tad_mctc.neighbor.list.split_by_system`) and ``torch.compile``
+    (for its memory with transforms, see the module docstring).
     For :class:`~tad_mctc.neighbor.tile_triangles.TileTriangles`, call
     :meth:`~tad_mctc.neighbor.tile_triangles.TileTriangles.materialize_triples`
     eagerly before running under ``torch.compile`` or ``torch.func``

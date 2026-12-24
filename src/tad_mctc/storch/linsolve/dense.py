@@ -203,7 +203,8 @@ def dense_solve(a: Tensor, b: Tensor, method: Method = "lu") -> Tensor:
     DtypeError
         ``a`` or ``b`` is not real floating point.
     NotImplementedError
-        Forward-mode derivatives inside ``torch.compile``.
+        Forward-mode or nested derivatives, or derivatives of a ``vmap``,
+        inside ``torch.compile``.
 
     Example
     -------

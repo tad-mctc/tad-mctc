@@ -141,7 +141,7 @@ class _SymEigBroad(CustomFunction):
     agree, and :class:`CustomFunction` wraps it for nested forward-mode
     transforms and routes ``torch.compile`` through a reverse-only twin (while
     rejecting compiled forward mode, which would otherwise differentiate
-    unbroadened ``torch.linalg.eigh``).
+    unbroadened ``torch.linalg.eigh``, and compiled nested derivatives).
 
     References
     ----------

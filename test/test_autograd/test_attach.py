@@ -159,21 +159,14 @@ def test_compile_jacrev() -> None:
 
 
 @requires_compile
-@pytest.mark.skipif(
-    __tversion__ < (2, 11, 0), reason="raises before 2.11 (documented)"
-)
-@pytest.mark.xfail(
-    strict=True,
-    reason="PyTorch 2.11-2.14: nested derivatives of a Function inside "
-    "compiled code miss its backward's dependence on saved intermediates",
-)
-def test_compile_hessian_is_wrong() -> None:
+def test_compile_hessian_raises() -> None:
+    """Dynamo would lose the derivative of the attached gradient."""
     x = _point()
     compiled = torch.compile(
         jacrev(jacrev(_attached)), fullgraph=True, backend="aot_eager"
     )
-    ref = jacrev(jacrev(_lse))(x)
-    torch.testing.assert_close(compiled(x), ref, atol=1e-12, rtol=0.0)
+    with pytest.raises(Exception, match="Nested derivatives|NotImplemented"):
+        compiled(x)
 
 
 def test_vmap_unbatched_gradient() -> None:

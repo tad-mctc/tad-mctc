@@ -702,27 +702,17 @@ def test_compile_direct_inputs() -> None:
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
-@pytest.mark.skipif(
-    __tversion__ < (2, 11, 0), reason="raises before 2.11 (documented)"
-)
-@pytest.mark.xfail(
-    strict=True,
-    reason="PyTorch 2.11-2.14: nested derivatives of a Function inside "
-    "compiled code miss its backward's dependence on saved intermediates",
-)
-def test_compile_hessian_is_wrong() -> None:
-    """Documents the limit to first derivatives under `torch.compile`."""
+def test_compile_hessian_raises() -> None:
+    """Only first derivatives are supported under `torch.compile`."""
     s, b = data(2)
 
     def f(s: Tensor) -> Tensor:
         x = implicit_solve(matvec, b, build("cg", s), maxiter=2).solution
         return (x**2).sum()
 
-    def ref(s: Tensor) -> Tensor:
-        return (oracle("cg", build("cg", s), b) ** 2).sum()
-
-    hessian = compile_fullgraph(jacrev(jacrev(f)), backend=TRACE_BACKEND)(s)
-    assert_close(hessian, jacrev(jacrev(ref))(s))
+    hessian = compile_fullgraph(jacrev(jacrev(f)), backend=TRACE_BACKEND)
+    with pytest.raises(Exception, match="Nested derivatives|NotImplemented"):
+        hessian(s)
 
 
 @requires_compile

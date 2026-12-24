@@ -36,6 +36,14 @@ PyTorch 2.7–2.14 require several workarounds around ``torch.autograd.Function`
   :func:`reject_forward_mode` and aliases differentiable tensor inputs with
   ``.view_as(...)`` so compiled ``jacrev`` preserves gradients for inputs
   unused by ``forward``.
+- Under ``torch.compile``, the ``backward`` of a Function sees its saved
+  tensors and cotangents without their dependence on an enclosing derivative,
+  and is ignored under ``vmap``. Nested derivatives and derivatives of a
+  ``vmap`` are therefore silently wrong (PyTorch 2.11 to 2.14; earlier
+  versions mostly raise). :meth:`CustomFunction.apply` traces a differentiable
+  ``forward`` itself inside transforms, and rejects these derivatives of the
+  others via :func:`reject_nested_derivatives`, which lists what it cannot
+  see.
 - Without gradients, Dynamo prepends a :class:`~torch.autograd.function.FunctionCtx`
   as ``args[0]`` to a ``forward`` whose signature uses ``*args`` or default
   parameter values. :class:`CustomFunction` strips that leading context
@@ -46,15 +54,20 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
-from typing import Any, ClassVar, TypeGuard, TypeVar
+from typing import Any, ClassVar, NoReturn, TypeGuard, TypeVar
 
 import torch
 from torch.autograd.function import FunctionCtx
 from torch.utils import _pytree as pytree
 
+from .._version import __tversion__
 from ..tools.compile import is_compiling
 from ..typing import Tensor
-from ._runtime import has_forward_dual_tangent, in_eager_forward_ad
+from ._runtime import (
+    has_forward_dual_tangent,
+    in_eager_forward_ad,
+    traced_derivatives,
+)
 from .nested import nested_jvp
 
 __all__ = [
@@ -62,6 +75,7 @@ __all__ = [
     "is_differentiable",
     "jvp_tangent",
     "reject_forward_mode",
+    "reject_nested_derivatives",
     "vmap_to_front",
 ]
 
@@ -167,16 +181,20 @@ class CustomFunction:
     differentiable_forward: ClassVar[bool] = False
     """
     Whether ``forward`` is plain differentiable PyTorch expressing the
-    exact forward-mode derivative. Defaults to ``False`` (fail-closed): under
-    ``torch.compile``, forward-mode transforms raise ``NotImplementedError``
-    and differentiable tensor inputs are aliased with ``.view_as(...)``.
+    exact derivatives. Defaults to ``False`` (fail-closed): under
+    ``torch.compile``, forward-mode transforms, nested derivatives, and
+    derivatives of a ``vmap`` raise ``NotImplementedError``, and
+    differentiable tensor inputs are aliased with ``.view_as(...)``. If
+    ``True``, compiled transforms differentiate ``forward`` itself, to any
+    order; ``backward`` is only used for the backward pass of a compiled
+    function (its memory is that of the custom rule).
     """
 
     generate_vmap_rule: ClassVar[bool] = False
     """Let PyTorch generate the ``vmap`` rule (as ``torch.autograd.Function``)."""
 
     compile_name: ClassVar[str | None] = None
-    """Name reported in compiled forward-mode errors; defaults to ``__name__``."""
+    """Name reported in errors under compilation; defaults to ``__name__``."""
 
     # Pure ClassVar annotations so concrete subclasses define narrowed
     # @staticmethod signatures without override diagnostics.
@@ -213,22 +231,32 @@ class CustomFunction:
         Raises
         ------
         NotImplementedError
-            The class does not define ``forward``, or a compiled call is
-            differentiated in forward mode without
-            :attr:`differentiable_forward`.
+            The class does not define ``forward``, or a compiled call without
+            :attr:`differentiable_forward` is differentiated in forward mode,
+            more than once, or under ``vmap``.
         """
         if not hasattr(cls, "_full"):
             raise NotImplementedError(
                 f"{cls.__qualname__} must define `forward`."
             )
-        if is_compiling():
-            if not cls.differentiable_forward:
-                reject_forward_mode(cls.compile_name or cls.__name__, *args)
-                args = tuple(
-                    a.view_as(a) if is_differentiable(a) else a for a in args
-                )
-            return cls._reverse.apply(*args)
-        return cls._full.apply(*args)
+        if not is_compiling():
+            return cls._full.apply(*args)
+
+        if cls.differentiable_forward:
+            # The custom rule only for the backward pass of compiled code. A
+            # value also traces `forward`: transforms may reuse its graph.
+            traced = traced_derivatives(*filter(is_differentiable, args))
+            if traced.layers or traced.autograd_ops or not traced.tracked:
+                return cls.forward(*args)
+        else:
+            name = cls.compile_name or cls.__name__
+            reject_forward_mode(name, *args)
+            reject_nested_derivatives(name, *args)
+            args = tuple(
+                a.view_as(a) if is_differentiable(a) else a for a in args
+            )
+
+        return cls._reverse.apply(*args)
 
     @staticmethod
     def save(ctx: Any, *objects: Any) -> None:
@@ -359,6 +387,86 @@ def reject_forward_mode(name: str, *values: Any) -> None:
                 "torch.compile are not supported. Use reverse mode (jacrev) "
                 "inside compiled code, or differentiate outside of it."
             )
+
+
+def _raise_not_implemented(message: str) -> NoReturn:
+    """Raise ``NotImplementedError`` with ``message``."""
+    raise NotImplementedError(message)
+
+
+# Before PyTorch 2.13, a graph break inside a compiled `jacrev` loses the
+# gradient of an input that also requires a gradient outside of it. Dynamo turns
+# a traced `raise` into such a break (without `fullgraph=True`). It calls a
+# function with this mark instead of tracing it, so the error reaches the user.
+if __tversion__ < (2, 13, 0):
+    setattr(_raise_not_implemented, "_dynamo_marked_constant", True)
+
+
+def reject_nested_derivatives(name: str, *values: Any) -> None:
+    """
+    Raise if a traced call takes part in more than a first derivative.
+
+    Inside ``torch.compile``, the ``backward`` of a
+    ``torch.autograd.Function`` sees its saved tensors and cotangents without
+    their dependence on an enclosing derivative, so nested derivatives (e.g.
+    compiled ``jacrev(jacrev(f))``, or a backward pass through a compiled
+    ``grad(f)``) miss terms and are silently wrong (PyTorch 2.11 to 2.14;
+    earlier versions mostly raise). Under ``vmap``, Dynamo ignores the rules of
+    the Function, so already first derivatives are wrong. Call this in the
+    ``torch.compile`` branch of such Functions, together with
+    :func:`reject_forward_mode`.
+
+    The check knows the active transforms, but not which derivatives are used.
+    It therefore also rejects some calls without a wrong result:
+
+    - a gradient inside of an unrelated outer one;
+    - ``jacrev`` of an input that requires a gradient, even without a backward
+      pass through the result (detach the input);
+    - calls inside of ``jvp`` or ``jacfwd`` over another transform, even if they
+      do not depend on the variables, since the tangents of outer transforms
+      are not visible.
+
+    Without ``fullgraph=True``, Dynamo from PyTorch 2.13 on can fall back to
+    the (correct) eager derivatives instead of raising.
+
+    Not visible while tracing, and therefore still silently wrong, are
+
+    - a backward pass through a compiled gradient by a variable that only
+      enters the cotangent, e.g. ``s`` in ``torch.compile(grad(s * f(x)))``;
+    - derivatives of a pullback by its cotangent, if ``torch.func.vjp`` has
+      already returned: ``_, pull = vjp(f, x); jacrev(pull)(v)``;
+    - a second derivative of an already compiled function with the debugging
+      backend ``"eager"`` (AOTAutograd backends raise);
+    - ``torch.autograd.grad(..., create_graph=True)`` inside of compiled code
+      with the Dynamo option ``trace_autograd_ops``.
+
+    Parameters
+    ----------
+    name : str
+        Name of the function, for the error message.
+    *values : Any
+        Inputs of the Function; values that are not differentiable tensors
+        are ignored.
+
+    Raises
+    ------
+    NotImplementedError
+        The values are differentiated more than once or under ``vmap``, or
+        forward mode encloses another transform.
+    """
+    traced = traced_derivatives(*filter(is_differentiable, values))
+    outer_tangents = "Jvp" in traced.layers[:-1]
+    transformed = "Jvp" in traced.layers or "Vmap" in traced.layers
+    if outer_tangents or (
+        traced.tracked and (traced.nested > 1 or transformed)
+    ):
+        _raise_not_implemented(
+            f"Nested derivatives (e.g. a Hessian) of '{name}' and derivatives "
+            "under vmap are not supported inside torch.compile. Compile only "
+            "a first derivative of inputs that do not require a gradient "
+            "themselves, and use vmap and higher derivatives outside of "
+            "compiled code."
+        )
 
 
 def jvp_tangent(

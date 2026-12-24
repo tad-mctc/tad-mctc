@@ -70,16 +70,15 @@ solution (shared with :func:`~tad_mctc.storch.implicit.implicit_root`).
   Forward mode inside compiled code (``torch.compile(jacfwd(f))``) raises:
   Dynamo would ignore the ``jvp`` rule and return wrong tangents, see
   :func:`~tad_mctc.autograd.reject_forward_mode`. **Higher derivatives of
-  compiled code are not supported** and cannot be rejected reliably: a
-  nested derivative of a Function misses the dependence of its
-  ``backward`` on saved tensors. From PyTorch 2.11 on,
-  ``torch.compile(jacrev(jacrev(f)))`` is silently wrong with every backend
-  (earlier versions raise). With AOTAutograd backends, transforms of a
-  compiled function (``jacrev(torch.compile(f))``) and double backward
-  raise. With the ``"eager"`` backend, double backward is silently wrong
-  (PyTorch 2.7 to 2.14), and so are nested transforms of a compiled
-  function (``jacrev(jacrev(torch.compile(f)))``, from PyTorch 2.11 on;
-  first order is exact). Take higher derivatives in eager mode.
+  compiled code and derivatives of a compiled ``vmap`` are not supported**:
+  Dynamo loses the dependence of the ``backward`` of a Function on its saved
+  tensors and cotangents, and all of its rules under ``vmap``.
+  ``torch.compile(jacrev(jacrev(f)))``, ``torch.compile(jacrev(vmap(f)))``
+  and a backward pass through ``torch.compile(jacrev(f))`` raise, see
+  :func:`~tad_mctc.autograd.reject_nested_derivatives`, also for the
+  cases that remain silently wrong. With AOTAutograd backends, transforms of
+  a compiled function (``jacrev(torch.compile(f))``) and double backward
+  raise. Take higher derivatives in eager mode.
   Inputs of the compiled function are passed through a view, without which
   ``jacrev`` inside compiled code returns zero gradients for them.
 """
@@ -97,6 +96,7 @@ from ...autograd._function import (
     is_differentiable,
     jvp_tangent,
     reject_forward_mode,
+    reject_nested_derivatives,
     vmap_to_front,
 )
 from ...autograd.checks import in_transform
@@ -573,10 +573,12 @@ def attach_implicit(
     Raises
     ------
     NotImplementedError
-        A compiled call is differentiated in forward mode.
+        A compiled call is differentiated in forward mode, more than once, or
+        under ``vmap``.
     """
     if is_compiling():
         reject_forward_mode(spec.compile_name, solution, rhs, *params)
+        reject_nested_derivatives(spec.compile_name, solution, rhs, *params)
 
     return _ImplicitAttach.apply(solution, rhs, spec, *params)
 

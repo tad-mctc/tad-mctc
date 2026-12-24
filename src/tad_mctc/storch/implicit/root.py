@@ -46,8 +46,9 @@ Only real floating point tensors are supported.
 Under ``torch.compile``, the forward pass and first derivatives through
 ``Tensor.backward`` / ``torch.autograd.grad`` work, and
 ``torch.compile(jacrev(f))`` works from PyTorch 2.11 on (earlier versions
-raise). Forward-mode transforms inside compiled code are rejected (see
-:func:`~tad_mctc.autograd.reject_forward_mode`).
+raise). Forward-mode transforms and nested derivatives inside compiled code
+are rejected (see :func:`~tad_mctc.autograd.reject_forward_mode` and
+:func:`~tad_mctc.autograd.reject_nested_derivatives`).
 
 The formulation follows ``jaxopt.implicit_diff`` (``custom_root``,
 ``custom_fixed_point``) and ``torchopt.diff.implicit``

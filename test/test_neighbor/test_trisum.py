@@ -630,6 +630,50 @@ def test_compile(kind: str, device: str) -> None:
         _close(a, c)
 
 
+def _directional_hessian(f: Callable[[Tensor], Tensor], x: Tensor) -> Tensor:
+    """Hessian-vector product, reverse mode over reverse mode."""
+    v = torch.cos(torch.arange(x.numel(), **DD64)).reshape(x.shape)
+    return func.grad(lambda y: (func.grad(f)(y) * v).sum())(x)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("kind", ["triangles", "tile_triangles"])
+@pytest.mark.parametrize(
+    "evaluate",
+    [
+        pytest.param(lambda f, x: func.grad(f)(x), id="gradient"),
+        pytest.param(_directional_hessian, id="reverse-reverse"),
+        pytest.param(
+            lambda f, x: func.jvp(func.grad(f), (x,), (x,))[1],
+            id="forward-reverse",
+        ),
+        pytest.param(
+            lambda f, x: func.vmap(func.grad(f))(torch.stack((x, 1.01 * x))),
+            id="vmap",
+        ),
+    ],
+)
+def test_compiled_transforms(
+    kind: str, evaluate: Callable[[Callable[[Tensor], Tensor], Tensor], Tensor]
+) -> None:
+    """Derivatives taken inside of compiled code, also nested ones and over
+    several chunks, match eager mode."""
+    index, (pos, p, b), eval_ours, _ = _geom_case(
+        kind, "small", 7.5, materialize=True
+    )
+    weights = torch.linspace(0.5, 1.5, index.n_point, **DD64)
+
+    def energy(x: Tensor) -> Tensor:
+        return (eval_ours(x, p.detach(), b.detach(), 40) * weights).sum()
+
+    def result(x: Tensor) -> Tensor:
+        return evaluate(energy, x)
+
+    x = pos.detach()
+    _close(compile_fullgraph(result)(x), result(x))
+
+
 @requires_compile
 @pytest.mark.parametrize("kind", ["triangles", "tile_triangles"])
 def test_compiled_graph_is_shared_by_index_sizes(kind: str) -> None:

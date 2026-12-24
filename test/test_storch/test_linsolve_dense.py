@@ -216,20 +216,13 @@ def test_compile_jacrev() -> None:
 
 
 @requires_compile
-@pytest.mark.skipif(
-    __tversion__ < (2, 11, 0), reason="raises before 2.11 (documented)"
-)
-@pytest.mark.xfail(
-    strict=True,
-    reason="PyTorch 2.11-2.14: nested derivatives of a Function inside "
-    "compiled code miss its backward's dependence on saved intermediates",
-)
-def test_compile_hessian_is_wrong() -> None:
+def test_compile_hessian_raises() -> None:
+    """Only first derivatives are supported under `torch.compile`."""
     a0, c, m = _system(n=3)
     t = torch.tensor(0.1, **DD)
-    got = _compile(jacrev(jacrev(_f(dense_solve, False))))(t, a0[0], c[0], m[0])
-    ref = jacrev(jacrev(_f(_inv, False)))(t, a0[0], c[0], m[0])
-    torch.testing.assert_close(got, ref, atol=0, rtol=1e-10)
+    hessian = _compile(jacrev(jacrev(_f(dense_solve, False))))
+    with pytest.raises(Exception, match="Nested derivatives|NotImplemented"):
+        hessian(t, a0[0], c[0], m[0])
 
 
 def _cholesky(a: Tensor, b: Tensor) -> Tensor:
