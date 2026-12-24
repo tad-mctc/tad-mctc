@@ -268,8 +268,9 @@ def wignerseitz_cell(
     Raises
     ------
     RuntimeError
-        ``lattice`` or ``periodic`` has an invalid shape, or active lattice
-        vectors are non-finite or linearly dependent.
+        ``lattice`` or ``periodic`` has an invalid shape.
+    StructureError
+        Active lattice vectors are non-finite or linearly dependent.
     ValueError
         The adaptive candidate box of any lane exceeds :data:`_MAX_WSC_TRANS`
         (``100_000``) translations or yields non-finite bounds.
@@ -303,7 +304,9 @@ def wignerseitz_cell(
                 per_det,
                 all_pbc,
             )
-            shifts = n_red @ transform
+            # CUDA has no matrix product of integers. These small ones are
+            # exact in float64.
+            shifts = (n_red.double() @ transform.double()).long()
 
     # (..., n_shift, 3): `active_lattice` masks inactive rows so non-periodic
     # axes never leak values or gradients.

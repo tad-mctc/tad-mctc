@@ -129,6 +129,12 @@ def test_conversions() -> None:
     b = reciprocal_lattice(LATTICE)
     assert torch.allclose(LATTICE @ b.mT, 2 * math.pi * torch.eye(3, **dd))
 
+    # an integer lattice that is not periodic along the last axis
+    lengths = torch.tensor([8, 9, 7], device=LATTICE.device)
+    b = reciprocal_lattice(torch.diag(lengths), lengths > 7)
+    inverse = torch.tensor([1 / 8, 1 / 9, 0.0], device=LATTICE.device)
+    assert torch.allclose(b, 2 * math.pi * torch.diag(inverse))
+
     fractional = _points(5, seed=7)
     cartesian = to_cartesian(fractional, LATTICE)
     assert torch.allclose(to_fractional(cartesian, LATTICE), fractional)

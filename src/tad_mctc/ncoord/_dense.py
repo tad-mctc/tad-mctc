@@ -102,7 +102,8 @@ def masked_distance(
         Mask of the valid pairs within the cutoff, and the distances, which are
         one for all other pairs.
     """
-    within_cutoff = valid & (distance_squared <= cutoff**2)
+    # The square of an integer of NumPy would overflow.
+    within_cutoff = valid & (distance_squared <= float(cutoff) ** 2)
     distance = torch.where(within_cutoff, distance_squared, 1.0).sqrt()
     return within_cutoff, distance
 

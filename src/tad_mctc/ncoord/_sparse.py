@@ -162,6 +162,12 @@ class _PairTable:
         atom_species = table_index(numbers.to(dtype=gather_index_dtype()))
         species = torch.cat([atom_species, atom_species.new_ones(1)])
 
+        # An element beyond the tables must not reach the entry of another
+        # pair: its keys are moved beyond the end, so that looking them up
+        # fails, as it does in the dense evaluation. (TorchInductor ends the
+        # whole process for an index out of bounds on the CPU.)
+        species = torch.where(species < n_el, species, n_el * n_el)
+
         weights: _PairWeightLUT | _DirectPairWeight | None = None
         if pair_weight is not None:
             assert en is not None

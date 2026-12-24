@@ -125,7 +125,7 @@ class CNModel(Node):
         # Checked once when the model is built (and on `replace()`). `cutoff`
         # is a static `context()` field, so `check_cutoff` is safe under
         # `vmap` and `torch.compile`.
-        check_cutoff(self.cutoff, "cutoff")
+        check_cutoff(self.cutoff)
         if isinstance(self.cn_max, Tensor) and self.cn_max.ndim != 0:
             raise ValueError(
                 "`cn_max` must be a scalar (0-d tensor); a per-atom cap is not "

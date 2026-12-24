@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import numbers
 from typing import NamedTuple
 
 import torch
@@ -51,6 +52,7 @@ from ..autograd.unwrap import (
     outside_transforms,
     unwrap_primal,
 )
+from ..exceptions import StructureError
 from ..math import squared_norm
 from ..tools.compile import is_compiling
 from ..typing import Tensor
@@ -69,10 +71,11 @@ __all__ = [
 # an ULP off must not be folded a whole cell in the wrong direction.
 _WRAP_EPS = 1e-14
 
-# Squared relative tolerance `(1e-12)^2` on the active Gram determinant
+# Squared relative tolerance `(1e-7)^2` on the active Gram determinant
 # `det(G) > _LINDEP_TOL_SQ * prod(diag(G))` to reject collinear or
-# degenerate active lattice vectors.
-_LINDEP_TOL_SQ = 1e-24
+# degenerate active lattice vectors. It has to exceed the rounding errors of
+# the determinant (about 1e-16) and those of a lattice in float32 (about 4e-15).
+_LINDEP_TOL_SQ = 1e-14
 
 # Maximum per-axis ring count and total shift-table size, matching
 # mctc-lib's 32-bit default integer bound (`huge(k)` in `cutoff.f90`).
@@ -83,16 +86,22 @@ _MAX_SHIFTS = torch.iinfo(torch.int32).max
 _REDUCE_TOL = 1e-12
 
 
-def check_cutoff(cutoff: float, name: str = "cutoff") -> None:
+def check_cutoff(cutoff: float, name: str = "cutoff") -> float:
     """
     Check that a distance radius is finite and non-negative.
 
     Parameters
     ----------
     cutoff : float
-        The radius.
+        The radius, also as a scalar of NumPy.
     name : str, optional
         Name of the argument, for the error message. Defaults to ``"cutoff"``.
+
+    Returns
+    -------
+    float
+        The radius as a Python number. The integers of NumPy would overflow in
+        its square.
 
     Raises
     ------
@@ -101,13 +110,15 @@ def check_cutoff(cutoff: float, name: str = "cutoff") -> None:
     """
     if (
         isinstance(cutoff, bool)
-        or not isinstance(cutoff, (int, float))
+        or not isinstance(cutoff, (int, float, numbers.Real))
         or not math.isfinite(cutoff)
         or cutoff < 0.0
     ):
         raise ValueError(
             f"`{name}` must be finite and non-negative, got {cutoff!r}."
         )
+
+    return float(cutoff)
 
 
 def _check_shift_count(rep: tuple[int, int, int]) -> None:
@@ -250,9 +261,16 @@ def reciprocal_lattice(
     if periodic is None:
         return 2.0 * math.pi * torch.linalg.inv(lattice).mT
 
-    a_act = active_lattice(lattice, periodic)
+    # The metric has the squared condition number of the lattice, which is too
+    # much for float32.
+    active = active_lattice(lattice, periodic)
+    a_act = active.to(torch.float64)
     metric = active_metric(a_act, periodic)
-    return 2.0 * math.pi * torch.linalg.solve(metric, a_act)
+
+    # Not `torch.linalg.solve`: its nested forward derivatives, and those under
+    # `vmap`, are wrong (PyTorch 2.7 to 2.14).
+    reciprocal = 2.0 * math.pi * torch.linalg.inv(metric) @ a_act
+    return reciprocal.to(active.dtype)
 
 
 def _checked_active_extent(extent: Tensor, periodic: Tensor) -> Tensor:
@@ -341,7 +359,7 @@ def _validate_active_lattice(
     )
     if not host_all(ok):
         with outside_transforms(det_g, all_layers=True) as det_val:
-            raise RuntimeError(
+            raise StructureError(
                 "Active lattice vectors must be finite and linearly "
                 "independent with non-degenerate covolume, but active metric "
                 f"determinant(s) are '{det_val}'."
@@ -496,8 +514,9 @@ class ActiveCell(NamedTuple):
         Raises
         ------
         RuntimeError
-            A shape is wrong, or the active lattice vectors are not finite and
-            linearly independent.
+            A shape is wrong.
+        StructureError
+            The active lattice vectors are not finite and linearly independent.
         """
         a_act64, metric, det_g = _validate_active_lattice(lattice, periodic)
         return _cell_from_validated(
@@ -531,8 +550,9 @@ class ActiveCell(NamedTuple):
         Raises
         ------
         RuntimeError
-            A shape is wrong, or the active lattice vectors are not finite and
-            linearly independent.
+            A shape is wrong.
+        StructureError
+            The active lattice vectors are not finite and linearly independent.
         """
         orig_device = lattice.device
         offload = (
@@ -755,8 +775,9 @@ def reduce_basis(lattice: Tensor, periodic: Tensor) -> tuple[Tensor, Tensor]:
     Raises
     ------
     RuntimeError
-        ``lattice`` or ``periodic`` has an invalid shape, or active lattice
-        vectors are non-finite or linearly dependent.
+        ``lattice`` or ``periodic`` has an invalid shape.
+    StructureError
+        Active lattice vectors are non-finite or linearly dependent.
 
     Example
     -------

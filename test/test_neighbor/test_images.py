@@ -981,30 +981,32 @@ def test_reduce_basis_and_from_reduced_lattice_cpu_offload_contract(
         assert not _cell._can_offload_lattice_to_cpu(torch.device("cuda", 0))
 
     # Exercise the offload branch across 0D/1D/2D/3D and batched lattices.
-    _, sheared3 = _sheared_3d_ref()
+    cpu = torch.device("cpu")
+    dd: DDType = {"device": cpu, "dtype": torch.double}
+    sheared3 = _sheared_3d_ref()[1].to(cpu)
     cases = [
-        (sheared3.cpu(), torch.tensor([True, True, True])),
+        (sheared3, torch.tensor([True, True, True], device=cpu)),
         (
             torch.tensor(
                 [[5.0, 0.0, 0.0], [14.0, 1.0, 0.0], [0.0, 0.0, 0.0]],
-                dtype=torch.double,
+                **dd,
             ),
-            torch.tensor([True, True, False]),
+            torch.tensor([True, True, False], device=cpu),
         ),
         (
             torch.tensor(
                 [[5.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-                dtype=torch.double,
+                **dd,
             ),
-            torch.tensor([True, False, False]),
+            torch.tensor([True, False, False], device=cpu),
         ),
         (
-            torch.zeros(3, 3, dtype=torch.double),
-            torch.tensor([False, False, False]),
+            torch.zeros(3, 3, **dd),
+            torch.tensor([False, False, False], device=cpu),
         ),
         (
-            torch.stack([sheared3.cpu(), sheared3.cpu() * 1.1]),
-            torch.tensor([[True, True, True], [True, True, False]]),
+            torch.stack([sheared3, sheared3 * 1.1]),
+            torch.tensor([[True, True, True], [True, True, False]], device=cpu),
         ),
     ]
     for lat, per in cases:
@@ -1022,8 +1024,8 @@ def test_reduce_basis_and_from_reduced_lattice_cpu_offload_contract(
         assert torch.allclose(cell_off.spacing, cell_ref.spacing)
 
     # 1st and 2nd order gradients through `reduce_basis` stay intact with offload.
-    lat_grad = sheared3.cpu().detach().clone().requires_grad_()
-    per_3d = torch.tensor([True, True, True])
+    lat_grad = sheared3.detach().clone().requires_grad_()
+    per_3d = torch.tensor([True, True, True], device=cpu)
     with monkeypatch.context() as mp:
         mp.setattr(_cell, "_can_offload_lattice_to_cpu", lambda _d: True)
         assert torch.autograd.gradcheck(

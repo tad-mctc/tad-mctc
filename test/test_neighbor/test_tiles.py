@@ -429,10 +429,23 @@ def test_anchored_primary_split_tiles_match_dense(
     assert got == want
 
 
+def test_thin_layer_keeps_its_in_plane_bins() -> None:
+    """The images above and below a thin, corrugated layer do not merge all
+    bins within it."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    layer = torch.rand(400, 3, **dd) * torch.tensor([60.0, 60.0, 0.01], **dd)
+    height = torch.tensor([0.0, 0.0, 40.0], **dd)
+    positions = torch.cat([layer, layer - height, layer + height])
+    is_primary = torch.arange(1200, device=DEVICE) < 400
+
+    tiles = Tiles(positions, tile=8, is_primary=is_primary)
+    assert bool((tiles.n_axis[:2] > 1).all())
+
+
 def test_max_bin_width_coarsens_unconstrained_axes() -> None:
     """
-    When ``max_bin_width`` forces many bins on one axis, the coarsening loop
-    halves the unconstrained axes while respecting the constrained floor.
+    When ``max_bin_width`` forces many bins on one axis, the unconstrained
+    axes are left with a single bin.
     """
     torch.manual_seed(9)
     dd: DD = {"device": DEVICE, "dtype": torch.double}
@@ -576,7 +589,7 @@ def test_tiles_coalesced_host_syncs_and_non_prefix_primary() -> None:
 def test_tile_pairs_ignores_ambient_default_device() -> None:
     """`tile_pairs` on CPU tiles ignores ambient `torch.device` contexts."""
     torch.manual_seed(7)
-    positions = torch.rand(12, 3, dtype=torch.double) * 6.0
+    positions = torch.rand(12, 3, dtype=torch.double, device="cpu") * 6.0
     cpu_tiles = Tiles(positions, tile=4)
     ref_a, ref_b = tile_pairs(cpu_tiles, cutoff=5.0)
 

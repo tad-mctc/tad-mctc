@@ -74,8 +74,9 @@ __all__ = ["Tiles", "tile_pairs"]
 # one or more axes. Clamping the extent before it enters the bin-volume
 # formula keeps the bin width finite; see `_choose_n_axis` and
 # `Tiles.__init__`. The floor only has to be positive, not physically
-# returned by `tile_pairs` comes from an exact bounding-box test, so any
-# positive bin width yields the same pairs, only at a different cost.
+# meaningful: every pair returned by `tile_pairs` comes from an exact
+# bounding-box test, so any positive bin width yields the same pairs, only at a
+# different cost.
 _MIN_EXTENT = 1e-6
 
 
@@ -215,46 +216,38 @@ def _anchored_grid(
     """
     nat = positions.shape[0]
     device = positions.device
-
-    # Coalesce primary count and contiguous-prefix check into one sync.
-    is_prefix = is_primary[0] & ~((~is_primary[:-1]) & is_primary[1:]).any()
-    n_primary, prefix_ok = torch.stack(
-        (is_primary.sum(), is_prefix.long())
-    ).tolist()
+    primary = positions[is_primary]
+    n_primary = primary.shape[0]
     if n_primary <= 1:
         return None
 
-    if n_primary == nat:
-        primary = positions
-    elif prefix_ok:
-        primary = positions[:n_primary]
-    else:
-        primary = positions[is_primary]
-
     # A tiny upper slack keeps atoms on the upper face inside the last
     # primary bin under `floor(...)`. The extent is read once for anchoring,
-    # bin counts, and flat-axis detection (3 syncs -> 1).
+    # bin counts, and thin-axis detection (3 syncs -> 1).
     primary_lo, primary_hi = torch.aminmax(primary, dim=0)
     face_slack = max(1e-6, 8.0 * torch.finfo(positions.dtype).eps)
-    extent = (primary_hi - primary_lo) * (1.0 + face_slack)
-    extent_vals: list[float] = extent.tolist()
-    if not any(e > _MIN_EXTENT for e in extent_vals):
+    extents: list[float] = (
+        (primary_hi - primary_lo) * (1.0 + face_slack)
+    ).tolist()
+    solid = [extent for extent in extents if extent > _MIN_EXTENT]
+    if not solid:
         return None
 
-    n_primary_axis = torch.tensor(
-        _choose_n_axis(extent_vals, n_primary, tile),
-        dtype=torch.long,
+    n_axis = _choose_n_axis(extents, n_primary, tile)
+    widths = [max(e, _MIN_EXTENT) / n for e, n in zip(extents, n_axis)]
+
+    # A layer has a single bin across, which is as thin as the layer (e.g., an
+    # atomically thin 2D sheet). Its images above and below would take
+    # thousands of such bins, and the coarsening below would then merge the
+    # bins within the layer, too. Hence, no bin is narrower than those of the
+    # axes that are cut.
+    cut = [width for width, n in zip(widths, n_axis) if n > 1]
+    floor = min(cut or solid)
+    width = torch.tensor(
+        [max(width, floor) for width in widths],
+        dtype=positions.dtype,
         device=device,
     )
-    width = extent.clamp_min(_MIN_EXTENT) / n_primary_axis
-
-    # A flat primary axis (e.g., an atomically thin 2D sheet) has zero
-    # primary extent; give it the full cloud extent so slight out-of-plane
-    # drift in ghosts never explodes its bin count.
-    if any(e <= _MIN_EXTENT for e in extent_vals):
-        lo, hi = torch.aminmax(positions, dim=0)
-        cloud_extent = (hi - lo).clamp_min(_MIN_EXTENT)
-        width = torch.where(extent <= _MIN_EXTENT, cloud_extent, width)
 
     raw = torch.floor((positions - primary_lo) / width).long()
     raw_min, raw_max = torch.aminmax(raw, dim=0)
@@ -334,17 +327,16 @@ class Tiles:
         tile : int, optional
             Maximum number of atoms per tile. Defaults to ``32``.
         max_bin_width : Tensor | None, optional
-            ``(3,)``, an optional per-axis upper bound the coarsening loop
-            may never cross, even if honouring it means exceeding the
-            ``tile``-derived ``max_cells`` budget. ``None`` (default)
-            applies no bound. A batched search
+            ``(3,)``, an optional upper bound of the bin width per axis, which
+            is kept even if it takes more bins than one per tile. ``None``
+            (default) applies no bound. A batched search
             (:func:`tad_mctc.neighbor._search._tiles_of_separated_systems`)
             passes the guaranteed minimum gap between two adjacent systems
             (at least ``2 * search_cutoff``, see
             :func:`~tad_mctc.neighbor._search._separate_systems`) along the one
-            axis the systems are shifted along, so that the coarsening loop
-            can never widen a bin enough to merge atoms from two systems
-            into it. An axis with no bound should carry ``float("inf")``.
+            axis the systems are shifted along, so that no bin is wide enough
+            to hold atoms from two systems. An axis with no bound should carry
+            ``float("inf")``.
         is_primary : Tensor | None, optional
             ``(nat,)`` boolean mask. When provided, each spatial bin is
             split into pure-primary and pure-ghost tiles so no tile mixes
@@ -530,16 +522,14 @@ def tile_pairs(
     # per axis too: `ceil(cutoff / width) + 1` would search too wide;
     # `cutoff // width + 1` is the tight bound along each axis. Evaluate and
     # clamp in float64 before `.long()` so huge `cutoff / width` (e.g. flat
-    # axes with `width == _MIN_EXTENT`) never overflows `int64` to negative.
-    max_span = tiles.n_axis - 1
-    max_span_f = max_span.to(torch.float64)
+    # axes with `width == _MIN_EXTENT`) never overflows `int64`.
+    max_span_f = (tiles.n_axis - 1).to(torch.float64)
     raw_span_f = torch.floor(cutoff_eff / tiles.width.to(torch.float64)) + 1.0
 
     # Offsets beyond the grid address bins that do not exist. In this
     # Cartesian (non-modular) binning they are simply empty, so this clamp
     # only avoids wasted stencil steps, it is not needed for correctness.
-    span = torch.minimum(raw_span_f.clamp_min(0.0), max_span_f).long()
-    span = torch.minimum(span.clamp_min(0), max_span)
+    span = torch.minimum(raw_span_f, max_span_f).long()
 
     # Unwrap any outer transform wrapper so `.tolist()` reads all 3 stencil
     # half-widths in a single host sync instead of 3 separate `.item()` calls.

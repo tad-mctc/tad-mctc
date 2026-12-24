@@ -83,7 +83,7 @@ def test_distance_kernel() -> None:
     """A forced distance kernel gives the same pairs."""
     structure, radii = _molecule(100, seed=1)
     expected = _pair_set(*pairs_within_radii(structure, radii))
-    pairs = pairs_within_radii(structure, radii, distance_kernel="baddbmm")
+    pairs = pairs_within_radii(structure, radii, distance_kernel="broadcast")
     assert _pair_set(*pairs) == expected
 
 

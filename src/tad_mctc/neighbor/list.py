@@ -729,10 +729,13 @@ def build_neighborlists(
     Raises
     ------
     ValueError
-        ``structure`` has more than one batch dimension; a cutoff or
-        ``skin`` is negative; ``tile < 1``; a batched ``structure`` is
+        ``structure`` has more than one batch dimension; a cutoff, ``skin``
+        or ``capacity`` is negative; ``tile < 1``; a batched ``structure`` is
         searched with ``max(cutoffs) + skin == 0``; or ``min_capacity`` is
         not one per cutoff.
+    StructureError
+        A coordinate is not finite, or the lattice vectors are linearly
+        dependent.
     RuntimeError
         ``structure`` is batched by ``torch.func.vmap``. Inside ``jacrev``,
         ``jacfwd``, ``hessian``, ``jvp`` and ``grad`` the build works: it
@@ -743,7 +746,9 @@ def build_neighborlists(
         PyTorch returns an all-zero gradient for ``torch.compile(jacrev(f))``
         when ``f`` has any graph break; use ``grad``, or build outside.
     """
-    check_search_arguments(cutoffs, skin, tile)
+    cutoffs, skin = check_search_arguments(cutoffs, skin, tile)
+    if capacity is not None and capacity < 0:
+        raise ValueError(f"'capacity' must not be negative, not {capacity}.")
     if min_capacity and len(min_capacity) != len(cutoffs):
         raise ValueError(
             f"{len(min_capacity)} least capacities given for "

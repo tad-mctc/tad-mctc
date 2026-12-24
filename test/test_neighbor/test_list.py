@@ -23,11 +23,13 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import pytest
 import torch
 
 from tad_mctc.batch import real_atoms
 from tad_mctc.data.structures import get_structure
+from tad_mctc.exceptions import StructureError
 from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.ncoord import cn_d3
 from tad_mctc.neighbor._index import (
@@ -457,7 +459,8 @@ def _floor_structure(kind: str) -> Structure:
     """A molecule, one with padding atoms, a cell and a batch of two
     molecules, for the four paths that pad a list."""
     generator = torch.Generator().manual_seed(4)
-    positions = (torch.rand(120, 3, generator=generator) * 14.0).to(DEVICE)
+    positions = torch.rand(120, 3, generator=generator, device="cpu") * 14.0
+    positions = positions.to(DEVICE)
     if kind == "cell":
         lattice = torch.eye(3, device=DEVICE) * 14.0
         return hydrogens(positions, lattice=lattice)
@@ -1886,12 +1889,13 @@ def test_batched_molecules_index_the_padded_flattened_atoms() -> None:
     assert nbl.numbers_shape == tuple(batch.numbers.shape)
 
 
-def test_batched_molecules_of_padding_only_have_no_pairs() -> None:
+@pytest.mark.parametrize("nat", [0, 3])
+def test_batched_molecules_of_padding_only_have_no_pairs(nat: int) -> None:
     """A batch holding no real atom at all gets an empty list, as a single
     structure of padding atoms does, instead of failing on an empty
     reduction."""
-    numbers = torch.zeros((2, 3), dtype=torch.long, device=DEVICE)
-    positions = torch.rand((2, 3, 3), dtype=torch.double, device=DEVICE)
+    numbers = torch.zeros((2, nat), dtype=torch.long, device=DEVICE)
+    positions = torch.rand((2, nat, 3), dtype=torch.double, device=DEVICE)
     structure = Structure(numbers=numbers, positions=positions)
 
     nbl = build_neighborlist(structure, 5.0)
@@ -1899,11 +1903,12 @@ def test_batched_molecules_of_padding_only_have_no_pairs() -> None:
     assert neighborlist_pair_set(nbl) == set()
 
 
-def test_batched_cells_of_padding_only_have_no_pairs() -> None:
+@pytest.mark.parametrize("nat", [0, 3])
+def test_batched_cells_of_padding_only_have_no_pairs(nat: int) -> None:
     """A batch of cells holding no real atom at all gets an empty list:
     its ghost pool is empty, like the atoms of a molecular batch."""
-    numbers = torch.zeros((2, 3), dtype=torch.long, device=DEVICE)
-    positions = torch.rand((2, 3, 3), dtype=torch.double, device=DEVICE)
+    numbers = torch.zeros((2, nat), dtype=torch.long, device=DEVICE)
+    positions = torch.rand((2, nat, 3), dtype=torch.double, device=DEVICE)
     lattice = 10.0 * torch.eye(3, dtype=torch.double, device=DEVICE)
     structure = Structure(numbers=numbers, positions=positions, lattice=lattice)
 
@@ -2376,14 +2381,20 @@ def test_batched_cells_with_zero_search_radius_raise() -> None:
         build_neighborlist(batch, cutoff=0.0)
 
 
-def test_cell_of_zero_volume_raises() -> None:
+@pytest.mark.parametrize(
+    "lattice",
+    [
+        [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]],
+        # The volume is zero up to rounding errors only.
+        [[5.2, 6.3, 0.8], [0.2, 6.7, 3.5], [5.4, 13.0, 4.3]],
+    ],
+)
+def test_cell_of_zero_volume_raises(lattice: list[list[float]]) -> None:
     """A cell whose active periodic rows are linearly dependent is rejected."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     degenerate = hydrogens(
         torch.tensor([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]], **dd),
-        lattice=torch.tensor(
-            [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 0.0]], **dd
-        ),
+        lattice=torch.tensor(lattice, **dd),
         periodic=torch.tensor([True, True, True], device=DEVICE),
     )
 
@@ -2468,10 +2479,14 @@ def test_inactive_lattice_rows_ignored_by_list_and_stale(
         assert bool(nbl.stale(hydrogens(pos, lattice=strained, periodic=per)))
 
 
-def test_search_rejects_invalid_cutoff_skin_and_tile() -> None:
-    """`build_neighborlist` rejects non-finite or boolean cutoff/skin/tile."""
+def test_search_rejects_invalid_arguments() -> None:
+    """`build_neighborlist` rejects non-finite or boolean cutoff/skin/tile, a
+    negative capacity and non-finite positions, but takes NumPy numbers, whose
+    integers would overflow in a sum."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     mol = hydrogens(torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], **dd))
+    nbl = build_neighborlist(mol, cutoff=np.uint8(2), skin=np.uint8(254))  # type: ignore[arg-type]
+    assert (nbl.cutoff, nbl.skin, int(nbl.mask.sum())) == (2.0, 254.0, 1)
 
     for bad in (float("nan"), float("inf"), -float("inf"), True):
         with pytest.raises(ValueError, match="cutoff"):
@@ -2482,6 +2497,13 @@ def test_search_rejects_invalid_cutoff_skin_and_tile() -> None:
 
     with pytest.raises(ValueError, match="tile"):
         build_neighborlist(mol, cutoff=2.0, tile=True)
+
+    with pytest.raises(ValueError, match="capacity"):
+        build_neighborlist(mol, cutoff=2.0, capacity=-1)
+
+    broken = hydrogens(torch.tensor([[0.0, 0.0, 0.0], [math.nan, 0, 0]], **dd))
+    with pytest.raises(StructureError, match="finite positions"):
+        build_neighborlist(broken, cutoff=2.0)
 
 
 def test_search_rejects_ring_and_shift_overflow() -> None:
@@ -2568,16 +2590,14 @@ def test_ghost_pool_strongly_skewed_float32_boundary() -> None:
 
 def test_empty_periodic_pairs_with_wide_shifts() -> None:
     """Without any pair, unused wide shifts are narrowed without a check."""
-    empty = torch.zeros(2, dtype=IDX_DTYPE)
-    pairs = FoundPairs(
-        empty, empty, 0, shift=torch.full((2, 3), 2**40, dtype=torch.long)
-    )
-    dd: DD = {"device": torch.device("cpu"), "dtype": torch.double}
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    empty = torch.zeros(2, dtype=IDX_DTYPE, device=DEVICE)
+    shift = torch.full((2, 3), 2**40, dtype=torch.long, device=DEVICE)
     nbl = _neighbor_list(
-        pairs,
+        FoundPairs(empty, empty, 0, shift=shift),
         dd=dd,
         build_positions=torch.zeros((1, 3), **dd),
-        build_real_mask=torch.ones(1, dtype=torch.bool),
+        build_real_mask=torch.ones(1, dtype=torch.bool, device=DEVICE),
         cutoff=1.0,
         skin=0.0,
         lattice=torch.eye(3, **dd),

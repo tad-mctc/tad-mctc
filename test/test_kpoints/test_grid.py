@@ -105,12 +105,20 @@ def test_low_dimensional() -> None:
         kpts_zero.points, kpts.points, atol=1e-12, rtol=1e-12
     )
 
-    # Inactive row receives zero gradient under reverse and forward AD.
+    # A skewed cell costs no accuracy in single precision.
+    skewed = torch.tensor([[8.0, 0, 0], [0, 9.0, 0], [400.0, 0, 7.0]], **dd)
+    double = make_kpoints(skewed, (2, 1, 3), periodic=periodic).points
+    single = make_kpoints(skewed.float(), (2, 1, 3), periodic=periodic).points
+    torch.testing.assert_close(single.double(), double, atol=0.0, rtol=1e-6)
+
+    # Inactive row receives zero gradient under reverse and forward AD, also
+    # of a mapped function.
     def active_points(lat: Tensor) -> Tensor:
         return make_kpoints(lat, (2, 1, 3), periodic=periodic).points
 
-    jac_rev = jacrev(active_points)(LATTICE)
-    jac_fwd = jacfwd(active_points)(LATTICE)
+    lattices = torch.stack((LATTICE, 1.2 * LATTICE))
+    jac_rev = vmap(jacrev(active_points))(lattices)
+    jac_fwd = vmap(jacfwd(active_points))(lattices)
     torch.testing.assert_close(jac_rev, jac_fwd, atol=1e-12, rtol=1e-12)
     assert torch.allclose(
         jac_rev[..., 1, :], torch.zeros_like(jac_rev[..., 1, :]), atol=1e-12

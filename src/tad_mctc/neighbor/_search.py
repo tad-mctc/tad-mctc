@@ -36,6 +36,7 @@ import math
 import torch
 
 from ..batch import real_atoms
+from ..exceptions import StructureError
 from ..io.structure import Structure
 from ..typing import Tensor
 from ._index import (
@@ -111,8 +112,8 @@ def _separate_systems(
     *guaranteed minimum gap* between two adjacent systems is returned
     alongside the coordinates, and :func:`_tiles_of_separated_systems`
     passes it to :class:`.Tiles` as a ``max_bin_width`` constraint: without it,
-    :class:`.Tiles`' coarsening loop could widen a bin past the gap and
-    silently merge atoms from two different systems into it.
+    :class:`.Tiles` could choose bins wider than the gap and silently merge
+    atoms from two different systems into one of them.
 
     Writing ``extent`` for the whole cloud's own spread along axis 0, and
     ``gap`` for the value returned here, the shift is
@@ -221,9 +222,9 @@ def _tiles_of_separated_systems(
 
     # `_separate_systems` only ever shifts along axis 0 (see its
     # docstring), so only that axis needs a bound, and the bound is
-    # the minimum inter-system gap it guarantees: the coarsening loop
-    # must never widen axis-0 bins past that gap, or a bin could
-    # straddle it and mix atoms from two different systems. The other
+    # the minimum inter-system gap it guarantees: axis-0 bins must
+    # never be wider than that gap, or a bin could straddle it and mix
+    # atoms from two different systems. The other
     # two axes are unconstrained (`inf`), exactly like the
     # non-batched path.
     max_bin_width = torch.full(
@@ -756,7 +757,7 @@ def _search_cells(
 
 def check_search_arguments(
     cutoffs: tuple[float, ...], skin: float, tile: int
-) -> None:
+) -> tuple[tuple[float, ...], float]:
     """
     Validate the arguments of a neighbour search.
 
@@ -769,18 +770,24 @@ def check_search_arguments(
     tile : int
         Maximum number of atoms per tile.
 
+    Returns
+    -------
+    tuple[tuple[float, ...], float]
+        The cutoffs and the skin as Python numbers, see :func:`check_cutoff`.
+
     Raises
     ------
     ValueError
         A cutoff or the skin is not finite and non-negative, or a tile holds
         fewer than one atom.
     """
-    check_cutoff(skin, "skin")
-    for cutoff in cutoffs:
-        check_cutoff(cutoff)
+    skin = check_cutoff(skin, "skin")
+    cutoffs = tuple(check_cutoff(cutoff) for cutoff in cutoffs)
 
     if isinstance(tile, bool) or tile < 1:
         raise ValueError(f"`tile` must be at least 1, got {tile!r}.")
+
+    return cutoffs, skin
 
 
 def _check_batched_search_radius(search_cutoff: float) -> None:
@@ -993,6 +1000,8 @@ def search_structure(
     ------
     ValueError
         A batch is searched with a zero radius.
+    StructureError
+        An atom has a coordinate that is not finite.
     """
     is_real = real_atoms(structure.numbers)
     nat = structure.numbers.shape[-1]
@@ -1000,8 +1009,14 @@ def search_structure(
     if batched:
         _check_batched_search_radius(max(thresholds))
 
-    is_real_2d = is_real.reshape(-1, nat) if batched else is_real.unsqueeze(0)
-    n_systems = is_real_2d.shape[0]
+    if not bool((structure.positions.isfinite().all(-1) | ~is_real).all()):
+        raise StructureError(
+            "A neighbour list needs finite positions, but those of at least "
+            "one atom are NaN or infinite."
+        )
+
+    n_systems = is_real.shape[0] if batched else 1
+    is_real_2d = is_real.reshape(n_systems, nat)
     positions = structure.positions.reshape(n_systems, nat, 3)
     padding = Padding(capacity, n_systems * nat, min_capacity)
 

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+import numpy as np
 import pytest
 import torch
 from torch.func import vmap
@@ -130,7 +131,8 @@ def test_invalid_cutoff_raises(bad_cutoff: object) -> None:
 
 
 def test_tensor_cutoff_rejected_and_zero_cutoff_gives_zero() -> None:
-    """A 0-d Tensor cutoff is rejected as a context field; `cutoff=0.0` gives 0."""
+    """A 0-d Tensor cutoff is rejected as a context field; `cutoff=0.0` gives 0.
+    The square of a NumPy integer does not overflow."""
     with pytest.raises(TypeError, match="context"):
         CNModel(count=ErfCount(), cutoff=torch.tensor(5.0))  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="context"):
@@ -143,6 +145,7 @@ def test_tensor_cutoff_rejected_and_zero_cutoff_gives_zero() -> None:
     assert torch.equal(
         model(mol, pairs=nbl), torch.zeros(2, dtype=torch.double)
     )
+    assert torch.equal(cn_d3.replace(cutoff=np.uint8(16))(mol), cn_d3(mol))
 
 
 # ---------------------------------------------------------------------------

@@ -365,7 +365,7 @@ def build_periodic_shifts(
     >>> build_periodic_shifts(batch, periodic, cutoff=20.0).shifts.shape
     torch.Size([125, 3])
     """
-    check_cutoff(cutoff)
+    cutoff = check_cutoff(cutoff)
     with outside_transforms((lattice, periodic)) as (lat, per):
         cell = ActiveCell.from_lattice(lat, per)
         rings = cell.image_rings(cutoff)

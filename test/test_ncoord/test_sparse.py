@@ -29,7 +29,14 @@ from torch.func import vmap
 
 from tad_mctc.autograd import dgradcheck
 from tad_mctc.io.structure import Structure, pack_structures
-from tad_mctc.ncoord import ErfCount, _sparse, cn_d3, cn_d4, cn_eeq_en
+from tad_mctc.ncoord import (
+    ErfCount,
+    _sparse,
+    cn_d3,
+    cn_d4,
+    cn_eeq_en,
+    cn_eeqbc2025,
+)
 from tad_mctc.ncoord.common import CNModel
 from tad_mctc.neighbor.images import build_periodic_shifts
 from tad_mctc.neighbor.list import build_neighborlist
@@ -81,6 +88,21 @@ def test_unknown_mode_raises() -> None:
 
     with pytest.raises(ValueError, match="mode"):
         model(structure, pairs=nbl, mode="not-a-mode")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("numbers", [[6, 110], [110, 6]])
+def test_element_beyond_the_parameters_raises(numbers: list[int]) -> None:
+    """An element without parameters raises, whichever atom of a pair it is,
+    instead of taking the parameters of another pair."""
+    dd: DD = {"device": torch.device("cpu"), "dtype": torch.double}
+    structure = _dimer(dd).replace(
+        numbers=torch.tensor(numbers, device=dd["device"])
+    )
+    nbl = build_neighborlist(structure, cn_eeqbc2025.cutoff)
+
+    for pairs in (None, nbl):
+        with pytest.raises(IndexError):
+            cn_eeqbc2025(structure, pairs)
 
 
 @pytest.mark.parametrize("source", ["none", "shifts"])
