@@ -247,14 +247,14 @@ def test_probe_triton_handles_missing_package_headers_and_compiler(
         monkeypatch.setattr(shutil, "which", lambda _name: None)
         assert _triton._has_c_compiler() is False
 
-        monkeypatch.setenv("CC", "my-custom-cc -O2")
-        monkeypatch.setattr(
-            shutil,
-            "which",
-            lambda name: (
-                "/usr/bin/my-custom-cc" if name == "my-custom-cc" else None
-            ),
-        )
+        # Triton runs `CC` as a program, without splitting off its arguments,
+        # and does not look for another one.
+        installed = {"my-custom-cc": "/usr/bin/my-custom-cc", "gcc": "/bin/gcc"}
+        monkeypatch.setattr(shutil, "which", installed.get)
+        for cc, usable in (("my-custom-cc", True), ("gcc -pthread", False)):
+            monkeypatch.setenv("CC", cc)
+            assert _triton._has_c_compiler() is usable
+        monkeypatch.delenv("CC")
         assert _triton._has_c_compiler() is True
 
         # Windows builds are not probed for a compiler.
@@ -370,17 +370,21 @@ def test_join_pairs_truncates_across_fragments() -> None:
     """A too-small capacity cuts the fragments of the indices and the shifts
     at the same slot and drops the fragments behind it."""
 
+    cpu = torch.device("cpu")
+
     def index(*values: int) -> torch.Tensor:
-        return torch.tensor(values, dtype=IDX_DTYPE)
+        return torch.tensor(values, dtype=IDX_DTYPE, device=cpu)
 
     def shift(*values: int) -> torch.Tensor:
-        return torch.tensor([[v, 0, -v] for v in values], dtype=torch.long)
+        return torch.tensor(
+            [[v, 0, -v] for v in values], dtype=torch.long, device=cpu
+        )
 
     pairs = join_pairs(
         [index(0, 1), index(2, 3), index(4)],
         [index(5, 6), index(7, 8), index(9)],
         Padding(value=10, capacity=3),
-        torch.device("cpu"),
+        cpu,
         fragments_shift=[shift(1, 2), shift(3, 4), shift(5)],
     )
 
@@ -421,10 +425,7 @@ def test_triton_dispatch_on_fake_cuda_tensors(
     tiles = TileTriangles.build(molecule, cutoff=6.0)
     object.__setattr__(tiles, "tp_a", first)
 
-    csr_backend, tile_backend = (
-        triton_atm._TRITON_BACKEND,
-        triton_tile_atm._TRITON_TILE_BACKEND,
-    )
+    csr_backend, tile_backend = triton_atm.BACKEND, triton_tile_atm.BACKEND
     deterministic = torch.are_deterministic_algorithms_enabled()
     try:
         torch.use_deterministic_algorithms(False)

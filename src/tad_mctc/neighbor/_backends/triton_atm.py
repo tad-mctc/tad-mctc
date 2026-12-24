@@ -52,12 +52,11 @@ import torch
 from ...typing import Tensor
 from . import triton as _triton
 from .atm_backend import ATMSums, pack_csr_factors, unpack_csr_sums
-from .triton import triton_atm_applicable
 
 if TYPE_CHECKING:
     from ..triangles import Triangles
 
-__all__ = ["atm_backend"]
+__all__ = ["BACKEND"]
 
 _BLOCK = 32
 """
@@ -170,10 +169,14 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
                     tl.atomic_add(energy_ptr + k, e64, mask=ok, sem="relaxed")
 
                 if MODE != 0:
+                    # Mask the lanes without a triangle in every sum: on them,
+                    # `u1` (zero, or huge in float32) or a weight that is not
+                    # finite gives `0.0 * inf = NaN`.
                     if MODE == 2:
                         ws = 3.0
                     else:
-                        ws = w_a + tl.load(w_ptr + k, mask=ok, other=0.0)
+                        w_k = tl.load(w_ptr + k, mask=ok, other=0.0)
+                        ws = tl.where(ok, w_a + w_k, 0.0)
                     we = ws * e
                     base = tl.where(ok, 0.375 * ws * g_du, 0.0)
                     yc = y * cc
@@ -182,7 +185,8 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
                     inv_u2 = tl.load(fac_ptr + b * 4 + 3, mask=ok, other=1.0)
                     inv_u3 = tl.load(fac_ptr + s * 4 + 3, mask=ok, other=1.0)
 
-                    du_acc += base * (yc + xc - xy - ll * inv_u1)
+                    du1 = base * (yc + xc - xy - ll * inv_u1)
+                    du_acc += tl.where(ok, du1, 0.0)
                     we_acc += we
                     tl.atomic_add(
                         sums_ptr + b * COLS,
@@ -203,7 +207,9 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
                         sums_ptr + s * COLS + 1, we, mask=ok, sem="relaxed"
                     )
                     if DAMPED:
+                        # `zzz` can overflow, which leaves no energy
                         wx = we * zzz * (big_u * inv_du)
+                        wx = tl.where(we != 0.0, wx, 0.0)
                         wx_acc += wx
                         tl.atomic_add(
                             sums_ptr + b * COLS + 2, wx, mask=ok, sem="relaxed"
@@ -259,27 +265,28 @@ def _run(
         begin, max_degree = triangles.centre_offsets
         steps = max(1, max_degree.bit_length())
         dummy = factors
-        _atm_kernel[(n_entry,)](
-            first.contiguous(),
-            centre.contiguous(),
-            other.contiguous(),
-            code.contiguous() if code is not None else key,
-            key.contiguous(),
-            begin,
-            factors.contiguous(),
-            w.contiguous() if w is not None else dummy,
-            energy if energy is not None else dummy,
-            sums if sums is not None else dummy,
-            n_point,
-            n_code,
-            MODE=mode,
-            DAMPED=damped,
-            PERIODIC=code is not None,
-            COLS=cols,
-            STEPS=steps,
-            BLOCK=_BLOCK,
-            num_warps=_WARPS,
-        )
+        with torch.cuda.device(factors.device):
+            _atm_kernel[(n_entry,)](
+                first.contiguous(),
+                centre.contiguous(),
+                other.contiguous(),
+                code.contiguous() if code is not None else key,
+                key.contiguous(),
+                begin,
+                factors.contiguous(),
+                w.contiguous() if w is not None else dummy,
+                energy if energy is not None else dummy,
+                sums if sums is not None else dummy,
+                n_point,
+                n_code,
+                MODE=mode,
+                DAMPED=damped,
+                PERIODIC=code is not None,
+                COLS=cols,
+                STEPS=steps,
+                BLOCK=_BLOCK,
+                num_warps=_WARPS,
+            )
     return (
         energy.to(dtype) if energy is not None else None,
         sums,
@@ -287,7 +294,10 @@ def _run(
 
 
 class _TritonATM:
-    """CUDA Triton ATM kernel adapter."""
+    """
+    CUDA Triton ATM kernel adapter, see
+    :func:`~tad_mctc.neighbor._backends.triton.triton_atm_applicable`.
+    """
 
     def forward(
         self,
@@ -325,29 +335,5 @@ class _TritonATM:
         return unpack_csr_sums(sums, damped=damped)
 
 
-_TRITON_BACKEND = _TritonATM()
-
-
-def atm_backend(
-    index: tuple[Tensor, ...], factors: tuple[Tensor, ...]
-) -> _TritonATM | None:
-    """
-    Select the CUDA Triton backend of the ATM kernel.
-
-    Parameters
-    ----------
-    index : tuple[Tensor, ...]
-        Index tensors of the triangles.
-    factors : tuple[Tensor, ...]
-        Factors of the entries.
-
-    Returns
-    -------
-    _TritonATM | None
-        The backend, or ``None`` if
-        :func:`~tad_mctc.neighbor._backends.triton.triton_atm_applicable`
-        rejects the tensors.
-    """
-    # The kernel adds atomically, in an order that varies from run to run:
-    # deterministically, the general sum (:mod:`.trisum`) runs instead.
-    return _TRITON_BACKEND if triton_atm_applicable(index, factors) else None
+BACKEND = _TritonATM()
+"""The CUDA Triton backend for :class:`~tad_mctc.neighbor.triangles.Triangles`."""

@@ -55,9 +55,10 @@ points and parameters. So one autograd function, :class:`_TriangleReduce`,
 evaluates every order: its backward pass (and its forward-mode ``jvp``) is
 the same function with the derivative of its formula, and walks the chunks
 again, keeping nothing per triangle. Each order costs a few walks over the
-candidates. A fast kernel for one formula and first order only (e.g. the
-native or Triton ATM sum of :mod:`tad_mctc.neighbor.atm`) is faster; this is
-the general case.
+candidates. Only transforms of :mod:`torch.func` inside compiled code
+differentiate the sum itself, and keep values of every candidate. A fast
+kernel for one formula and first order only (e.g. the native or Triton ATM sum
+of :mod:`tad_mctc.neighbor.atm`) is faster; this is the general case.
 
 Under ``torch.compile``, a transform inside the compiled function (e.g.
 ``torch.compile(grad(f))``, to any order) differentiates the plain gathers and
@@ -87,7 +88,7 @@ from ..autograd.checks import in_transform, is_functorch_tensor
 from ..typing import Tensor
 from ._trisum_walkers import (
     IndexTensors,
-    IndexWalker,
+    _Spec,
     mask_candidates,
     prepare_index,
 )
@@ -101,44 +102,6 @@ __all__ = ["triangle_sum", "triangle_sum_vjp"]
 
 TriangleFn = Callable[..., Tensor]
 """``fn(sides, vertices, params) -> e``, see the module docstring."""
-
-
-@dataclasses.dataclass(frozen=True)
-class _Spec:
-    """
-    The static part of a reduction: the index walker, the per-chunk function
-    `fn`, and how its inputs and outputs are grouped.
-
-    ``fn(valid, sides, vertices, globals, eager)`` gets, for the three sides,
-    the tuples of the `n_entry` entry inputs, for the three points the tuples
-    of the `n_point` point inputs, the `n_global` global inputs, and whether
-    the currently executing walk is running eagerly (outside transforms,
-    ``torch.compile``, and ``meta``), and returns
-    ``(entry_out, point_out, global_out)``: for the three sides tuples of
-    `n_entry_out` values per candidate, scattered to the entries; for the
-    three points tuples of `n_point_out` values per candidate, scattered to
-    the points; and `n_global_out` values already summed over the chunk.
-    Invalid candidates must contribute nothing (``fn`` masks them).
-
-    A dataclass, not a named tuple: the inputs of the autograd function are
-    flattened as a pytree by ``vmap``, and the spec must stay one leaf.
-    """
-
-    walker: IndexWalker
-    fn: Callable[..., Any]
-    n_entry: int
-    n_point: int
-    n_global: int
-    n_entry_out: int
-    n_point_out: int
-    n_global_out: int
-    fills: tuple[float, ...]
-    capacity: int
-    points: int
-    chunk: int
-    eager: bool = False
-    fused: bool = False
-    active: tuple[bool, ...] | None = None
 
 
 def _split(
@@ -695,6 +658,15 @@ def _shapes(
     return [(tuple(o.shape), o.dtype) for o in out]
 
 
+def _fill_value(value: float, dtype: torch.dtype) -> float:
+    """`value` as a number that does not change the type of a tensor."""
+    if dtype == torch.bool:
+        return bool(value)
+    if dtype.is_floating_point or dtype.is_complex:
+        return float(value)
+    return int(value)
+
+
 def _setup(
     triangles: Triangles | TileTriangles,
     fn: TriangleFn,
@@ -706,15 +678,14 @@ def _setup(
 ) -> tuple[_Spec, IndexTensors]:
     """The reduction of :func:`triangle_sum` and the flat index tensors."""
     fills = (
-        (float(fill),) * len(entry)
-        if isinstance(fill, (int, float))
-        else tuple(float(f) for f in fill)
+        (fill,) * len(entry) if isinstance(fill, (int, float)) else tuple(fill)
     )
     if len(fills) != len(entry):
         raise ValueError(
             f"{len(fills)} fill values given for {len(entry)} entry inputs."
         )
 
+    fills = tuple(_fill_value(f, x.dtype) for f, x in zip(fills, entry))
     prepared = prepare_index(triangles, entry, point, params, chunk)
 
     def reduced(
@@ -753,7 +724,11 @@ def triangle_sum_vjp(
     *,
     fill: float | Sequence[float] = 1.0,
     chunk: int | None = None,
-) -> tuple[tuple[Tensor, ...], tuple[Tensor, ...], tuple[Tensor, ...]]:
+) -> tuple[
+    tuple[Tensor | None, ...],
+    tuple[Tensor | None, ...],
+    tuple[Tensor | None, ...],
+]:
     """
     The vector-Jacobian product of :func:`triangle_sum` with the cotangent
     of its energies, ``(n_point,)``: the derivatives of
@@ -791,11 +766,18 @@ def triangle_sum_vjp(
     Returns
     -------
     tuple
-        The derivatives by `entry`, by `point` and by `params`.
+        The derivatives by `entry`, by `point` and by `params`, ``None`` by
+        integers.
     """
     spec, index = _setup(triangles, fn, entry, point, params, fill, chunk)
-    d = _apply(_vjp_spec(spec), index, [*entry, *point, cotangent, *params])
-    return _split(spec, d)
+    active = tuple(
+        x.is_floating_point() or x.is_complex()
+        for x in (*entry, *point, *params)
+    )
+    d = _apply(
+        _vjp_spec(spec, active), index, [*entry, *point, cotangent, *params]
+    )
+    return _split(spec, _unpack_active(d, active))
 
 
 def triangle_sum(
@@ -848,7 +830,8 @@ def triangle_sum(
         The value of each entry input that the candidates which are no
         triangle (or inactive slots of a :class:`TileTriangles` block) read
         instead of their sides', so that ``fn`` stays finite there (and its
-        derivatives). One for all or one per entry input. Defaults to one.
+        derivatives). One for all or one per entry input, whose type it is
+        converted to. Defaults to one.
     chunk : int | None, optional
         Candidates per chunk; the memory is about that of a few dozen values
         per candidate of a chunk. Defaults to 65,536 on a CPU, 262,144 on a

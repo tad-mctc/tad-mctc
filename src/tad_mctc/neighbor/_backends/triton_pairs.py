@@ -38,12 +38,10 @@ plus their join were the peak memory, about twice the final list. Here
 nothing per candidate leaves the registers: the passes read the tiles and
 the positions, and the second writes only the pairs, once, into their final
 buffer. The pairs come in the same order as from the PyTorch filter (tile
-pair, then row, then column), and the distances are evaluated as in the
-``"triton"`` distance kernel, so the lists are the same.
+pair, then row, then column), so the lists are the same.
 
-It runs where the ``"triton"`` distance kernel would: CUDA, with ``triton``
-installed, for float32 and float64 positions and tiles of at most
-:data:`MAX_TILE` atoms. :func:`applicable` tells.
+It runs on CUDA, with ``triton`` installed, for float32 and float64 positions
+and tiles of at most :data:`MAX_TILE` atoms. :func:`applicable` tells.
 """
 
 from __future__ import annotations
@@ -297,22 +295,23 @@ def filter_pairs(  # pragma: no cover - needs CUDA and triton
         # `owner`/`shift` and `HAS_OWNER` are unused in the counting pass;
         # fix them to uniform dummy values so Triton shares one compiled kernel
         # across molecular and periodic builds.
-        _filter_kernel[(n_tile_pair,)](
-            index, valid_u8, tile_a, tile_b, positions, thresholds_squared,
-            counts, counts, counts, counts, counts, counts, counts, 0,
-            n_tile_pair, tile_width, 0,
-            HAS_OWNER=False,
-            WRITE=False,
-            N_THR=n_thr,
-            BLOCK=block,
-            num_warps=_WARPS,
-        )  # fmt: skip
+        with torch.cuda.device(device):
+            _filter_kernel[(n_tile_pair,)](
+                index, valid_u8, tile_a, tile_b, positions, thresholds_squared,
+                counts, counts, counts, counts, counts, counts, counts, 0,
+                n_tile_pair, tile_width, 0,
+                HAS_OWNER=False,
+                WRITE=False,
+                N_THR=n_thr,
+                BLOCK=block,
+                num_warps=_WARPS,
+            )  # fmt: skip
 
     # inclusive prefix sums; their last column is the number of pairs
     inclusive = torch.cumsum(counts, dim=1, dtype=torch.int64)
     totals = (
         inclusive[:, -1].tolist() if n_tile_pair > 0 else [0] * n_thr
-    )  # the one host sync of the filter
+    )  # the only host sync of this function
 
     result: list[tuple[Tensor, Tensor, int, Tensor | None]] = []
     for k in range(n_thr):
@@ -330,17 +329,18 @@ def filter_pairs(  # pragma: no cover - needs CUDA and triton
             offset = inclusive[k] - counts[k]  # exclusive
             # `N_THR` is unused in the write pass; fix it to 1 so Triton shares
             # one write kernel regardless of how many cutoffs are built together.
-            _filter_kernel[(n_tile_pair,)](
-                index, valid_u8, tile_a, tile_b, positions,
-                thresholds_squared, owner, shift,
-                pair_shift if pair_shift is not None else idx_i, counts,
-                offset, idx_i, idx_j, capacity, n_tile_pair, tile_width, k,
-                HAS_OWNER=has_owner,
-                WRITE=True,
-                N_THR=1,
-                BLOCK=block,
-                num_warps=_WARPS,
-            )  # fmt: skip
+            with torch.cuda.device(device):
+                _filter_kernel[(n_tile_pair,)](
+                    index, valid_u8, tile_a, tile_b, positions,
+                    thresholds_squared, owner, shift,
+                    pair_shift if pair_shift is not None else idx_i, counts,
+                    offset, idx_i, idx_j, capacity, n_tile_pair, tile_width, k,
+                    HAS_OWNER=has_owner,
+                    WRITE=True,
+                    N_THR=1,
+                    BLOCK=block,
+                    num_warps=_WARPS,
+                )  # fmt: skip
             del offset
         if written < capacity:
             idx_i[written:].fill_(pad_value)

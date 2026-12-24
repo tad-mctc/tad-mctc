@@ -33,7 +33,7 @@ from setuptools import setup
 ext_modules = []
 cmdclass: dict[str, type] = {}
 
-if os.environ.get("TAD_MCTC_BUILD_NATIVE"):
+if os.environ.get("TAD_MCTC_BUILD_NATIVE", "") not in ("", "0"):
     # The extension must be built against the torch it will run with, so
     # it is not a build requirement (pip would install a fresh, possibly
     # different torch into an isolated build environment). The build has

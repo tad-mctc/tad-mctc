@@ -382,12 +382,15 @@ class Triangles(Node):
         Raises
         ------
         TypeError
-            If the points or shifts are not integers.
+            If the points, shifts or systems are not integers.
         ValueError
-            If a point is not in ``[0, n_point)``, the pairs (of a system)
-            are more than `n_slot`, or see :meth:`build`.
+            If a point is not in ``[0, n_point)`` or a system not in
+            ``[0, n_system)``, the pairs (of a system) are more than `n_slot`,
+            or see :meth:`build`.
         """
-        _check_points(idx_i, idx_j, shift, n_point)
+        _check_pairs(
+            idx_i, idx_j, shift, system, n_point=n_point, n_system=n_system
+        )
         stacked = system is not None
         if system is None:
             most = idx_i.shape[0]
@@ -642,12 +645,24 @@ def _decode_candidates_torch(
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
     """Pure-PyTorch candidate decoding (fixed-shape or compacted)."""
     last = max(centre.shape[-1] - 1, 0)
-    flat = torch.arange(start, start + size, device=first.device)
-    valid = flat < first[-1]
-    # The entry whose candidates hold `flat`: the last one starting at or
-    # before it. Entries without candidates start where the next one does,
-    # and `right=True` passes them.
-    a = (torch.searchsorted(first, flat, right=True) - 1).clamp(0, last)
+    if compact and first.device.type == "cpu":
+        # Repeat each entry for its candidates in the chunk. Only the entries
+        # from `lo` to `hi` have some, so that the costs of a chunk do not grow
+        # with the index. The number of candidates depends on the data. On a
+        # GPU, this is not faster than the search.
+        stop = start + size
+        lo = max(int(torch.searchsorted(first, start, right=True)) - 1, 0)
+        hi = int(torch.searchsorted(first, stop, right=True))
+        count = first[lo : hi + 1].clamp(start, stop).diff()
+        a = torch.repeat_interleave(count) + lo
+        flat = torch.arange(start, start + a.shape[0], device=first.device)
+    else:
+        # The entry whose candidates hold `flat`: the last one starting at or
+        # before it. Entries without candidates start where the next one does,
+        # and `right=True` passes them.
+        flat = torch.arange(start, start + size, device=first.device)
+        a = (torch.searchsorted(first, flat, right=True) - 1).clamp(0, last)
+
     b = (a + 1 + flat - first.index_select(0, a)).clamp(0, last)
     j = other.index_select(0, a).long()
     k = other.index_select(0, b).long()
@@ -661,7 +676,7 @@ def _decode_candidates_torch(
     )
     want = encode_pair_key(j, k, shift, n_point, base**3)
     s = torch.searchsorted(key, want).clamp(0, last)
-    valid = valid & (key.index_select(0, s) == want)
+    valid = (flat < first[-1]) & (key.index_select(0, s) == want)
     if compact:
         keep = valid.nonzero().squeeze(-1)
         a = a.index_select(0, keep)
@@ -742,12 +757,13 @@ def _triangles_native(
         )
 
 
+# `SymInt`: compiled code does not depend on the size of the index.
 @torch.library.custom_op(
     "tad_mctc::triangle_candidates",
     mutates_args=(),
     schema=(
         "(Tensor first, Tensor centre, Tensor other, Tensor? code, "
-        "Tensor key, Tensor base, int n_point, int start, int size) "
+        "Tensor key, Tensor base, SymInt n_point, SymInt start, SymInt size) "
         "-> (Tensor, Tensor)"
     ),
 )
@@ -924,15 +940,26 @@ def decode_candidates(
     )
 
 
-def _check_points(
-    idx_i: Tensor, idx_j: Tensor, shift: Tensor | None, n_point: int
+def _check_pairs(
+    idx_i: Tensor,
+    idx_j: Tensor,
+    shift: Tensor | None,
+    system: Tensor | None,
+    *,
+    n_point: int,
+    n_system: int,
 ) -> None:
     """
-    Raise unless bare pairs are integers, between points below
-    `n_point`: the key of a pair to a larger point could be that of
-    another pair.
+    Raise unless bare pairs are integers, between points below `n_point` and
+    in systems below `n_system`: the key of a pair to a larger point or system
+    could be that of another pair.
     """
-    for name, values in (("idx_i", idx_i), ("idx_j", idx_j), ("shift", shift)):
+    for name, values in (
+        ("idx_i", idx_i),
+        ("idx_j", idx_j),
+        ("shift", shift),
+        ("system", system),
+    ):
         if values is not None and (
             values.is_floating_point()
             or values.is_complex()
@@ -949,6 +976,16 @@ def _check_points(
         raise ValueError(
             f"The points of the pairs must be in [0, {n_point}), not "
             f"[{min(low_i, low_j)}, {max(high_i, high_j)}]."
+        )
+
+    if system is None:
+        return
+
+    low, high = torch.stack(torch.aminmax(system)).tolist()
+    if low < 0 or high >= n_system:
+        raise ValueError(
+            f"The systems of the pairs must be in [0, {n_system}), not "
+            f"[{low}, {high}]."
         )
 
 

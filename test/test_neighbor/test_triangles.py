@@ -544,13 +544,20 @@ def test_reversed_pairs() -> None:
 
 def test_bare_pairs_are_checked() -> None:
     """Points outside ``[0, n_point)`` raise: the key of ``(0, 5)`` of
-    three points is that of ``(1, 2)``, a false closing side. So do points
-    that are not integers."""
+    three points is that of ``(1, 2)``, a false closing side. So do systems
+    outside ``[0, n_system)``, and points that are not integers."""
     i = torch.tensor([0, 0, 0], device=DEVICE)
     for j in ([1, 2, 5], [1, 2, -1]):
         with pytest.raises(ValueError, match=r"in \[0, 3\)"):
             Triangles.from_pairs(
                 i, torch.tensor(j, device=DEVICE), None, n_point=3
+            )
+    # Without `n_system`, all pairs are expected in one system.
+    for first, given in ((0, {}), (1, {"n_system": 3}), (-1, {"n_system": 3})):
+        system = torch.arange(first, first + 3, device=DEVICE)
+        with pytest.raises(ValueError, match="The systems of the pairs"):
+            Triangles.from_pairs(
+                i, i + 1, None, n_point=3, n_slot=4, system=system, **given
             )
     with pytest.raises(TypeError, match="'idx_j' must be integers"):
         Triangles.from_pairs(i, i + 1.5, None, n_point=3)
@@ -665,20 +672,17 @@ def test_native_chunks(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
 @cpu_only
 @pytest.mark.native
+@pytest.mark.usefixtures("restore_torch_state")
 def test_native_compact_chunk_on_threads() -> None:
     """Decoded by the native extension on several threads, each writing a
     part of the candidates, a compact chunk is the same as on one."""
     _, index = _index(cutoff=11.0)
     assert int(index.first[-1]) > 4 * 16384, "too few for four threads"
 
-    threads = torch.get_num_threads()
-    try:
-        torch.set_num_threads(1)
-        one = index.chunk(0, index.capacity, compact=True)
-        torch.set_num_threads(4)
-        several = index.chunk(0, index.capacity, compact=True)
-    finally:
-        torch.set_num_threads(threads)
+    torch.set_num_threads(1)
+    one = index.chunk(0, index.capacity, compact=True)
+    torch.set_num_threads(4)
+    several = index.chunk(0, index.capacity, compact=True)
     for field in TriangleChunk._fields:
         assert torch.equal(getattr(several, field), getattr(one, field))
 

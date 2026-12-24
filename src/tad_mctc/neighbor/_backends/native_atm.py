@@ -27,8 +27,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-import torch
-
 from ...typing import Tensor
 from . import native
 from .atm_backend import ATMSums, pack_csr_factors, unpack_csr_sums
@@ -56,15 +54,9 @@ class _NativeATM:
         fuse: bool,
     ) -> tuple[Tensor, ATMSums | None]:
         damped = z is not None
-        # Several threads add backward sums atomically; deterministically,
-        # backward runs on one thread while forward keeps its threads.
-        do_fuse = fuse and (
-            not torch.are_deterministic_algorithms_enabled()
-            or torch.get_num_threads() == 1
-        )
-        factors = pack_csr_factors(u, g, z, coefficient, need_inv_u=do_fuse)
+        factors = pack_csr_factors(u, g, z, coefficient, need_inv_u=fuse)
 
-        if do_fuse:
+        if fuse:
             energy: Tensor
             ones: Tensor
             energy, ones = self._module.atm_fused_cpu(
@@ -89,11 +81,7 @@ class _NativeATM:
         damped = z is not None
         factors = pack_csr_factors(u, g, z, coefficient, need_inv_u=True)
         sums: Tensor = self._module.atm_backward_cpu(
-            *triangles._kernel_args(),
-            factors,
-            grad,
-            torch.are_deterministic_algorithms_enabled(),
-            damped,
+            *triangles._kernel_args(), factors, grad, damped
         )
         return unpack_csr_sums(sums, damped=damped)
 

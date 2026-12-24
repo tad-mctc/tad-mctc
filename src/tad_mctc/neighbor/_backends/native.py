@@ -48,7 +48,7 @@ This library has no compiled dependency at runtime, and the neighbour
 search uses the pure-Python path unless the extension is asked for, in one
 of three ways:
 
-- ``TAD_MCTC_NATIVE=1`` (any non-empty value) at runtime compiles the C++
+- ``TAD_MCTC_NATIVE=1`` (any value but ``0``) at runtime compiles the C++
   source just-in-time, on first use, via
   :func:`torch.utils.cpp_extension.load`.
 - ``distance_kernel="native"`` selects it for one neighbour-list build
@@ -69,7 +69,7 @@ the pure-Python path, or raises for an explicit ``distance_kernel="native"``.
 The pure-Python path also handles positions of a dtype the kernel is not
 compiled for (see :data:`SUPPORTED_DTYPES`). Installing or importing
 ``tad_mctc`` never requires a compiler. Set the ``TAD_MCTC_DISABLE_NATIVE``
-environment variable (any non-empty value) to force the pure-Python path
+environment variable (any value but ``0``) to force the pure-Python path
 even with a pre-built module installed, e.g. to reproduce a result
 independent of the extension; an explicit ``distance_kernel="native"`` then
 raises.
@@ -90,11 +90,14 @@ Whether the JIT build is reused is decided by ``ninja``, the first one on
 ``PATH``. Two ``ninja`` versions with different build-log formats (1.11
 and 1.13, say) do not recognise each other's builds, which happens when a
 conda environment's activation hides the ``ninja`` of the base
-environment. So every build configuration -- the source file, the
-compiler, the flags, the ``ninja``, Python and PyTorch -- gets its own
-cache directory (see :func:`_jit_name`), and each compiles once. :func:`build_info`
-reports which way this process got the extension, whether it compiled it,
-and which compiler and ``ninja`` it used.
+environment. It also goes by the dates of the files, not by their content,
+so a new version of the source with an older date, as package managers may
+install it, would keep the old build. So every build configuration -- the
+source file and its content, the compiler, the flags, the ``ninja``, Python
+and PyTorch -- gets its own cache directory (see :func:`_jit_name`), and
+each compiles once. :func:`build_info` reports which way this process got
+the extension, whether it compiled it, and which compiler and ``ninja`` it
+used.
 
 On Linux, the kernel asks for transparent huge pages (``madvise``) for its
 own large buffers, the hit masks and the output, which spares most of the
@@ -220,12 +223,11 @@ For the Axilrod-Teller-Muto term with averaged zero damping (D3's and
 D4's), the extension also sums the energies of the triangles of an index
 from factors of its pairs, forward and backward, in one pass over the
 triangles each, keeping nothing per triangle (see
-:mod:`tad_mctc.neighbor.atm`, which says why). The threads take whole
-centres; in the backward pass, the derivatives by the closing sides are
-added atomically, in an order that varies from run to run, unless
-``torch.use_deterministic_algorithms`` is on, which takes one thread.
-Its results are those of a PyTorch sum up to the order of summation,
-which ``test/test_neighbor/test_atm.py`` checks.
+:mod:`tad_mctc.neighbor.atm`, which says why). In the backward pass, every
+thread has its own sums for the pairs its triangles reach, so the result is
+the same in every run with the same number of threads. It is that of a
+PyTorch sum up to the order of summation, which
+``test/test_neighbor/test_atm.py`` checks.
 """
 
 from __future__ import annotations
@@ -385,21 +387,25 @@ class _Probe:
 
 
 def _jit_name(
-    compiler: str | None, ninja: str | None, cflags: tuple[str, ...]
+    source: str | None,
+    compiler: str | None,
+    ninja: str | None,
+    cflags: tuple[str, ...],
 ) -> str:
     """
-    Name of the JIT build of the source by ``compiler`` with ``cflags``,
-    run by ``ninja`` (both with their versions, as in :class:`BuildInfo`),
-    for this Python and PyTorch, which is also the name of its cache
-    directory. Every configuration gets its own, so that processes with
-    different ones do not recompile over each other. Environments with
-    different PyTorch versions that share ``TORCH_EXTENSIONS_DIR`` neither
-    load each other's libraries nor wait for each other's locks (taken in
-    different ways from PyTorch 2.14 on).
+    Name of the JIT build of the source with the digest ``source`` by
+    ``compiler`` with ``cflags``, run by ``ninja`` (both with their versions,
+    as in :class:`BuildInfo`), for this Python and PyTorch, which is also the
+    name of its cache directory. Every configuration gets its own, so that
+    processes with different ones do not recompile over each other.
+    Environments with different PyTorch versions that share
+    ``TORCH_EXTENSIONS_DIR`` neither load each other's libraries nor wait for
+    each other's locks (taken in different ways from PyTorch 2.14 on).
     """
     key = "\n".join(
         (
             _SOURCE,
+            source or "",
             compiler or "",
             ninja or "",
             torch.__version__,
@@ -411,9 +417,14 @@ def _jit_name(
     return f"tad_mctc_native_pairs_{digest}"
 
 
+def _is_set(variable: str) -> bool:
+    """Whether an environment variable is set, and not to ``0``."""
+    return os.environ.get(variable, "") not in ("", "0")
+
+
 def _jit_requested() -> bool:
     """Whether ``TAD_MCTC_NATIVE`` asks for the just-in-time build."""
-    return bool(os.environ.get("TAD_MCTC_NATIVE"))
+    return _is_set("TAD_MCTC_NATIVE")
 
 
 @contextlib.contextmanager
@@ -545,7 +556,7 @@ class _NativeLoader:
 
     def _not_requested(self, selected: bool = False) -> BuildInfo | None:
         """Reason to skip loading without attempting a load, or ``None``."""
-        if os.environ.get("TAD_MCTC_DISABLE_NATIVE"):
+        if _is_set("TAD_MCTC_DISABLE_NATIVE"):
             return BuildInfo("disabled")
         if selected or _jit_requested() or self._probe.has_precompiled():
             return None
@@ -597,7 +608,7 @@ class _NativeLoader:
         ninja = self.with_version(self._probe.which("ninja"))
         extra = native_flags.extra_cflags()
         cflags = native_flags.cflags(extra)
-        name = _jit_name(compiler, ninja, cflags)
+        name = _jit_name(self.source_digest(), compiler, ninja, cflags)
 
         lock = self._probe.stale_lock(name)
         if lock is not None:

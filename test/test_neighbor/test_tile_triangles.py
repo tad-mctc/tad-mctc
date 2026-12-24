@@ -260,18 +260,18 @@ def test_periodic_geometries_and_lattice_grads(kind: str) -> None:
         s, cutoff = _slab_2d_with_nan_inactive(), 7.0
     elif kind == "wire1d":
         gen = torch.Generator(device="cpu").manual_seed(23)
-        pos = torch.rand((10, 3), generator=gen, dtype=torch.float64)
+        pos = torch.rand((10, 3), generator=gen, **DD64)
         pos[:, :2] *= 3.0
         pos[:, 2] *= 5.0
         lat = torch.tensor(
             [[0.0, 0.0, 0.0], [float("nan"), 0.0, 0.0], [0.0, 0.0, 5.0]],
-            dtype=torch.float64,
+            **DD64,
         )
         s = Structure(
-            numbers=torch.full((10,), 6, dtype=torch.long),
+            numbers=torch.full((10,), 6, dtype=torch.long, device=CPU),
             positions=pos,
             lattice=lat,
-            periodic=torch.tensor([False, False, True]),
+            periodic=torch.tensor([False, False, True], device=CPU),
         )
         cutoff = 7.0
     elif kind == "box0d":
@@ -279,14 +279,14 @@ def test_periodic_geometries_and_lattice_grads(kind: str) -> None:
         s = Structure(
             numbers=mol.numbers,
             positions=mol.positions,
-            lattice=10.0 * torch.eye(3, dtype=torch.float64),
-            periodic=torch.tensor([False, False, False]),
+            lattice=10.0 * torch.eye(3, **DD64),
+            periodic=torch.tensor([False, False, False], device=CPU),
         )
         cutoff = 8.0
     else:
         base = _skewed_cell()
         assert base.lattice is not None
-        offsets = torch.tensor([[3, -2, 1], [-4, 5, -2]], dtype=torch.float64)
+        offsets = torch.tensor([[3, -2, 1], [-4, 5, -2]], **DD64)
         s = base.replace(positions=base.positions + offsets @ base.lattice)
         cutoff = 6.5
 
@@ -452,7 +452,7 @@ def test_pair_values_and_skin_physics() -> None:
     idx_i, idx_j = tiles.pair_atoms()
     assert idx_i.shape == (tiles.n_tile_pairs, 1, TILE_SIZE)
     assert idx_j.shape == (tiles.n_tile_pairs, TILE_SIZE, 1)
-    weights = torch.arange(1, 15, dtype=torch.float64)
+    weights = torch.arange(1, 15, **DD64)
     wi, wj = tiles.pair_values(weights, fill=0.0)
     padded = torch.cat([weights, weights.new_zeros(1)])
     torch.testing.assert_close(wi, padded[idx_i.long()])
@@ -632,7 +632,7 @@ def test_molecular_box_screening_modes_match_reference(
 ) -> None:
     """Molecular box screening gives identical canonical ``(tp_a, tp_b,
     pair_mask)`` across single-system, homogeneous batch, heterogeneous batch
-    with empty systems, and forced multi-chunk / singleton fallback."""
+    with empty systems, and from few segments on in tiny chunks."""
     cutoff = 6.5
 
     def assert_canonical(idx: TileTriangles) -> None:
@@ -641,13 +641,18 @@ def test_molecular_box_screening_modes_match_reference(
             keys = idx.tp_a.long() * idx.n_tiles + idx.tp_b.long()
             assert bool((keys[1:] > keys[:-1]).all())
 
-    # 1. Single system: default vs tiny chunk budget forcing row chunking.
-    single = _random_molecule(30, seed=10)
+    # 1. Single system: all pairs of tiles vs starting from two segments,
+    # whose halves are not all cut equally often.
+    single = _random_molecule(40, seed=10)
     t_single_ref = TileTriangles.build(single, cutoff)
     assert_canonical(t_single_ref)
     with monkeypatch.context() as mp:
-        mp.setattr(_tile_search, "_BOX_SHIFT_BUDGET", 4)
+        mp.setattr(_tile_search, "_SCREEN_LEVEL", -1)  # one cut
+        mp.setattr(_tile_search, "_SCREEN_CHUNK", 4)
         t_single_chunked = TileTriangles.build(single, cutoff)
+        # the square of a huge cutoff overflows
+        t_single_all = TileTriangles.build(single, 1e200)
+    assert int(t_single_all.pair_mask.sum()) == 40 * 39 // 2
     assert torch.equal(t_single_chunked.tp_a, t_single_ref.tp_a)
     assert torch.equal(t_single_chunked.tp_b, t_single_ref.tp_b)
     assert torch.equal(t_single_chunked.pair_mask, t_single_ref.pair_mask)
@@ -699,9 +704,9 @@ def test_molecular_box_screening_modes_match_reference(
         _ref_atm_from_structure(het, cutoff, 6.0),
     )
 
-    # Force multi-group + singleton `_screen_system_boxes` fallback.
+    # Systems of one tile do not change while the others are cut in two.
     with monkeypatch.context() as mp:
-        mp.setattr(_tile_search, "_BOX_SHIFT_BUDGET", 10)
+        mp.setattr(_tile_search, "_SCREEN_LEVEL", -2)  # no cut
         t_het_split = TileTriangles.build(het, cutoff)
     assert torch.equal(t_het_split.tp_a, t_het_batched.tp_a)
     assert torch.equal(t_het_split.tp_b, t_het_batched.tp_b)
@@ -742,7 +747,7 @@ def test_rcb_nonfinite_coords_preserve_system_isolation() -> None:
 def test_rcb_and_batched_box_screen_pass_repeat_interleave_output_size() -> (
     None
 ):
-    """`rcb_clusters` and `_screen_batched_boxes` pass `output_size` to every
+    """`rcb_clusters` and `_screen_boxes` pass `output_size` to every
     `repeat_interleave` call so CUDA incurs no hidden host syncs."""
     mols = [_random_molecule(n, seed=40 + i) for i, n in enumerate((12, 9, 15))]
     batch = pack_structures(mols)
@@ -772,11 +777,11 @@ def test_rcb_and_batched_box_screen_pass_repeat_interleave_output_size() -> (
 @pytest.mark.parametrize("periodic", [False, True])
 def test_nonfinite_structures_have_no_pairs(periodic: bool) -> None:
     """Positions that are all ``NaN`` give an empty index, for one system and
-    for a batch screened together."""
+    for a batch screened together. One such atom only loses its own pairs."""
     lattice = 9.0 * torch.eye(3, **DD64) if periodic else None
     single = hydrogens(torch.full((9, 3), float("nan"), **DD64), lattice)
     batch = Structure(
-        numbers=torch.ones((2, 9), dtype=torch.long),
+        numbers=torch.ones((2, 9), dtype=torch.long, device=CPU),
         positions=torch.full((2, 9, 3), float("nan"), **DD64),
         lattice=lattice,
     )
@@ -784,23 +789,29 @@ def test_nonfinite_structures_have_no_pairs(periodic: bool) -> None:
         tiles = TileTriangles.build(structure, 5.0, materialize_triples=True)
         assert tiles.n_tiles > 0 and tiles.n_tile_pairs == 0
 
+    positions = _random_molecule(20, seed=7).positions
+    others = TileTriangles.build(hydrogens(positions[:-1], lattice), 5.0)
+    positions[-1, 0] = float("nan")
+    tiles = TileTriangles.build(hydrogens(positions, lattice), 5.0)
+    assert int(tiles.pair_mask.sum()) == int(others.pair_mask.sum()) > 0
+
 
 def test_periodic_batch_with_empty_and_isolated_systems(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Systems without atoms or without neighbours leave the tile pairs of
-    the others unchanged, also with one image shift screened at a time."""
+    the others unchanged, also with one pair of boxes screened at a time."""
     cell = _single_atom_crystal()
     assert cell.lattice is not None
     alone = TileTriangles.build(cell, 3.5)
     batch = Structure(
-        numbers=torch.tensor([[0], [6], [6]]),
+        numbers=torch.tensor([[0], [6], [6]], device=CPU),
         positions=cell.positions.expand(3, 1, 3).clone(),
         lattice=torch.stack([cell.lattice, 10.0 * cell.lattice, cell.lattice]),
     )
 
-    for budget in (_tile_search._BOX_SHIFT_BUDGET, 1):
-        monkeypatch.setattr(_tile_search, "_BOX_SHIFT_BUDGET", budget)
+    for chunk in (_tile_search._SCREEN_CHUNK, 1):
+        monkeypatch.setattr(_tile_search, "_SCREEN_CHUNK", chunk)
         tiles = TileTriangles.build(batch, 3.5)
         assert torch.equal(tiles.tp_shift, alone.tp_shift)
         assert torch.equal(tiles.pair_mask, alone.pair_mask)

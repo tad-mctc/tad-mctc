@@ -19,7 +19,7 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable, Generator
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -29,12 +29,11 @@ from torch import autograd, func
 from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.neighbor import atm as _atm
 from tad_mctc.neighbor._backends import atm_backend as _atm_backend
-from tad_mctc.neighbor._backends import native_atm as _native_atm
 from tad_mctc.neighbor._backends.atm_backend import ATMBackend, ATMSums
 from tad_mctc.neighbor.atm import _eval_with_backend, atm_energy, runs_natively
 from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.neighbor.tile_triangles import TileTriangles
-from tad_mctc.neighbor.triangles import Triangles
+from tad_mctc.neighbor.triangles import TriangleChunk, Triangles
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD, Tensor
 
@@ -51,12 +50,15 @@ def _atm_torch(
     g: Tensor,
     damping: tuple[Tensor, float] | None = None,
 ) -> Tensor:
-    """Reference ATM sum in plain PyTorch, chunked over compact triangles."""
+    """Reference ATM sum in plain PyTorch, chunked over compact triangles.
+    Those with an inactive side (`g = 0`) are left out."""
     z, coeff = (None, 0.0) if damping is None else damping
     energy = u.new_zeros(triangles.n_point)
     total = int(triangles.first[-1].item())
     for start in range(0, total, _CHUNK):
         tri = triangles.chunk(start, min(_CHUNK, total - start), compact=True)
+        active = (g[torch.stack(tri[3:6])] != 0).all(dim=0)
+        tri = TriangleChunk(*(values[active] for values in tri))
         u1, u2, u3 = (u.index_select(0, s) for s in tri[3:6])
         g1, g2, g3 = (g.index_select(0, s) for s in tri[3:6])
         denom: Tensor | float = 1.0
@@ -109,10 +111,12 @@ def _index(name: str, cutoff: float = 9.0) -> Triangles:
 def _factors(
     index: Triangles, dtype: torch.dtype = torch.float64
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Entry factors `(u, g, z)` with every fifth `g` zero (inactive pair)."""
+    """Entry factors `(u, g, z)`. Every fifth pair is inactive (`g` is zero)
+    and at zero distance."""
     n, gen = index.slot.shape[-1], torch.Generator().manual_seed(7)
     u = torch.rand(n, generator=gen, **DD64) * 30.0 + 2.0
     g = torch.rand(n, generator=gen, **DD64)
+    u[::5] = 0.0
     g[::5] = 0.0
     z = torch.rand(n, generator=gen, **DD64) + 0.05
     return tuple(t.to(dtype).requires_grad_() for t in (u, g, z))  # type: ignore[return-value]
@@ -167,6 +171,8 @@ def _check_empty(
 def _check_parity(
     idx: Triangles, u: Tensor, g: Tensor, z: Tensor, coeff: float | None
 ) -> Tensor:
+    # The `z` of inactive pairs is not used.
+    z = torch.where(g != 0, z, torch.nan).detach().requires_grad_()
     damp = None if coeff is None else (z, coeff)
     facs = (u, g) if damp is None else (u, g, z)
     e, ref = atm_energy(idx, u, g, damp), _atm_torch(idx, u, g, damp)
@@ -205,18 +211,6 @@ def _check_transforms_step_aside(
         assert dual.tangent is not None
     assert not runs_natively(idx, u.half(), g.half(), z.half())
     assert not runs_natively(idx, u.float(), g, z)
-
-
-@pytest.fixture(name="restore_torch_state")
-def fixture_restore_torch_state() -> Generator[None, None, None]:
-    """Restore thread count and deterministic-algorithm flag after a test."""
-    threads = torch.get_num_threads()
-    det = torch.are_deterministic_algorithms_enabled()
-    try:
-        yield
-    finally:
-        torch.set_num_threads(threads)
-        torch.use_deterministic_algorithms(det)
 
 
 class _FakeATMBackend:
@@ -327,6 +321,11 @@ def test_atm_seam_fallbacks() -> None:
         _assert_close_to_scale(d1, dr)
         assert be.calls == ["fused"]
 
+    # The sum of the second order has the chunks that were asked for.
+    e = _eval_with_backend(small, u, g, z, 6.0, be, chunk=0)
+    with pytest.raises(ValueError, match="at least one candidate"):
+        autograd.grad(e.sum(), u, create_graph=True)
+
     def eval_u(x: Tensor) -> Tensor:
         return _eval_with_backend(small, x, g0, z0, 6.0, be)
 
@@ -421,34 +420,42 @@ def test_native_float32() -> None:
 
 @pytest.mark.native
 @pytest.mark.usefixtures("restore_torch_state")
-def test_native_threads_and_determinism() -> None:
-    """OpenMP multi-thread matches 1-thread and honors deterministic fusion."""
-    idx = _index("cell", cutoff=11.0)
+@pytest.mark.parametrize("periodic", [False, True])
+def test_native_threads(periodic: bool) -> None:
+    """Several threads give the result of one, the same in every run without
+    asking for it, also where they share the pairs of an atom (a cell of two
+    atoms)."""
+    torch.use_deterministic_algorithms(False)
+    if periodic:
+        idx = _index("cell", cutoff=11.0)
+    else:
+        s = hydrogens(_random_positions(100, seed=1))
+        idx = Triangles.build(build_neighborlist(s, 20.0))
     assert int(idx.first[-1]) > 4 * 16384
+
     u, g, z = _factors(idx)
-    be = _native_atm.atm_backend((), (u,))
-    assert be is not None
+    w = torch.linspace(0.5, 1.5, idx.n_point, **DD64)
 
-    def run(threads: int, det: bool) -> tuple[Tensor, ...]:
+    def run(threads: int) -> tuple[Tensor, ...]:
         torch.set_num_threads(threads)
-        torch.use_deterministic_algorithms(det)
         e = atm_energy(idx, u, g, (z, 6.0))
-        return (e, *autograd.grad(e.sum(), (u, g, z)))
+        return (e, *autograd.grad(e, (u, g, z), w))
 
-    one = run(1, True)
-    assert be.forward(idx, u, g, z, 6.0, fuse=True)[1] is not None
-    for a, b in zip(one, run(4, False)):
+    several = run(4)
+    for a, b in zip(run(1), several):
         torch.testing.assert_close(a, b, rtol=1e-13, atol=1e-15)
-    assert all(torch.equal(a, b) for a, b in zip(run(4, True), run(4, True)))
-    assert be.forward(idx, u, g, z, 6.0, fuse=True)[1] is None
+    for _ in range(3):
+        assert all(torch.equal(a, b) for a, b in zip(run(4), several))
 
 
 @pytest.mark.native
 def test_native_gradcheck_and_empty() -> None:
     """Second-order ``gradcheck``/``gradgradcheck`` and empty inputs on native."""
     small = _index("small", 4.5)
-    u, g, z = _factors(small)
-    facs = (u, (g.detach() + 0.1).requires_grad_(), z)
+
+    # The finite differences need all pairs to be active.
+    u, g, z = (t.detach() for t in _factors(small))
+    facs = tuple(t.requires_grad_() for t in (u + 2.0, g + 0.1, z))
 
     def energy(u_in: Tensor, g_in: Tensor, z_in: Tensor) -> Tensor:
         return atm_energy(small, u_in, g_in, (z_in, 6.0))
@@ -625,8 +632,8 @@ def test_triton_adapters_map_the_kernel_passes(
     monkeypatch.setattr(triton_tile_atm, "_run", run_tile)
     index: Any = None
     backends: tuple[ATMBackend[Any], ...] = (
-        triton_atm._TRITON_BACKEND,
-        triton_tile_atm._TRITON_TILE_BACKEND,
+        triton_atm.BACKEND,
+        triton_tile_atm.BACKEND,
     )
     for backend in backends:
         launched.clear()
@@ -638,26 +645,3 @@ def test_triton_adapters_map_the_kernel_passes(
         for got in (fused, sums):
             for x, y in zip(got, want):
                 assert (x is None and y is None) or torch.equal(x, y)
-
-
-def test_triton_tile_factors_are_safe_on_dead_slots() -> None:
-    """Slots outside the pair mask or with ``g == 0`` cannot bring ``NaN``
-    into the kernel, whatever their factors hold."""
-    from tad_mctc.neighbor._backends.triton_tile_atm import _prepare_factors
-
-    nan = float("nan")
-    u = torch.tensor([4.0, nan, 0.0], **DD64)
-    g = torch.tensor([0.5, nan, 0.0], **DD64)
-    z = torch.tensor([3.0, nan, nan], **DD64)
-    mask = torch.tensor([True, False, True])
-
-    got = _prepare_factors(u, g, z, mask, 8.0, need_inv_u=True)
-    want = ([4.0, 1.0, 1.0], [0.5, 0.0, 0.0], [6.0, 0.0, 0.0], [0.25, 1.0, 1.0])
-    for x, y in zip(got, want):
-        torch.testing.assert_close(x, torch.tensor(y, **DD64))
-
-    # Undamped and without a backward pass, `u` stands in for both.
-    u_safe, _, z_scaled, inv_u = _prepare_factors(
-        u, g, None, mask, 0.0, need_inv_u=False
-    )
-    assert z_scaled is u_safe and inv_u is u_safe

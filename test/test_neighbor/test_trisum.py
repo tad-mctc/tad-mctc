@@ -532,6 +532,42 @@ def test_vjp(kind: str) -> None:
 
 
 @pytest.mark.parametrize("kind", ["triangles", "tile_triangles"])
+def test_integer_inputs(kind: str) -> None:
+    """Integers reach the formula as such, e.g. to look up parameters, and have
+    no derivative."""
+    idx = _geom_case(kind, "small")[0]
+    entry = torch.randint(3, idx.entry_shape, device=CPU)
+    point = torch.arange(idx.n_point, device=CPU) % 3
+    table = torch.tensor([0.5, 1.5, 2.5], **DD64, requires_grad=True)
+
+    def product(sides: Any, vertices: Any, params: Any) -> Tensor:
+        del params
+        (e1,), (e2,), (e3,) = sides
+        (p1,), (p2,), (p3,) = vertices
+        return e1 * e2 * e3 * p1 * p2 * p3
+
+    def look_up(sides: Any, vertices: Any, params: Any) -> Tensor:
+        (values,) = params
+        return product(
+            [(values[t],) for (t,) in sides],
+            [(values[t],) for (t,) in vertices],
+            (),
+        )
+
+    ref = triangle_sum(idx, product, (table[entry],), (table[point],))
+    out = triangle_sum(idx, look_up, (entry,), (point,), (table,))
+    assert ref.sum() > 0
+    _close(out, ref)
+
+    d_entry, d_point, (d_table,) = triangle_sum_vjp(
+        idx, look_up, (entry,), (point,), (table,), torch.ones_like(ref)
+    )
+    assert d_entry == d_point == (None,)
+    assert d_table is not None
+    _close(d_table, autograd.grad(ref.sum(), table)[0])
+
+
+@pytest.mark.parametrize("kind", ["triangles", "tile_triangles"])
 def test_empty_and_meta(kind: str) -> None:
     """Empty (0 atoms, 0 pairs, 0 triangles) and ``meta`` indices with point
     and parameter inputs return zero-shaped / ``meta`` tensors cleanly."""
@@ -675,9 +711,18 @@ def test_compiled_transforms(
 
 
 @requires_compile
-@pytest.mark.parametrize("kind", ["triangles", "tile_triangles"])
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "triangles",
+        pytest.param("triangles", marks=pytest.mark.native, id="native"),
+        "tile_triangles",
+    ],
+)
 def test_compiled_graph_is_shared_by_index_sizes(kind: str) -> None:
-    """One symbolic graph serves every index size after the first."""
+    """One symbolic graph serves every index size after the first, also with
+    the triangles decoded by the native extension."""
     from torch._dynamo.testing import CompileCounter
 
     s = hydrogens(_random_positions(40, seed=1))
@@ -754,7 +799,7 @@ def test_tile_trisum_disconnected_singular_vertex_no_nan_leak(
         ],
         **DD64,
     )
-    s = Structure(numbers=torch.full((6,), 6, dtype=torch.long), positions=pos)
+    s = hydrogens(pos)
     cutoff = 5.0
     nbl = build_neighborlist(s, cutoff)
     tri = Triangles.build(nbl)

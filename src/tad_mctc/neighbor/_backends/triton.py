@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import functools
 import os
-import shlex
 import shutil
 
 import torch
@@ -53,10 +52,10 @@ def _has_c_compiler() -> bool:
     if os.name != "posix":
         return True
 
+    # Triton runs `CC` as the name of a program, also if it has arguments
+    # (`gcc -pthread`), and looks for a compiler only without it.
     cc = os.environ.get("CC")
-    cc_tokens = shlex.split(cc) if cc else []
-    candidates = [cc_tokens[0]] if cc_tokens else []
-    candidates.extend(("gcc", "clang"))
+    candidates = ("gcc", "clang") if cc is None else (cc,)
     return any(shutil.which(name) is not None for name in candidates)
 
 
@@ -104,7 +103,8 @@ def triton_atm_applicable(
     -------
     bool
         ``True`` if all tensors are on a CUDA device, the dtype is supported,
-        ``triton`` is available and deterministic algorithms are not enforced.
+        ``triton`` is available and deterministic algorithms are not enforced:
+        the order of the atomic additions varies from run to run.
     """
     dtypes = {t.dtype for t in factors}
     return (

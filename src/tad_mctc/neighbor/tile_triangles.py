@@ -155,8 +155,6 @@ class TileTriangles(Node):
         Shape of ``structure.numbers`` at build time.
     n_point : int
         Total flattened atom slots ``prod(numbers_shape)``.
-    max_degree : int
-        Maximum number of CSR entries in any single row of ``row_ptr``.
     fill : float
         Fraction of ``True`` entries in :attr:`pair_mask`.
     """
@@ -185,7 +183,6 @@ class TileTriangles(Node):
     periodic: bool = context()
     numbers_shape: tuple[int, ...] = context()
     n_point: int = context()
-    max_degree: int = context()
     fill: float = context()
 
     @property
@@ -323,7 +320,8 @@ class TileTriangles(Node):
         Build an 8x8 cluster-tile three-body index for `structure`.
 
         Data dependent, so runs eagerly under ``torch.no_grad()`` outside
-        ``vmap``/``torch.compile``.
+        ``vmap``/``torch.compile``. An atom without finite coordinates has no
+        pairs.
 
         Parameters
         ----------
@@ -360,8 +358,8 @@ class TileTriangles(Node):
             returns an all-zero gradient for ``torch.compile(jacrev(f))``
             when ``f`` has any graph break; use ``grad``, or build outside.
         """
-        check_cutoff(cutoff, "cutoff")
-        check_cutoff(skin, "skin")
+        cutoff = check_cutoff(cutoff)
+        skin = check_cutoff(skin, "skin")
 
         if structure.numbers.ndim not in (1, 2):
             raise ValueError(
@@ -380,7 +378,7 @@ class TileTriangles(Node):
             frame = cluster_frame(plain, real_mask)
             clusters = rcb_clusters(frame, real_mask.reshape(-1))
             pairs = search_tile_pairs(frame, clusters, cutoff + skin)
-            row_ptr, max_degree, fill = _row_statistics(pairs, clusters.n_tiles)
+            row_ptr, fill = _row_statistics(pairs, clusters.n_tiles)
 
             periodic = plain.lattice is not None
             index = cls(
@@ -413,7 +411,6 @@ class TileTriangles(Node):
                 periodic=periodic,
                 numbers_shape=tuple(numbers.shape),
                 n_point=n_point,
-                max_degree=max_degree,
                 fill=fill,
             )
 
@@ -690,20 +687,15 @@ def _snapshot(tensor: Tensor | None) -> Tensor | None:
     return None if tensor is None else tensor.detach().clone()
 
 
-def _row_statistics(
-    pairs: TilePairs, n_tiles: int
-) -> tuple[Tensor, int, float]:
+def _row_statistics(pairs: TilePairs, n_tiles: int) -> tuple[Tensor, float]:
     """
-    The CSR row offsets of the tile pairs, their largest row, and the
-    fraction of active entries in the pair mask.
+    The CSR row offsets of the tile pairs, and the fraction of active entries
+    in the pair mask.
     """
     row_ptr = torch.zeros(n_tiles + 1, dtype=IDX_DTYPE, device=pairs.a.device)
     if pairs.mask.numel() == 0:
-        return row_ptr, 0, 0.0
+        return row_ptr, 0.0
 
     counts = torch.bincount(pairs.a, minlength=n_tiles)
     row_ptr[1:] = counts.cumsum(0).to(IDX_DTYPE)
-    max_degree, n_active = torch.stack(
-        (counts.max(), pairs.mask.sum())
-    ).tolist()
-    return row_ptr, max_degree, n_active / pairs.mask.numel()
+    return row_ptr, int(pairs.mask.sum()) / pairs.mask.numel()

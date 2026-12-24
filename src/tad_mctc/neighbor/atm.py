@@ -89,8 +89,8 @@ from ..autograd.checks import in_transform, is_functorch_tensor
 from ..storch.elemental import safe_divide
 from ..typing import Tensor
 from ._backends import native_atm as _native_atm
-from ._backends import triton as _triton
 from ._backends.atm_backend import ATMBackend, ATMSums
+from ._backends.triton import triton_atm_applicable
 from .tile_triangles import TileTriangles
 from .triangles import Triangles
 from .trisum import _uniform, triangle_sum, triangle_sum_vjp
@@ -126,21 +126,15 @@ def _select_backend(
     if len(devices) != 1:
         return None
 
-    device_type = next(iter(devices)).type
-    if isinstance(triangles, TileTriangles):
-        if device_type != "cuda" or not _triton.is_available():
-            return None
-        from ._backends import triton_tile_atm
+    tiled = isinstance(triangles, TileTriangles)
+    if next(iter(devices)).type == "cpu":
+        return None if tiled else _native_atm.atm_backend(index, tensors)
 
-        return triton_tile_atm.atm_backend(index, tensors)
-    if device_type == "cpu":
-        return _native_atm.atm_backend(index, tensors)
-    if device_type == "cuda":
-        if not _triton.is_available():
-            return None
-        from ._backends import triton_atm
+    if triton_atm_applicable(index, tensors):
+        from ._backends import triton_atm, triton_tile_atm
 
-        return triton_atm.atm_backend(index, tensors)
+        return triton_tile_atm.BACKEND if tiled else triton_atm.BACKEND
+
     return None
 
 
@@ -237,8 +231,8 @@ def atm_energy(
         coefficient ``b`` of the damping ``1 / (1 + b z z z)``. Defaults to
         none.
     chunk : int | None, optional
-        Candidates per chunk of the general sum, see
-        :func:`.trisum.triangle_sum`.
+        Candidates per chunk of the general sum, also of that for the higher
+        derivatives of a fast kernel, see :func:`.trisum.triangle_sum`.
 
     Returns
     -------
@@ -246,15 +240,15 @@ def atm_energy(
         ``(n_point,)``.
     """
     z, coefficient = (None, 0.0) if damping is None else damping
-    factors = (u, g) if z is None else (u, g, z)
+    factors: tuple[Tensor, ...] = (u, g) if z is None else (u, g, z)
     _check_factors(triangles, factors)
 
     backend = _select_backend(triangles, *factors)
     if backend is None:
-        fn, fill = _atm_formula(coefficient, z is not None)
+        fn, factors, fill = _atm_formula(u, g, z, coefficient)
         return triangle_sum(triangles, fn, factors, fill=fill, chunk=chunk)
 
-    return _eval_with_backend(triangles, u, g, z, coefficient, backend)
+    return _eval_with_backend(triangles, u, g, z, coefficient, backend, chunk)
 
 
 def _eval_with_backend(
@@ -264,6 +258,7 @@ def _eval_with_backend(
     z: Tensor | None,
     coefficient: float,
     backend: ATMBackend[Any],
+    chunk: int | None = None,
 ) -> Tensor:
     """
     Evaluate ATM through `backend`, asking it to fuse ones-weight backward
@@ -274,7 +269,7 @@ def _eval_with_backend(
         t.requires_grad for t in factors
     )
     energy: Tensor = _ATM.apply(
-        u, g, z, coefficient, triangles, backend, need_grad
+        u, g, z, coefficient, triangles, backend, need_grad, chunk
     )
     return energy
 
@@ -309,13 +304,24 @@ def atm_angular(u1: Tensor, u2: Tensor, u3: Tensor) -> Tensor:
 
 
 def _atm_formula(
-    coefficient: float, damped: bool
-) -> tuple[Callable[..., Tensor], tuple[float, ...]]:
+    u: Tensor, g: Tensor, z: Tensor | None, coefficient: float
+) -> tuple[Callable[..., Tensor], tuple[Tensor, ...], tuple[float, ...]]:
     """
-    The formula of :func:`atm_energy` for :func:`.trisum.triangle_sum`,
-    and the values of `u`, `g` (and `z`) the candidates that are no triangle
-    read: one for `u`, so that it is finite, zero for the others.
+    The formula of :func:`atm_energy` for :func:`.trisum.triangle_sum`, its
+    factors `u`, `g` (and `z`), and the values that the candidates which are
+    no triangle read: one for `u`, so that it is finite, zero for the others.
+
+    The pairs with ``g = 0`` get the same values. The fast kernels do not read
+    their factors, which need not be finite in the formula (e.g. two atoms at
+    zero distance) and would then turn its derivatives into NaN.
     """
+    pair = g != 0
+    factors: tuple[Tensor, ...] = (torch.where(pair, u, 1.0), g)
+    fill: tuple[float, ...] = (1.0, 0.0)
+    damped = z is not None
+    if z is not None:
+        factors = (*factors, torch.where(pair, z, 0.0))
+        fill = (*fill, 0.0)
 
     def fn(sides: Any, vertices: Any, params: Any) -> Tensor:
         (u1, g1, *z1), (u2, g2, *z2), (u3, g3, *z3) = sides
@@ -326,7 +332,7 @@ def _atm_formula(
         live = (g1 != 0) & (g2 != 0) & (g3 != 0)
         return torch.where(live, e, 0.0)
 
-    return fn, (1.0, 0.0, 0.0) if damped else (1.0, 0.0)
+    return fn, factors, fill
 
 
 class _ATM(torch.autograd.Function):
@@ -348,11 +354,13 @@ class _ATM(torch.autograd.Function):
         triangles: Triangles | TileTriangles,
         backend: ATMBackend[Any],
         fuse: bool,
+        chunk: int | None,
     ) -> Tensor:
         ctx.save_for_backward(u, g, z)
         ctx.coefficient = coefficient
         ctx.triangles = triangles
         ctx.backend = backend
+        ctx.chunk = chunk
         energy, ctx.ones = backend.forward(
             triangles, u, g, z, coefficient, fuse=fuse
         )
@@ -361,23 +369,29 @@ class _ATM(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, grad: Tensor) -> tuple[Tensor | None, ...]:
         u, g, z = ctx.saved_tensors
-        nones = (None, None, None, None)
+        nones = (None, None, None, None, None)
         if (
             torch.is_grad_enabled()
             or in_transform()
             or is_functorch_tensor(grad)
         ):
-            fn, fill = _atm_formula(ctx.coefficient, z is not None)
-            factors = (u, g) if z is None else (u, g, z)
+            fn, factors, fill = _atm_formula(u, g, z, ctx.coefficient)
             d, _, _ = triangle_sum_vjp(
-                ctx.triangles, fn, factors, (), (), grad, fill=fill
+                ctx.triangles,
+                fn,
+                factors,
+                (),
+                (),
+                grad,
+                fill=fill,
+                chunk=ctx.chunk,
             )
             return d[0], d[1], d[2] if z is not None else None, *nones
 
         # The sums of `w e` and `w e bZ/D` per entry: `e` is a product of
         # the `g`, so d/dg = sum(w e) / g, and depends on `z` through
         # `D = 1 + bZ`, so d/dz = -sum(w e bZ/D) / z. Both sums are zero
-        # where `g` or `z` is (no triangle).
+        # where `g` or `z` is (no triangle). There, `z` need not be finite.
         sums = _scaled_sums(ctx.triangles, ctx.ones, grad)
         if sums is None:
             sums = ctx.backend.backward(
@@ -395,7 +409,7 @@ class _ATM(torch.autograd.Function):
             du_out,
             safe_divide(we, g, eps=1.0) if need_g else None,
             (
-                safe_divide(wx, z, eps=1.0).neg_()
+                (wx / torch.where(wx != 0, z, 1.0)).neg_()
                 if need_z and z is not None and wx is not None
                 else None
             ),

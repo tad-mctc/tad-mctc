@@ -36,11 +36,11 @@ Everything here is data-dependent and runs eagerly under
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from typing import NamedTuple, Protocol
 
 import torch
 
+from ..batch.sorting import rank_in_groups
 from ..io.structure import Structure
 from ..math import squared_norm
 from ..tree import Node, child
@@ -83,8 +83,15 @@ _FILTER_CHUNK = 65_536
 _TRIPLE_CAND_CHUNK = 1_048_576
 """Candidate tile triples checked per chunk in :func:`enumerate_tile_triples`."""
 
-_BOX_SHIFT_BUDGET = 500_000
-"""Maximum ``(shift_chunk * row_chunk * col_count)`` entries screened at once."""
+_SCREEN_CHUNK = 500_000
+"""Pairs of bounding boxes screened per chunk."""
+
+_SCREEN_LEVEL = 6
+"""
+Cuts of each cell, into ``2**6 = 64`` segments at most, after which all pairs of
+segments are screened (see :func:`_screen_boxes`). Molecules, which have no
+images, are cut two more times.
+"""
 
 
 class ClusterFrame(NamedTuple):
@@ -476,16 +483,21 @@ def _cluster_boxes(
     cluster_atoms: Tensor,
     cluster_valid: Tensor,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Return ``(cpos, box_lo, box_hi)`` in ``positions.dtype``."""
+    """
+    Return ``(cpos, box_lo, box_hi)`` in ``positions.dtype``.
+
+    An atom without finite coordinates has no neighbours, so the box around the
+    other atoms of its cluster leaves it out.
+    """
     device = positions.device
     padded = torch.cat([positions, positions.new_zeros(1, 3)], dim=0)
     cpos = padded.index_select(0, cluster_atoms.reshape(-1).long()).reshape(
         cluster_atoms.shape[0], TILE_SIZE, 3
     )
     inf = torch.tensor(float("inf"), device=device, dtype=positions.dtype)
-    v3 = cluster_valid.unsqueeze(-1)
-    box_lo = torch.where(v3, cpos, inf).amin(dim=1)
-    box_hi = torch.where(v3, cpos, -inf).amax(dim=1)
+    in_box = cluster_valid.unsqueeze(-1) & cpos.isfinite().all(-1, keepdim=True)
+    box_lo = torch.where(in_box, cpos, inf).amin(dim=1)
+    box_hi = torch.where(in_box, cpos, -inf).amax(dim=1)
     return cpos, box_lo, box_hi
 
 
@@ -545,116 +557,173 @@ def _filter_pair_candidates(
     return torch.cat(keep_parts), torch.cat(mask_parts).contiguous()
 
 
-@torch.no_grad()
-def _screen_system_boxes(
-    box_lo: Tensor,
-    box_hi: Tensor,
-    rc2: float,
-    *,
-    t0: int,
-) -> tuple[list[Tensor], list[Tensor]]:
+class _SegmentLevel(NamedTuple):
     """
-    Screen upper-triangle cluster boxes within one contiguous system slice
-    starting at global tile offset `t0`.
+    The segments of consecutive clusters after some cuts of the bisection.
+
+    Where there is more than one level, an additional last box is empty and
+    infinitely far from all others. It stands in for the missing half of a
+    segment of one cluster.
     """
-    device = box_lo.device
-    nt = int(box_lo.shape[0])
-    cand_a_parts: list[Tensor] = []
-    cand_b_parts: list[Tensor] = []
-    r0 = 0
-    while r0 < nt:
-        n_cols = nt - r0
-        row_step = max(1, min(n_cols, _BOX_SHIFT_BUDGET // n_cols))
-        r1 = r0 + row_step
-        n_rows = r1 - r0
-        box_d2 = box_distance_squared(
-            box_lo[r0:r1, None, :],
-            box_hi[r0:r1, None, :],
-            box_lo[None, r0:, :],
-            box_hi[None, r0:, :],
+
+    lo: Tensor
+    """``(n_segment, 3)`` or ``(n_segment + 1, 3)`` lower corners."""
+
+    hi: Tensor
+    """Upper corners of the boxes, with the shape of `lo`."""
+
+    halves: Tensor | None = None
+    """``(n_segment, 2)`` segments of the next level; ``None`` for clusters."""
+
+    def distance_squared(self, a: Tensor, b: Tensor, offset: Tensor) -> Tensor:
+        """Between the boxes of `a` and those of `b` translated by `offset`."""
+        return box_distance_squared(
+            self.lo.index_select(0, a),
+            self.hi.index_select(0, a),
+            self.lo.index_select(0, b) + offset,
+            self.hi.index_select(0, b) + offset,
         )
-        rows = torch.arange(n_rows, device=device)[:, None]
-        cols = torch.arange(n_cols, device=device)[None, :]
-        ok = (rows <= cols) & (box_d2 <= rc2)
-        la, lb = ok.nonzero(as_tuple=True)
-        if la.numel() > 0:
-            base = t0 + r0
-            cand_a_parts.append(la + base)
-            cand_b_parts.append(lb + base)
-        r0 = r1
-    return cand_a_parts, cand_b_parts
 
 
-@torch.no_grad()
-def _screen_batched_boxes(
-    box_lo: Tensor,
-    box_hi: Tensor,
-    rc2: float,
-    counts: list[int],
-    *,
-    t0: int,
-) -> tuple[Tensor, Tensor] | None:
+def _segment_levels(
+    box_lo: Tensor, box_hi: Tensor, counts: list[int], n_cut: int
+) -> list[_SegmentLevel]:
     """
-    Screen upper-triangle cluster boxes across a contiguous group of
-    systems in one padded vectorized pass (one `.nonzero()` sync).
+    The levels of the bisection from single clusters up to the segments after
+    `n_cut` cuts of each system, with their bounding boxes.
     """
-    device = box_lo.device
-    m = len(counts)
-    n_sub = int(box_lo.shape[0])
-    max_nt = max(counts)
+    n_levels = (max(counts) - 1).bit_length()
+    if n_levels <= n_cut:
+        return [_SegmentLevel(box_lo, box_hi)]
 
-    lo_pad = box_lo.new_zeros((m, max_nt, 3))
-    hi_pad = box_hi.new_zeros((m, max_nt, 3))
-    valid_pad = torch.zeros((m, max_nt), dtype=torch.bool, device=device)
+    # Repeat the cuts of `_rcb_order` with the numbers of clusters.
+    halves_per_level: list[Tensor] = []
+    size = torch.tensor(counts, device=torch.device("cpu"))
+    for _ in range(n_levels):
+        half_size = torch.stack((size // 2, size - size // 2), dim=1)
+        exists = half_size > 0
+        size = half_size[exists]
+        index = exists.flatten().cumsum(0).view(-1, 2) - 1
+        halves_per_level.append(torch.where(exists, index, size.shape[0]))
+
+    lo = torch.cat([box_lo, box_lo.new_full((1, 3), float("inf"))])
+    hi = torch.cat([box_hi, box_hi.new_full((1, 3), float("-inf"))])
+    levels = [_SegmentLevel(lo, hi)]
+
+    # The box of a segment holds those of its halves.
+    for halves in reversed(halves_per_level[n_cut:]):
+        halves = halves.to(box_lo.device)
+        lo = torch.cat([lo[halves].amin(dim=1), lo[-1:]])
+        hi = torch.cat([hi[halves].amax(dim=1), hi[-1:]])
+        levels.append(_SegmentLevel(lo, hi, halves))
+
+    return levels
+
+
+def _pairs_within_systems(
+    counts: list[int], device: torch.device
+) -> tuple[Tensor, Tensor]:
+    """
+    All pairs ``a <= b`` of consecutive numbers within each system, of which
+    system ``s`` holds ``counts[s]``, in ascending order.
+    """
+    n = sum(counts)
+    if len(counts) == 1:
+        a, b = torch.triu_indices(n, n, device=device)
+        return a, b
 
     counts_t = torch.tensor(counts, dtype=torch.int64, device=device)
-    offsets_t = counts_t.cumsum(0) - counts_t
-    sys_idx = torch.repeat_interleave(counts_t, output_size=n_sub)
-    local_idx = torch.arange(
-        n_sub, dtype=torch.int64, device=device
-    ) - offsets_t.index_select(0, sys_idx)
-    lo_pad[sys_idx, local_idx] = box_lo
-    hi_pad[sys_idx, local_idx] = box_hi
-    valid_pad[sys_idx, local_idx] = True
+    stop = torch.repeat_interleave(counts_t.cumsum(0), counts_t, output_size=n)
 
-    box_d2 = box_distance_squared(
-        lo_pad[:, :, None, :],
-        hi_pad[:, :, None, :],
-        lo_pad[:, None, :, :],
-        hi_pad[:, None, :, :],
-    )
-    tri = torch.arange(max_nt, device=device)
-    ok = (
-        valid_pad[:, :, None]
-        & valid_pad[:, None, :]
-        & (tri[None, :, None] <= tri[None, None, :])
-        & (box_d2 <= rc2)
-    )
-    ls, la, lb = ok.nonzero(as_tuple=True)
-    if ls.numel() == 0:
-        return None
-    base = offsets_t.index_select(0, ls) + t0
-    return base + la, base + lb
+    # Partners of `a` are `a, a + 1, ..., stop - 1`.
+    n_partner = stop - torch.arange(n, device=device)
+    n_pair = sum(count * (count + 1) // 2 for count in counts)
+    a = torch.repeat_interleave(n_partner, output_size=n_pair)
+    return a, a + rank_in_groups(a, n_partner)
 
 
-def _group_systems(counts: list[int]) -> Iterator[tuple[int, int]]:
+@torch.no_grad()
+def _screen_boxes(
+    box_lo: Tensor,
+    box_hi: Tensor,
+    counts: list[int],
+    translations: Tensor,
+    rc2: float,
+) -> tuple[Tensor, Tensor, Tensor]:
     """
-    Greedily group consecutive systems of `counts` clusters into ranges
-    ``(first, stop)`` whose padded box screen stays within
-    :data:`_BOX_SHIFT_BUDGET`; a larger system is a group of its own.
-    """
-    first = 0
-    while first < len(counts):
-        stop = first + 1
-        widest = counts[first]
-        while stop < len(counts):
-            widest = max(widest, counts[stop])
-            if (stop - first + 1) * widest * widest > _BOX_SHIFT_BUDGET:
-                break
-            stop += 1
+    Screen the boxes of the clusters of each system against each other and
+    against their images.
 
-        yield first, stop
-        first = stop
+    The clusters of each half of a cut are consecutive, so the segments of all
+    cuts form a tree. All pairs of segments are screened after a few cuts only.
+    From there on, the segments of the remaining pairs are cut in two and
+    screened again until each holds a single cluster. Two segments that are too
+    far apart thus rule out all pairs of their clusters at once, and the number
+    of tests grows linearly with the number of clusters.
+
+    Parameters
+    ----------
+    box_lo, box_hi : Tensor
+        Corners of the boxes, shape ``(n_tiles, 3)``.
+    counts : list[int]
+        Number of clusters of each system.
+    translations : Tensor
+        Translations of the images, shape ``(n_shift, 3)``.
+    rc2 : float
+        Squared cutoff.
+
+    Returns
+    -------
+    tuple[Tensor, Tensor, Tensor]
+        The shift and the clusters ``a <= b`` of each candidate, in ascending
+        order. Both signs of a shift are returned for ``a == b``.
+    """
+    n_cut = _SCREEN_LEVEL if translations.shape[0] > 1 else _SCREEN_LEVEL + 2
+    *finer, level = _segment_levels(box_lo, box_hi, counts, n_cut)
+
+    # The square of a huge cutoff overflows. An infinite one would include the
+    # box that stands in for missing segments.
+    rc2 = min(rc2, torch.finfo(box_lo.dtype).max)
+
+    # All pairs of the first segments, for as many shifts at once as allowed.
+    first_a, first_b = _pairs_within_systems(
+        [min(count, 2**n_cut) for count in counts], box_lo.device
+    )
+    found: list[tuple[Tensor, ...]] = []
+    step = max(1, _SCREEN_CHUNK // first_a.shape[0])
+    for start in range(0, translations.shape[0], step):
+        offset = translations[start : start + step, None]
+        within = level.distance_squared(first_a, first_b, offset) <= rc2
+        shift, pair = within.nonzero(as_tuple=True)
+        found.append((shift + start, first_a[pair], first_b[pair]))
+
+    shift, a, b = (torch.cat(parts) for parts in zip(*found))
+    if not finer:
+        return shift, a, b
+
+    while finer:
+        # Pair both halves of `a` with both halves of `b`.
+        assert level.halves is not None
+        shift = shift.repeat_interleave(4)
+        a = level.halves[a].repeat_interleave(2, dim=1).flatten()
+        b = level.halves[b].repeat(1, 2).flatten()
+        level = finer.pop()
+
+        kept: list[Tensor] = []
+        for start in range(0, a.shape[0], _SCREEN_CHUNK):
+            chunk = slice(start, start + _SCREEN_CHUNK)
+            offset = translations[shift[chunk]]
+            within = level.distance_squared(a[chunk], b[chunk], offset) <= rc2
+            within &= a[chunk] <= b[chunk]
+            kept.append(within.nonzero().squeeze(-1) + start)
+
+        keep = torch.cat(kept) if kept else a.new_empty(0)
+        shift, a, b = shift[keep], a[keep], b[keep]
+
+    # The pairs were found segment by segment.
+    n_tiles = box_lo.shape[0]
+    order = torch.argsort((shift * n_tiles + a) * n_tiles + b)
+    return shift[order], a[order], b[order]
 
 
 @torch.no_grad()
@@ -673,33 +742,8 @@ def _molecular_pairs(
         per_system = torch.bincount(clusters.system, minlength=frame.n_system)
         counts = [c for c in per_system.tolist() if c > 0]
 
-    # Many small systems share one padded, vectorized screen; a large one is
-    # screened in row chunks. This avoids both O(B^2) cross-system work and
-    # one `.nonzero()` sync per system.
-    cand_a_parts: list[Tensor] = []
-    cand_b_parts: list[Tensor] = []
-    t0 = 0
-    for first, stop in _group_systems(counts):
-        group = counts[first:stop]
-        t1 = t0 + sum(group)
-        lo, hi = box_lo[t0:t1], box_hi[t0:t1]
-        if len(group) == 1:
-            parts_a, parts_b = _screen_system_boxes(lo, hi, rc2, t0=t0)
-            cand_a_parts.extend(parts_a)
-            cand_b_parts.extend(parts_b)
-        else:
-            batched = _screen_batched_boxes(lo, hi, rc2, group, t0=t0)
-            if batched is not None:
-                cand_a_parts.append(batched[0])
-                cand_b_parts.append(batched[1])
-
-        t0 = t1
-
-    if not cand_a_parts:
-        return TilePairs.empty(device)
-
-    cand_a = torch.cat(cand_a_parts)
-    cand_b = torch.cat(cand_b_parts)
+    unshifted = cpos.new_zeros(1, 3)
+    _, cand_a, cand_b = _screen_boxes(box_lo, box_hi, counts, unshifted, rc2)
     keep, mask = _filter_pair_candidates(
         cpos, clusters.valid, cand_a, cand_b, search_cutoff
     )
@@ -709,65 +753,6 @@ def _molecular_pairs(
         mask,
         clusters.n_tiles,
     )
-
-
-@torch.no_grad()
-def _screen_shifted_boxes(
-    box_lo: Tensor,
-    box_hi: Tensor,
-    translations: Tensor,
-    allow_diagonal: Tensor,
-    rc2: float,
-) -> tuple[Tensor, Tensor, Tensor] | None:
-    """
-    Screen the cluster boxes of one cell against their images at every
-    shift. Returns the candidates ``(a, b, shift)`` with ``a <= b``, all
-    counted from zero, where ``a == b`` needs `allow_diagonal` of the shift.
-    """
-    device = box_lo.device
-    n_tiles = int(box_lo.shape[0])
-    n_shift = int(translations.shape[0])
-    a_parts: list[Tensor] = []
-    b_parts: list[Tensor] = []
-    shift_parts: list[Tensor] = []
-
-    # Chunk both tile rows `r0:r1` (against `cols >= r0`, skipping the
-    # strict lower triangle) and shifts `k0:k1` so peak box-screen memory
-    # stays within `_BOX_SHIFT_BUDGET`.
-    r0 = 0
-    while r0 < n_tiles:
-        n_cols = n_tiles - r0
-        n_rows = max(1, min(n_cols, _BOX_SHIFT_BUDGET // (n_cols * n_shift)))
-        r1 = r0 + n_rows
-        shift_step = max(1, _BOX_SHIFT_BUDGET // (n_rows * n_cols))
-        rows = torch.arange(n_rows, device=device)[:, None]
-        cols = torch.arange(n_cols, device=device)[None, :]
-        upper = rows < cols
-        diagonal = rows == cols
-
-        for k0 in range(0, n_shift, shift_step):
-            k1 = min(k0 + shift_step, n_shift)
-            offset = translations[k0:k1, None, :]  # (n_k, 1, 3)
-            distance_squared = box_distance_squared(
-                box_lo[None, r0:r1, None, :],
-                box_hi[None, r0:r1, None, :],
-                (box_lo[None, r0:, :] + offset)[:, None, :, :],
-                (box_hi[None, r0:, :] + offset)[:, None, :, :],
-            )  # (n_k, n_rows, n_cols)
-            canonical = upper | (diagonal & allow_diagonal[k0:k1, None, None])
-            within = canonical & (distance_squared <= rc2)
-            shift, a, b = within.nonzero(as_tuple=True)
-            if shift.numel() > 0:
-                a_parts.append(a + r0)
-                b_parts.append(b + r0)
-                shift_parts.append(shift + k0)
-
-        r0 = r1
-
-    if not a_parts:
-        return None
-
-    return torch.cat(a_parts), torch.cat(b_parts), torch.cat(shift_parts)
 
 
 @torch.no_grad()
@@ -821,16 +806,16 @@ def _periodic_pairs(
         shifts = shifts.index_select(0, live)
         translations = translations.index_select(0, live)
 
+        cand_shift, cand_a, cand_b = _screen_boxes(
+            lo, hi, [n_tiles], translations, rc2
+        )
+
         # A tile and its own image are paired at forward shifts only (first
         # non-zero component > 0).
-        candidates = _screen_shifted_boxes(
-            lo, hi, translations, _is_forward(shifts), rc2
-        )
-        if candidates is None:
-            continue
-
-        cand_a, cand_b, cand_shift = candidates
-        cand_a, cand_b = cand_a + t0, cand_b + t0
+        once = (cand_a < cand_b) | _is_forward(shifts)[cand_shift]
+        once = once.nonzero().squeeze(-1)
+        cand_a, cand_b = cand_a[once] + t0, cand_b[once] + t0
+        cand_shift = cand_shift[once]
         keep, mask = _filter_pair_candidates(
             cpos,
             clusters.valid,

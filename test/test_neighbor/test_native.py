@@ -89,9 +89,10 @@ def test_every_build_configuration_gets_its_own_jit_build(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Separate cache directories, so that processes with a different
-    compiler, flags, `ninja`, Python or PyTorch do not recompile over each
-    other or share lock files. Two `ninja` versions do not recognise each
-    other's builds."""
+    source, compiler, flags, `ninja`, Python or PyTorch do not recompile over
+    each other or share lock files. Two `ninja` versions do not recognise
+    each other's builds, and none looks at the content of the source."""
+    source = "0123456789abcdef"
     gcc = "/usr/bin/c++ (c++ 13.3.0)"
     icpx = "/opt/intel/bin/icpx (Intel(R) oneAPI DPC++/C++ Compiler)"
     ninja_1_11 = "/usr/bin/ninja (1.11.1)"
@@ -99,27 +100,28 @@ def test_every_build_configuration_gets_its_own_jit_build(
     default = _native_flags.cflags(())
     avx2 = _native_flags.cflags(("-mavx2",))
 
-    base = _native._jit_name(gcc, ninja_1_13, default)
+    base = _native._jit_name(source, gcc, ninja_1_13, default)
     names = {
         base,
-        _native._jit_name(gcc, ninja_1_11, default),
-        _native._jit_name(gcc, ninja_1_13, avx2),
-        _native._jit_name(icpx, ninja_1_13, default),
-        _native._jit_name(None, None, default),
+        _native._jit_name(source[::-1], gcc, ninja_1_13, default),
+        _native._jit_name(source, gcc, ninja_1_11, default),
+        _native._jit_name(source, gcc, ninja_1_13, avx2),
+        _native._jit_name(source, icpx, ninja_1_13, default),
+        _native._jit_name(None, None, None, default),
     }
     with monkeypatch.context() as patch:
         patch.setattr(torch, "__version__", f"{torch.__version__}.other")
-        names.add(_native._jit_name(gcc, ninja_1_13, default))
+        names.add(_native._jit_name(source, gcc, ninja_1_13, default))
     with monkeypatch.context() as patch:
         patch.setattr(
             sys.implementation,
             "cache_tag",
             f"{sys.implementation.cache_tag}_other",
         )
-        names.add(_native._jit_name(gcc, ninja_1_13, default))
+        names.add(_native._jit_name(source, gcc, ninja_1_13, default))
 
-    assert len(names) == 7
-    assert _native._jit_name(gcc, ninja_1_13, default) == base
+    assert len(names) == 8
+    assert _native._jit_name(source, gcc, ninja_1_13, default) == base
 
 
 def test_compiler_is_the_one_cxx_names(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -293,13 +295,15 @@ def test_a_compiler_that_does_not_run_is_not_blamed_for_the_standard() -> None:
     )
 
 
+@pytest.mark.parametrize("value", ["", "0"])
 def test_the_extension_is_off_by_default(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
     """Without `TAD_MCTC_NATIVE` and without a pre-built module, nothing is
-    loaded or compiled, and the neighbour search runs in pure Python."""
-    monkeypatch.delenv("TAD_MCTC_NATIVE", raising=False)
-    monkeypatch.delenv("TAD_MCTC_DISABLE_NATIVE", raising=False)
+    loaded or compiled, and the neighbour search runs in pure Python. Setting
+    a variable to `0` is the same as not setting it."""
+    monkeypatch.setenv("TAD_MCTC_NATIVE", value)
+    monkeypatch.setenv("TAD_MCTC_DISABLE_NATIVE", value)
     monkeypatch.setattr(
         _native,
         "_LOADER",
@@ -703,8 +707,9 @@ def test_periodic_min_capacity_matches_python_path() -> None:
     """Fused native periodic search and the Python fallback apply the same
     `min_capacity` floor and produce identical pairs and zero-padded shifts."""
     generator = torch.Generator().manual_seed(4)
-    positions = torch.rand(60, 3, generator=generator, dtype=torch.float64)
-    lattice = torch.eye(3, dtype=torch.float64) * 10.0
+    dd: DD = {"device": torch.device("cpu"), "dtype": torch.float64}
+    positions = torch.rand(60, 3, generator=generator, **dd)
+    lattice = torch.eye(3, **dd) * 10.0
     structure = hydrogens(positions * 10.0, lattice=lattice)
     cutoffs = (3.0, 4.5)
     plain = build_neighborlists(structure, cutoffs, distance_kernel="broadcast")
@@ -782,7 +787,7 @@ def test_half_precision_uses_the_python_path(dtype: torch.dtype) -> None:
     the automatic choice must use the pure-Python path for other dtypes
     instead of failing inside the native dispatch."""
     torch.manual_seed(0)
-    positions = (torch.randn(60, 3) * 5.0).to(dtype)
+    positions = (torch.randn(60, 3, device="cpu") * 5.0).to(dtype)
     cutoff = 4.0
 
     tiles = Tiles(positions, tile=8)
@@ -912,7 +917,7 @@ def test_a_failed_build_is_reported_with_a_warning(
 
 
 def _structure_and_cutoff() -> tuple[Any, float]:
-    positions = torch.rand(60, 3, dtype=torch.float64) * 8.0
+    positions = torch.rand(60, 3, dtype=torch.float64, device="cpu") * 8.0
     return hydrogens(positions), 3.0
 
 

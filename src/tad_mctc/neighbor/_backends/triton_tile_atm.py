@@ -47,12 +47,11 @@ import torch
 from ...typing import Tensor
 from . import triton as _triton
 from .atm_backend import ATMSums, cbrt_scale
-from .triton import triton_atm_applicable
 
 if TYPE_CHECKING:
     from ..tile_triangles import TileTriangles
 
-__all__ = ["atm_backend"]
+__all__ = ["BACKEND"]
 
 _WARPS = 1
 """
@@ -89,7 +88,6 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
         DAMPED: tl.constexpr,
         PERIODIC: tl.constexpr,
         USE_LUT: tl.constexpr,
-        STEPS: tl.constexpr,
     ):
         p_ab = tl.program_id(0).to(tl.int64)
         A = tl.load(tp_a_ptr + p_ab).to(tl.int64)
@@ -150,17 +148,16 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
                         else:
                             want = B * n_tiles + C
 
+                        # A single search per program: unrolling it for the
+                        # longest row is not faster, but needs a kernel for
+                        # every number of steps.
                         lo = b_begin
                         hi = b_end
-                        for _ in tl.static_range(STEPS):
+                        while lo < hi:
                             mid = (lo + hi) // 2
-                            active = lo < hi
-                            km = tl.load(
-                                tp_key_ptr + mid, mask=active, other=-1
-                            )
-                            right = km < want
-                            lo = tl.where(active & right, mid + 1, lo)
-                            hi = tl.where(active & (~right), mid, hi)
+                            right = tl.load(tp_key_ptr + mid) < want
+                            lo = tl.where(right, mid + 1, lo)
+                            hi = tl.where(right, hi, mid)
                         inside = lo < b_end
                         found = inside & (
                             tl.load(tp_key_ptr + lo, mask=inside, other=-1)
@@ -288,8 +285,10 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
                                     )
 
                                     if DAMPED:
+                                        # `zzz` can overflow, which leaves
+                                        # no energy
                                         wx = tl.where(
-                                            ok,
+                                            we != 0.0,
                                             we * zzz * (big_u * inv_du),
                                             0.0,
                                         )
@@ -340,33 +339,6 @@ if _triton.is_available():  # pragma: no cover - needs CUDA and triton
                         )
 
 
-def _prepare_factors(
-    u: Tensor,
-    g: Tensor,
-    z: Tensor | None,
-    pair_mask: Tensor,
-    coefficient: float,
-    *,
-    need_inv_u: bool,
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """
-    Contiguous ``(u, g, z_scaled, inv_u)`` with safe values on inactive or
-    ``g == 0`` slots so dead entries inside a tile slice cannot contribute or
-    create ``NaN``s.
-    """
-    live = pair_mask & (g != 0)
-    u_safe = torch.where(live, u, 1.0).contiguous()
-    g_c = torch.where(live, g, 0.0).contiguous()
-    if z is None:
-        z_scaled = u_safe
-    else:
-        z_scaled = torch.where(
-            live, z * cbrt_scale(coefficient), 0.0
-        ).contiguous()
-    inv_u = (1.0 / u_safe) if need_inv_u else u_safe
-    return u_safe, g_c, z_scaled, inv_u
-
-
 def _run(
     mode: int,
     tiles: TileTriangles,
@@ -407,9 +379,12 @@ def _run(
     )
 
     if n_tp > 0 and tiles.n_point > 0:
-        u_c, g_c, z_c, inv_u = _prepare_factors(
-            u, g, z, tiles.pair_mask, coefficient, need_inv_u=need_sums
-        )
+        # The kernel masks all sums with `g != 0`, so `u` and `z` may hold any
+        # values elsewhere.
+        g_c = torch.where(tiles.pair_mask, g, 0.0).contiguous()
+        u_c = u.contiguous()
+        inv_u = 1.0 / u_c if need_sums else u_c
+        z_c = u_c if z is None else (z * cbrt_scale(coefficient)).contiguous()
         w_pad = (
             torch.cat(
                 [w.to(dtype).reshape(tiles.n_point), u_c.new_zeros(1)]
@@ -420,38 +395,37 @@ def _run(
         use_lut = tiles.pair_id is not None
         n_code = tiles._n_code
         half_code = (n_code - 1) // 2
-        steps = max(1, tiles.max_degree.bit_length())
-        _tile8_atm_kernel[(n_tp,)](
-            tiles.tp_a.contiguous(),
-            tiles.tp_b.contiguous(),
-            tiles.tp_code.contiguous() if tiles.periodic else tiles.tp_key,
-            tiles.tp_key.contiguous(),
-            tiles.row_ptr.contiguous(),
-            (
-                tiles.pair_id.contiguous()
-                if tiles.pair_id is not None
-                else tiles.tp_a
-            ),
-            tiles.cluster_atoms.contiguous(),
-            u_c,
-            g_c,
-            z_c,
-            inv_u,
-            w_pad,
-            energy if energy is not None else u_c,
-            du if du is not None else u_c,
-            we if we is not None else u_c,
-            wx if wx is not None else u_c,
-            tiles.n_tiles,
-            n_code,
-            half_code,
-            MODE=mode,
-            DAMPED=damped,
-            PERIODIC=tiles.periodic,
-            USE_LUT=use_lut,
-            STEPS=steps,
-            num_warps=_WARPS,
-        )
+        with torch.cuda.device(device):
+            _tile8_atm_kernel[(n_tp,)](
+                tiles.tp_a.contiguous(),
+                tiles.tp_b.contiguous(),
+                tiles.tp_code.contiguous() if tiles.periodic else tiles.tp_key,
+                tiles.tp_key.contiguous(),
+                tiles.row_ptr.contiguous(),
+                (
+                    tiles.pair_id.contiguous()
+                    if tiles.pair_id is not None
+                    else tiles.tp_a
+                ),
+                tiles.cluster_atoms.contiguous(),
+                u_c,
+                g_c,
+                z_c,
+                inv_u,
+                w_pad,
+                energy if energy is not None else u_c,
+                du if du is not None else u_c,
+                we if we is not None else u_c,
+                wx if wx is not None else u_c,
+                tiles.n_tiles,
+                n_code,
+                half_code,
+                MODE=mode,
+                DAMPED=damped,
+                PERIODIC=tiles.periodic,
+                USE_LUT=use_lut,
+                num_warps=_WARPS,
+            )
 
     out_energy = (
         energy[: tiles.n_point].to(dtype) if energy is not None else None
@@ -461,7 +435,10 @@ def _run(
 
 
 class _TritonTileATM:
-    """CUDA Triton 8x8x8 cluster-tile ATM backend adapter."""
+    """
+    CUDA Triton 8x8x8 cluster-tile ATM backend adapter, see
+    :func:`~tad_mctc.neighbor._backends.triton.triton_atm_applicable`.
+    """
 
     def forward(
         self,
@@ -491,29 +468,8 @@ class _TritonTileATM:
         return sums
 
 
-_TRITON_TILE_BACKEND = _TritonTileATM()
-
-
-def atm_backend(
-    index: tuple[Tensor, ...], factors: tuple[Tensor, ...]
-) -> _TritonTileATM | None:
-    """
-    Select the CUDA Triton backend of the cluster-tile ATM kernel.
-
-    Parameters
-    ----------
-    index : tuple[Tensor, ...]
-        Index tensors of the tile triangles.
-    factors : tuple[Tensor, ...]
-        Factors of the tile pairs.
-
-    Returns
-    -------
-    _TritonTileATM | None
-        The backend, or ``None`` if
-        :func:`~tad_mctc.neighbor._backends.triton.triton_atm_applicable`
-        rejects the tensors.
-    """
-    return (
-        _TRITON_TILE_BACKEND if triton_atm_applicable(index, factors) else None
-    )
+BACKEND = _TritonTileATM()
+"""
+The CUDA Triton backend for
+:class:`~tad_mctc.neighbor.tile_triangles.TileTriangles`.
+"""

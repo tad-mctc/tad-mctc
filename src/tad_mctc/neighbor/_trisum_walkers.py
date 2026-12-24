@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable, Sequence
-from typing import Any, NamedTuple, Protocol
+from typing import Any, NamedTuple
 
 import torch
 
@@ -66,52 +66,51 @@ slot ``0`` is always a non-``None`` :class:`Tensor` on the index device.
 """
 
 
-class _WalkSpec(Protocol):
+@dataclasses.dataclass(frozen=True)
+class _Spec:
     """
-    Read-only view of :class:`~tad_mctc.neighbor.trisum._Spec` fields
-    consumed by index walkers.
+    The static part of a reduction: the index walker, the per-chunk function
+    `fn`, and how its inputs and outputs are grouped.
+
+    ``fn(valid, sides, vertices, globals, eager)`` gets, for the three sides,
+    the tuples of the `n_entry` entry inputs, for the three points the tuples
+    of the `n_point` point inputs, the `n_global` global inputs, and whether
+    the currently executing walk is running eagerly (outside transforms,
+    ``torch.compile``, and ``meta``), and returns
+    ``(entry_out, point_out, global_out)``: for the three sides tuples of
+    `n_entry_out` values per candidate, scattered to the entries; for the
+    three points tuples of `n_point_out` values per candidate, scattered to
+    the points; and `n_global_out` values already summed over the chunk.
+    Invalid candidates must contribute nothing (``fn`` masks them).
+
+    The walk over the index of `points` points hands ``fn`` at most `chunk` of
+    the `capacity` candidates at a time, and replaces the entry inputs of the
+    invalid ones by the values `fills`, which are finite in ``fn``.
+
+    A dataclass, not a named tuple: the inputs of the autograd function are
+    flattened as a pytree by ``vmap``, and the spec must stay one leaf.
     """
 
-    @property
-    def fn(self) -> Callable[..., Any]:
-        """Per-chunk reduction kernel evaluated over candidate triangles."""
-
-    @property
-    def n_entry_out(self) -> int:
-        """Number of per-entry outputs returned by ``fn``."""
-
-    @property
-    def n_point_out(self) -> int:
-        """Number of per-point outputs returned by ``fn``."""
-
-    @property
-    def n_global_out(self) -> int:
-        """Number of globally reduced outputs returned by ``fn``."""
-
-    @property
-    def fills(self) -> tuple[float, ...]:
-        """Safe fill values substituted on invalid entry slots."""
-
-    @property
-    def capacity(self) -> int:
-        """Total number of candidate entries walked across all chunks."""
-
-    @property
-    def points(self) -> int:
-        """Number of points (atoms) in the index."""
-
-    @property
-    def chunk(self) -> int:
-        """Maximum candidates processed per chunk."""
-
-    @property
-    def eager(self) -> bool:
-        """Whether the walk runs eagerly outside transforms and compile."""
+    walker: IndexWalker
+    fn: Callable[..., Any]
+    n_entry: int
+    n_point: int
+    n_global: int
+    n_entry_out: int
+    n_point_out: int
+    n_global_out: int
+    fills: tuple[float, ...]
+    capacity: int
+    points: int
+    chunk: int
+    eager: bool = False
+    fused: bool = False
+    active: tuple[bool, ...] | None = None
 
 
 _WalkFn = Callable[
     [
-        _WalkSpec,
+        _Spec,
         IndexTensors,
         tuple[Tensor, ...],
         tuple[Tensor, ...],
@@ -123,7 +122,7 @@ _WalkFn = Callable[
 
 @dataclasses.dataclass(frozen=True)
 class IndexWalker:
-    """Static, hashable layout adapter stored on :class:`trisum._Spec`."""
+    """Static, hashable layout adapter stored on :class:`_Spec`."""
 
     n_index: int
     walk: _WalkFn
@@ -257,7 +256,7 @@ def mask_candidates(valid: Tensor, values: Tensor, fill: float = 0.0) -> Tensor:
 
 
 def _walk_csr(
-    spec: _WalkSpec,
+    spec: _Spec,
     raw_index: IndexTensors,
     entry: tuple[Tensor, ...],
     point: tuple[Tensor, ...],
@@ -348,7 +347,7 @@ def _walk_csr(
 
 
 def _walk_tiles(
-    spec: _WalkSpec,
+    spec: _Spec,
     raw_index: IndexTensors,
     entry: tuple[Tensor, ...],
     point: tuple[Tensor, ...],
