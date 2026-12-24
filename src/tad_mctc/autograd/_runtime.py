@@ -173,22 +173,23 @@ def has_legacy_vmap() -> bool:
 
 def in_eager_forward_ad() -> bool:
     """
-    Whether only an eager ``torch.autograd.forward_ad`` level is active.
+    Whether an eager ``torch.autograd.forward_ad`` level is open in which
+    ``torch.func.jvp`` cannot be nested.
 
-    This excludes ``torch.compile`` tracing and any ``torch.func`` transform,
-    since ``torch.func.jvp`` cannot be nested in such an eager level.
+    A forward-mode layer of ``torch.func`` opens a level as well, in which it
+    can. Layers of other transforms (``grad``, ``vmap``) make no difference.
 
     Returns
     -------
     bool
-        ``True`` in an eager forward-mode level outside of tracing and
-        transforms.
+        ``True`` in an eager forward-mode level outside of tracing and of
+        forward-mode transforms.
     """
-    return (
-        not is_compiling()
-        and has_eager_forward_ad()
-        and not has_functorch_stack()
-    )
+    if is_compiling() or not has_eager_forward_ad():
+        return False
+
+    stack = _ft.get_interpreter_stack() or ()
+    return not any(is_jvp_interpreter(item) for item in stack)
 
 
 def is_wrapped(x: Tensor) -> bool:

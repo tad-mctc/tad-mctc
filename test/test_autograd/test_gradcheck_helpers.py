@@ -16,7 +16,8 @@
 # limitations under the License.
 """
 Test the gradcheck helpers `dgradgradgradcheck`, `jacfwd_matches_jacrev`,
-`no_vmap_fallback`, `positions_gradchecker` and `vmap_matches_loop`.
+`jacrev_matches_finite_diff`, `no_vmap_fallback`, `numgrad`,
+`positions_gradchecker` and `vmap_matches_loop`.
 
 Each helper is run on a correct function (`torch.sin`) and on a function with
 a deliberately broken custom derivative (for `vmap_matches_loop`, one that
@@ -36,7 +37,9 @@ from tad_mctc.autograd import (
     dgradgradcheck,
     dgradgradgradcheck,
     jacfwd_matches_jacrev,
+    jacrev_matches_finite_diff,
     no_vmap_fallback,
+    numgrad,
     positions_gradchecker,
     vmap_matches_loop,
 )
@@ -197,6 +200,23 @@ def test_dgradgradcheck_fails_on_wrong_second_derivative() -> None:
 def test_dgradcheck_fails_on_wrong_first_derivative() -> None:
     with pytest.raises(GradcheckError):
         dgradcheck(_wrong_first, _x())
+
+    assert not dgradcheck(_wrong_first, _x(), raise_exception=False)
+
+
+def test_finite_differences_of_a_view() -> None:
+    """Functions that return a view of their input are differentiated right."""
+
+    def x_coordinates(positions: torch.Tensor) -> torch.Tensor:
+        return positions[..., 0]
+
+    positions = torch.rand(2, 3, dtype=torch.float64)
+    assert jacrev_matches_finite_diff(x_coordinates, positions)
+
+    structure = Structure(numbers=torch.tensor([1, 1]), positions=positions)
+    gradient = numgrad(lambda s: x_coordinates(s.positions), structure)
+    expected = torch.func.jacrev(x_coordinates)(positions)
+    torch.testing.assert_close(gradient, expected)
 
 
 def test_jacfwd_matches_jacrev_passes() -> None:

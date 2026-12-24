@@ -252,9 +252,15 @@ class CustomFunction:
             name = cls.compile_name or cls.__name__
             reject_forward_mode(name, *args)
             reject_nested_derivatives(name, *args)
-            args = tuple(
-                a.view_as(a) if is_differentiable(a) else a for a in args
-            )
+
+            # Without a view, Dynamo loses the gradients of inputs that are not
+            # used in `forward`. It also rejects a tensor that is passed twice.
+            # In a `backward`, which records no gradients, views are useless,
+            # and PyTorch 2.7 mixes them up with those of the forward pass.
+            if torch.is_grad_enabled():
+                args = tuple(
+                    a.view_as(a) if isinstance(a, Tensor) else a for a in args
+                )
 
         return cls._reverse.apply(*args)
 
@@ -398,7 +404,7 @@ def _raise_not_implemented(message: str) -> NoReturn:
 # gradient of an input that also requires a gradient outside of it. Dynamo turns
 # a traced `raise` into such a break (without `fullgraph=True`). It calls a
 # function with this mark instead of tracing it, so the error reaches the user.
-if __tversion__ < (2, 13, 0):
+if __tversion__ < "2.13.0":
     setattr(_raise_not_implemented, "_dynamo_marked_constant", True)
 
 

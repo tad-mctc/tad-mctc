@@ -151,6 +151,86 @@ def is_functorch_tensor(x: Tensor) -> bool:
     return _runtime.is_wrapped(x)
 
 
+def _any_active_wrapper(
+    x: Tensor, *, batched: bool, reverse: bool, eager: bool
+) -> bool:
+    """
+    Walk through the wrappers of ``x``, from the outermost one to the plain
+    tensor, until one of them is active.
+
+    A live forward-mode tangent always counts, both of ``torch.func`` and of
+    eager ``torch.autograd.forward_ad``.
+
+    Parameters
+    ----------
+    x : Tensor
+        The tensor to check.
+    batched : bool
+        Whether a ``vmap`` wrapper counts, also the legacy one.
+    reverse : bool
+        Whether a tensor that ``torch.func`` differentiates in reverse mode
+        counts.
+    eager : bool
+        Whether ``requires_grad`` of the plain tensor counts.
+
+    Returns
+    -------
+    bool
+        ``True`` if an active wrapper was found.
+    """
+    cur = x
+    with _runtime.TransformStackGuard(pop_on_enter=False) as stack:
+        while _runtime.is_wrapped(cur):
+            cur = _runtime.unwrap_if_dead(cur)
+            if not _runtime.is_wrapped(cur):
+                break
+
+            if not _runtime.is_grad_tracking(cur):
+                # A `vmap` wrapper, or another transform (`functionalize`),
+                # which is always active.
+                if batched or not _runtime.is_batched(cur):
+                    return True
+
+                cur = _runtime.unwrap_one(cur)
+                continue
+
+            # Skip any remaining dead wrapper (negative level) before popping
+            # live layers; otherwise `pop_above` would leave outer JVP layers
+            # mismatched or discarded.
+            level = _runtime.wrapper_level(cur)
+            if level < 0:
+                cur = _runtime.unwrap_one(cur)
+                continue
+
+            # Pop higher dynamic layers down to `level` so outer transforms
+            # do not intercept `requires_grad` or `unpack_dual` on `cur`.
+            top = stack.pop_above(level)
+
+            if reverse and cur.requires_grad:
+                return True
+
+            if _runtime.is_jvp_interpreter(
+                top
+            ) and _runtime.has_forward_dual_tangent(cur):
+                return True
+
+            cur = _runtime.unwrap_one(cur)
+
+        if batched and _runtime.is_legacy_batched(cur):
+            return True
+
+        if not (cur.is_floating_point() or cur.is_complex()):
+            return False
+
+        # Pop remaining functorch layers so eager forward-mode duals are read
+        # cleanly without dispatching `aten::_unpack_dual` through `vmap`.
+        stack.pop_above(None)
+        if eager and cur.requires_grad:
+            return True
+
+        return _runtime.has_forward_dual_tangent(cur)
+
+
 def is_active_transform(x: Tensor) -> bool:
     """
     Check if the input tensor carries an active transform.
@@ -187,50 +267,7 @@ def is_active_transform(x: Tensor) -> bool:
     if is_compiling():
         return True
 
-    cur = x
-    with _runtime.TransformStackGuard(pop_on_enter=False) as stack:
-        while _runtime.is_wrapped(cur):
-            cur = _runtime.unwrap_if_dead(cur)
-            if not _runtime.is_wrapped(cur):
-                break
-
-            # Non-grad-tracking wrappers (e.g. `vmap` `BatchedTensor` or
-            # `functionalize`) are treated as active transforms.
-            if not _runtime.is_grad_tracking(cur):
-                return True
-
-            # Skip any remaining dead wrapper (negative level) before popping
-            # live layers; otherwise `pop_above` would leave outer JVP layers
-            # mismatched or discarded.
-            level = _runtime.wrapper_level(cur)
-            if level < 0:
-                cur = _runtime.unwrap_one(cur)
-                continue
-
-            # Pop higher dynamic layers down to `level` so outer transforms
-            # do not intercept `requires_grad` or `unpack_dual` on `cur`.
-            top = stack.pop_above(level)
-
-            if cur.requires_grad:
-                return True
-
-            if _runtime.is_jvp_interpreter(
-                top
-            ) and _runtime.has_forward_dual_tangent(cur):
-                return True
-
-            cur = _runtime.unwrap_one(cur)
-
-        if _runtime.is_legacy_batched(cur):
-            return True
-
-        if not (cur.is_floating_point() or cur.is_complex()):
-            return False
-
-        # Pop remaining functorch layers so eager forward-mode duals are read
-        # cleanly without dispatching `aten::_unpack_dual` through `vmap`.
-        stack.pop_above(None)
-        return _runtime.has_forward_dual_tangent(cur)
+    return _any_active_wrapper(x, batched=True, reverse=True, eager=False)
 
 
 def tracks_derivatives(x: Tensor) -> bool:
@@ -271,42 +308,9 @@ def tracks_derivatives(x: Tensor) -> bool:
         return True
 
     grad_enabled = torch.is_grad_enabled()
-    cur = x
-    with _runtime.TransformStackGuard(pop_on_enter=False) as stack:
-        while _runtime.is_wrapped(cur):
-            cur = _runtime.unwrap_if_dead(cur)
-            if not _runtime.is_wrapped(cur):
-                break
-
-            if _runtime.is_batched(cur):
-                cur = _runtime.unwrap_one(cur)
-                continue
-
-            if not _runtime.is_grad_tracking(cur):
-                return True
-
-            level = _runtime.wrapper_level(cur)
-            if level < 0:
-                cur = _runtime.unwrap_one(cur)
-                continue
-
-            top = stack.pop_above(level)
-
-            if grad_enabled and cur.requires_grad:
-                return True
-
-            if _runtime.is_jvp_interpreter(
-                top
-            ) and _runtime.has_forward_dual_tangent(cur):
-                return True
-
-            cur = _runtime.unwrap_one(cur)
-
-        stack.pop_above(None)
-        if grad_enabled and cur.requires_grad:
-            return True
-
-        return _runtime.has_forward_dual_tangent(cur)
+    return _any_active_wrapper(
+        x, batched=False, reverse=grad_enabled, eager=grad_enabled
+    )
 
 
 def inputs_track_derivatives(*inputs: Any) -> bool:

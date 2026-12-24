@@ -25,7 +25,7 @@ from typing import Any
 
 import pytest
 import torch
-from torch.func import jacfwd, jacrev, vmap
+from torch.func import grad, jacfwd, jacrev, vmap
 
 import tad_mctc.autograd._runtime as runtime
 import tad_mctc.autograd.unwrap as unwrap
@@ -279,24 +279,24 @@ def test_host_any_and_host_all_under_vmap_and_jacrev() -> None:
 
 def test_in_eager_forward_ad() -> None:
     """`in_eager_forward_ad` is True only inside eager `forward_ad` outside
-    `torch.func` transforms."""
+    of forward-mode `torch.func` transforms."""
     assert runtime.in_eager_forward_ad() is False
 
-    with torch.autograd.forward_ad.dual_level():
-        assert runtime.in_eager_forward_ad() is True
-
-    assert runtime.in_eager_forward_ad() is False
-
-    seen_in_jacfwd: list[tuple[bool, bool]] = []
+    seen: list[tuple[bool, bool]] = []
 
     def f(x: torch.Tensor) -> torch.Tensor:
-        seen_in_jacfwd.append(
+        seen.append(
             (runtime.has_eager_forward_ad(), runtime.in_eager_forward_ad())
         )
         return x * x
 
-    jacfwd(f)(torch.tensor([1.0, 2.0]))
-    assert seen_in_jacfwd == [(True, False)]
+    x = torch.tensor(2.0)
+    with torch.autograd.forward_ad.dual_level():
+        f(x)
+        grad(f)(x)
+
+    jacfwd(f)(x)
+    assert seen == [(True, True), (True, True), (True, False)]
 
 
 def test_private_functorch_confined_to_runtime_adapter() -> None:

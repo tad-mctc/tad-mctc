@@ -391,6 +391,13 @@ def _leaf_gradients(
     """
     # position of each leaf in the arguments, keyed by its path
     numbered = pytree.tree_unflatten(list(range(spec.num_leaves)), spec)
+    if len(grads) < len(numbered):
+        raise TypeError(
+            f"{cls.__qualname__}.backward returned {len(grads)} gradient(s) "
+            f"for {len(numbered)} arguments. Return one gradient per "
+            "argument, None for those without a derivative."
+        )
+
     leaf_of = {
         _path(path): leaf
         for path, leaf in pytree.tree_flatten_with_path(numbered)[0]

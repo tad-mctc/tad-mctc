@@ -345,12 +345,25 @@ def test_other_args_and_save_restores_structures() -> None:
 
 
 def test_wrong_gradient_and_non_tensor_output() -> None:
-    """Wrong gradient paths and non-tensor forward outputs raise `TypeError`."""
+    """Wrong or missing gradients and non-tensor forward outputs raise
+    `TypeError`."""
 
     class Wrong(NoJvpProduct):
         @staticmethod
         def backward(ctx: Any, g: torch.Tensor) -> Any:
             return {"z": g}
+
+    class Missing(NodeFunction):
+        @staticmethod
+        def forward(pair: Pair, scale: torch.Tensor) -> torch.Tensor:
+            return pair.x * scale
+
+        @staticmethod
+        def setup_context(ctx: Any, inputs: Any, output: Any) -> None: ...
+
+        @staticmethod
+        def backward(ctx: Any, g: torch.Tensor) -> Any:
+            return {"x": g}
 
     class ReturnsNode(NodeFunction):
         @staticmethod
@@ -361,6 +374,11 @@ def test_wrong_gradient_and_non_tensor_output() -> None:
     out = Wrong.apply(_pair(x.clone().requires_grad_(), y))
     with pytest.raises(TypeError, match="no tensor of the arguments"):
         out.sum().backward()
+
+    out = Missing.apply(_pair(x.clone().requires_grad_(), y), y)
+    with pytest.raises(TypeError, match=r"1 gradient\(s\) for 2 arguments"):
+        out.sum().backward()
+
     with pytest.raises(TypeError, match="tensor or a tuple of tensors"):
         ReturnsNode.apply(_pair(x, y))
 

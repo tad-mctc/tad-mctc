@@ -127,7 +127,7 @@ def add_common_options(parser: pytest.Parser) -> None:
         type=int,
         help=(
             "The number of characters per line for the purpose of inserting "
-            "line breaks (default = 80). Thresholded matrices will ignore "
+            "line breaks (default = 400). Thresholded matrices will ignore "
             "this parameter."
         ),
     )
@@ -138,7 +138,7 @@ def add_common_options(parser: pytest.Parser) -> None:
         type=int,
         help=(
             "Number of digits of precision for floating point output "
-            "(default = 4)."
+            "(default = 6)."
         ),
     )
     parser.addoption(

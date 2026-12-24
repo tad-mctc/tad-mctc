@@ -28,7 +28,7 @@ from typing import Any
 import pytest
 import torch
 from torch.autograd import forward_ad
-from torch.func import jvp, vmap
+from torch.func import grad, jvp, vmap
 
 from tad_mctc._version import __tversion__
 from tad_mctc.autograd import _function, reject_forward_mode
@@ -548,6 +548,16 @@ def test_jvp_tangent_pytree_and_eager_forward_ad() -> None:
             forward_ad.unpack_dual(got_dual[0]).tangent,
             2.0 * y * tx**2 + 2.0 * x * tx * ty,
         )
+
+    # A reverse-mode transform inside of the level differentiates it, too
+    def slope(a: Tensor) -> Tensor:
+        return jvp_tangent(lambda v: (v**3).sum(), (a,), (tx,))
+
+    with forward_ad.dual_level():
+        out = grad(slope)(forward_ad.make_dual(x, tx))
+        primal, tangent = forward_ad.unpack_dual(out)
+        torch.testing.assert_close(primal, 6.0 * x * tx)
+        torch.testing.assert_close(tangent, 6.0 * tx**2)
 
 
 def test_differentiable_forward_while_compiling(

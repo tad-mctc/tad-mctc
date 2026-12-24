@@ -497,7 +497,11 @@ def _convert_value(
         if all(n is o for n, o in zip(new_items, items)):
             return value
         if isinstance(value, dict):
-            return dict(zip(value.keys(), new_items))
+            # A copy keeps the type and its options, e.g., the default factory
+            # of a `defaultdict`.
+            converted = value.copy()
+            converted.update(zip(value.keys(), new_items))
+            return converted
         if isinstance(value, tuple) and hasattr(value, "_fields"):
             return type(value)(*new_items)
 

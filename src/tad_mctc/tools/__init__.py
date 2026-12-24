@@ -27,6 +27,7 @@ from .compile import (
     compile_fullgraph,
     get_compile_backend,
     has_cxx_compiler,
+    has_python_headers,
     is_compile_supported,
     is_compiling,
 )
@@ -35,6 +36,7 @@ __all__ = [
     "compile_fullgraph",
     "get_compile_backend",
     "has_cxx_compiler",
+    "has_python_headers",
     "is_compile_supported",
     "is_compiling",
 ]

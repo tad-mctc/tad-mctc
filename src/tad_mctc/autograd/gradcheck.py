@@ -63,7 +63,7 @@ def _wrap_gradcheck(
 ) -> bool:
     fast_mode = kwargs.pop("fast_mode", FAST_MODE)
     try:
-        assert gradcheck_func(func, diffvars, fast_mode=fast_mode, **kwargs)
+        return gradcheck_func(func, diffvars, fast_mode=fast_mode, **kwargs)
     finally:
         if isinstance(diffvars, Tensor):
             diffvars.detach_()
@@ -71,8 +71,6 @@ def _wrap_gradcheck(
             for diffvar in diffvars:
                 if isinstance(diffvar, Tensor):
                     diffvar.detach_()
-
-    return True
 
 
 def dgradcheck(
@@ -247,12 +245,11 @@ def jacrev_matches_finite_diff(
     numeric = torch.zeros_like(jacobian)
 
     for idx in itertools.product(*(range(s) for s in x.shape)):
-        shifted = x.clone()
-        shifted[idx] += eps
-        plus = f(shifted)
-        shifted[idx] -= 2 * eps
-        minus = f(shifted)
-        numeric[(...,) + idx] = (plus - minus) / (2 * eps)
+        # Two copies, since `f` may return a view of its argument
+        right, left = x.clone(), x.clone()
+        right[idx] += eps
+        left[idx] -= eps
+        numeric[(...,) + idx] = (f(right) - f(left)) / (2 * eps)
 
     return torch.allclose(jacobian, numeric, atol=atol)
 
@@ -284,7 +281,7 @@ def numgrad(
     """
     numbers = structure.numbers
     nat = numbers.shape[-1]
-    pos = structure.positions.clone()
+    pos = structure.positions
 
     gradient = torch.zeros(
         (*numbers.shape[:-1], nat, nat, 3), dtype=pos.dtype, device=pos.device
@@ -301,13 +298,13 @@ def numgrad(
 
     for i in range(nat):
         for j in range(3):
-            pos[..., i, j] += step
-            cnr = function(structure.replace(positions=pos))
+            # Two copies, since `function` may return a view of the positions
+            right, left = pos.clone(), pos.clone()
+            right[..., i, j] += step
+            left[..., i, j] -= step
 
-            pos[..., i, j] -= 2 * step
-            cnl = function(structure.replace(positions=pos))
-
-            pos[..., i, j] += step
+            cnr = function(structure.replace(positions=right))
+            cnl = function(structure.replace(positions=left))
             gradient[..., :, i, j] = 0.5 * (cnr - cnl) / step
 
     return gradient
