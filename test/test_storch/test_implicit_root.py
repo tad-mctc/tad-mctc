@@ -133,18 +133,23 @@ def test_root_vdims_batch() -> None:
     assert_close(jacrev(solve_batch)(p), jacrev(newton)(p))
 
 
-def test_root_static_params() -> None:
-    def scaled(z: Tensor, p: Tensor, scale: float, name: str) -> Tensor:
+def test_root_static_and_container_params() -> None:
+    def scaled(z: Tensor, params: tuple[Tensor, float], name: str) -> Tensor:
         assert name == "static"
+        p, scale = params
         return residual(z, scale * p)
 
     def f(p: Tensor) -> Tensor:
-        return implicit_root(scaled, newton(2.0 * p), p, 2.0, "static")
+        return implicit_root(scaled, newton(2.0 * p), (p, 2.0), "static")
 
     def ref(p: Tensor) -> Tensor:
         return newton(2.0 * p)
 
     assert_close(jacfwd(jacrev(f))(P), jacfwd(jacrev(ref))(P))
+
+    # The derivative of the mapped root calls the mapped equation.
+    batch = torch.stack((P, 1.1 * P))
+    assert_close(jacrev(vmap(f))(batch), jacrev(vmap(ref))(batch))
 
 
 def test_root_gradcheck() -> None:

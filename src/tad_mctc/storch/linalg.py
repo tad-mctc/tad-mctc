@@ -107,9 +107,19 @@ def _broadened_gaps(w: Tensor, bf: Tensor | float, bm: str | None) -> Tensor:
     diag = torch.eye(w.shape[-1], dtype=torch.bool, device=w.device)
 
     if bm == "cond":  # <- Conditional broadening
-        # odd extension of `1 / max(d, bf)` (zero for exactly degenerate pairs)
+        # odd extension of `1 / max(d, bf)`
         abs_deltas = torch.abs(deltas)
         h = torch.sign(deltas) / torch.where(abs_deltas > bf, abs_deltas, bf)
+
+        # Zero for degenerate pairs, i.e., for gaps within the rounding error
+        # of the eigenvalues. Such a gap is arbitrary, and its inverse would
+        # amplify the rounding error of the other factor. In practice, the
+        # error stays below 8 eps times the Frobenius norm of the matrix,
+        # which is the norm of its eigenvalues.
+        norm = torch.linalg.vector_norm(w.detach(), dim=-1)
+        noise = 32 * torch.finfo(w.dtype).eps * norm
+        distinct = abs_deltas > noise.unsqueeze(-1).unsqueeze(-1)
+        h = torch.where(distinct, h, torch.zeros_like(h))
     elif bm == "lorn":  # <- Lorentzian broadening
         h = deltas / (deltas**2 + bf)
     elif bm == "none":  # <- Debugging only
@@ -177,35 +187,46 @@ class _SymEigBroad(CustomFunction):
         _, method, factor = inputs
         w, v = output
 
+        # `None` instead of zeros for an output that is not used, which saves
+        # the eigenvector term if only the eigenvalues are.
+        ctx.set_materialize_grads(False)
+
         # Save tensors that will be needed in the backward and jvp passes, and
         # the selected broadening method.
         CustomFunction.save(ctx, w, v, factor)
         ctx.bm = method
 
     @staticmethod
-    def _unpack(ctx: Any) -> tuple[Tensor, Tensor]:
-        w, v, factor = CustomFunction.saved(ctx)
-        return v, _broadened_gaps(w, factor, ctx.bm)
-
-    @staticmethod
     def backward(
         ctx: Any,
-        w_bar: Tensor,
-        v_bar: Tensor,
-    ) -> tuple[Tensor, None, None]:
+        w_bar: Tensor | None,
+        v_bar: Tensor | None,
+    ) -> tuple[Tensor | None, None, None]:
+        if w_bar is None and v_bar is None:
+            return None, None, None
+
         # Equation to variable legend
         #   w <- λ
         #   v <- U
-        v, F = _SymEigBroad._unpack(ctx)
-
-        # Form the eigenvalue gradients into diagonal matrix
-        lambda_bar = w_bar.diag_embed()
+        w, v, factor = CustomFunction.saved(ctx)
+        v_t = v.transpose(-2, -1)
 
         # Construct the gradient following the equation in the doc-string.
-        # F_ij = h(w_j - w_i), zero on the diagonal; `h` is odd, so F is
-        # antisymmetric.
-        temp = symmetrize(F * (v.transpose(-2, -1) @ v_bar), force=True)
-        a_bar = v @ (lambda_bar + temp) @ v.transpose(-2, -1)
+        if v_bar is None:
+            # U diag(w_bar) U^T
+            assert w_bar is not None
+            a_bar = (v * w_bar.unsqueeze(-2)) @ v_t
+        else:
+            # F_ij = h(w_j - w_i), zero on the diagonal; `h` is odd, so F is
+            # antisymmetric.
+            F = _broadened_gaps(w, factor, ctx.bm)
+            inner = symmetrize(F * (v_t @ v_bar), force=True)
+
+            # Form the eigenvalue gradients into diagonal matrix
+            if w_bar is not None:
+                inner = inner + w_bar.diag_embed()
+
+            a_bar = v @ inner @ v_t
 
         # Return the gradient. PyTorch expects a gradient for each parameter
         # (method, factor) hence two extra Nones are returned
@@ -214,12 +235,17 @@ class _SymEigBroad(CustomFunction):
     @staticmethod
     def jvp(
         ctx: Any,
-        a_dot: Tensor,
+        a_dot: Tensor | None,
         method_dot: None,
-        factor_dot: None,
+        factor_dot: Tensor | None,
     ) -> tuple[Tensor, Tensor]:
         """Forward-mode derivative using the same broadened ``F`` as ``backward``."""
-        v, F = _SymEigBroad._unpack(ctx)
+        w, v, factor = CustomFunction.saved(ctx)
+        if a_dot is None:
+            # Only the broadening factor has a tangent, which is ignored.
+            return torch.zeros_like(w), torch.zeros_like(v)
+
+        F = _broadened_gaps(w, factor, ctx.bm)
 
         # With P = U^T sym(dA) U, the tangents are dw = diag(P) and
         # dU = U (F o P). As in the backward pass, the input tangent is
@@ -229,11 +255,7 @@ class _SymEigBroad(CustomFunction):
         return torch.diagonal(p, dim1=-2, dim2=-1), v @ (F * p)
 
 
-def _eig_sort_out(
-    w: Tensor,
-    v: Tensor,
-    ghost: bool = True,
-) -> tuple[Tensor, Tensor]:
+def _eig_sort_out(w: Tensor, v: Tensor) -> tuple[Tensor, Tensor]:
     """
     Move ghost eigenvalues/vectors to the end of the array.
 
@@ -247,12 +269,6 @@ def _eig_sort_out(
         The eigenvalues.
     v : Tensor
         The eigenvectors.
-    ghost : bool, optional
-        Indicator of the nature of ghost eigenvalues. If True, ghost eigenvalues
-        are assumed to be 0. If False, they are assumed to be 1. This should be
-        set to True for zero-padded tensors and False for identity-padded
-        tensors. Defaults to True. Changing this flag also adjusts ghost
-        eigenvalues from 1 to 0 when appropriate.
 
     Returns
     -------
@@ -267,23 +283,13 @@ def _eig_sort_out(
     performed on matrices that have been zero-padded. These can interfere with
     downstream processes. This function separates them by moving them to the
     end of the tensor, facilitating their removal if desired.
-
-    The term 'ghost' refers to eigenvalues of 0, while 'auxiliary' eigenvalues
-    are those set to 1. The choice between treating eigenvalues as ghosts or
-    auxiliaries depends on how padding is handled in the input tensor.
     """
-    val = 0 if ghost else 1
-
-    # A ghost/auxiliary mode has eigenvalue `val` and a one-hot eigenvector
-    # column (entries in {0, 1} with at most a single 1 along the vector axis).
+    # A ghost mode has eigenvalue 0 and a one-hot eigenvector column (entries
+    # in {0, 1} with at most a single 1 along the vector axis).
     is_one = v == 1
     mask = (
-        (w == val) & ((v == 0) | is_one).all(dim=-2) & (is_one.sum(dim=-2) <= 1)
+        (w == 0) & ((v == 0) | is_one).all(dim=-2) & (is_one.sum(dim=-2) <= 1)
     )
-
-    # Convert any auxiliary eigenvalues into ghosts
-    if not ghost:
-        w = w - mask.to(w.dtype)
 
     # Stable sort moves masked (1) entries after unmasked (0) entries across
     # arbitrary batch shapes without data-dependent `torch.where` indexing,
@@ -321,6 +327,10 @@ def _aux_shift(mat: Tensor) -> Tensor:
     degenerate eigenvector mixing at the largest eigenvalue). Detached so
     gradients do not flow through the arbitrary shift value.
     """
+    # A matrix of size zero has no eigenvalues (and no Gershgorin bound).
+    if mat.shape[-1] == 0:
+        return mat.new_zeros((*mat.shape[:-2], 1))
+
     gmax = estimate_minmax(mat)[-1].detach()
     margin = torch.clamp(gmax.abs(), min=1.0)
     return (gmax + margin).unsqueeze(-1)
@@ -385,6 +395,10 @@ def eighb(
     broadening to the eigenvalues during the backwards pass to increase
     gradient stability. Multiple matrices may be passed in batch major form,
     i.e. the first axis iterates over entries.
+
+    Under ``torch.compile``, the broadening is only available for first
+    derivatives in reverse mode. Forward mode and gradients through a ``vmap``
+    inside compiled code raise.
 
     Parameters
     ----------
@@ -458,8 +472,8 @@ def eighb(
     Two different broadening methods have been implemented within this
     class. Conditional broadening as described by Seeger [MS2019]_, and
     Lorentzian as detailed by Liao [LH2019]_. During the forward pass the
-    `torch.symeig` function is used to calculate both the eigenvalues &
-    the eigenvectors (U & :math:`\lambda` respectively). The gradient
+    `torch.linalg.eigh` function is used to calculate both the eigenvectors &
+    the eigenvalues (U & :math:`\lambda` respectively). The gradient
     is then calculated following:
 
     .. math:: \bar{A} = U (\bar{\Lambda} + sym(F \circ (U^t \bar{U}))) U^T
@@ -475,6 +489,7 @@ def eighb(
 
     .. math:: h(t) = max(|t|, \epsilon)sgn(t)
 
+    (with :math:`F_{i, j} = 0` for eigenvalues that are equal up to rounding)
     and for, Lorentzian broadening:
 
     .. math:: h(t) = \frac{t^2 + \epsilon}{t}
@@ -503,7 +518,7 @@ def eighb(
     valued eigen values will be encountered. This will **always** cause an
     error during the backwards pass unless broadening is enacted.
 
-    As `torch.symeig` sorts its results prior to returning them, it is
+    As `torch.linalg.eigh` sorts its results prior to returning them, it is
     likely that any "ghost" eigen-values/vectors, which result from zero-
     padded packing, will be located in the middle of the returned arrays.
     This makes down-stream processing more challenging. Thus, the sort_out
@@ -511,6 +526,16 @@ def eighb(
     moved to the end. **However**, this method identifies any entry with a
     zero-valued eigenvalue and an eigenvector which can be interpreted as
     a column of an identity matrix as a ghost.
+
+    With degenerate eigenvalues, only functions that do not depend on the
+    choice of the eigenvectors of a degenerate level have derivatives. Their
+    first derivatives are right if the weight of these eigenvectors does not
+    depend on the eigenvalue (e.g. the density matrix of filled levels).
+    **Otherwise, they are finite, but wrong**, e.g. for the density matrix of
+    a partly filled level (Fermi smearing) and for the energy-weighted
+    density matrix. Without smearing, compute the latter from the density
+    matrix instead (as :math:`PFP/2`). **Second and higher derivatives are
+    finite, but generally wrong.**
 
     References
     ----------
@@ -642,7 +667,7 @@ def eighb(
                 torch.tensor(0, device=w.device, dtype=w.dtype),
             )
         else:
-            w, v = _eig_sort_out(w, v, not aux)
+            w, v = _eig_sort_out(w, v)
 
     # Return the eigenvalues and eigenvectors
     return w, v

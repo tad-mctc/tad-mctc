@@ -90,6 +90,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol, TypeVar
 
 import torch
+from torch.utils import _pytree as pytree
 
 from ...autograd._function import (
     CustomFunction,
@@ -102,7 +103,14 @@ from ...autograd._function import (
 from ...autograd.checks import in_transform
 from ...tools.compile import is_compiling
 from ...typing import Tensor
-from ._common import Operator, require_real, require_real_params
+from ._common import (
+    Operator,
+    Unflatten,
+    flatten_params,
+    keep_params,
+    require_real,
+    require_real_params,
+)
 from ._mask import mask_converged
 from .krylov import cg, gmres
 from .result import LinearSolveResult, converged_mask
@@ -217,7 +225,8 @@ def vmapped(fn: Operator, dims: tuple[Any, ...]) -> Operator:
     fn : Operator
         Operator ``fn(x, *params)``.
     dims : tuple[Any, ...]
-        Batch dimension of each parameter, ``None`` for unmapped ones.
+        Batch dimension of each parameter, ``None`` for unmapped ones. Those of
+        a container are in the same container.
 
     Returns
     -------
@@ -255,7 +264,9 @@ def _batched_linearization(
     factory: Linearization | None, dims: tuple[Any, ...]
 ) -> Linearization | None:
     """Reuse a shared numerical cache without batching a Python closure."""
-    if factory is None or any(dim is not None for dim in dims):
+    if factory is None or any(
+        dim is not None for dim in pytree.tree_leaves(dims)
+    ):
         return None
 
     def linearize(*params: Any) -> Callable[[Tensor], Tensor]:
@@ -306,7 +317,7 @@ class Solver(Protocol):
         rhs : Tensor
             Right-hand side.
         params : tuple[Any, ...]
-            Additional arguments of the operator.
+            Additional arguments of the operator, in their containers.
         x0 : Tensor | None
             Initial guess, ``None`` for the default of the method.
         options : SolveOptions
@@ -325,7 +336,8 @@ class Solver(Protocol):
         Parameters
         ----------
         dims : tuple[Any, ...]
-            Batch dimension of each parameter, ``None`` for unmapped ones.
+            Batch dimension of each parameter, ``None`` for unmapped ones. Those
+            of a container are in the same container.
 
         Returns
         -------
@@ -335,14 +347,18 @@ class Solver(Protocol):
 
 
 class _ImplicitSpec(Protocol):
-    """Static implicit-equation problem backed by :class:`_ImplicitAttach`."""
+    """
+    Static implicit-equation problem backed by :class:`_ImplicitAttach`.
+
+    The parameters of all methods are the leaves of those of the user, see
+    :func:`flatten_params`.
+    """
 
     @property
     def compile_name(self) -> str:
-        """Function name reported in compiled forward-mode errors."""
+        """Function name reported in the errors of compiled transforms."""
 
-    @property
-    def residual(self) -> Operator:
+    def residual(self, solution: Tensor, /, *params: Any) -> Tensor:
         """Equation residual / operator ``F(solution, *params)``."""
 
     def solve_adjoint(
@@ -638,7 +654,15 @@ class _KrylovSolver:
 
 @dataclass(frozen=True)
 class LinearSystem:
-    """Static (non-tensor) description of a linear system and its solver."""
+    """
+    Static (non-tensor) description of a linear system and its solver.
+
+    The methods take the leaves of the parameters, which autograd tracks. The
+    operators and the solvers get the parameters themselves, which are restored
+    only once for each solve. Anything that a container caches (such as a
+    ``cached_property`` of a :class:`~tad_mctc.tree.Node`) is thus computed only
+    once.
+    """
 
     matvec: Operator
     rmatvec: Operator
@@ -647,11 +671,11 @@ class LinearSystem:
     options: SolveOptions
     derivative_options: SolveOptions | None = None
     compile_name: str = "implicit_solve"
+    unflatten: Unflatten = keep_params
 
-    @property
-    def residual(self) -> Operator:
+    def residual(self, solution: Tensor, /, *params: Any) -> Tensor:
         """Linear operator ``A(params) x`` for :class:`_ImplicitSpec`."""
-        return self.matvec
+        return self.matvec(solution, *self.unflatten(params))
 
     def transposed(self) -> LinearSystem:
         """
@@ -684,6 +708,7 @@ class LinearSystem:
         LinearSystem
             The system with mapped operators and solvers.
         """
+        dims = self.unflatten(dims)
         solver = self.solver.batched(dims)
         transpose_solver = (
             solver
@@ -775,7 +800,10 @@ class LinearSystem:
                 rhs, params, x0
             )
             raw, aux = primal_fn(
-                detached_rhs, detached_params, initial, self.options
+                detached_rhs,
+                self.unflatten(detached_params),
+                initial,
+                self.options,
             )
 
         return self._attach_result(raw, rhs, params), aux
@@ -805,7 +833,10 @@ class LinearSystem:
                 rhs, params, x0
             )
             raw = self.solver.solve(
-                detached_rhs, detached_params, initial, self.options
+                detached_rhs,
+                self.unflatten(detached_params),
+                initial,
+                self.options,
             )
 
         return self._attach_result(raw, rhs, params)
@@ -840,7 +871,10 @@ class LinearSystem:
         with torch.no_grad():
             detached_rhs, detached_params, _ = _detach_args(rhs, params, None)
             raw = solver.solver.solve(
-                detached_rhs, detached_params, None, solver.options
+                detached_rhs,
+                self.unflatten(detached_params),
+                None,
+                solver.options,
             )
             converged = converged_mask(raw.status, solver.options.vdims)
             if not need_attach:
@@ -908,6 +942,7 @@ def build_linear_system(
     rlinearize: Linearization | None = None,
     options: SolveOptions,
     derivative_options: SolveOptions | None = None,
+    unflatten: Unflatten = keep_params,
 ) -> LinearSystem:
     """
     Assemble a :class:`LinearSystem` from Krylov operator specifications.
@@ -942,6 +977,9 @@ def build_linear_system(
     derivative_options : SolveOptions | None, optional
         Options of the derivative solves. Defaults to ``None``, i.e., those of
         the primal solve.
+    unflatten : Unflatten, optional
+        Restores the parameters of the operators from their leaves, see
+        :func:`flatten_params`. Defaults to parameters without containers.
 
     Returns
     -------
@@ -977,25 +1015,16 @@ def build_linear_system(
     if rlinearize is None and symmetric:
         rlinearize = linearize
 
-    solver = _KrylovSolver(matvec, method_fn, preconditioner, linearize)
-    if (
-        rmatvec is matvec
-        and transpose_preconditioner is preconditioner
-        and rlinearize is linearize
-    ):
-        transpose_solver = solver
-    else:
-        transpose_solver = _KrylovSolver(
-            rmatvec, method_fn, transpose_preconditioner, rlinearize
-        )
-
     return LinearSystem(
         matvec=matvec,
         rmatvec=rmatvec,
-        solver=solver,
-        transpose_solver=transpose_solver,
+        solver=_KrylovSolver(matvec, method_fn, preconditioner, linearize),
+        transpose_solver=_KrylovSolver(
+            rmatvec, method_fn, transpose_preconditioner, rlinearize
+        ),
         options=options,
         derivative_options=derivative_options,
+        unflatten=unflatten,
     )
 
 
@@ -1029,6 +1058,10 @@ def implicit_solve(
     those of the exact solution (see module docstring); differentiating
     through the iterations is avoided.
 
+    Several derivatives at once need ``torch.func`` (e.g. ``jacrev``). The
+    vectorization of ``torch.autograd`` (``is_grads_batched=True``,
+    ``vectorize=True``) raises an error.
+
     Parameters
     ----------
     matvec : Callable[..., Tensor]
@@ -1039,7 +1072,10 @@ def implicit_solve(
         Right-hand side ``b``. The trailing ``vdims`` dimensions form the
         vector, leading dimensions are batch dimensions.
     *params : Any
-        Arguments of the operator. Floating point tensors receive gradients.
+        Arguments of the operator. Floating point tensors receive gradients,
+        also those in tuples, lists, dictionaries and
+        :class:`~tad_mctc.tree.Node` objects such as a ``Structure``. Tensors
+        inside of any other object are constants.
     method : {"cg", "gmres"} | Callable[..., LinearSolveResult], optional
         Iterative method, or a solver with the signature of
         :func:`~tad_mctc.storch.linsolve.cg`. Defaults to ``"cg"``, which
@@ -1121,7 +1157,8 @@ def implicit_solve(
     DtypeError
         ``rhs`` or ``x0`` is not real floating point.
     NotImplementedError
-        Forward-mode derivatives inside ``torch.compile``.
+        Forward-mode derivatives or gradients through a ``vmap`` inside
+        ``torch.compile``.
 
     Example
     -------
@@ -1138,6 +1175,7 @@ def implicit_solve(
     require_real("right-hand side", rhs)
     require_real("initial guess", x0)
     require_real_params(params)
+    params, unflatten = flatten_params(params)
 
     options = SolveOptions(rtol, atol, maxiter, vdims, early_exit)
     derivative_options = options.for_derivative(
@@ -1154,5 +1192,6 @@ def implicit_solve(
         rlinearize=rlinearize,
         options=options,
         derivative_options=derivative_options,
+        unflatten=unflatten,
     )
     return system.solve(rhs, params, x0=x0)

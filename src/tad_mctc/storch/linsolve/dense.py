@@ -39,10 +39,15 @@ come from ``torch.linalg.lu_solve`` (``torch.cholesky_solve``) with these
 itself recursively. PyTorch never differentiates the factorization or the
 triangular solves. For Cholesky, this replaces PyTorch's Cholesky backward,
 which dominates the cost of derivatives of large SPD solves.
+
+On the CPU, matrices with more than 128 rows are factorized one by one: with
+several threads, PyTorch returns wrong LU factors for a batch of them. This
+does not cover ``vmap`` inside ``torch.compile``.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 import torch
@@ -58,6 +63,51 @@ Method = Literal["lu", "cholesky"]
 """Factorization used by :func:`dense_solve`."""
 
 
+_MAX_BATCHED_LU = 128
+"""Largest matrices of which the CPU factorizes a batch at once."""
+
+
+class _LUFactor(CustomFunction):
+    """
+    LU factors and pivots of ``(..., n, n)``, one matrix at a time.
+
+    With several threads, the CPU returns wrong pivots or hangs for a batch of
+    matrices with 150 or more rows (pytorch/pytorch#142815, PyTorch 2.7 to
+    2.14). The ``vmap`` rule is needed because a dimension that ``vmap`` hides
+    belongs to the batch, too. Compiled code does not use the rule, i.e., it
+    still has the problem in a ``vmap`` over the matrices.
+    """
+
+    compile_name = "dense_solve"
+
+    @staticmethod
+    def forward(a: Tensor) -> tuple[Tensor, Tensor]:
+        batch = a.shape[:-2]
+        if math.prod(batch) < 2:
+            factor, pivots = torch.linalg.lu_factor(a)
+            return factor, pivots
+
+        factors, pivots = zip(*map(torch.linalg.lu_factor, a.flatten(0, -3)))
+        return (
+            torch.stack(factors).unflatten(0, batch),
+            torch.stack(pivots).unflatten(0, batch),
+        )
+
+    @staticmethod
+    def vmap(
+        info: Any, in_dims: tuple[int], a: Tensor
+    ) -> tuple[tuple[Tensor, Tensor], tuple[int, int]]:
+        del info
+        return _LUFactor.apply(a.movedim(in_dims[0], 0)), (0, 0)
+
+
+def _lu_factor(a: Tensor) -> tuple[Tensor, Tensor]:
+    """LU factors and pivots of ``(..., n, n)``."""
+    if a.device.type == "cpu" and a.shape[-1] > _MAX_BATCHED_LU:
+        return _LUFactor.apply(a)
+    return torch.linalg.lu_factor(a)
+
+
 def _solve(
     factor: Tensor, pivots: Tensor | None, b: Tensor, transpose: bool
 ) -> Tensor:
@@ -69,6 +119,26 @@ def _solve(
     return torch.linalg.lu_solve(
         factor.contiguous(), pivots.contiguous(), b, adjoint=transpose
     )
+
+
+def _solve_columns(
+    a: Tensor,
+    b: Tensor,
+    factor: Tensor,
+    pivots: Tensor | None,
+    transpose: bool,
+) -> Tensor:
+    """
+    Solve for right-hand sides ``(size, *batch, n, k)`` that share the matrices
+    ``(*batch, n, n)``.
+
+    They become columns, ``(*batch, n, k * size)``, so that the factors are not
+    copied for each of them.
+    """
+    size, k = b.shape[0], b.shape[-1]
+    columns = b.movedim(0, -1).flatten(-2)
+    x = _DenseSolve.apply(a, columns, factor, pivots, transpose)
+    return x.unflatten(-1, (k, size)).movedim(-1, 0)
 
 
 def _sym(a: Tensor) -> Tensor:
@@ -153,8 +223,14 @@ class _DenseSolve(CustomFunction):
         transpose: bool,
     ) -> tuple[Tensor, int]:
         size = info.batch_size
-        a = vmap_to_front(a, in_dims[0], size)
         b = vmap_to_front(b, in_dims[1], size)
+
+        # Only the right-hand sides are mapped, e.g., by the cotangents of
+        # `jacrev`.
+        if all(dim is None for dim in (in_dims[0], *in_dims[2:])):
+            return _solve_columns(a, b, factor, pivots, transpose), 0
+
+        a = vmap_to_front(a, in_dims[0], size)
         factor = vmap_to_front(factor, in_dims[2], size)
         if pivots is not None:
             pivots = vmap_to_front(pivots, in_dims[3], size)
@@ -231,18 +307,31 @@ def dense_solve(a: Tensor, b: Tensor, method: Method = "lu") -> Tensor:
     if vector:
         b = b.unsqueeze(-1)
 
-    # Equal batch shapes: under `vmap`, `torch.linalg.solve` mixes the
-    # `vmap` dimension into a broadcast batch dimension (PyTorch 2.14).
-    batch = torch.broadcast_shapes(a.shape[:-2], b.shape[:-2])
-    a = a.expand(*batch, *a.shape[-2:])
-    b = b.expand(*batch, *b.shape[-2:])
-
+    # Factorize before the batch dimensions are expanded, i.e., only once for
+    # all right-hand sides of a matrix.
     pivots: Tensor | None = None
     with torch.no_grad():
         if method == "lu":
-            factor, pivots = torch.linalg.lu_factor(a.detach())
+            factor, pivots = _lu_factor(a.detach())
         else:
             factor = torch.linalg.cholesky(a.detach())
 
-    x = _DenseSolve.apply(a, b, factor, pivots, False)
+    # Leading dimensions that only the right-hand sides have
+    lead = b.shape[: max(b.ndim - a.ndim, 0)]
+
+    # Equal batch shapes: under `vmap`, `torch.linalg.solve` mixes the
+    # `vmap` dimension into a broadcast batch dimension (PyTorch 2.14).
+    batch = torch.broadcast_shapes(a.shape[:-2], b.shape[len(lead) : -2])
+    a = a.expand(*batch, *a.shape[-2:])
+    b = b.expand(*lead, *batch, *b.shape[-2:])
+    factor = factor.expand_as(a)
+    if pivots is not None:
+        pivots = pivots.expand(*batch, pivots.shape[-1])
+
+    if len(lead) > 0:
+        b = b.flatten(0, len(lead) - 1)
+        x = _solve_columns(a, b, factor, pivots, False).unflatten(0, lead)
+    else:
+        x = _DenseSolve.apply(a, b, factor, pivots, False)
+
     return x.squeeze(-1) if vector else x

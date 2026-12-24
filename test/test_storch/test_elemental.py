@@ -175,6 +175,17 @@ def test_divide(dtype: torch.dtype) -> None:
     out = storch.safe_divide(x, y, eps=torch.tensor(torch.finfo(dtype).eps))
     assert (torch.isnan(out) == False).all()
 
+    # an integer denominator keeps the precision of the numerator
+    out = storch.safe_divide(x, torch.tensor([0, 0, 2**24 + 1], device=DEVICE))
+    ref = torch.tensor(3 / (2**24 + 1), **dd)
+    torch.testing.assert_close(
+        out[-1], ref, atol=0, rtol=torch.finfo(dtype).eps
+    )
+
+    # two integers are divided as floating-point numbers
+    out = storch.safe_divide(x.to(torch.int8), y.long() + 256, eps=1)
+    torch.testing.assert_close(out, x.float() / (y.float() + 256))
+
 
 ###############################################################################
 

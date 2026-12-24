@@ -24,10 +24,12 @@ solves, and implicit response differentiation.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Any
 
 import torch
+from torch.utils import _pytree as pytree
 
 from ...autograd.unwrap import unwrap_all, without_transforms
 from ...exceptions import DeviceError, DtypeError
@@ -45,15 +47,18 @@ from .result import (
 __all__ = [
     "EPS_MULTIPLIER",
     "Operator",
+    "Unflatten",
     "any2_host",
     "check_image",
     "convergence_target",
     "exit_early",
     "finalize",
+    "flatten_params",
+    "guarded_divide",
+    "keep_params",
     "require_like",
     "require_real",
     "require_real_params",
-    "safe_divide",
     "vdot",
     "vnorm",
     "within_target",
@@ -61,6 +66,12 @@ __all__ = [
 
 Operator = Callable[..., Tensor]
 """Linear operator ``matvec(x, *params) -> A x``."""
+
+Unflatten = Callable[[tuple[Any, ...]], tuple[Any, ...]]
+"""
+Puts one value for each leaf of the parameters of an operator back into the
+containers of these parameters, see :func:`flatten_params`.
+"""
 
 EPS_MULTIPLIER = 10.0
 """
@@ -119,6 +130,72 @@ def require_real_params(params: tuple[Any, ...]) -> None:
                 f"Parameter {i} of the operator is complex ({param.dtype}); "
                 "only real tensors are supported."
             )
+
+
+def keep_params(params: tuple[Any, ...]) -> tuple[Any, ...]:
+    """
+    The :data:`Unflatten` of parameters without containers.
+
+    Parameters
+    ----------
+    params : tuple[Any, ...]
+        Arguments of an operator.
+
+    Returns
+    -------
+    tuple[Any, ...]
+        The same arguments.
+    """
+    return params
+
+
+def flatten_params(
+    params: tuple[Any, ...],
+) -> tuple[tuple[Any, ...], Unflatten]:
+    """
+    Replace the containers among the parameters of an operator by their leaves.
+
+    A ``torch.autograd.Function`` only tracks tensors that are arguments
+    themselves. Tensors inside of a container (a tuple, a dictionary, or a
+    :class:`~tad_mctc.tree.Node`) would silently get no derivatives.
+
+    Parameters
+    ----------
+    params : tuple[Any, ...]
+        Arguments of the operator.
+
+    Returns
+    -------
+    tuple[tuple[Any, ...], Unflatten]
+        The leaves of the parameters, and the function that restores the
+        parameters from them.
+
+    Raises
+    ------
+    DtypeError
+        A complex tensor in a container requires gradients. Without, it is a
+        constant.
+    """
+    if all(isinstance(param, Tensor) for param in params):
+        return params, keep_params
+
+    leaves, spec = pytree.tree_flatten(params)
+
+    for leaf in leaves:
+        if (
+            isinstance(leaf, Tensor)
+            and leaf.is_complex()
+            and leaf.requires_grad
+        ):
+            raise DtypeError(
+                "A complex tensor in a parameter of the operator requires "
+                "gradients; only real tensors receive them."
+            )
+
+    def unflatten(values: tuple[Any, ...]) -> tuple[Any, ...]:
+        return pytree.tree_unflatten(values, spec)
+
+    return tuple(leaves), unflatten
 
 
 def require_like(
@@ -247,12 +324,11 @@ def within_target(res_norm: Tensor, target: Tensor) -> Tensor:
     Tensor
         Boolean mask of the converged systems.
     """
-    return (
-        torch.isfinite(res_norm) & torch.isfinite(target) & (res_norm <= target)
-    )
+    # A norm below a finite target is finite, and comparisons with NaN are false.
+    return (res_norm <= target) & (target < math.inf)
 
 
-def safe_divide(numerator: Tensor, denominator: Tensor) -> Tensor:
+def guarded_divide(numerator: Tensor, denominator: Tensor) -> Tensor:
     """
     Division that replaces a vanishing denominator by one.
 
@@ -409,21 +485,21 @@ def finalize(
         Solution and diagnostics.
     """
     dims = tuple(range(-vdims, 0))
-    residual = residual.squeeze(dims) if vdims > 0 else residual
-    target = target.squeeze(dims) if vdims > 0 else target
-    breakdown = breakdown.squeeze(dims) if vdims > 0 else breakdown
-    stagnation = stagnation.squeeze(dims) if vdims > 0 else stagnation
-    iterations = iterations.squeeze(dims) if vdims > 0 else iterations
+    residual = residual.squeeze(dims)
+    target = target.squeeze(dims)
+    breakdown = breakdown.squeeze(dims)
+    stagnation = stagnation.squeeze(dims)
+    iterations = iterations.squeeze(dims)
 
     if finite is None:
         finite = torch.isfinite(residual) & torch.isfinite(target)
     else:
-        finite = finite.squeeze(dims) if vdims > 0 else finite
+        finite = finite.squeeze(dims)
 
     if converged is None:
         converged = finite & (residual <= target)
     else:
-        converged = converged.squeeze(dims) if vdims > 0 else converged
+        converged = converged.squeeze(dims)
 
     status = torch.where(stagnation, STATUS_STAGNATED, STATUS_NOT_CONVERGED)
     status = torch.where(breakdown, STATUS_BREAKDOWN, status)

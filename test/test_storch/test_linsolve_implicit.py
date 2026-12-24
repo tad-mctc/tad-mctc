@@ -30,7 +30,7 @@ of the parameters never leaves the domain of CG.
 from __future__ import annotations
 
 from collections.abc import Callable
-from functools import partial
+from functools import cached_property, partial
 from types import SimpleNamespace
 from typing import Any
 
@@ -53,6 +53,7 @@ from tad_mctc.storch.linsolve import (
 from tad_mctc.storch.linsolve import implicit as implicit_module
 from tad_mctc.storch.linsolve.implicit import attach_implicit
 from tad_mctc.tools.testing import requires_compile
+from tad_mctc.tree import Node, child
 from tad_mctc.typing import Tensor
 
 from ..conftest import DEVICE
@@ -294,6 +295,55 @@ def test_static_parameters() -> None:
     assert_close(f(s), ref(s))
     assert_close(jacrev(f)(s), jacrev(ref)(s))
     assert_close(jacfwd(f)(s), jacfwd(ref)(s))
+
+
+def test_container_parameters() -> None:
+    """
+    Tensors inside of containers receive the same derivatives. The operator
+    and a custom method get the containers themselves, which are restored only
+    once for a solve and can thus cache their values.
+    """
+    s, b = data(4)
+    n_built = 0
+
+    class System(Node):
+        s: Tensor = child()
+
+        @cached_property
+        def matrix(self) -> Tensor:
+            nonlocal n_built
+            n_built += 1
+            return build("cg", self.s)
+
+    def op(x: Tensor, params: dict[str, Any], system: System) -> Tensor:
+        return params["scale"] * matvec(x, system.matrix)
+
+    def method(
+        op: Callable[..., Tensor],
+        rhs: Tensor,
+        params: dict[str, Any],
+        system: System,
+        **kwargs: Any,
+    ) -> LinearSolveResult:
+        assert params["constant"].is_complex()
+        return cg(op, rhs, params, system, **kwargs)
+
+    def f(s: Tensor) -> Tensor:
+        params = {"scale": 2.0, "constant": torch.tensor(1j)}
+        return implicit_solve(
+            op, b, params, System(s=s), method=method, symmetric=True
+        ).solution
+
+    def ref(s: Tensor) -> Tensor:
+        return oracle("cg", 2.0 * build("cg", s), b)
+
+    assert_close(f(s), ref(s))
+    assert n_built == 1
+
+    # The derivative of the mapped solve calls the mapped operator.
+    batch = torch.stack((s, 1.1 * s))
+    assert_close(jacrev(vmap(f))(batch), jacrev(vmap(ref))(batch))
+    assert_close(vmap(jacfwd(f))(batch), vmap(jacfwd(ref))(batch))
 
 
 def test_rmatvec_and_custom_or_unknown_method() -> None:
@@ -612,6 +662,8 @@ def test_rejects_non_real_and_complex_operator() -> None:
 
     with pytest.raises(DtypeError, match="Parameter 0"):
         implicit_solve(complex_matvec, b, a_c)
+    with pytest.raises(DtypeError, match="requires gradients"):
+        implicit_solve(complex_matvec, b, [a_c.clone().requires_grad_()])
     with pytest.raises(DtypeError, match="operator output"):
         implicit_solve(complex_out, b)
 
@@ -719,15 +771,20 @@ def test_compile_hessian_raises() -> None:
 @pytest.mark.usefixtures("reset_dynamo")
 @pytest.mark.parametrize("n_params", [0, 2])
 def test_compile_variadic_params(n_params: int) -> None:
-    """Compiled forward, backward, and jacrev work for arbitrary arities."""
+    """Compiled forward, backward, and jacrev work for arbitrary arities, also
+    if a container holds the same tensor several times."""
     s, b = data(2)
     a = build("cg", s)
     shifts = tuple(
         torch.tensor(0.1 * (i + 1), dtype=torch.double, device=DEVICE)
         for i in range(max(n_params - 1, 0))
     )
+    orders = [torch.arange(2, device=DEVICE)] * n_params
 
-    def op(x: Tensor, *ps: Tensor) -> Tensor:
+    def op(x: Tensor, orders: list[Tensor], *ps: Tensor) -> Tensor:
+        for order in orders:
+            x = x[order]
+
         if not ps:
             return 2.0 * x
 
@@ -735,7 +792,7 @@ def test_compile_variadic_params(n_params: int) -> None:
         return matvec(x, mat) + sum(extra) * x
 
     def fn(rhs: Tensor, *ps: Tensor) -> Tensor:
-        res = implicit_solve(op, rhs, *ps, symmetric=True, maxiter=2)
+        res = implicit_solve(op, rhs, orders, *ps, symmetric=True, maxiter=2)
         return (res.solution**2).sum()
 
     args = (b,) if n_params == 0 else (b, a, *shifts)

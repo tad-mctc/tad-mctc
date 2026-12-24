@@ -425,6 +425,18 @@ def test_cg_bordered_eeq_like() -> None:
 
 
 @pytest.mark.parametrize("name", SOLVERS)
+def test_empty_vector(name: str) -> None:
+    """A system without unknowns is converged, also with a fixed budget."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    a, b = torch.zeros((0, 0), **dd), torch.zeros(0, **dd)
+
+    result = SOLVERS[name](matvec, b, a, maxiter=3, early_exit=False)
+
+    assert result.converged.item()
+    assert result.solution.shape == b.shape
+
+
+@pytest.mark.parametrize("name", SOLVERS)
 def test_singular(name: str) -> None:
     """An inconsistent singular system never reports convergence."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
@@ -439,6 +451,10 @@ def test_singular(name: str) -> None:
         STATUS_NOT_CONVERGED,
         STATUS_STAGNATED,
     )
+
+    if name == "gmres":
+        # never worse than the initial guess
+        assert result.residual <= torch.linalg.vector_norm(b)
 
 
 @pytest.mark.parametrize("name", SOLVERS)

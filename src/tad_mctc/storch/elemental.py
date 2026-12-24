@@ -92,7 +92,7 @@ def safe_divide(
 ) -> Tensor:
     """
     Safe divide operation.
-    Only adds a small value to the denominator where it is zero.
+    Only replaces the denominator by a small value where it is zero.
 
     Parameters
     ----------
@@ -101,8 +101,8 @@ def safe_divide(
     y : Tensor
         Input tensor (denominator).
     eps : Tensor | float | int | None, optional
-        Value added to the denominator. Defaults to `None`, which resolves to
-        `torch.finfo(x.dtype).eps`.
+        Replacement for a denominator of zero. Defaults to `None`, which
+        resolves to `torch.finfo(x.dtype).eps`.
     **kwargs : Any
         Additional arguments of :func:`torch.divide`.
 
@@ -114,9 +114,16 @@ def safe_divide(
     Raises
     ------
     TypeError
-        Value for addition to denominator has wrong type.
+        Value for the replacement of the denominator has wrong type.
     """
     eps = _resolve_eps(x, eps)
+
+    # `torch.where` with a Python scalar converts an integer denominator to
+    # the default dtype, which may be less precise than the numerator.
+    is_integer = not (y.is_floating_point() or y.is_complex())
+    if is_integer and (x.is_floating_point() or x.is_complex()):
+        y = y.to(x.dtype)
+
     y_safe = torch.where(y != 0, y, eps)
     return torch.divide(x, y_safe, **kwargs)
 
@@ -132,8 +139,8 @@ def safe_reciprocal(
     x : Tensor
         Input tensor (denominator).
     eps : Tensor | float | int | None, optional
-        Value added to the denominator. Defaults to `None`, which resolves to
-        `torch.finfo(x.dtype).eps`.
+        Replacement for a denominator of zero. Defaults to `None`, which
+        resolves to `torch.finfo(x.dtype).eps`.
     **kwargs : Any
         Additional arguments of :func:`torch.reciprocal`.
 
@@ -145,7 +152,7 @@ def safe_reciprocal(
     Raises
     ------
     TypeError
-        Value for addition to denominator has wrong type.
+        Value for the replacement of the denominator has wrong type.
     """
     eps = _resolve_eps(x, eps)
     x_safe = torch.where(x != 0, x, eps)
@@ -293,7 +300,7 @@ def safe_sqrt(x: Tensor, *, eps: Tensor | float | int | None = None) -> Tensor:
     Returns
     -------
     Tensor
-        Quotient of the input tensors.
+        Square root of the input tensor, clamped from below by ``eps``.
 
     Raises
     ------

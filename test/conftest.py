@@ -20,6 +20,8 @@ Setup for pytest.
 
 from __future__ import annotations
 
+from collections.abc import Generator
+
 import pytest
 import torch
 
@@ -97,6 +99,18 @@ def pytest_runtest_setup(item: pytest.Function) -> None:
                 "Optional `triton` dependency not installed "
                 "(`pip install tad_mctc[triton]`)."
             )
+
+
+@pytest.fixture(name="restore_torch_state")
+def fixture_restore_torch_state() -> Generator[None, None, None]:
+    """Restore thread count and deterministic-algorithm flag after a test."""
+    threads = torch.get_num_threads()
+    det = torch.are_deterministic_algorithms_enabled()
+    try:
+        yield
+    finally:
+        torch.set_num_threads(threads)
+        torch.use_deterministic_algorithms(det)
 
 
 @pytest.fixture(autouse=True)

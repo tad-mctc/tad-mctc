@@ -437,14 +437,23 @@ def test_vmap_result_and_gradient() -> None:
 
 
 def test_preconditioned_derivatives() -> None:
-    """The derivative solves use the preconditioner as well."""
+    """
+    The derivative solves use the preconditioner as well, here with the matrix
+    inside of a container.
+    """
     inputs = _inputs()
+
+    def product(x: Tensor, params: tuple[Tensor]) -> Tensor:
+        return matvec(x, params[0])
+
+    def precondition(r: Tensor, params: tuple[Tensor]) -> Tensor:
+        return jacobi(r, params[0])
 
     def solver(
         a: Tensor, b: Tensor, c: Tensor, d: Tensor
     ) -> tuple[Tensor, Tensor]:
         result = constrained_solve(
-            matvec, b, c, d, a, preconditioner=jacobi, rtol=1e-13
+            product, b, c, d, (a,), preconditioner=precondition, rtol=1e-13
         )
         return result.solution, result.multiplier
 

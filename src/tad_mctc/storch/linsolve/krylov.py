@@ -79,12 +79,11 @@ from ._common import (
     convergence_target,
     exit_early,
     finalize,
+    guarded_divide,
     require_real,
     require_real_params,
-    safe_divide,
     vdot,
     vnorm,
-    within_target,
 )
 from .result import LinearSolveResult
 
@@ -222,6 +221,8 @@ def cg(
     p = z
     rz = vdot(r, z, vdims)
 
+    # Only systems with a finite target iterate. Hence, a norm that satisfies
+    # `norm <= target` in the loop is finite, too.
     norm = vnorm(r, vdims)
     active = torch.isfinite(norm) & torch.isfinite(target) & (norm > target)
     checking = torch.zeros_like(active)
@@ -261,7 +262,7 @@ def cg(
             breakdown = breakdown | (active & bad)
             update = active & ~bad
 
-            alpha = safe_divide(rz, pap)
+            alpha = guarded_divide(rz, pap)
             x = torch.where(update, x + alpha * p, x)
             r = torch.where(update, r - alpha * ap, r)
             iterations = iterations + update.to(torch.int64)
@@ -271,7 +272,7 @@ def cg(
             # the target; restart if it still decreases, else mark stagnated.
             true_residual = rhs - ap
             true_norm = vnorm(true_residual, vdims)
-            failed = checking & ~within_target(true_norm, target)
+            failed = checking & ~(true_norm <= target)
             stagnated = failed & ~(true_norm < checked)
             restart = failed & ~stagnated
             norm = torch.where(checking, true_norm, norm)
@@ -286,7 +287,7 @@ def cg(
         z = precondition(r)
         rz_new = vdot(r, z, vdims)
         if any_active:
-            beta = safe_divide(rz_new, rz)
+            beta = guarded_divide(rz_new, rz)
             if any_checking:
                 p = torch.where(
                     update, z + beta * p, torch.where(restart, z, p)
@@ -296,12 +297,15 @@ def cg(
                 p = torch.where(update, z + beta * p, p)
                 rz = torch.where(update, rz_new, rz)
 
+            # Norm of the recursive residual, which the next trip replaces by
+            # that of the true one if it met the target.
             r_norm = vnorm(r, vdims)
-            r_finite = torch.isfinite(r_norm)
-            norm = torch.where(update & ~r_finite, r_norm, norm)
-            met = within_target(r_norm, target)
+            norm = torch.where(update, r_norm, norm)
+            met = r_norm <= target
             checking = update & met
-            still_active = update & ~met & r_finite
+
+            # A system with a NaN or infinite residual stops.
+            still_active = update & ~met & (r_norm < math.inf)
             active = still_active | restart if any_checking else still_active
         else:
             p = torch.where(restart, z, p)
@@ -317,6 +321,45 @@ def cg(
     return finalize(
         x, residual, target, iterations, breakdown, vdims, stagnation
     )
+
+
+def _orthogonalize(
+    w: Tensor, basis: list[Tensor], vdims: int
+) -> tuple[Tensor, list[Tensor]]:
+    """
+    Remove the components of ``w`` along the vectors of an orthonormal basis.
+
+    Classical Gram-Schmidt with one reorthogonalization, which only needs
+    matrix products with all basis vectors at once.
+
+    Parameters
+    ----------
+    w : Tensor
+        Vectors to orthogonalize.
+    basis : list[Tensor]
+        Orthonormal vectors, each of the shape of ``w``.
+    vdims : int
+        Number of trailing dimensions forming the vector.
+
+    Returns
+    -------
+    tuple[Tensor, list[Tensor]]
+        The remainder of ``w``, and its inner products with the basis vectors
+        (with the vector dimensions of size one).
+    """
+    # The basis vectors are the rows of `q`, shape: (..., k, n)
+    q = torch.stack(basis, dim=-vdims - 1).flatten(-vdims)
+    v = w.flatten(-vdims).unsqueeze(-1)
+
+    first = q @ v
+    v = v - q.mT @ first
+
+    # Reorthogonalize (second pass).
+    second = q @ v
+    v = v - q.mT @ second
+
+    projections = (first + second).unflatten(-1, (1,) * vdims)
+    return v.reshape(w.shape), list(projections.unbind(-vdims - 1))
 
 
 def gmres(
@@ -337,8 +380,8 @@ def gmres(
 
     The operator may be nonsymmetric or indefinite. Each iteration applies
     the operator once and orthogonalizes against the current Krylov basis
-    (modified Gram-Schmidt with one reorthogonalization), so the cost and
-    memory grow with ``restart``. The residual norm never increases. A
+    (Gram-Schmidt with one reorthogonalization), so the cost and memory grow
+    with ``restart``. The residual norm never increases. A
     system whose true residual does not decrease over a full restart cycle
     stops and is reported as :data:`~tad_mctc.storch.linsolve.STATUS_STAGNATED`
     (e.g. a singular operator, or a tolerance below the attainable
@@ -412,12 +455,13 @@ def gmres(
     tiny = torch.finfo(rhs.dtype).tiny
 
     active = torch.isfinite(norm) & torch.isfinite(target) & (norm > target)
-    breakdown = torch.zeros_like(active)
     stagnation = torch.zeros_like(active)
     iterations = torch.zeros_like(active, dtype=torch.int64)
 
     should_exit_early = exit_early(active, early_exit)
-    remaining = maxiter
+
+    # An empty vector has no Krylov space.
+    remaining = maxiter if size > 0 else 0
     while remaining > 0:
         if should_exit_early and not host_any(active):
             break
@@ -427,7 +471,7 @@ def gmres(
 
         # Arnoldi process on A M with Givens rotations; `g` holds the
         # rotated right-hand side, whose last entry is the residual norm.
-        basis = [safe_divide(residual, norm)]
+        basis = [guarded_divide(residual, norm)]
         columns: list[list[Tensor]] = []
         cosines: list[Tensor] = []
         sines: list[Tensor] = []
@@ -440,21 +484,10 @@ def gmres(
                 break
 
             w = matvec(precondition(basis[j]), *params)
-            h: list[Tensor] = []
-            for i in range(j + 1):
-                projection = vdot(w, basis[i], vdims)
-                h.append(projection)
-                w = w - projection * basis[i]
-
-            # Reorthogonalize (second modified Gram-Schmidt pass).
-            for i in range(j + 1):
-                projection = vdot(w, basis[i], vdims)
-                h[i] = h[i] + projection
-                w = w - projection * basis[i]
-
+            w, h = _orthogonalize(w, basis, vdims)
             h.append(vnorm(w, vdims))
             if j + 1 < steps:
-                basis.append(safe_divide(w, h[j + 1]))
+                basis.append(guarded_divide(w, h[j + 1]))
 
             for i in range(j):
                 h[i], h[i + 1] = (
@@ -462,8 +495,10 @@ def gmres(
                     -sines[i] * h[i] + cosines[i] * h[i + 1],
                 )
             radius = torch.sqrt(h[j] ** 2 + h[j + 1] ** 2)
-            cosine = torch.where(radius > tiny, safe_divide(h[j], radius), 1.0)
-            sine = safe_divide(h[j + 1], radius)
+            cosine = torch.where(
+                radius > tiny, guarded_divide(h[j], radius), 1.0
+            )
+            sine = guarded_divide(h[j + 1], radius)
             cosines.append(cosine)
             sines.append(sine)
             h[j] = radius
@@ -502,15 +537,20 @@ def gmres(
         correction = torch.zeros_like(rhs)
         for j in range(k):
             correction = correction + y[..., j] * basis[j]
-        x = torch.where(active, x + precondition(correction), x)
+        updated = torch.where(active, x + precondition(correction), x)
 
         # restart from the true residual
-        residual = rhs - matvec(x, *params)
+        residual = rhs - matvec(updated, *params)
         new_norm = vnorm(residual, vdims)
         stagnated = active & ~(new_norm < norm) & (new_norm > target)
         stagnation = stagnation | stagnated
         iterations = iterations + torch.where(active, count, 0)
         active = active & ~stagnated & (new_norm > target)
-        norm = new_norm
 
+        # A cycle that did not decrease the residual is discarded.
+        x = torch.where(stagnated, x, updated)
+        norm = torch.where(stagnated, norm, new_norm)
+
+    # GMRES has no breakdown other than the lucky one.
+    breakdown = torch.zeros_like(stagnation)
     return finalize(x, norm, target, iterations, breakdown, vdims, stagnation)

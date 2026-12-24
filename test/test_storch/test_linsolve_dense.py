@@ -128,6 +128,21 @@ def test_value_and_shapes() -> None:
     )
 
 
+@pytest.mark.usefixtures("restore_torch_state")
+@pytest.mark.parametrize("mapped", [False, True])
+def test_large_batch_with_several_threads(mapped: bool) -> None:
+    """
+    Several threads solve a batch of large matrices, also one of `vmap`. The
+    CPU would return wrong pivots for the whole batch (pytorch/pytorch#142815).
+    """
+    a0, _, m = _system(n=160)
+    ref = torch.stack([torch.linalg.solve(a, b) for a, b in zip(a0, m)])
+
+    torch.set_num_threads(4)
+    solve = vmap(dense_solve) if mapped else dense_solve
+    torch.testing.assert_close(solve(a0, m), ref, atol=1e-12, rtol=1e-6)
+
+
 def test_ill_conditioned() -> None:
     """`tanh(Y) = (E + I)^-1 (E - I)` with `E = exp(2Y)`, `|E| ~ 1e7`."""
     gen = torch.Generator(device="cpu").manual_seed(1)
@@ -300,6 +315,7 @@ SHAPES = [
     ((1, 3, 3), (2, 3)),
     ((1, 3, 3), (4, 3, 2)),
     ((2, 1, 3, 3), (4, 3, 1)),
+    ((2, 3, 3), (4, 5, 2, 3, 2)),
     ((2, 1, 3, 3), (3, 3)),
 ]
 

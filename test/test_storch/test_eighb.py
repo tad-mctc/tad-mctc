@@ -360,6 +360,7 @@ def test_eighb_l_inv_batch() -> None:
             assert torch.max(torch.abs(v_calc - v_b)) < 1e-14
 
 
+@pytest.mark.usefixtures("restore_torch_state")
 def test_eighb_general_batch_multithreaded() -> None:
     """
     Batched Cholesky scheme must not use LU factorisation.
@@ -386,14 +387,10 @@ def test_eighb_general_batch_multithreaded() -> None:
         ]
     )
 
-    nthreads = torch.get_num_threads()
     torch.set_num_threads(2)
-    try:
-        w_calc, _ = storch.linalg.eighb(
-            torch.stack(a), torch.stack(b), scheme="chol", is_posdef=True
-        )
-    finally:
-        torch.set_num_threads(nthreads)
+    w_calc, _ = storch.linalg.eighb(
+        torch.stack(a), torch.stack(b), scheme="chol", is_posdef=True
+    )
 
     assert torch.max(torch.abs(w_calc - w_ref)) < 1e-10
 
@@ -424,7 +421,7 @@ def test_eighb_broadening_grad(bmethod: Literal["cond", "lorn"] | None) -> None:
     eighb gradient stability on standard, broadened, eigenvalue problems.
 
     There is no separate test for the standard eigenvalue problem without
-    broadening as this would result in a direct call to torch.symeig which is
+    broadening as this would result in a direct call to torch.linalg.eigh which is
     unnecessary. However, it is important to note that conditional broadening
     technically is never tested, i.e. the lines:
 
@@ -462,7 +459,7 @@ def test_eighb_broadening_grad_batch(bmethod: Literal["cond", "lorn"]) -> None:
     eighb gradient stability on standard, broadened, eigenvalue problems.
 
     There is no separate test for the standard eigenvalue problem without
-    broadening as this would result in a direct call to torch.symeig which is
+    broadening as this would result in a direct call to torch.linalg.eigh which is
     unnecessary. However, it is important to note that conditional broadening
     technically is never tested, i.e. the lines:
 
@@ -610,24 +607,6 @@ def test_eighb_general_grad_batch(scheme: Literal["chol", "lowd"]) -> None:
     ), f"Non-degenerate batch test failed on {scheme}"
 
 
-def test_eig_sort_out_auxiliary() -> None:
-    """Auxiliary eigenvalues (one) are zeroed and moved to the end."""
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-
-    w = torch.tensor([[1.0, 2.0, 3.0], [2.0, 3.0, 4.0]], **dd)
-    v = torch.eye(3, **dd).expand(2, 3, 3).clone()
-
-    w_out, v_out = storch.linalg._eig_sort_out(w, v, ghost=False)
-
-    # only the first system has an auxiliary eigenvalue
-    w_ref = torch.tensor([[2.0, 3.0, 0.0], [2.0, 3.0, 4.0]], **dd)
-    v_ref = v.clone()
-    v_ref[0] = v[0][:, [1, 2, 0]]
-
-    torch.testing.assert_close(w_out, w_ref)
-    torch.testing.assert_close(v_out, v_ref)
-
-
 def test_eighb_aux_false_sort_out_2d_and_vmap() -> None:
     """``eighb(..., aux=False, sort_out=True)`` sorts ghosts on 2D and under ``vmap``."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
@@ -678,6 +657,51 @@ def test_eighb_forward_mode_tensor_factor() -> None:
     fwd = torch.func.jacfwd(f)(a)
     rev = torch.func.jacrev(f)(a)
     torch.testing.assert_close(fwd, rev, atol=1e-8, rtol=1e-8)
+
+    # the results do not depend on the factor
+    def g(x: Tensor) -> Tensor:
+        return storch.linalg.eighb(a, factor=x, aux=False)[0]
+
+    assert (torch.func.jacfwd(g)(factor) == 0).all()
+
+
+def test_eighb_empty() -> None:
+    """Matrices of size zero have no eigenvalues."""
+    a = torch.zeros((2, 0, 0), device=DEVICE, dtype=torch.double)
+
+    w, v = storch.linalg.eighb(a)
+
+    assert w.shape == (2, 0)
+    assert v.shape == a.shape
+
+
+@pytest.mark.parametrize(
+    "dtype, scale",
+    [(torch.double, 1.0), (torch.double, 1e3), (torch.float, 1.0)],
+)
+def test_eighb_degenerate_up_to_rounding(
+    dtype: torch.dtype, scale: float
+) -> None:
+    """Eigenvalues that differ only by rounding are treated as degenerate.
+    The rounding error grows with the eigenvalues and is larger in float32."""
+    dd: DD = {"device": DEVICE, "dtype": dtype}
+
+    q = torch.linalg.qr(_rng((10, 5, 5), dd))[0]
+    w = scale * torch.tensor([-1.0, -1.0, -1.0, 1.0, 1.0], **dd)
+    a = (q * w) @ q.mT
+    s = _symrng((5, 5), dd)
+
+    def f(x: Tensor) -> Tensor:
+        v = storch.linalg.eighb(x)[1][..., :3]
+        return ((v @ v.mT) * s).sum()
+
+    # projector onto the first eigenspace, separated by a gap of 2 * scale
+    p = q[..., :3] @ q[..., :3].mT
+    ref = -0.5 / scale * (p @ s @ (torch.eye(5, **dd) - p))
+    atol = 100 * torch.finfo(dtype).eps / scale
+    torch.testing.assert_close(
+        torch.func.grad(f)(a), ref + ref.mT, atol=atol, rtol=0
+    )
 
 
 @pytest.mark.parametrize("bmethod", ["cond", "lorn"])
@@ -946,7 +970,8 @@ def test_eighb_general_trailing_zero_a_with_nondiag_metric() -> None:
 
     # Unpadded non-diagonal SPD metric coupling rows {4, 5} to {0, 3}
     gen = torch.Generator(device="cpu").manual_seed(0)
-    r = torch.randn((6, 6), generator=gen, dtype=torch.double).to(**dd) * 0.2
+    r = torch.randn((6, 6), generator=gen, dtype=torch.double, device="cpu")
+    r = 0.2 * r.to(**dd)
     b = torch.eye(6, **dd) + r @ r.mT
     l_inv = storch.linalg.inv_cholesky_factor(b, is_posdef=True)
 

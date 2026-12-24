@@ -65,9 +65,10 @@ from ._common import (
     convergence_target,
     exit_early,
     finalize,
+    flatten_params,
+    guarded_divide,
     require_real,
     require_real_params,
-    safe_divide,
     vdot,
     vnorm,
     within_target,
@@ -135,9 +136,9 @@ def _constraint_factors(
     ``(..., m, n)``.
 
     For ``m == 1``, exact scalar reciprocals avoid 1x1 LAPACK Cholesky
-    overhead, PyTorch 2.7 Inductor miscompilations, and ``einsum`` dispatch in
-    the CG loop; for ``m > 1``, inverting the small triangular Cholesky
-    factors once keeps the unrolled loop on plain ``einsum`` matvecs. When
+    overhead, PyTorch 2.7 Inductor miscompilations, and matrix products in the
+    CG loop; for ``m > 1``, inverting the small triangular Cholesky factors
+    once keeps the unrolled loop on plain matrix-vector products. When
     ``precondition`` is ``None``, ``M = I`` so ``mc`` and ``schur_factor``
     alias ``c`` and ``gram_factor``.
     """
@@ -185,6 +186,26 @@ def _constraint_factors(
     )
 
 
+def _dot(row: Tensor, vec: Tensor) -> Tensor:
+    """Product of a single row and a vector, of shape ``(..., 1)``."""
+    return vdot(row, vec, 1)
+
+
+def _product(matrix: Tensor, vec: Tensor) -> Tensor:
+    """Matrix-vector product."""
+    return (matrix @ vec.unsqueeze(-1)).squeeze(-1)
+
+
+def _transposed_product(matrix: Tensor, vec: Tensor) -> Tensor:
+    """Product of the transposed matrix and a vector."""
+    return (matrix.mT @ vec.unsqueeze(-1)).squeeze(-1)
+
+
+def _solve_factor(factor: Tensor, vec: Tensor) -> Tensor:
+    """Solve ``(L L^T) u = v`` using the precomputed ``L^{-1}``."""
+    return _transposed_product(factor, _product(factor, vec))
+
+
 def _projected_cg_core(
     matvec: Operator,
     rhs: Tensor,
@@ -204,6 +225,10 @@ def _projected_cg_core(
     Core projected preconditioned CG loop on pre-validated, batch-aligned
     tensors. Returns ``(result, constraint_residual)`` so
     :func:`constrained_solve` does not recompute ``||C x - d||``.
+
+    The method is that of Gould, Hribar and Nocedal (SIAM J. Sci. Comput. 23,
+    1376 (2001)), with their residual update. The iterates stay feasible, and
+    each iteration applies the operator once.
     """
     m, n = constraint.shape[-2], constraint.shape[-1]
     if maxiter is None:
@@ -222,44 +247,15 @@ def _projected_cg_core(
     )
     c_abs = c.abs()
 
+    # `times(c, x)` is `C x`, `times_t(c, mu)` is `C^T mu`.
+    times: Callable[[Tensor, Tensor], Tensor] = _product
+    times_t: Callable[[Tensor, Tensor], Tensor] = _transposed_product
+    solve_factor: Callable[[Tensor, Tensor], Tensor] = _solve_factor
     if m == 1:
-        c_vec = c.squeeze(-2)
-        c_abs_vec = c_abs.squeeze(-2)
-        mc_vec = mc.squeeze(-2)
-
-        def times_c(x_vec: Tensor) -> Tensor:
-            return vdot(c_vec, x_vec, 1)
-
-        def times_c_abs(x_vec: Tensor) -> Tensor:
-            return vdot(c_abs_vec, x_vec, 1)
-
-        def times_ct(mu_vec: Tensor) -> Tensor:
-            return c_vec * mu_vec
-
-        def times_mct(mu_vec: Tensor) -> Tensor:
-            return mc_vec * mu_vec
-
-        def solve_factor(factor: Tensor, v: Tensor) -> Tensor:
-            return factor * v
-
-    else:
-
-        def times_c(x_vec: Tensor) -> Tensor:
-            return torch.einsum("...kn,...n->...k", c, x_vec)
-
-        def times_c_abs(x_vec: Tensor) -> Tensor:
-            return torch.einsum("...kn,...n->...k", c_abs, x_vec)
-
-        def times_ct(mu_vec: Tensor) -> Tensor:
-            return torch.einsum("...kn,...k->...n", c, mu_vec)
-
-        def times_mct(mu_vec: Tensor) -> Tensor:
-            return torch.einsum("...kn,...k->...n", mc, mu_vec)
-
-        def solve_factor(factor: Tensor, v: Tensor) -> Tensor:
-            """Solve ``(L L^T) u = v`` using precomputed ``L^{-1}``."""
-            y = torch.einsum("...ij,...j->...i", factor, v)
-            return torch.einsum("...ji,...j->...i", factor, y)
+        # A single constraint, such as a total charge, needs no matrix
+        # products, which would make up a fifth of the time of a small system.
+        c, c_abs, mc = c.squeeze(-2), c_abs.squeeze(-2), mc.squeeze(-2)
+        times, times_t, solve_factor = _dot, torch.mul, torch.mul
 
     roundoff_factor = EPS_MULTIPLIER * torch.finfo(b.dtype).eps
     stat_base = convergence_target(b, rtol, atol, 1)
@@ -272,7 +268,7 @@ def _projected_cg_core(
             if residual_scale is None
             else vnorm(residual_scale(x_abs, *params), 1)
         )
-        cons_t = cons_base + roundoff_factor * vnorm(times_c_abs(x_abs), 1)
+        cons_t = cons_base + roundoff_factor * vnorm(times(c_abs, x_abs), 1)
         return scale_norm, cons_t
 
     def stat_target_for(
@@ -292,8 +288,8 @@ def _projected_cg_core(
         # Reuse `z = M r` across the multiplier update and re-orthogonalized
         # projection so each iteration applies `preconditioner` only once.
         z = r_vec if precondition is None else precondition(r_vec)
-        lam = solve_factor(schur_factor, times_c(z))
-        r_new = r_vec - times_ct(lam)
+        lam = solve_factor(schur_factor, times(c, z))
+        r_new = r_vec - times_t(c, lam)
         mu_new = mu_vec - lam
         if mask is not None:
             r_new = torch.where(mask, r_new, r_vec)
@@ -302,24 +298,24 @@ def _projected_cg_core(
         if precondition is None:
             z_new = r_new
         else:
-            z_new = z - times_mct(lam)
+            z_new = z - times_t(mc, lam)
             if mask is not None:
                 z_new = torch.where(mask, z_new, z)
 
-        g_vec = z_new - times_mct(solve_factor(schur_factor, times_c(z_new)))
-        return r_new, mu_new, g_vec
+        lam_new = solve_factor(schur_factor, times(c, z_new))
+        return r_new, mu_new, z_new - times_t(mc, lam_new)
 
     # Feasible start: the minimum-norm correction onto C x = d.
     x = torch.zeros_like(b) if x0 is None else x0
     mu = torch.zeros_like(d)
-    x = x + times_ct(solve_factor(gram_factor, d - times_c(x)))
+    x = x + times_t(c, solve_factor(gram_factor, d - times(c, x)))
 
     ax0 = matvec(x, *params)
     check_image(ax0, b)
     r = ax0 - b
     r, mu, g = project_step(r, mu)
 
-    ctmu = times_ct(mu)
+    ctmu = times_t(c, mu)
     ctmu_norm = vnorm(ctmu, 1)
     last_scale, cons_target = x_scale_and_cons_target(x)
     stat_target = stat_target_for(ax0, ctmu_norm, last_scale)
@@ -327,7 +323,7 @@ def _projected_cg_core(
     rg = vdot(r, g, 1)
 
     stat_norm = vnorm(r, 1)
-    cons_norm = vnorm(times_c(x) - d, 1)
+    cons_norm = vnorm(times(c, x) - d, 1)
     initial_ok = within_target(stat_norm, stat_target) & within_target(
         cons_norm, cons_target
     )
@@ -373,7 +369,7 @@ def _projected_cg_core(
             breakdown = breakdown | (active & bad)
             update = active & ~bad
 
-            alpha = safe_divide(rg, pap)
+            alpha = guarded_divide(rg, pap)
             x = torch.where(update, x + alpha * p, x)
             r = torch.where(update, r + alpha * avec, r)
             iterations = iterations + update.to(torch.int64)
@@ -381,7 +377,7 @@ def _projected_cg_core(
             # `x` does not change for the rest of the trip, so compute its
             # `residual_scale` norm, constraint residual, and target once.
             last_scale, cons_target = x_scale_and_cons_target(x)
-            cons_norm = vnorm(times_c(x) - d, 1)
+            cons_norm = vnorm(times(c, x) - d, 1)
 
         cons_ok = within_target(cons_norm, cons_target)
 
@@ -418,10 +414,10 @@ def _projected_cg_core(
         r, mu, g = project_step(r, mu, moved)
 
         rg_new = vdot(r, g, 1)
-        ctmu = times_ct(mu)
+        ctmu = times_t(c, mu)
         ctmu_norm = vnorm(ctmu, 1)
         if any_active:
-            beta = safe_divide(rg_new, rg)
+            beta = guarded_divide(rg_new, rg)
             if any_checking:
                 p = torch.where(
                     update, -g + beta * p, torch.where(restart, -g, p)
@@ -592,7 +588,8 @@ def constrained_solve(
     *params : Any
         Additional arguments of ``matvec`` and ``preconditioner``; the
         derivatives with respect to their floating point tensors are
-        exact.
+        exact (also in containers, see
+        :func:`~tad_mctc.storch.linsolve.implicit_solve`).
     preconditioner : Callable[..., Tensor] | None, optional
         Symmetric positive definite approximation of :math:`A^{-1}`,
         ``preconditioner(r, *params)`` for ``r`` of shape ``(..., n)``.
@@ -672,6 +669,7 @@ def constrained_solve(
     0.6667
     """
     m, n = _validate_constrained_inputs(rhs, constraint, value, x0, params)
+    leaves, unflatten = flatten_params((constraint, *params))
 
     options = SolveOptions(rtol, atol, maxiter, vdims=1, early_exit=early_exit)
     derivative_options = options.for_derivative(
@@ -689,8 +687,8 @@ def constrained_solve(
 
     def kkt(v: Tensor, c: Tensor, *args: Any) -> Tensor:
         x, mu = v[..., :n], v[..., n:]
-        ax = matvec(x, *args) + torch.einsum("...kn,...k->...n", c, mu)
-        return torch.cat((ax, torch.einsum("...kn,...n->...k", c, x)), -1)
+        ax = matvec(x, *args) + _transposed_product(c, mu)
+        return torch.cat((ax, _product(c, x)), -1)
 
     solver = _ProjectedCGSolver(
         matvec, preconditioner, residual_scale, m, _align_constraint
@@ -703,9 +701,10 @@ def constrained_solve(
         options=options,
         derivative_options=derivative_options,
         compile_name="constrained_solve",
+        unflatten=unflatten,
     )
     result, constraint_residual = system.solve_with(
-        solver.solve_with_residual, bordered, (constraint, *params), x0=x0
+        solver.solve_with_residual, bordered, leaves, x0=x0
     )
 
     return ConstrainedSolveResult(
