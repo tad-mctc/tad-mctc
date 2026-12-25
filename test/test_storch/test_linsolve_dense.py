@@ -29,10 +29,13 @@ import pytest
 import torch
 from torch.func import jacfwd, jacrev, jvp, vmap
 
-from tad_mctc._version import __tversion__
 from tad_mctc.exceptions import DtypeError
 from tad_mctc.storch.linsolve import dense_solve
-from tad_mctc.storch.linsolve.dense import _DenseSolve
+from tad_mctc.storch.linsolve.dense import (
+    Method,
+    _DenseSolve,
+    _lu_factor_each,
+)
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
@@ -143,6 +146,29 @@ def test_large_batch_with_several_threads(mapped: bool) -> None:
     torch.testing.assert_close(solve(a0, m), ref, atol=1e-12, rtol=1e-6)
 
 
+@requires_compile
+@pytest.mark.usefixtures("restore_torch_state", "reset_dynamo")
+@pytest.mark.parametrize("mapped", [False, True])
+def test_compile_large_batch_with_several_threads(mapped: bool) -> None:
+    """The same in compiled code, where `vmap` hides the batch, too."""
+    a0, _, m = _system(n=160)
+    ref = torch.stack([torch.linalg.solve(a, b) for a, b in zip(a0, m)])
+
+    torch.set_num_threads(4)
+    solve = _compile(vmap(dense_solve) if mapped else dense_solve)
+    torch.testing.assert_close(solve(a0, m), ref, atol=1e-12, rtol=1e-6)
+
+
+@pytest.mark.parametrize("batch", [(), (1,), (2, 3)])
+def test_lu_operator(batch: tuple[int, ...]) -> None:
+    """Checks of PyTorch for operators, e.g. that compiled code knows the
+    memory layout of the factors."""
+    a0, _, _ = _system(n=5)
+    a = a0[0].expand(*batch, 5, 5).mT
+    results = torch.library.opcheck(_lu_factor_each, (a, True))
+    assert set(results.values()) == {"SUCCESS"}
+
+
 def test_ill_conditioned() -> None:
     """`tanh(Y) = (E + I)^-1 (E - I)` with `E = exp(2Y)`, `|E| ~ 1e7`."""
     gen = torch.Generator(device="cpu").manual_seed(1)
@@ -219,9 +245,6 @@ def test_compile_backward() -> None:
 
 
 @requires_compile
-@pytest.mark.skipif(
-    __tversion__ < (2, 11, 0), reason="jacrev under compile needs >= 2.11"
-)
 def test_compile_jacrev() -> None:
     a0, c, m = _system(n=3)
     t = torch.tensor(0.1, **DD)
@@ -231,17 +254,96 @@ def test_compile_jacrev() -> None:
 
 
 @requires_compile
-def test_compile_hessian_raises() -> None:
-    """Only first derivatives are supported under `torch.compile`."""
-    a0, c, m = _system(n=3)
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize(
+    "method, modes",
+    [
+        ("lu", "f"),
+        ("lu", "rf"),
+        ("lu", "rrr"),
+        ("cholesky", "f"),
+        ("cholesky", "rr"),
+    ],
+)
+def test_compile_nested_derivatives(method: Method, modes: str) -> None:
+    """Transforms inside of compiled code are exact to every order."""
+    a0, c, m = _system(n=3, symmetric=True)
+    args = (torch.tensor(0.1, **DD), a0[0], c[0], m[0])
+
+    def solve(a: Tensor, b: Tensor) -> Tensor:
+        return dense_solve(a, b, method=method)
+
+    got = _compile(_nest(_f(solve, False), modes))(*args)
+    ref = _nest(_f(_inv, False), modes)(*args)
+    torch.testing.assert_close(got, ref, atol=0, rtol=1e-10)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize(
+    "method, modes", [("lu", "rr"), ("lu", "f"), ("cholesky", "f")]
+)
+def test_compile_vmap(method: Method, modes: str) -> None:
+    """Derivatives of a mapped solution inside of compiled code."""
+    a0, c, m = _system(n=3, symmetric=True)
     t = torch.tensor(0.1, **DD)
-    hessian = _compile(jacrev(jacrev(_f(dense_solve, False))))
-    with pytest.raises(Exception, match="Nested derivatives|NotImplemented"):
-        hessian(t, a0[0], c[0], m[0])
+
+    def solve(a: Tensor, b: Tensor) -> Tensor:
+        return dense_solve(a, b, method=method)
+
+    mapped = vmap(_nest(_f(solve, False), modes), in_dims=(None, 0, 0, 0))
+    ref = vmap(_nest(_f(_inv, False), modes), in_dims=(None, 0, 0, 0))
+    torch.testing.assert_close(
+        _compile(mapped)(t, a0, c, m), ref(t, a0, c, m), atol=0, rtol=1e-10
+    )
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_compile_backward_through_gradient() -> None:
+    """A backward pass through a compiled gradient is a second derivative."""
+    a0, c, m = _system(n=3)
+    t = torch.tensor(0.1, **DD, requires_grad=True)
+    gradient = _compile(jacrev(_f(dense_solve, False)))
+    (got,) = torch.autograd.grad(gradient(t, a0[0], c[0], m[0]), t)
+    ref = _nest(_f(_inv, False), "rr")(t.detach(), a0[0], c[0], m[0])
+    torch.testing.assert_close(got, ref, atol=0, rtol=1e-10)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_series(transpose: bool) -> None:
+    """The series for compiled code, also that of the transposed system."""
+    a0, c, m = _system()
+    args = (torch.tensor(0.0, **DD), a0[0], c[0], m[0])
+    factor, pivots = torch.linalg.lu_factor(a0[0])
+
+    def solve(a: Tensor, b: Tensor) -> Tensor:
+        return _DenseSolve.series(2, a, b, factor, pivots, transpose)
+
+    def solve_ref(a: Tensor, b: Tensor) -> Tensor:
+        return _inv(a.mT if transpose else a, b)
+
+    got = _nest(_f(solve, False), "rr")(*args)
+    ref = _nest(_f(solve_ref, False), "rr")(*args)
+    torch.testing.assert_close(got, ref, atol=0, rtol=1e-10)
 
 
 def _cholesky(a: Tensor, b: Tensor) -> Tensor:
     return dense_solve(a, b, method="cholesky")
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_compile_cholesky_gradient_is_symmetric() -> None:
+    """Only symmetric perturbations of `A` count in compiled code, too."""
+    a0, _, m = _system(n=3, symmetric=True)
+
+    def total(a: Tensor) -> Tensor:
+        return _cholesky(a, m[0]).sum()
+
+    got = _compile(jacrev(total))(a0[0])
+    torch.testing.assert_close(got, jacrev(total)(a0[0]), atol=0, rtol=1e-10)
+    torch.testing.assert_close(got, got.mT, atol=0, rtol=1e-10)
 
 
 @pytest.mark.parametrize("vector", [False, True])
@@ -290,10 +392,38 @@ def test_cholesky_value() -> None:
     assert torch.equal(_cholesky(a0, m), ref)
 
 
-def test_cholesky_not_positive_definite() -> None:
-    a = torch.diag(torch.tensor([1.0, -1.0], **DD))
+@pytest.mark.parametrize("n", [3, 160])
+@pytest.mark.parametrize("method", ["lu", "cholesky"])
+@pytest.mark.parametrize("mapped", [False, True])
+def test_without_check_of_errors(n: int, method: Method, mapped: bool) -> None:
+    """A singular matrix only invalidates its own solution."""
+    a0, _, m = _system(n=n, symmetric=True)
+    a = a0.clone()
+    a[1] = 0.0
+
+    def solve(a: Tensor, b: Tensor) -> Tensor:
+        return dense_solve(a, b, method=method, check_errors=False)
+
     with pytest.raises(RuntimeError):
-        _cholesky(a, torch.ones(2, **DD))
+        dense_solve(a, m, method=method)
+
+    x = (vmap(solve) if mapped else solve)(a, m)
+    assert not x[1].isfinite().any()
+    ref = torch.linalg.solve(a0[[0]], m[[0]])
+    torch.testing.assert_close(x[[0]], ref, atol=1e-12, rtol=1e-10)
+    ref = torch.linalg.solve(a0[[2]], m[[2]])
+    torch.testing.assert_close(x[[2]], ref, atol=1e-12, rtol=1e-10)
+
+
+def test_cholesky_not_positive_definite() -> None:
+    """The incomplete factor of an indefinite matrix is not used."""
+    a = torch.diag(torch.tensor([1.0, -1.0, 2.0], **DD))
+    b = torch.ones(3, **DD)
+    with pytest.raises(RuntimeError):
+        _cholesky(a, b)
+
+    x = dense_solve(a, b, method="cholesky", check_errors=False)
+    assert x.isnan().all()
 
 
 def test_unknown_method() -> None:
@@ -365,17 +495,6 @@ def test_rejects_non_real(dtype: torch.dtype) -> None:
         dense_solve(a, torch.ones(2, **DD))
     with pytest.raises(DtypeError, match="right-hand side"):
         dense_solve(torch.eye(2, **DD), torch.ones(2, dtype=dtype))
-
-
-@requires_compile
-def test_compile_forward_mode_raises() -> None:
-    a0, c, m = _system(n=3)
-    t = torch.tensor(0.1, **DD)
-    compiled = _compile(jacfwd(_f(dense_solve, False)))
-    with pytest.raises(
-        Exception, match="Forward-mode derivatives|NotImplementedError"
-    ):
-        compiled(t, a0[0], c[0], m[0])
 
 
 @pytest.mark.parametrize("method", ["lu", "cholesky"])

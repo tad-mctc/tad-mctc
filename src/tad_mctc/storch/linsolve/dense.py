@@ -34,15 +34,18 @@ solution and the solutions of all derivative systems,
 - reverse: ``A^T lambda = x_bar``, ``A_bar = -lambda x^T``, ``B_bar = lambda``
 - forward: ``A x_dot = B_dot - A_dot x``
 
-come from ``torch.linalg.lu_solve`` (``torch.cholesky_solve``) with these
-(detached) factors, inside one ``torch.autograd.Function`` that applies
-itself recursively. PyTorch never differentiates the factorization or the
-triangular solves. For Cholesky, this replaces PyTorch's Cholesky backward,
-which dominates the cost of derivatives of large SPD solves.
+come from ``torch.linalg.lu_solve`` (two ``torch.linalg.solve_triangular`` for
+Cholesky) with these (detached) factors, inside one ``torch.autograd.Function``
+that applies itself recursively. PyTorch never differentiates the factorization.
+For Cholesky, this replaces PyTorch's Cholesky backward, which dominates the
+cost of derivatives of large SPD solves.
+
+Transforms inside ``torch.compile`` ignore the rules of such a Function. They
+differentiate the Neumann series of the solution instead, which consists of the
+same solves.
 
 On the CPU, matrices with more than 128 rows are factorized one by one: with
-several threads, PyTorch returns wrong LU factors for a batch of them. This
-does not cover ``vmap`` inside ``torch.compile``.
+several threads, PyTorch returns wrong LU factors for a batch of them.
 """
 
 from __future__ import annotations
@@ -67,45 +70,74 @@ _MAX_BATCHED_LU = 128
 """Largest matrices of which the CPU factorizes a batch at once."""
 
 
-class _LUFactor(CustomFunction):
+def _lu_factor_batch(a: Tensor, check_errors: bool) -> tuple[Tensor, Tensor]:
+    """LU factors and pivots of ``(..., n, n)``, the whole batch at once."""
+    if check_errors:
+        factor, pivots = torch.linalg.lu_factor(a)
+    else:
+        factor, pivots, _ = torch.linalg.lu_factor_ex(a)
+    return factor, pivots
+
+
+# Compiled code ignores the `vmap` rule of a `torch.autograd.Function`, but not
+# the one of an operator.
+@torch.library.custom_op(
+    "tad_mctc::lu_factor",
+    mutates_args=(),
+    schema="(Tensor a, bool check_errors) -> (Tensor, Tensor)",
+)
+def _lu_factor_each(a: Tensor, check_errors: bool) -> tuple[Tensor, Tensor]:
     """
     LU factors and pivots of ``(..., n, n)``, one matrix at a time.
 
     With several threads, the CPU returns wrong pivots or hangs for a batch of
     matrices with 150 or more rows (pytorch/pytorch#142815, PyTorch 2.7 to
     2.14). The ``vmap`` rule is needed because a dimension that ``vmap`` hides
-    belongs to the batch, too. Compiled code does not use the rule, i.e., it
-    still has the problem in a ``vmap`` over the matrices.
+    belongs to the batch, too.
     """
-
-    compile_name = "dense_solve"
-
-    @staticmethod
-    def forward(a: Tensor) -> tuple[Tensor, Tensor]:
-        batch = a.shape[:-2]
-        if math.prod(batch) < 2:
-            factor, pivots = torch.linalg.lu_factor(a)
-            return factor, pivots
-
-        factors, pivots = zip(*map(torch.linalg.lu_factor, a.flatten(0, -3)))
-        return (
-            torch.stack(factors).unflatten(0, batch),
-            torch.stack(pivots).unflatten(0, batch),
+    batch = a.shape[:-2]
+    if math.prod(batch) < 2:
+        factor, pivots = _lu_factor_batch(a, check_errors)
+    else:
+        single = [
+            _lu_factor_batch(mat, check_errors) for mat in a.flatten(0, -3)
+        ]
+        factor, pivots = (
+            torch.stack(tensors).unflatten(0, batch) for tensors in zip(*single)
         )
 
-    @staticmethod
-    def vmap(
-        info: Any, in_dims: tuple[int], a: Tensor
-    ) -> tuple[tuple[Tensor, Tensor], tuple[int, int]]:
-        del info
-        return _LUFactor.apply(a.movedim(in_dims[0], 0)), (0, 0)
+    # Compiled code relies on the memory layout of the fake tensors below.
+    return factor.contiguous(), pivots
 
 
-def _lu_factor(a: Tensor) -> tuple[Tensor, Tensor]:
+@_lu_factor_each.register_fake
+def _(a: Tensor, check_errors: bool) -> tuple[Tensor, Tensor]:
+    del check_errors
+    return a.new_empty(a.shape), a.new_empty(a.shape[:-1], dtype=torch.int32)
+
+
+@_lu_factor_each.register_vmap
+def _(
+    info: Any, in_dims: tuple[int, None], a: Tensor, check_errors: bool
+) -> tuple[tuple[Tensor, Tensor], tuple[int, int]]:
+    del info
+    return _lu_factor_each(a.movedim(in_dims[0], 0), check_errors), (0, 0)
+
+
+def _lu_factor(a: Tensor, check_errors: bool) -> tuple[Tensor, Tensor]:
     """LU factors and pivots of ``(..., n, n)``."""
     if a.device.type == "cpu" and a.shape[-1] > _MAX_BATCHED_LU:
-        return _LUFactor.apply(a)
-    return torch.linalg.lu_factor(a)
+        return _lu_factor_each(a, check_errors)
+    return _lu_factor_batch(a, check_errors)
+
+
+def _cholesky(a: Tensor, check_errors: bool) -> Tensor:
+    """Cholesky factors of ``(..., n, n)``."""
+    if check_errors:
+        return torch.linalg.cholesky(a)
+
+    factor, info = torch.linalg.cholesky_ex(a)
+    return torch.where(info[..., None, None] == 0, factor, torch.nan)
 
 
 def _solve(
@@ -114,10 +146,15 @@ def _solve(
     # The factors must be contiguous: `lu_solve` is wrong for factors with a
     # non-standard stride on a size-1 batch dimension, which `vmap` produces
     # (PyTorch 2.7-2.14).
+    factor = factor.contiguous()
     if pivots is None:
-        return torch.cholesky_solve(b, factor.contiguous())
+        # `cholesky_solve` is slower for a single right-hand side, and PyTorch
+        # cannot compile its forward mode under `vmap`.
+        y = torch.linalg.solve_triangular(factor, b, upper=False)
+        return torch.linalg.solve_triangular(factor.mT, y, upper=True)
+
     return torch.linalg.lu_solve(
-        factor.contiguous(), pivots.contiguous(), b, adjoint=transpose
+        factor, pivots.contiguous(), b, adjoint=transpose
     )
 
 
@@ -163,6 +200,31 @@ class _DenseSolve(CustomFunction):
         transpose: bool,
     ) -> Tensor:
         return _solve(factor, pivots, b, transpose)
+
+    @staticmethod
+    def series(
+        order: int,
+        a: Tensor,
+        b: Tensor,
+        factor: Tensor,
+        pivots: Tensor | None,
+        transpose: bool,
+    ) -> Tensor:
+        # `A + dA` with the constant `A` of the factors and a tracked `dA` that
+        # is zero: `X = A^-1 (B - dA X)`, where every step adds one order.
+        delta = a - a.detach()
+        if pivots is None:
+            # Symmetric matrix: only symmetric perturbations. This is `_sym`
+            # without the scalar factor, which PyTorch cannot compile in
+            # forward mode under `vmap`.
+            delta = torch.stack((delta, delta.mT)).mean(0)
+        elif transpose:
+            delta = delta.mT
+
+        x = _solve(factor, pivots, b, transpose)
+        for _ in range(order):
+            x = _solve(factor, pivots, b - delta @ x, transpose)
+        return x
 
     @staticmethod
     def setup_context(ctx: Any, inputs: Any, output: Tensor) -> None:
@@ -238,19 +300,21 @@ class _DenseSolve(CustomFunction):
         return _DenseSolve.apply(a, b, factor, pivots, transpose), 0
 
 
-def dense_solve(a: Tensor, b: Tensor, method: Method = "lu") -> Tensor:
+def dense_solve(
+    a: Tensor, b: Tensor, method: Method = "lu", check_errors: bool = True
+) -> Tensor:
     """
     Solve ``A X = B`` by LU or Cholesky with exact derivatives of every order.
 
     Drop-in replacement for ``torch.linalg.solve`` (same shape rules) for
     code that is differentiated more than once in forward mode or under
     ``vmap``. The matrix is factorized once; all derivatives reuse the
-    factors. Like ``torch.linalg.solve`` and ``torch.linalg.cholesky``, it
-    raises for exactly singular (LU) or not positive definite (Cholesky)
-    matrices in eager mode. Only real floating point tensors are supported.
+    factors. Only real floating point tensors are supported.
 
-    Under ``torch.compile``, only first derivatives in reverse mode are
-    supported (see :func:`~tad_mctc.storch.linsolve.implicit_solve`).
+    The derivatives are also exact inside of ``torch.compile``, for every
+    nesting that PyTorch can compile. Derivatives of an already compiled
+    function of second or higher order raise, as usual, or are wrong with the
+    debugging backend ``"eager"``.
 
     Parameters
     ----------
@@ -266,6 +330,12 @@ def dense_solve(a: Tensor, b: Tensor, method: Method = "lu") -> Tensor:
         Its derivatives treat ``A`` as symmetric, i.e., only the symmetric
         part of a perturbation of ``A`` contributes, as for
         ``torch.linalg.cholesky``. Defaults to ``"lu"``.
+    check_errors : bool, optional
+        Raise for exactly singular (LU) or not positive definite (Cholesky)
+        matrices in eager mode, like ``torch.linalg.solve`` and
+        ``torch.linalg.cholesky``. Otherwise, only the solutions for these
+        matrices of a batch contain values that are not finite. Defaults to
+        ``True``.
 
     Returns
     -------
@@ -274,13 +344,12 @@ def dense_solve(a: Tensor, b: Tensor, method: Method = "lu") -> Tensor:
 
     Raises
     ------
+    RuntimeError
+        A matrix is singular or not positive definite (with ``check_errors``).
     ValueError
         Unknown method.
     DtypeError
         ``a`` or ``b`` is not real floating point.
-    NotImplementedError
-        Forward-mode or nested derivatives, or derivatives of a ``vmap``,
-        inside ``torch.compile``.
 
     Example
     -------
@@ -312,9 +381,9 @@ def dense_solve(a: Tensor, b: Tensor, method: Method = "lu") -> Tensor:
     pivots: Tensor | None = None
     with torch.no_grad():
         if method == "lu":
-            factor, pivots = _lu_factor(a.detach())
+            factor, pivots = _lu_factor(a.detach(), check_errors)
         else:
-            factor = torch.linalg.cholesky(a.detach())
+            factor = _cholesky(a.detach(), check_errors)
 
     # Leading dimensions that only the right-hand sides have
     lead = b.shape[: max(b.ndim - a.ndim, 0)]
