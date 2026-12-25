@@ -310,6 +310,39 @@ def test_compile_backward_through_gradient() -> None:
     torch.testing.assert_close(got, ref, atol=0, rtol=1e-10)
 
 
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize(
+    "backend, modes, order",
+    [
+        ("eager", "", 3),
+        ("eager", "r", 2),
+        ("eager", "f", 1),
+        ("aot_eager", "f", 2),
+    ],
+)
+@pytest.mark.parametrize("method", ["lu", "cholesky"])
+def test_derivatives_of_compiled_code(
+    method: Method, backend: str, modes: str, order: int
+) -> None:
+    """Backward passes through transforms, all outside of compiled code. Only
+    the backend ``"eager"`` allows several of them without a transform."""
+    a0, c, m = _system(n=3, symmetric=True)
+
+    def solve(a: Tensor, b: Tensor) -> Tensor:
+        return dense_solve(a, b, method=method)
+
+    t = torch.tensor(0.1, **DD, requires_grad=True)
+    compiled = torch.compile(_f(solve, False), backend=backend)
+    got = _nest(compiled, modes)(t, a0[0], c[0], m[0])
+    for _ in range(order):
+        (got,) = torch.autograd.grad(got, t, create_graph=True)
+
+    exact = _nest(_f(_inv, False), modes + "r" * order)
+    ref = exact(t.detach(), a0[0], c[0], m[0])
+    torch.testing.assert_close(got, ref, atol=0, rtol=1e-10)
+
+
 @pytest.mark.parametrize("transpose", [False, True])
 def test_series(transpose: bool) -> None:
     """The series for compiled code, also that of the transposed system."""

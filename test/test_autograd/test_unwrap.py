@@ -25,6 +25,7 @@ from typing import Any
 
 import pytest
 import torch
+from torch._C._dynamo.eval_frame import get_eval_frame_callback, set_eval_frame
 from torch.func import grad, jacfwd, jacrev, vmap
 
 import tad_mctc.autograd._runtime as runtime
@@ -297,6 +298,22 @@ def test_in_eager_forward_ad() -> None:
 
     jacfwd(f)(x)
     assert seen == [(True, True), (True, True), (True, False)]
+
+
+def test_dynamo_disabled() -> None:
+    """The previous setting returns after the context, also with an error."""
+    # With `False`, Dynamo only runs what is already compiled.
+    previous = set_eval_frame(False)
+    try:
+        with pytest.raises(ValueError), runtime.dynamo_disabled():
+            inside = get_eval_frame_callback()
+            raise ValueError
+        after = get_eval_frame_callback()
+    finally:
+        set_eval_frame(previous)
+
+    assert inside is None
+    assert after is False
 
 
 def test_private_functorch_confined_to_runtime_adapter() -> None:

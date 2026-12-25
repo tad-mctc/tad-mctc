@@ -312,9 +312,9 @@ def dense_solve(
     factors. Only real floating point tensors are supported.
 
     The derivatives are also exact inside of ``torch.compile``, for every
-    nesting that PyTorch can compile. Derivatives of an already compiled
-    function of second or higher order raise, as usual, or are wrong with the
-    debugging backend ``"eager"``.
+    nesting that PyTorch can compile. A second backward pass through compiled
+    code raises, as usual, except with the debugging backend ``"eager"``: with
+    it, derivatives outside of compiled code are exact through third order.
 
     Parameters
     ----------

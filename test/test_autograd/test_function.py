@@ -33,6 +33,7 @@ from torch.func import grad, jvp, vmap
 from tad_mctc._version import __tversion__
 from tad_mctc.autograd import _function, reject_forward_mode
 from tad_mctc.autograd._function import CustomFunction, jvp_tangent
+from tad_mctc.autograd._runtime import traced_derivatives
 from tad_mctc.autograd.nested import nested_jvp
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
@@ -638,6 +639,108 @@ def test_compile_series_with_traced_autograd(
     ref = -6.0 * x.detach() ** -4
     torch.testing.assert_close(third(x), ref)
     torch.testing.assert_close(compile_fullgraph(third)(x), ref)
+
+
+class _MappedReciprocal(_Reciprocal):
+    """:class:`_Reciprocal` with its own ``vmap`` rule."""
+
+    generate_vmap_rule = False
+
+    @staticmethod
+    def vmap(
+        info: Any, in_dims: tuple[int | None, ...], x: Tensor
+    ) -> tuple[Tensor, int]:
+        del info
+        assert in_dims[0] is not None
+        return _MappedReciprocal.apply(x.movedim(in_dims[0], 0)), 0
+
+
+def _repeated_backward(
+    fn: Callable[[Tensor], Tensor], x: Tensor, order: int
+) -> Tensor:
+    """Derivative of the sum of ``fn`` from ``order`` backward passes."""
+    x = x.clone().requires_grad_(True)
+    out = fn(x)
+    for _ in range(order):
+        (out,) = torch.autograd.grad(out.sum(), x, create_graph=True)
+    return out.detach()
+
+
+def _run_graph(
+    graph: torch.fx.GraphModule, inputs: list[Tensor]
+) -> Callable[..., Any]:
+    """Backend that runs the traced graph as it is, like ``"eager"``."""
+    del inputs
+    return graph.forward
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize(
+    "backend, open_ended",
+    [
+        ("inductor", False),
+        ("aot_eager", False),
+        ("eager", True),
+        (_run_graph, True),
+    ],
+)
+def test_open_ended_backends(backend: Any, open_ended: bool) -> None:
+    """Only AOTAutograd limits the derivatives outside of compiled code."""
+
+    def fn(x: Tensor) -> bool:
+        return traced_derivatives(x).open_ended
+
+    x = torch.tensor(1.2, **DD)
+    assert compile_fullgraph(fn, backend=backend)(x) is open_ended
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("function", [_Reciprocal, _DifferentiableCube])
+@pytest.mark.parametrize(
+    "modes, order", [("", 2), ("", 3), ("r", 1), ("r", 2), ("rr", 1)]
+)
+def test_derivatives_of_compiled_code(
+    function: type[CustomFunction], modes: str, order: int
+) -> None:
+    """The backend ``"eager"`` allows repeated backward passes and transforms
+    outside of compiled code."""
+
+    def reference(x: Tensor) -> Tensor:
+        return 1.0 / x if function is _Reciprocal else x**3
+
+    x = torch.tensor(1.2, **DD)
+    compiled = compile_fullgraph(function.apply, backend="eager")
+    torch.testing.assert_close(
+        _repeated_backward(nest_jac(compiled, modes), x, order),
+        _repeated_backward(nest_jac(reference, modes), x, order),
+    )
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_traces_of_backends_are_separate() -> None:
+    """The trace for AOTAutograd, which only has first derivatives, is not
+    reused for the backend ``"eager"``."""
+    x = torch.tensor(1.2, **DD)
+    compiled = compile_fullgraph(_Reciprocal.apply, backend="aot_eager")
+    torch.testing.assert_close(_repeated_backward(compiled, x, 1), -(x**-2))
+
+    compiled = compile_fullgraph(_Reciprocal.apply, backend="eager")
+    torch.testing.assert_close(_repeated_backward(compiled, x, 2), 2.0 * x**-3)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_rules_are_not_compiled() -> None:
+    """Under transforms outside of compiled code, Dynamo would compile only the
+    ``vmap`` rule, and a second backward pass through it fails."""
+    x = torch.tensor([1.2, -0.8], **DD)
+    compiled = torch.compile(_MappedReciprocal.apply, backend="aot_eager")
+    torch.testing.assert_close(
+        _repeated_backward(vmap(compiled), x, 2), 2.0 * x**-3
+    )
 
 
 def test_vmap_over_custom_function() -> None:

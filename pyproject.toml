@@ -66,6 +66,10 @@ ignore_missing_imports = true
 module = "triton.*"
 ignore_missing_imports = true
 
+[[tool.mypy.overrides]]
+module = "torch._C._dynamo.*"
+ignore_missing_imports = true
+
 
 [tool.pyright]
 extraPaths = ["src"]

@@ -384,6 +384,33 @@ def test_compile(modes: str, mapped: bool) -> None:
         )
 
 
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize(
+    "backend, modes, order",
+    [("eager", "", 3), ("eager", "r", 2), ("aot_eager", "f", 2)],
+)
+def test_derivatives_of_compiled_code(
+    backend: str, modes: str, order: int
+) -> None:
+    """Transforms and backward passes outside of compiled code."""
+    a = _path(LEVELS)(torch.zeros(2, **DD))
+
+    def fn(x: Tensor) -> Tensor:
+        return _observable(*eighb(a + x * WEIGHTS))
+
+    def ref(x: Tensor) -> Tensor:
+        return _observable_ref(a + x * WEIGHTS)
+
+    x = torch.tensor(0.0, **DD, requires_grad=True)
+    got = nest_jac(torch.compile(fn, backend=backend), modes)(x)
+    for _ in range(order):
+        (got,) = torch.autograd.grad(got, x, create_graph=True)
+
+    expected = nest_jac(ref, modes + "r" * order)(x.detach())
+    torch.testing.assert_close(got, expected, atol=0, rtol=1e-9)
+
+
 ################################################################################
 
 

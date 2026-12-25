@@ -44,6 +44,11 @@ PyTorch 2.7–2.14 require several workarounds around ``torch.autograd.Function`
   ``forward`` itself inside transforms, or a ``series`` with the same
   derivatives, and rejects these derivatives of the others via
   :func:`reject_nested_derivatives`, which lists what it cannot see.
+- With most backends, Dynamo does not compile a function that is called under
+  transforms, but tries again for every Python function that it calls. This
+  includes the ``vmap`` of a Function, which PyTorch evaluates outside of the
+  transforms. Compiled, it has no second derivatives, which PyTorch does not
+  always detect. :meth:`CustomFunction.apply` keeps Dynamo out of the rules.
 - Without gradients, Dynamo prepends a :class:`~torch.autograd.function.FunctionCtx`
   as ``args[0]`` to a ``forward`` whose signature uses ``*args`` or default
   parameter values. :class:`CustomFunction` strips that leading context
@@ -64,6 +69,7 @@ from .._version import __tversion__
 from ..tools.compile import is_compiling
 from ..typing import Tensor
 from ._runtime import (
+    dynamo_disabled,
     has_forward_dual_tangent,
     in_eager_forward_ad,
     traced_derivatives,
@@ -84,10 +90,10 @@ _T = TypeVar("_T")
 _TENSOR = object()
 """Placeholder for a tensor leaf saved by :meth:`CustomFunction.save`."""
 
-_AUTOGRAD_OPS_ORDER = 3
+_UNSEEN_ORDER = 3
 """
-Order of the derivatives assumed for calls of ``torch.autograd.grad`` inside
-of compiled code, which are not visible while tracing.
+Order of the derivatives assumed if they are not visible while tracing: calls of
+``torch.autograd.grad`` inside of compiled code, and derivatives outside of it.
 """
 
 
@@ -193,7 +199,8 @@ class CustomFunction:
     differentiable tensor inputs are aliased with ``.view_as(...)``. If
     ``True``, compiled transforms differentiate ``forward`` itself, to any
     order; ``backward`` is only used for the backward pass of a compiled
-    function (its memory is that of the custom rule).
+    function (its memory is that of the custom rule), unless the backend, such
+    as ``"eager"``, supports derivatives of this pass.
     """
 
     series: ClassVar[Callable[..., Any] | None] = None
@@ -202,9 +209,11 @@ class CustomFunction:
     the derivatives: plain differentiable PyTorch with the value of ``forward``
     and its exact derivatives up to the total order ``order``, usually a
     perturbation series. Compiled transforms differentiate it, with the number
-    of enclosing derivatives as ``order``, instead of raising. Calls of
+    of enclosing derivatives as ``order``, instead of raising. Some derivatives
+    are not visible, but exact through third order: calls of
     ``torch.autograd.grad`` in compiled code (with the Dynamo option
-    ``trace_autograd_ops``) are not visible: they are exact through third order.
+    ``trace_autograd_ops``), and repeated derivatives outside of compiled code,
+    which only backends like ``"eager"`` support.
     """
 
     generate_vmap_rule: ClassVar[bool] = False
@@ -257,23 +266,31 @@ class CustomFunction:
                 f"{cls.__qualname__} must define `forward`."
             )
         if not is_compiling():
-            return cls._full.apply(*args)
+            # Dynamo must not compile the rules (see module docstring).
+            with dynamo_disabled():
+                return cls._full.apply(*args)
 
         if cls.differentiable_forward or cls.series is not None:
-            # The custom rule only for the backward pass of compiled code, not
-            # for transforms inside of it.
+            # The custom rule only for a single backward pass through compiled
+            # code, not for transforms inside of it.
             traced = traced_derivatives(*filter(is_differentiable, args))
-            transformed = traced.layers or traced.autograd_ops
+            nested = (
+                traced.layers
+                or traced.autograd_ops
+                or (traced.tracked and traced.open_ended)
+            )
 
             # A value also traces `forward`: transforms may reuse its graph.
-            if cls.differentiable_forward and (
-                transformed or not traced.tracked
-            ):
+            if cls.differentiable_forward and (nested or not traced.tracked):
                 return cls.forward(*args)
 
-            if cls.series is not None and transformed:
-                unseen = _AUTOGRAD_OPS_ORDER if traced.autograd_ops else 0
-                return cls.series(traced.order + unseen, *args)
+            if cls.series is not None and nested:
+                order = traced.order
+                if traced.autograd_ops:
+                    order += _UNSEEN_ORDER
+                elif traced.open_ended:
+                    order = max(order, _UNSEEN_ORDER)
+                return cls.series(order, *args)
 
         if not cls.differentiable_forward:
             name = cls.compile_name or cls.__name__

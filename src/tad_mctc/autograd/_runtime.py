@@ -19,7 +19,7 @@ Autograd Runtime Adapter (internal)
 ===================================
 
 Sole adapter in ``tad_mctc`` for private PyTorch transform internals
-(``torch._C._functorch``, ``torch._C._dispatch_keys``,
+(``torch._C._functorch``, ``torch._C._dispatch_keys``, ``torch._C._dynamo``,
 ``torch._functorch.pyfunctorch``, and private ``torch.autograd.forward_ad``
 controls).
 
@@ -38,6 +38,9 @@ from typing import Any, NamedTuple
 
 import torch
 from torch._C import _functorch as _ft  # pylint: disable=no-name-in-module
+from torch._C._dynamo.eval_frame import (  # pylint: disable=import-error
+    set_eval_frame,
+)
 from torch._functorch.pyfunctorch import (
     retrieve_current_functorch_interpreter as _retrieve_interpreter,
 )
@@ -416,8 +419,26 @@ def _traces_autograd() -> bool:
     return bool(getattr(config, "trace_autograd_ops", False))
 
 
+def _is_open_ended() -> bool:
+    """
+    Whether the backend may run the traced graph as it is, like ``"eager"``, and
+    not a graph of its first derivatives (AOTAutograd). Assumed for unknown
+    backends and other tracers, such as ``torch.export``.
+    """
+    # pylint: disable-next=import-outside-toplevel
+    from torch._dynamo.symbolic_convert import InstructionTranslator
+
+    try:
+        backend = InstructionTranslator.current_tx().output.compiler_fn
+    except AttributeError:
+        return True
+
+    name = getattr(backend, "__name__", "")
+    return name != "inductor" and not name.startswith("aot_")
+
+
 # The mark of `torch.compiler.assume_constant_result`, which would import Dynamo.
-for _constant in (_traced_layers, _traces_autograd):
+for _constant in (_traced_layers, _traces_autograd, _is_open_ended):
     setattr(_constant, "_dynamo_marked_constant", True)
 
 
@@ -437,7 +458,7 @@ class TracedDerivatives(NamedTuple):
 
     order: int
     """
-    Highest order of a derivative by the inputs: ``nested`` and the
+    Highest visible order of a derivative by the inputs: ``nested`` and the
     forward-mode layers.
     """
 
@@ -449,6 +470,14 @@ class TracedDerivatives(NamedTuple):
 
     autograd_ops: bool
     """Whether compiled code can itself call ``torch.autograd.grad``."""
+
+    open_ended: bool
+    """
+    Whether derivatives outside of compiled code differentiate the traced graph,
+    as with the backend ``"eager"``. They are not all visible: the graph can be
+    differentiated repeatedly, and inputs that are wrapped by outer transforms
+    do not tell whether they require a gradient below them.
+    """
 
 
 def traced_derivatives(*tensors: Tensor) -> TracedDerivatives:
@@ -508,6 +537,7 @@ def traced_derivatives(*tensors: Tensor) -> TracedDerivatives:
         nested + tangents,
         tuple(kind for kind, *_ in layers),
         _traces_autograd(),
+        _is_open_ended(),
     )
 
 
@@ -592,6 +622,24 @@ def wrap_for_grad(value: Tensor, level: int) -> Tensor:
         The tensor of the layer.
     """
     return _ft._wrap_for_grad(value, level)  # pylint: disable=protected-access
+
+
+@contextlib.contextmanager
+def dynamo_disabled() -> Generator[None, None, None]:
+    """
+    Keep Dynamo from compiling the functions that are called, like
+    ``torch.compiler.disable``, but without importing Dynamo.
+
+    Yields
+    ------
+    None
+        Nothing; the previous setting is restored on exit.
+    """
+    compiler = set_eval_frame(None)
+    try:
+        yield
+    finally:
+        set_eval_frame(compiler)
 
 
 @contextlib.contextmanager
