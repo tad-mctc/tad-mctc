@@ -418,23 +418,13 @@ def _eigen_proxy(
 @pytest.mark.parametrize("bmethod", [None, "cond", "lorn"])
 def test_eighb_broadening_grad(bmethod: Literal["cond", "lorn"] | None) -> None:
     """
-    eighb gradient stability on standard, broadened, eigenvalue problems.
+    eighb gradient stability on standard eigenvalue problems, with and without
+    broadening.
 
-    There is no separate test for the standard eigenvalue problem without
-    broadening as this would result in a direct call to torch.linalg.eigh which is
-    unnecessary. However, it is important to note that conditional broadening
-    technically is never tested, i.e. the lines:
-
-    .. code-block:: python
-        ...
-        if ctx.bm == 'cond':  # <- Conditional broadening
-            deltas = 1 / torch.where(torch.abs(deltas) > bf,
-                                     deltas, bf) * torch.sign(deltas)
-        ...
-
-    of `_SymEigB` are never actual run. This is because it only activates when
-    there are true eigen-value degeneracies; & degenerate eigenvalue problems
-    do not "play well" with the gradcheck operation.
+    It is important to note that conditional broadening does not change anything
+    here, because it only activates when there are true eigen-value
+    degeneracies; & degenerate eigenvalue problems do not "play well" with the
+    gradcheck operation. See `test_eighb_levels.py` for them.
     """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
 
@@ -456,23 +446,14 @@ def test_eighb_broadening_grad(bmethod: Literal["cond", "lorn"] | None) -> None:
 @pytest.mark.parametrize("bmethod", ["cond", "lorn"])
 def test_eighb_broadening_grad_batch(bmethod: Literal["cond", "lorn"]) -> None:
     """
-    eighb gradient stability on standard, broadened, eigenvalue problems.
+    eighb gradient stability on batches of standard, broadened, eigenvalue
+    problems.
 
-    There is no separate test for the standard eigenvalue problem without
-    broadening as this would result in a direct call to torch.linalg.eigh which is
-    unnecessary. However, it is important to note that conditional broadening
-    technically is never tested, i.e. the lines:
-
-    .. code-block:: python
-        ...
-        if ctx.bm == 'cond':  # <- Conditional broadening
-            deltas = 1 / torch.where(torch.abs(deltas) > bf,
-                                     deltas, bf) * torch.sign(deltas)
-        ...
-
-    of `_SymEigB` are never actual run. This is because it only activates when
-    there are true eigen-value degeneracies; & degenerate eigenvalue problems
-    do not "play well" with the gradcheck operation.
+    Without broadening, the equal eigenvalues of the zero-padding would not have
+    finite derivatives. It is important to note that conditional broadening does
+    not change anything else here, because it only activates when there are true
+    eigen-value degeneracies; & degenerate eigenvalue problems do not "play
+    well" with the gradcheck operation. See `test_eighb_levels.py` for them.
     """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
 
@@ -707,9 +688,10 @@ def test_eighb_degenerate_up_to_rounding(
 @pytest.mark.parametrize("bmethod", ["cond", "lorn"])
 def test_eighb_nested_forward_mode(bmethod: Literal["cond", "lorn"]) -> None:
     """
-    Every nesting of forward and reverse mode to second order agrees, also
-    forward-over-forward, which needs `nested_jvp` (PyTorch hides a custom
-    `jvp` from enclosing forward-mode transforms).
+    Every nesting of forward and reverse mode agrees, also several levels of
+    forward mode, which need `nested_jvp` (PyTorch hides a custom `jvp` from
+    enclosing forward-mode transforms) and, from the third level on, a `vmap`
+    rule that is not generated.
     """
     dd: DD = {"device": DEVICE, "dtype": torch.double}
     s = _rng((4, 4), dd)
@@ -725,12 +707,8 @@ def test_eighb_nested_forward_mode(bmethod: Literal["cond", "lorn"]) -> None:
         torch.testing.assert_close(transform(s), ref, atol=1e-10, rtol=1e-10)
 
     ref = jacrev(jacrev(jacrev(f)))(s)
-    third = jacfwd(jacfwd(jacrev(f)))(s)
-    torch.testing.assert_close(third, ref, atol=1e-9, rtol=1e-9)
-
-    # a third forward-mode level through the generated `vmap` rule raises
-    with pytest.raises(NotImplementedError, match="generated `vmap` rule"):
-        jacfwd(jacfwd(jacfwd(f)))(s)
+    for transform in (jacfwd(jacfwd(jacrev(f))), jacfwd(jacfwd(jacfwd(f)))):
+        torch.testing.assert_close(transform(s), ref, atol=1e-9, rtol=1e-9)
 
 
 def _z_aligned_h2_hessian(dd: DD, k: float = 0.2687) -> Tensor:
