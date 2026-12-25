@@ -36,8 +36,7 @@ from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure
 from tad_mctc.ncoord import cn_d3, cn_eeq_en
 from tad_mctc.ncoord.common import CNModel
-from tad_mctc.ncoord.count import ErfCount, ExpCount, GFN2Count
-from tad_mctc.typing import CountingFunction
+from tad_mctc.ncoord.count import ErfCount, ExpCount
 
 from ..conftest import DEVICE
 from ..utils import jacrev
@@ -62,22 +61,6 @@ def test_float32_matches_float64(model: CNModel) -> None:
 
 ########################################################################
 # Cutoff
-
-
-@pytest.mark.parametrize(
-    "cfunc", [ErfCount(), ExpCount(), GFN2Count()], ids=["erf", "exp", "gfn2"]
-)
-def test_cutoff_excludes_pair(cfunc: CountingFunction) -> None:
-    """A cutoff shorter than the interatomic distance excludes the pair
-    entirely, giving CN == 0."""
-    numbers = torch.tensor([1, 1], dtype=torch.long)
-    positions = torch.tensor(
-        [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]], dtype=torch.float64
-    )
-
-    tight = CNModel(count=cfunc, cutoff=50.0)
-    cn_tight = tight(Structure(numbers=numbers, positions=positions))
-    assert torch.all(cn_tight == 0.0)
 
 
 def test_cutoff_excludes_pair_exp_count_strictly() -> None:

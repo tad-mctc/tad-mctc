@@ -142,7 +142,7 @@ def test_each_system_is_its_own_list(kind: str) -> None:
 
 def test_capacity() -> None:
     """By default, room for the system with the most pairs; a smaller
-    capacity truncates and sets `overflow`."""
+    capacity truncates and sets `overflow`; a least capacity pads."""
     nbl = build_neighborlist(_batch("molecules"), CUTOFF)
     split = split_by_system(nbl)
     most = int(split.mask.sum(-1).max())
@@ -158,6 +158,13 @@ def test_capacity() -> None:
 
     with pytest.raises(ValueError, match="negative"):
         split_by_system(nbl, capacity=-1)
+
+    # a least capacity pads the lists out to it, a smaller one does nothing
+    wide = split_by_system(nbl, min_capacity=2 * most)
+    assert wide.idx_i.shape[-1] == 2 * most
+    assert torch.equal(wide.mask.sum(-1), split.mask.sum(-1))
+    narrow = split_by_system(nbl, min_capacity=1)
+    assert narrow.idx_i.shape[-1] == split.idx_i.shape[-1]
 
 
 def test_vmap() -> None:
@@ -178,3 +185,18 @@ def test_not_a_batch() -> None:
     single = load_structure("mb16_43", "SiH4", DD64)
     with pytest.raises(ValueError, match="list of a batch"):
         split_by_system(build_neighborlist(single, CUTOFF))
+
+
+def test_spacious_capacity_and_unknown_axes() -> None:
+    """A capacity above the largest system pads the lists, and a periodic
+    list that does not name its axes gives lists that do not either."""
+    nbl = build_neighborlist(_batch("cells"), CUTOFF)
+    reference = split_by_system(nbl)
+    assert reference.periodic_axes is not None
+
+    capacity = int(reference.mask.sum(-1).max()) + 5
+    split = split_by_system(nbl.replace(periodic_axes=None), capacity=capacity)
+    assert split.periodic_axes is None and not split.overflow
+    assert split.idx_i.shape == (2, capacity)
+    for b in range(2):
+        assert _pairs(_system(split, b)) == _pairs(_system(reference, b))

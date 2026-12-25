@@ -35,7 +35,7 @@ import torch
 from torch.func import vmap
 from torch.utils._pytree import tree_flatten
 
-from tad_mctc.exceptions import DtypeError
+from tad_mctc.exceptions import DeviceError, DtypeError
 from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.neighbor import build_neighborlist
 from tad_mctc.tools.testing import requires_compile
@@ -131,6 +131,95 @@ def test_construction_runs_structure_check() -> None:
         Structure(
             numbers=numbers, positions=positions, periodic=wrong_dtype_periodic
         )
+
+
+def test_construction_rejects_non_cartesian_positions() -> None:
+    """`Structure` enforces ``positions.shape[-1] == 3`` on construction."""
+    numbers, _ = _water()
+    with pytest.raises(RuntimeError, match="Cartesian"):
+        Structure(
+            numbers=numbers, positions=torch.zeros((3, 2), dtype=torch.double)
+        )
+
+
+def test_construction_raises_device_error_and_type_error() -> None:
+    """`Structure` raises ``DeviceError`` on mixed devices (not shadowed by
+    ``Node``) and ``TypeError`` on non-tensor positions (not ``AttributeError``
+    in ``_normalize``)."""
+    numbers, positions = _water()
+
+    with pytest.raises(DeviceError):
+        Structure(numbers=numbers, positions=torch.empty((3, 3), device="meta"))
+
+    with pytest.raises(TypeError):
+        Structure(
+            numbers=numbers,
+            positions=[[0.0, 0.0, 0.0]],  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "batched,kwargs",
+    [
+        pytest.param(
+            False, {"lattice": torch.eye(3).expand(2, 3, 3)}, id="unbatched_lat"
+        ),
+        pytest.param(
+            True, {"lattice": torch.eye(3).expand(5, 3, 3)}, id="batched_lat"
+        ),
+        pytest.param(False, {"charge": torch.zeros(2)}, id="unbatched_charge"),
+        pytest.param(True, {"charge": torch.tensor(0.0)}, id="scalar_charge"),
+        pytest.param(True, {"charge": torch.zeros(5)}, id="batched_charge"),
+        pytest.param(True, {"uhf": torch.zeros(5, dtype=torch.long)}, id="uhf"),
+        pytest.param(
+            True,
+            {"bonds": torch.zeros((5, 2, 2), dtype=torch.long)},
+            id="batched_bonds",
+        ),
+        pytest.param(
+            True,
+            {
+                "bonds": torch.zeros((2, 2, 2), dtype=torch.long),
+                "bond_orders": torch.ones((5, 2)),
+            },
+            id="batched_bond_orders",
+        ),
+    ],
+)
+def test_construction_rejects_mismatched_optional_batch_shapes(
+    batched: bool, kwargs: dict[str, Tensor]
+) -> None:
+    """Optional fields must match the structure's leading batch shape."""
+    numbers, positions = _water()
+    if batched:
+        numbers = numbers.expand(2, -1)
+        positions = positions.expand(2, -1, -1)
+
+    with pytest.raises(RuntimeError):
+        Structure(numbers=numbers, positions=positions, **kwargs)
+
+
+def test_io_lazy_submodules_and_direct_neighbor_import() -> None:
+    """`tad_mctc.io` resolves its submodules lazily without breaking attribute
+    access, and `neighbor` modules import `Structure` directly at runtime."""
+    import tad_mctc.io as mctc_io
+    from tad_mctc.neighbor import (
+        images,
+        pairs,
+        radii,
+        triangles,
+    )
+    from tad_mctc.neighbor import list as nblist
+
+    for name in ("checks", "read", "structure", "write"):
+        assert name in dir(mctc_io)
+        assert getattr(mctc_io, name) is not None
+
+    with pytest.raises(AttributeError):
+        _ = mctc_io.nonexistent_submodule  # type: ignore[attr-defined]
+
+    for mod in (images, nblist, pairs, radii, triangles):
+        assert mod.Structure is Structure
 
 
 def test_at_most_one_batch_dimension() -> None:
@@ -246,6 +335,7 @@ def test_vmap_fills_in_the_mask_per_lane() -> None:
     assert torch.equal(result, torch.stack([l.diagonal() for l in lattices]))
 
 
+@requires_compile
 def test_compile_fullgraph_fills_in_the_mask() -> None:
     """Building a `Structure` with a lattice, and so its default mask,
     traces under `torch.compile(fullgraph=True)`."""
@@ -643,3 +733,41 @@ def test_pack_structures_rejects_bonds() -> None:
 
     with pytest.raises(NotImplementedError):
         pack_structures([molecule, molecule])
+
+
+@pytest.mark.parametrize("pos_dtype", [torch.float32, torch.float64])
+def test_structure_normalizes_integer_charge_and_converts_dtype(
+    pos_dtype: torch.dtype,
+) -> None:
+    """Integer ``charge`` tensors normalize to ``positions.dtype`` on
+    construction and follow ``.to(dtype=...)``, while ``uhf`` stays integer
+    and boolean ``charge`` is left uncast."""
+    numbers, positions = _water()
+    positions = positions.to(dtype=pos_dtype)
+    structure = Structure(
+        numbers=numbers,
+        positions=positions,
+        charge=torch.tensor(1, dtype=torch.int64),
+        uhf=torch.tensor(2, dtype=torch.int64),
+    )
+
+    assert structure.charge is not None
+    assert structure.charge.dtype == pos_dtype
+    assert float(structure.charge) == 1.0
+    assert structure.uhf is not None
+    assert structure.uhf.dtype == torch.int64
+
+    other_dtype = torch.float32 if pos_dtype == torch.float64 else torch.float64
+    converted = structure.to(dtype=other_dtype)
+    assert converted.charge is not None
+    assert converted.charge.dtype == other_dtype
+    assert converted.uhf is not None
+    assert converted.uhf.dtype == torch.int64
+
+    bool_charge = Structure(
+        numbers=numbers,
+        positions=positions,
+        charge=torch.tensor(True),
+    )
+    assert bool_charge.charge is not None
+    assert bool_charge.charge.dtype == torch.bool

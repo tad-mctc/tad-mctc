@@ -27,13 +27,70 @@ pack them into a single tensor.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Literal, overload
 
 import torch
+import torch.nn.functional as F
 
+from ..autograd.checks import in_transform
+from ..exceptions import DeviceError, DtypeError
 from ..typing import Size, Tensor, TensorOrTensors
 
 __all__ = ["pack"]
+
+
+def _check_compatible(tensors: Sequence[Tensor]) -> None:
+    """Raise if the tensors differ in device, dtype or number of dimensions."""
+    _device = tensors[0].device
+    _dtype = tensors[0].dtype
+    _ndim = tensors[0].ndim
+
+    for tensor in tensors[1:]:
+        if tensor.device != _device:
+            raise DeviceError(
+                f"All tensors to pack must live on the same device; got "
+                f"{_device} and {tensor.device}."
+            )
+        if tensor.dtype != _dtype:
+            raise DtypeError(
+                f"All tensors to pack must share one dtype; got "
+                f"{_dtype} and {tensor.dtype}."
+            )
+        if tensor.ndim != _ndim:
+            raise ValueError(
+                f"All tensors to pack must have the same number of dimensions; "
+                f"got {_ndim} and {tensor.ndim}."
+            )
+
+
+def _target_size(tensors: Sequence[Tensor], size: Size | None) -> list[int]:
+    """Size of each dimension after padding, which holds every tensor."""
+    # Identify the maximum size, if one was not specified.
+    target_size = (
+        [max(sizes) for sizes in zip(*(t.shape for t in tensors))]
+        if size is None
+        else list(size)
+    )
+
+    if size is not None:
+        ndim = tensors[0].ndim
+        if len(target_size) != ndim:
+            raise RuntimeError(
+                f"Target size {tuple(target_size)} must have {ndim} "
+                f"dimensions to match input tensors."
+            )
+
+        for source in tensors:
+            for dim, (n, s) in enumerate(zip(target_size, source.shape)):
+                if n < s:
+                    raise RuntimeError(
+                        f"Target size {tuple(target_size)} is smaller than "
+                        f"tensor shape {tuple(source.shape)} along "
+                        f"dimension {dim}."
+                    )
+
+    return target_size
 
 
 @overload
@@ -72,14 +129,15 @@ def pack(
     ----------
     tensors : list[Tensor] | tuple[Tensor] | Tensor
         List of tensors to be packed, all with identical dtypes.
-    axis : int
-        Axis along which tensors should be packed; 0 for first axis -1
-        for the last axis, etc. This will be a new dimension.
-    value : int | float
-        The value with which the tensor is to be padded.
-    size :
-        Size of each dimension to which tensors should be padded.
-        This to the largest size encountered along each dimension.
+    axis : int, optional
+        Axis along which tensors should be packed; ``0`` for the first axis,
+        ``-1`` for the last axis, etc. This will be a new dimension. Defaults
+        to ``0``.
+    value : int | float, optional
+        The value with which the tensor is to be padded. Defaults to ``0``.
+    size : Size | None, optional
+        Size of each dimension to which tensors should be padded. Defaults to
+        ``None``, i.e., the largest size encountered along each dimension.
     return_mask : bool, optional
         If `True`, a mask identifying the padding values is returned.
         Defaults to `False`.
@@ -89,6 +147,21 @@ def pack(
     Tensor | tuple[Tensor, Tensor]
         Input tensors padded and packed into a single tensor. Optionally, the
         mask is also returned.
+
+    Raises
+    ------
+    ValueError
+        The sequence is empty, or the tensors differ in their number of
+        dimensions.
+    DeviceError
+        The tensors live on different devices.
+    DtypeError
+        The tensors have different dtypes.
+    RuntimeError
+        ``size`` has the wrong number of dimensions or is smaller than one of
+        the tensors.
+    IndexError
+        ``axis`` is out of range.
 
     Examples
     --------
@@ -126,63 +199,82 @@ def pack(
             [ True,  True, False],
             [ True,  True,  True]])
     """
-    mask = None
-
     if isinstance(tensors, Tensor):
+        if return_mask is True:
+            return tensors, torch.ones_like(tensors, dtype=torch.bool)
         return tensors
 
     _count = len(tensors)
-    _device = tensors[0].device
-    _dtype = tensors[0].dtype
+    if _count == 0:
+        raise ValueError("Cannot pack an empty sequence of tensors.")
 
-    # Identify the maximum size, if one was not specified.
-    if size is None:
-        size = [
-            int(x)
-            for x in torch.tensor([i.shape for i in tensors]).max(0).values
-        ]
+    _check_compatible(tensors)
+    _device, _dtype = tensors[0].device, tensors[0].dtype
+    _ndim = tensors[0].ndim
+    target_size = _target_size(tensors, size)
 
-    # Tensor to pack into, filled with padding value
-    padded = torch.full((_count, *size), value, dtype=_dtype, device=_device)
-
-    # Generate the mask if requested.
-    if return_mask is True:
-        mask = torch.full(
-            (_count, *size), False, dtype=torch.bool, device=_device
+    # Resolve any relative axes to their absolute equivalents to maintain
+    # expected slicing behaviour when using the insert function.
+    out_ndim = _ndim + 1
+    norm_axis = out_ndim + axis if axis < 0 else axis
+    if norm_axis < 0 or norm_axis >= out_ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of "
+            f"[{-out_ndim}, {out_ndim - 1}], but got {axis})."
         )
 
-    # Loop over & pack "tensors" into "padded". A proxy index "n" must be used
-    # for assignments rather than a slice to prevent in-place errors.
-    for n, source in enumerate(tensors):
-        # Slice operations not elegant but they are dimension agnostic & fast.
-        idx: tuple[int | slice, ...] = (n, *(slice(0, s) for s in source.shape))
-        padded[idx] = source
+    # Slices of "padded" (and of the mask) that hold each tensor. A proxy index
+    # "n" must be used for assignments rather than a slice to prevent in-place
+    # errors. Slice operations not elegant but they are dimension agnostic &
+    # fast.
+    indices: list[tuple[int | slice, ...]] = [
+        (n, *(slice(0, s) for s in source.shape))
+        for n, source in enumerate(tensors)
+    ]
 
-        # Update the mask if required.
-        if return_mask is True and mask is not None:
-            mask[idx] = True
+    # Transforms and autograd: pad each tensor and stack them, instead of
+    # writing into a preallocated tensor in place.
+    if in_transform() or any(t.requires_grad for t in tensors):
+        padded_items: list[Tensor] = []
+        for source in tensors:
+            # `F.pad` takes (left, right) pairs, starting from the last
+            # dimension; only the right side is padded.
+            pad = [
+                p
+                for n, s in zip(reversed(target_size), reversed(source.shape))
+                for p in (0, n - s)
+            ]
+            padded_items.append(
+                F.pad(source, pad, value=value) if any(pad) else source
+            )
+        padded = torch.stack(padded_items, dim=norm_axis)
+    else:
+        # Tensor to pack into, filled with padding value
+        padded = torch.full(
+            (_count, *target_size), value, dtype=_dtype, device=_device
+        )
 
-    # If "axis" was anything other than 0, then "padded" must be permuted.
-    if axis != 0:
-        # Resolve relative any axes to their absolute equivalents to maintain
-        # expected slicing behaviour when using the insert function.
-        axis = padded.dim() + 1 + axis if axis < 0 else axis
+        # Loop over & pack "tensors" into "padded".
+        for idx, source in zip(indices, tensors):
+            padded[idx] = source
 
-        # Build a list of axes indices; but omit the axis on which the data
-        # was concatenated (i.e. 0).
-        order = list(range(1, padded.dim()))
+        # The tensors were packed along the first axis. If "axis" was anything
+        # other than 0, then "padded" must be permuted.
+        if norm_axis != 0:
+            padded = padded.movedim(0, norm_axis)
 
-        # Re-insert the concatenation axis as specified
-        order.insert(axis, 0)
+    if return_mask is False:
+        return padded
 
-        # Perform the permeation
-        padded = padded.permute(order)
-
-        # Perform permeation on the mask is present.
-        if return_mask is True and mask is not None:
-            mask = mask.permute(order)
-
-    # Return the packed tensor, and the mask if requested.
-    return (
-        (padded, mask) if return_mask is True and mask is not None else padded
+    # Generate the mask in the same way.
+    mask = torch.full(
+        (_count, *target_size), False, dtype=torch.bool, device=_device
     )
+    for idx in indices:
+        mask[idx] = True
+
+    if norm_axis != 0:
+        mask = mask.movedim(0, norm_axis)
+
+    # Return the packed tensor, and the mask.
+    return padded, mask

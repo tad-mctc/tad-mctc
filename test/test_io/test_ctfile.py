@@ -174,10 +174,12 @@ def test_read_v2000_molfile() -> None:
     assert bonds.shape == (12, 2)
     # first bond record "2 1 4" -> 0-indexed (1, 0), aromatic (order 4)
     assert (bonds[0] == torch.tensor([1, 0])).all()
-    assert bond_orders[0].item() == pytest.approx(4.0)
+    torch.testing.assert_close(
+        bond_orders[0].item(), 4.0, atol=1e-12, rtol=1e-6
+    )
 
     ref_first = torch.tensor([-0.0090, -0.0157, -0.0000], **dd) * length.AA2AU
-    assert pytest.approx(ref_first.cpu()) == positions[0].cpu()
+    torch.testing.assert_close(positions[0], ref_first, atol=1e-12, rtol=1e-6)
 
 
 def test_read_v2000_symbol_quirks() -> None:
@@ -203,20 +205,28 @@ def test_read_v2000_symbol_quirks() -> None:
     assert (numbers == torch.tensor([6, 8, 1])).all()
 
 
-def test_read_v2000_with_charge_property_ignored() -> None:
-    """An ``M  CHG`` property line (per-atom formal charge override) must
-    not break parsing -- charge is validated-and-dropped like every other
-    embedded charge/multiplicity field in this package."""
+@pytest.mark.parametrize(
+    "properties, charge",
+    [
+        ("", 2),
+        ("M  CHG  1   1   1\n", 1),
+        ("M  CHG  1   1   1\nM  CHG  1   2   3\n", 4),
+        ("M  RAD  1   2   2\n", 0),
+    ],
+    ids=["atom-block", "charge-line", "two-charge-lines", "radical-line"],
+)
+def test_read_v2000_with_charge_property(properties: str, charge: int) -> None:
+    """The atom block has charges of +3 (code 1) and -1 (code 5). ``M  CHG``
+    and ``M  RAD`` property lines replace all of them."""
     content = (
         "\n"
         "  Mrv1823\n"
         "\n"
         "  2  1  0  0  0  0            999 V2000\n"
-        "    0.0000    0.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0\n"
-        "    1.0000    0.0000    0.0000 H   0  0  0  0  0  0  0  0  0  0  0  0\n"
+        "    0.0000    0.0000    0.0000 N   0  1  0  0  0  0  0  0  0  0  0  0\n"
+        "    1.0000    0.0000    0.0000 H   0  5  0  0  0  0  0  0  0  0  0  0\n"
         "  1  2  1  0  0  0  0\n"
-        "M  CHG  1   1   1\n"
-        "M  END\n"
+        f"{properties}M  END\n"
     )
     tmpdir, filepath = _write(content, "mol")
     with tmpdir:
@@ -228,6 +238,8 @@ def test_read_v2000_with_charge_property_ignored() -> None:
     assert bonds is not None and bond_orders is not None
     assert bonds.shape == (1, 2)
     assert positions.shape == (2, 3)
+    assert structure.charge is not None
+    assert structure.charge.item() == charge
 
 
 def test_read_v2000_short_property_columns() -> None:
@@ -280,7 +292,9 @@ def test_read_v2000_short_property_columns() -> None:
     assert bonds.shape == (12, 2)
     assert positions.shape == (12, 3)
     assert (bonds[0] == torch.tensor([1, 0])).all()
-    assert bond_orders[0].item() == pytest.approx(4.0)
+    torch.testing.assert_close(
+        bond_orders[0].item(), 4.0, atol=1e-12, rtol=1e-6
+    )
 
 
 def test_read_v2000_fail_missing_header_line() -> None:
@@ -349,7 +363,41 @@ def test_read_v3000_molfile() -> None:
     # (mctc-lib's own field order is index/type/atom1/atom2) -> 0-indexed
     # (1, 0)
     assert (bonds[0] == torch.tensor([1, 0])).all()
-    assert bond_orders[0].item() == pytest.approx(1.0)
+    torch.testing.assert_close(
+        bond_orders[0].item(), 1.0, atol=1e-12, rtol=1e-6
+    )
+
+
+def _v3000(atoms: str, bonds: str) -> str:
+    """V3000 molfile of the given atom and bond records."""
+    n_atoms, n_bonds = atoms.count("\n"), bonds.count("\n")
+    return (
+        "\n\n\n"
+        "  0  0  0  0  0  0  0  0  0  0999 V3000\n"
+        "M  V30 BEGIN CTAB\n"
+        f"M  V30 COUNTS {n_atoms} {n_bonds} 0 0 0\n"
+        f"M  V30 BEGIN ATOM\n{atoms}M  V30 END ATOM\n"
+        f"M  V30 BEGIN BOND\n{bonds}M  V30 END BOND\n"
+        "M  V30 END CTAB\n"
+        "M  END\n"
+    )
+
+
+def test_read_v3000_atom_indices() -> None:
+    """The index of an atom is any unique number, not its row, and bonds refer
+    to it."""
+    content = _v3000(
+        "M  V30 10 O 0.0 0.0 0.1 0\n"
+        "M  V30 30 H 0.8 0.0 0.7 0\n"
+        "M  V30 20 H -0.8 0.0 0.7 0\n",
+        "M  V30 1 1 10 20\nM  V30 2 1 10 30\n",
+    )
+    tmpdir, filepath = _write(content, "mol")
+    with tmpdir:
+        bonds = read.read_molfile(filepath).bonds
+
+    assert bonds is not None
+    assert bonds.tolist() == [[0, 2], [0, 1]]
 
 
 # Shared atom/bond blocks for mctc-lib's "Compound 11" V3000 fixture family
@@ -736,6 +784,24 @@ def test_read_fail_notfound() -> None:
             "M  V30 END CTAB\n"
             "M  END\n"
         ),
+        # two atoms with the same index, and a bond to an unknown index
+        _v3000("M  V30 1 C 0.0 0.0 0.0 0\nM  V30 1 C 0.0 0.0 1.2 0\n", ""),
+        _v3000("M  V30 1 C 0.0 0.0 0.0 0\n", "M  V30 1 1 1 2\n"),
+        # bond to atom 0, and charge of an atom that does not exist (V2000)
+        (
+            "\n\n\n"
+            "  1  1  0  0  0  0            999 V2000\n"
+            "    0.0000    0.0000    0.0000 C   0  0  0\n"
+            "  0  1  1  0\n"
+            "M  END\n"
+        ),
+        (
+            "\n\n\n"
+            "  1  0  0  0  0  0            999 V2000\n"
+            "    0.0000    0.0000    0.0000 C   0  0  0\n"
+            "M  CHG  1   2   1\n"
+            "M  END\n"
+        ),
     ],
     ids=[
         "invalid-version",
@@ -746,6 +812,10 @@ def test_read_fail_notfound() -> None:
         "v3000-zero-atoms",
         "v3000-missing-ctab",
         "v3000-mapped-atom",
+        "v3000-repeated-atom-index",
+        "v3000-bond-to-unknown-atom",
+        "bond-to-unknown-atom",
+        "charge-of-unknown-atom",
     ],
 )
 def test_read_fail_format(content: str) -> None:

@@ -18,11 +18,13 @@
 Test the check for deflating (padding clash).
 """
 
+import io
 from pathlib import Path
 
 import pytest
 import torch
 
+from tad_mctc.exceptions import FormatError
 from tad_mctc.io import read
 from tad_mctc.typing import DD
 
@@ -87,5 +89,31 @@ def test_read_tblite_engrad(dtype: torch.dtype, file: str) -> None:
         **dd
     )
 
-    assert pytest.approx(ref_e.cpu()) == energies.cpu()
-    assert pytest.approx(ref_g.cpu()) == gradients.cpu()
+    torch.testing.assert_close(energies, ref_e, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(gradients, ref_g, atol=1e-12, rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{bad json",
+        "[]",
+        '{"gradient": [1.0, 2.0, 3.0]}',
+        '{"energies": [0.1]}',
+        '{"energies": [0.1], "gradient": [1.0, 2.0]}',
+        '{"energies": [0.1, 0.2], "gradient": [1.0, 2.0, 3.0]}',
+    ],
+)
+def test_read_tblite_engrad_malformed_raises_format_error(text: str) -> None:
+    """Malformed or incomplete tblite JSON raises ``FormatError``."""
+    with pytest.raises(FormatError):
+        read.tblite.read_tblite_engrad_fileobj(io.StringIO(text))
+
+
+def test_read_tblite_engrad_defaults_to_float64() -> None:
+    """Omitting ``dtype`` reads tblite energies and gradients in float64."""
+    p = Path(__file__).parent.resolve() / "output" / "tblite.json"
+    energies, gradients = read.read_tblite_engrad(p, device=DEVICE)
+
+    assert energies.dtype == torch.double
+    assert gradients.dtype == torch.double

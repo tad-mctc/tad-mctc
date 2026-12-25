@@ -32,9 +32,9 @@ Two atom-line formats are supported, matching Q-Chem itself:
   mctc-lib's own NERF-style construction (Gram-Schmidt-orthogonalize the
   ref2->ref1 direction against ref3->ref2, rotate by the dihedral around
   their cross product, then by the angle, then scale by the distance).
-
-As with Gaussian's ``.ein`` header, the block's charge/multiplicity line
-is parsed (so a malformed one still raises) but not propagated.
+  The dihedral has the usual sign, as in the Z-matrices that Q-Chem prints:
+  positive if ref3 appears clockwise from the atom when looking from ref1 to
+  ref2. mctc-lib uses the opposite sign, which mirrors chiral molecules.
 """
 
 from __future__ import annotations
@@ -44,11 +44,11 @@ from typing import IO, Any
 
 import torch
 
-from ...convert import symbol_to_number
 from ...exceptions import FormatErrorQChem
 from ...units import length
 from ..structure import Structure
-from ._finalize import finalize_geometry, resolve_dd
+from ._finalize import finalize_structure, resolve_dd
+from ._parse import parse_symbol, unpaired_electrons
 from .frompath import create_path_reader
 
 __all__ = ["read_qchem"]
@@ -70,32 +70,16 @@ def _parse_cartesian_triple(
     return [v * length.AA2AU for v in values]
 
 
-def _resolve_atom_symbol(token: str, fileobj: IO[Any]) -> int:
-    """Resolve an atom token that is either an element symbol or a raw
-    atomic number, matching mctc-lib's own symbol-or-integer fallback."""
-    number = symbol_to_number(token)
-    if number is not None:
-        return number
-    try:
-        number = int(token)
-    except ValueError:
-        number = None
-    if number is None or number <= 0:
-        raise FormatErrorQChem(
-            f"Cannot map symbol {token!r} to an atomic number in "
-            f"'{fileobj}'."
-        )
-    return number
-
-
 def _place_zmatrix_atom(
     positions: list[list[float]],
     ij: list[int],
     zm: list[float],
-    fileobj: IO[Any],
 ) -> list[float]:
-    """Place one Z-matrix atom, given the reference indices (1-based) and
-    distance/angle/dihedral values already collected for it."""
+    """
+    Place one Z-matrix atom, given the reference indices (1-based, all
+    different and already placed) and distance/angle/dihedral values already
+    collected for it.
+    """
     i1 = ij[0] - 1
     ref1 = positions[i1]
 
@@ -118,10 +102,6 @@ def _place_zmatrix_atom(
         math.radians(zm[2]),
     )
     i2, i3 = ij[1] - 1, ij[2] - 1
-    if not (0 <= i2 < len(positions)) or not (0 <= i3 < len(positions)):
-        raise FormatErrorQChem(
-            f"Invalid Z-matrix reference atom index in '{fileobj}'."
-        )
     # pinned to float64 regardless of the caller's requested dtype: these
     # are pure-Python doubles coming out of `positions_list`, and passing
     # them through torch's (float32) default dtype would silently throw
@@ -135,10 +115,20 @@ def _place_zmatrix_atom(
     a12 = p2 - p1
     a12 = a12 / torch.linalg.norm(a12)
     a32 = p2 - p3
+    a32 = a32 / torch.linalg.norm(a32)
     a32 = a32 - a12 * torch.dot(a32, a12)
+
+    # Reference atoms on a line (such as C, C and N of acetonitrile) leave the
+    # rotation around this line open. Any direction across it will do, as long
+    # as it only depends on the line: the dihedrals of all atoms that refer to
+    # the line then still define the angles between these atoms.
+    if torch.linalg.norm(a32) < 1e-6:
+        across = torch.zeros_like(a12)
+        across[1 if a12[1].abs() < 0.9 else 0] = 1.0
+        a32 = across - a12 * torch.dot(across, a12)
     a32 = a32 / torch.linalg.norm(a32)
 
-    vec = a32 * math.cos(dihedral) + torch.linalg.cross(a12, a32) * math.sin(
+    vec = a32 * math.cos(dihedral) + torch.linalg.cross(a32, a12) * math.sin(
         dihedral
     )
     vec = a12 * math.cos(angle) - vec * math.sin(angle)
@@ -168,11 +158,15 @@ def read_qchem_fileobj(
         Floating point data type of the tensor. Defaults to `None`.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------
     Structure
-        Atomic numbers and positions (shape ``(nat, 3)``, bohr).
+        Atomic numbers, positions (shape ``(nat, 3)``, bohr), charge and
+        number of unpaired electrons.
 
     Raises
     ------
@@ -190,12 +184,13 @@ def read_qchem_fileobj(
 
     header = fileobj.readline().split()
     try:
-        int(header[0])
-        int(header[1])
+        charge = int(header[0])
+        multiplicity = int(header[1])
     except (IndexError, ValueError) as e:
         raise FormatErrorQChem(
             f"Failed to read charge and multiplicity from '{fileobj}'."
         ) from e
+    uhf = unpaired_electrons(multiplicity, fileobj, FormatErrorQChem)
 
     numbers_list: list[int] = []
     positions_list: list[list[float]] = []
@@ -209,7 +204,11 @@ def read_qchem_fileobj(
     if not tokens or tokens[0].lower() == "$end":
         raise FormatErrorQChem(f"No atoms found in '{fileobj}'.")
 
-    numbers_list.append(_resolve_atom_symbol(tokens[0], fileobj))
+    numbers_list.append(
+        parse_symbol(
+            tokens[0], fileobj, FormatErrorQChem, allow_atomic_number=True
+        )
+    )
     rest = tokens[1:]
     cartesian = bool(rest)
     if cartesian:
@@ -224,7 +223,11 @@ def read_qchem_fileobj(
         if tokens[0].lower() == "$end":
             break
 
-        numbers_list.append(_resolve_atom_symbol(tokens[0], fileobj))
+        numbers_list.append(
+            parse_symbol(
+                tokens[0], fileobj, FormatErrorQChem, allow_atomic_number=True
+            )
+        )
         rest = tokens[1:]
 
         if cartesian:
@@ -247,15 +250,16 @@ def read_qchem_fileobj(
                 f"Cannot read Z-matrix entry from '{fileobj}': {line!r}."
             ) from e
 
-        if ij[0] > len(positions_list):
+        # The indices start at one, and each can only occur once.
+        if len(set(ij)) < nrefs or not all(
+            1 <= i <= len(positions_list) for i in ij
+        ):
             raise FormatErrorQChem(
-                f"Invalid Z-matrix reference atom index {ij[0]} in "
-                f"'{fileobj}': must refer to an earlier atom."
+                f"Invalid Z-matrix reference atom indices {ij} in "
+                f"'{fileobj}': must refer to different earlier atoms."
             )
 
-        positions_list.append(
-            _place_zmatrix_atom(positions_list, ij, zm, fileobj)
-        )
+        positions_list.append(_place_zmatrix_atom(positions_list, ij, zm))
     else:
         raise FormatErrorQChem(
             f"Failed to read molecule block from '{fileobj}': unexpected "
@@ -265,9 +269,9 @@ def read_qchem_fileobj(
     numbers = torch.tensor(numbers_list, **ddi)
     positions = torch.tensor(positions_list, **dd)
 
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-
-    return Structure(numbers=numbers, positions=positions)
+    return finalize_structure(
+        numbers, positions, fileobj, kwargs, charge=charge, uhf=uhf
+    )
 
 
 read_qchem = create_path_reader(read_qchem_fileobj)

@@ -486,7 +486,7 @@ def test_layers_come_back_after_a_failed_build(
     def broken(*args: object, **kwargs: object) -> object:
         raise ValueError("search failed")
 
-    monkeypatch.setattr(nblist, "_build_single_neighborlists", broken)
+    monkeypatch.setattr(nblist, "search_structure", broken)
 
     def f(positions: Tensor) -> Tensor:
         build_neighborlist(structure.replace(positions=positions), CUTOFF)

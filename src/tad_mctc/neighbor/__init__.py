@@ -27,18 +27,146 @@ conditions (:mod:`.images`) replicate atoms into a ghost pool ahead of
 that same search, rather than changing it.
 """
 
-from ._distance_kernels import (
-    active_lattice,
-    gather_index,
-    gather_index_dtype,
-    gather_rows,
-    pair_distance_squared,
-    pair_distance_squared_from_columns,
-    position_columns,
-    split_lattice,
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from .._lazy import lazy_exports
+
+if TYPE_CHECKING:
+    from . import (
+        atm,
+        cell,
+        cutoff,
+        images,
+        list,
+        pairs,
+        radii,
+        tile_triangles,
+        triangles,
+        trisum,
+        wignerseitz,
+    )
+    from ._backends.native import BuildInfo as NativeBuildInfo
+    from ._backends.native import build_info as native_build_info
+    from ._backends.native import is_available as native_is_available
+    from .cell import (
+        ActiveCell,
+        active_lattice,
+        active_metric,
+        reciprocal_lattice,
+        reduce_basis,
+        wrap_to_central_cell,
+    )
+    from .cutoff import smooth_cutoff
+    from .images import (
+        PeriodicImages,
+        PeriodicShifts,
+        build_periodic_shifts,
+        count_image_rings,
+        lattice_shifts_mctclib,
+        periodic_images,
+    )
+    from .list import (
+        NeighborList,
+        SearchKernelName,
+        StageHook,
+        build_neighborlist,
+        build_neighborlists,
+        estimate_neighborlist_memory,
+        split_by_system,
+    )
+    from .pairs import (
+        NeighborListMode,
+        PairGeometry,
+        gather_index,
+        gather_index_dtype,
+        gather_rows,
+        sum_over_neighborlist,
+    )
+    from .radii import pairs_within_radii, periodic_pairs_within_radii
+    from .tile_triangles import TILE_SIZE, TileTriangles
+    from .triangles import TriangleChunk, Triangles
+    from .wignerseitz import WignerSeitzCell, wignerseitz_cell
+
+_EXPORTS: dict[str, tuple[str, ...]] = {
+    ".cell": (
+        "ActiveCell",
+        "active_lattice",
+        "active_metric",
+        "reciprocal_lattice",
+        "reduce_basis",
+        "wrap_to_central_cell",
+    ),
+    ".cutoff": ("smooth_cutoff",),
+    ".images": (
+        "PeriodicImages",
+        "PeriodicShifts",
+        "build_periodic_shifts",
+        "count_image_rings",
+        "lattice_shifts_mctclib",
+        "periodic_images",
+    ),
+    ".list": (
+        "NeighborList",
+        "SearchKernelName",
+        "StageHook",
+        "build_neighborlist",
+        "build_neighborlists",
+        "estimate_neighborlist_memory",
+        "split_by_system",
+    ),
+    ".pairs": (
+        "NeighborListMode",
+        "PairGeometry",
+        "gather_index",
+        "gather_index_dtype",
+        "gather_rows",
+        "sum_over_neighborlist",
+    ),
+    ".radii": (
+        "pairs_within_radii",
+        "periodic_pairs_within_radii",
+    ),
+    ".tile_triangles": (
+        "TILE_SIZE",
+        "TileTriangles",
+    ),
+    ".triangles": (
+        "TriangleChunk",
+        "Triangles",
+    ),
+    ".wignerseitz": (
+        "WignerSeitzCell",
+        "wignerseitz_cell",
+    ),
+}
+
+_ALIASES: dict[str, tuple[str, str]] = {
+    "NativeBuildInfo": ("._backends.native", "BuildInfo"),
+    "native_build_info": ("._backends.native", "build_info"),
+    "native_is_available": ("._backends.native", "is_available"),
+}
+
+__all__ = sorted(
+    [*_ALIASES, *(name for names in _EXPORTS.values() for name in names)]
 )
-from .images import *
-from .list import *
-from .radii import *
-from .triangles import *
-from .wignerseitz import *
+
+__getattr__, __dir__ = lazy_exports(
+    globals(),
+    submodules=(
+        "atm",
+        "cell",
+        "cutoff",
+        "images",
+        "list",
+        "pairs",
+        "radii",
+        "tile_triangles",
+        "triangles",
+        "trisum",
+        "wignerseitz",
+    ),
+    attributes=_EXPORTS,
+    aliases=_ALIASES,
+)

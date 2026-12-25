@@ -26,8 +26,6 @@ Functions for unpacking packed tensors and removal of padding.
 
 from __future__ import annotations
 
-from functools import partial, reduce
-
 import torch
 
 from ..typing import Tensor
@@ -51,7 +49,7 @@ def deflate(
         The tensor to be deflated.
     value : int | float | bool, optional
         The identity of the padding value, by default 0.
-    axis : int or None, optional
+    axis : int | None, optional
         The axis which is exempt from deflation, by default None.
 
     Returns
@@ -118,25 +116,26 @@ def deflate(
 
     # When multidimensional `all` is required
     if (ndim := mask.ndim) > 1:
-        for dim in reversed(torch.combinations(torch.arange(ndim), ndim - 1)):
-            # Count Nº of trailing padding values. Reduce/partial used here as
-            # torch.all cannot operate on multiple dimensions like numpy.
-            torchall = partial(torch.all, keepdim=True)
-            v, c = (
-                reduce(torchall, dim.tolist(), mask)
-                .squeeze()
-                .unique_consecutive(return_counts=True)
-            )
+        for dim in range(ndim):
+            reduce_dims = tuple(d for d in range(ndim) if d != dim)
 
+            # Count the number of trailing padding values, i.e. the length of
+            # the last run of slices that hold padding only.
+            v, c = mask.all(dim=reduce_dims).unique_consecutive(
+                return_counts=True
+            )
             # Slicer will be None if there are no trailing padding values.
-            slices.append(slice(None, -c[-1] if v[-1] else None))
+            slices.append(slice(None, -int(c[-1].item()) if v[-1] else None))
 
     # If mask is one dimensional, then no loop is needed
     else:
         v, c = mask.unique_consecutive(return_counts=True)
-        slices.append(slice(None, -c[-1] if v[-1] else None))
+        slices.append(slice(None, -int(c[-1].item()) if v[-1] else None))
 
+    # Resolve a relative axis to its absolute equivalent to maintain expected
+    # slicing behaviour when using the insert function.
     if axis is not None:
+        axis = axis % tensor.ndim
         slices.insert(axis, slice(None))  # <- dummy index for batch-axis
 
     return tensor[tuple(slices)]
@@ -189,14 +188,6 @@ def unpack(
     """
     # Handle 1D tensor case
     if tensor.ndim == 1:
-        # Split tensor into non-padded and padded parts
-        non_padded, padded = torch.split(
-            tensor,
-            [
-                int(torch.sum(tensor != value).item()),
-                int(torch.sum(tensor == value).item()),
-            ],
-        )
-        return (non_padded,) if non_padded.nelement() > 0 else (padded,)
+        return (deflate(tensor, value),)
 
     return tuple(deflate(i, value) for i in tensor.movedim(axis, 0))

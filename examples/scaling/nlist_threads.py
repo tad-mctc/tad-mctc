@@ -2,7 +2,7 @@
 """
 CPU thread-count / dtype sweep for `build_neighborlist` construction alone
 (no `cn_eeq`/CN consumption -- see `glu_ala.py` for that combined picture).
-Characterises the current default, `_native.py`'s OpenMP-parallel filter,
+Characterises the current default, `native.py`'s OpenMP-parallel filter,
 across 1/2/4 threads and both dtypes, up to real multi-million-atom
 structures.
 
@@ -34,7 +34,7 @@ from pathlib import Path
 import torch
 
 from tad_mctc.io import read
-from tad_mctc.neighbor._native import is_available as native_available
+from tad_mctc.neighbor import native_is_available as native_available
 from tad_mctc.neighbor.list import build_neighborlist
 
 

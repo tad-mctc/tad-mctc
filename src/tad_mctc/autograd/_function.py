@@ -15,40 +15,372 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-Autograd Utility: Custom Function Helpers
-=========================================
+Autograd Utility: Custom Function Base & Helpers
+================================================
 
-Internal helpers shared by custom :class:`torch.autograd.Function` rules that
-compose with ``vmap``, ``jacrev``, ``jacfwd``, and ``torch.autograd.forward_ad``.
+Internal :class:`CustomFunction` base and shared differentiation helpers for
+custom autograd rules that compose with ``torch.compile``, ``vmap``,
+``jacrev``, ``jacfwd``, and ``torch.autograd.forward_ad``.
+
+PyTorch 2.7–2.14 require several workarounds around ``torch.autograd.Function``:
+
+- Dynamo cannot trace a ``Function`` with a custom ``jvp`` while gradients are
+  recorded ("Unsupported custom jvp"). :class:`CustomFunction` synthesizes a
+  reverse-only twin (without ``jvp``) for ``torch.compile`` and a full class
+  (with ``jvp`` automatically wrapped in :func:`.nested.nested_jvp`) for eager
+  execution.
+- Under ``torch.compile``, Dynamo inlines ``forward`` during forward-mode AD
+  and ignores ``jvp``. For Functions whose ``forward`` does not express their
+  true derivatives (``differentiable_forward = False``, the default) and that
+  have no ``series``, :meth:`CustomFunction.apply` rejects compiled forward mode
+  via :func:`reject_forward_mode` and aliases differentiable tensor inputs with
+  ``.view_as(...)`` so compiled ``jacrev`` preserves gradients for inputs
+  unused by ``forward``.
+- Under ``torch.compile``, the ``backward`` of a Function sees its saved
+  tensors and cotangents without their dependence on an enclosing derivative,
+  and is ignored under ``vmap``. Nested derivatives and derivatives of a
+  ``vmap`` are therefore silently wrong (PyTorch 2.11 to 2.14; earlier
+  versions mostly raise). :meth:`CustomFunction.apply` traces a differentiable
+  ``forward`` itself inside transforms, or a ``series`` with the same
+  derivatives, and rejects these derivatives of the others via
+  :func:`reject_nested_derivatives`, which lists what it cannot see.
+- With most backends, Dynamo does not compile a function that is called under
+  transforms, but tries again for every Python function that it calls. This
+  includes the ``vmap`` of a Function, which PyTorch evaluates outside of the
+  transforms. Compiled, it has no second derivatives, which PyTorch does not
+  always detect. :meth:`CustomFunction.apply` keeps Dynamo out of the rules.
+- Without gradients, Dynamo prepends a :class:`~torch.autograd.function.FunctionCtx`
+  as ``args[0]`` to a ``forward`` whose signature uses ``*args`` or default
+  parameter values. :class:`CustomFunction` strips that leading context
+  automatically when the signature requires it.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from typing import Any, TypeGuard
+import inspect
+from collections.abc import Callable
+from typing import Any, ClassVar, NoReturn, TypeGuard, TypeVar
 
 import torch
-from torch._C._functorch import (  # pylint: disable=no-name-in-module
-    peek_interpreter_stack,
-)
+from torch.autograd.function import FunctionCtx
+from torch.utils import _pytree as pytree
 
+from .._version import __tversion__
+from ..tools.compile import is_compiling
 from ..typing import Tensor
+from ._runtime import (
+    dynamo_disabled,
+    has_forward_dual_tangent,
+    in_eager_forward_ad,
+    traced_derivatives,
+)
+from .nested import nested_jvp
 
 __all__ = [
-    "differentiable_grad_indices",
+    "CustomFunction",
     "is_differentiable",
     "jvp_tangent",
-    "param_jvp",
-    "param_vjp",
-    "replace_at",
-    "save_function_params",
-    "unpack_function_params",
+    "reject_forward_mode",
+    "reject_nested_derivatives",
     "vmap_to_front",
 ]
 
+_T = TypeVar("_T")
+
+_TENSOR = object()
+"""Placeholder for a tensor leaf saved by :meth:`CustomFunction.save`."""
+
+_UNSEEN_ORDER = 3
+"""
+Order of the derivatives assumed if they are not visible while tracing: calls of
+``torch.autograd.grad`` inside of compiled code, and derivatives outside of it.
+"""
+
+
+def _noop_setup_context(  # pylint: disable=unused-argument
+    ctx: Any, inputs: tuple[Any, ...], output: Any
+) -> None:
+    """Default ``setup_context`` so PyTorch always uses modern ``forward``."""
+
+
+def _needs_ctx_strip(fn: Callable[..., Any]) -> bool:
+    """Whether Dynamo may prepend ``FunctionCtx`` to ``fn`` under no-grad."""
+    for param in inspect.signature(fn).parameters.values():
+        if (
+            param.kind is inspect.Parameter.VAR_POSITIONAL
+            or param.default is not inspect.Parameter.empty
+        ):
+            return True
+    return False
+
+
+def _wrap_forward(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Strip Dynamo's prepended ``FunctionCtx`` on variadic/default forwards."""
+    if not _needs_ctx_strip(fn):
+        return fn
+
+    def forward(*args: Any) -> Any:
+        if args and isinstance(args[0], FunctionCtx):
+            args = args[1:]
+        return fn(*args)
+
+    return forward
+
+
+def _build_functions(
+    cls: type[CustomFunction],
+) -> tuple[type[torch.autograd.Function], type[torch.autograd.Function]]:
+    """
+    Synthesize ``(full, reverse)`` :class:`torch.autograd.Function` classes
+    for a concrete :class:`CustomFunction` subclass.
+    """
+    forward = getattr(cls, "forward")
+    setup_context = getattr(cls, "setup_context", None) or _noop_setup_context
+    backward = getattr(cls, "backward", None)
+    jvp = getattr(cls, "jvp", None)
+    vmap = getattr(cls, "vmap", None)
+
+    if cls.generate_vmap_rule and vmap is not None:
+        raise ValueError(
+            f"{cls.__qualname__} sets both `generate_vmap_rule = True` and a "
+            "custom `vmap` method; choose one."
+        )
+
+    reverse_ns: dict[str, Any] = {
+        "__module__": cls.__module__,
+        "__qualname__": f"{cls.__qualname__}._Reverse",
+        "generate_vmap_rule": cls.generate_vmap_rule,
+        "forward": staticmethod(_wrap_forward(forward)),
+        "setup_context": staticmethod(setup_context),
+    }
+    if backward is not None:
+        reverse_ns["backward"] = staticmethod(backward)
+    if vmap is not None:
+        reverse_ns["vmap"] = staticmethod(vmap)
+
+    reverse_cls: type[torch.autograd.Function] = type(
+        f"{cls.__name__}Reverse", (torch.autograd.Function,), reverse_ns
+    )
+    if jvp is None:
+        return reverse_cls, reverse_cls
+
+    full_ns: dict[str, Any] = {
+        "__module__": cls.__module__,
+        "__qualname__": f"{cls.__qualname__}._Full",
+        "jvp": staticmethod(nested_jvp(jvp)),
+    }
+    full_cls: type[torch.autograd.Function] = type(
+        cls.__name__, (reverse_cls,), full_ns
+    )
+    return full_cls, reverse_cls
+
+
+class CustomFunction:
+    """
+    Base class for custom autograd rules that compose with ``torch.compile``,
+    ``vmap``, ``jacrev``, ``jacfwd``, and ``torch.autograd.forward_ad``.
+
+    Subclasses define ``forward`` and optional ``setup_context``, ``backward``,
+    ``jvp``, and ``vmap`` as ``@staticmethod`` methods (using PyTorch 2.0's
+    context-free ``forward`` convention) and invoke the rule via ``cls.apply``.
+
+    This class intentionally does not subclass ``torch.autograd.Function``:
+    Dynamo intercepts ``.apply`` directly on ``torch.autograd.Function``
+    subclasses and bypasses any Python override. Dispatching through a plain
+    base class lets Dynamo trace ``apply`` cleanly into the reverse-only twin.
+    """
+
+    differentiable_forward: ClassVar[bool] = False
+    """
+    Whether ``forward`` is plain differentiable PyTorch expressing the
+    exact derivatives. Defaults to ``False`` (fail-closed): under
+    ``torch.compile``, forward-mode transforms, nested derivatives, and
+    derivatives of a ``vmap`` raise ``NotImplementedError``, and
+    differentiable tensor inputs are aliased with ``.view_as(...)``. If
+    ``True``, compiled transforms differentiate ``forward`` itself, to any
+    order; ``backward`` is only used for the backward pass of a compiled
+    function (its memory is that of the custom rule), unless the backend, such
+    as ``"eager"``, supports derivatives of this pass.
+    """
+
+    series: ClassVar[Callable[..., Any] | None] = None
+    """
+    Optional ``series(order, *args)`` for a ``forward`` that does not express
+    the derivatives: plain differentiable PyTorch with the value of ``forward``
+    and its exact derivatives up to the total order ``order``, usually a
+    perturbation series. Compiled transforms differentiate it, with the number
+    of enclosing derivatives as ``order``, instead of raising. Some derivatives
+    are not visible, but exact through third order: calls of
+    ``torch.autograd.grad`` in compiled code (with the Dynamo option
+    ``trace_autograd_ops``), and repeated derivatives outside of compiled code,
+    which only backends like ``"eager"`` support.
+    """
+
+    generate_vmap_rule: ClassVar[bool] = False
+    """Let PyTorch generate the ``vmap`` rule (as ``torch.autograd.Function``)."""
+
+    compile_name: ClassVar[str | None] = None
+    """Name reported in errors under compilation; defaults to ``__name__``."""
+
+    # Pure ClassVar annotations so concrete subclasses define narrowed
+    # @staticmethod signatures without override diagnostics.
+    forward: ClassVar[Callable[..., Any]]
+    setup_context: ClassVar[Callable[..., Any]]
+    backward: ClassVar[Callable[..., Any]]
+    jvp: ClassVar[Callable[..., Any]]
+    vmap: ClassVar[Callable[..., Any]]
+
+    _full: ClassVar[type[torch.autograd.Function]]
+    _reverse: ClassVar[type[torch.autograd.Function]]
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if getattr(cls, "forward", None) is None:
+            return
+        cls._full, cls._reverse = _build_functions(cls)
+
+    @classmethod
+    def apply(cls, *args: Any) -> Any:
+        """
+        Evaluate the custom autograd function, adapting for ``torch.compile``.
+
+        Parameters
+        ----------
+        *args : Any
+            Arguments of ``forward``.
+
+        Returns
+        -------
+        Any
+            Output of ``forward``, with the custom derivatives attached.
+
+        Raises
+        ------
+        NotImplementedError
+            The class does not define ``forward``, or a compiled call without
+            :attr:`differentiable_forward` and :attr:`series` is differentiated
+            in forward mode, more than once, or under ``vmap``.
+        """
+        if not hasattr(cls, "_full"):
+            raise NotImplementedError(
+                f"{cls.__qualname__} must define `forward`."
+            )
+        if not is_compiling():
+            # Dynamo must not compile the rules (see module docstring).
+            with dynamo_disabled():
+                return cls._full.apply(*args)
+
+        if cls.differentiable_forward or cls.series is not None:
+            # The custom rule only for a single backward pass through compiled
+            # code, not for transforms inside of it.
+            traced = traced_derivatives(*filter(is_differentiable, args))
+            nested = (
+                traced.layers
+                or traced.autograd_ops
+                or (traced.tracked and traced.open_ended)
+            )
+
+            # A value also traces `forward`: transforms may reuse its graph.
+            if cls.differentiable_forward and (nested or not traced.tracked):
+                return cls.forward(*args)
+
+            if cls.series is not None and nested:
+                order = traced.order
+                if traced.autograd_ops:
+                    order += _UNSEEN_ORDER
+                elif traced.open_ended:
+                    order = max(order, _UNSEEN_ORDER)
+                return cls.series(order, *args)
+
+        if not cls.differentiable_forward:
+            name = cls.compile_name or cls.__name__
+            reject_forward_mode(name, *args)
+            reject_nested_derivatives(name, *args)
+
+            # Without a view, Dynamo loses the gradients of inputs that are not
+            # used in `forward`. It also rejects a tensor that is passed twice.
+            # In a `backward`, which records no gradients, views are useless,
+            # and PyTorch 2.7 mixes them up with those of the forward pass.
+            if torch.is_grad_enabled():
+                args = tuple(
+                    a.view_as(a) if isinstance(a, Tensor) else a for a in args
+                )
+
+        return cls._reverse.apply(*args)
+
+    @staticmethod
+    def save(ctx: Any, *objects: Any) -> None:
+        """
+        Save tensors, ``None``, static values, or nested pytrees on ``ctx``
+        for both ``backward`` and ``jvp``.
+
+        Tensor leaves are saved via both ``save_for_backward`` and
+        ``save_for_forward`` so higher-order derivatives preserve graph
+        dependencies. Reconstruct with :meth:`saved`.
+
+        Parameters
+        ----------
+        ctx : Any
+            Context of the autograd function.
+        *objects : Any
+            Objects to save.
+        """
+        if all(isinstance(x, Tensor) for x in objects):
+            ctx.save_for_backward(*objects)
+            ctx.save_for_forward(*objects)
+            ctx._tad_saved = None  # pylint: disable=protected-access
+            return
+
+        leaves, spec = pytree.tree_flatten(objects)
+        tensors = [leaf for leaf in leaves if isinstance(leaf, Tensor)]
+        ctx.save_for_backward(*tensors)
+        ctx.save_for_forward(*tensors)
+        others = [_TENSOR if isinstance(x, Tensor) else x for x in leaves]
+        ctx._tad_saved = (others, spec)  # pylint: disable=protected-access
+
+    @staticmethod
+    def saved(ctx: Any) -> tuple[Any, ...]:
+        """
+        Reconstruct the objects saved by :meth:`save`.
+
+        Parameters
+        ----------
+        ctx : Any
+            Context of the autograd function.
+
+        Returns
+        -------
+        tuple[Any, ...]
+            The objects in the order in which they were passed to :meth:`save`.
+        """
+        meta = ctx._tad_saved  # pylint: disable=protected-access
+        if meta is None:
+            return tuple(ctx.saved_tensors)
+
+        others, spec = meta
+        tensors = iter(ctx.saved_tensors)
+        leaves = [next(tensors) if x is _TENSOR else x for x in others]
+        return pytree.tree_unflatten(leaves, spec)
+
 
 def vmap_to_front(tensor: Tensor, dim: int | None, size: int) -> Tensor:
-    """Move a ``vmap`` batch dimension to axis 0, expanding unmapped tensors."""
+    """
+    Move a ``vmap`` batch dimension to axis 0, expanding unmapped tensors.
+
+    Parameters
+    ----------
+    tensor : Tensor
+        Tensor to rearrange.
+    dim : int | None
+        Position of the batch dimension, ``None`` for an unmapped tensor.
+    size : int
+        Size of the batch dimension.
+
+    Returns
+    -------
+    Tensor
+        Tensor of shape ``(size, ...)``.
+    """
     if dim is None:
         return tensor.expand(size, *tensor.shape)
 
@@ -56,134 +388,173 @@ def vmap_to_front(tensor: Tensor, dim: int | None, size: int) -> Tensor:
 
 
 def is_differentiable(value: Any) -> TypeGuard[Tensor]:
-    """Whether ``value`` is a floating-point or complex tensor."""
+    """
+    Whether ``value`` is a floating-point or complex tensor.
+
+    Parameters
+    ----------
+    value : Any
+        Object to check.
+
+    Returns
+    -------
+    TypeGuard[Tensor]
+        ``True`` if ``value`` can carry a derivative.
+    """
     return isinstance(value, Tensor) and (
         value.is_floating_point() or value.is_complex()
     )
 
 
-def replace_at(
-    params: Sequence[Any], index: Sequence[int], values: Sequence[Tensor]
-) -> tuple[Any, ...]:
-    """Return ``params`` with entries at ``index`` replaced by ``values``."""
-    full = list(params)
-    for i, value in zip(index, values):
-        full[i] = value
-
-    return tuple(full)
-
-
-def differentiable_grad_indices(
-    params: Sequence[Any], needs_input_grad: Sequence[bool], offset: int
-) -> list[int]:
+def reject_forward_mode(name: str, *values: Any) -> None:
     """
-    Return indices of differentiable parameter tensors that need gradients.
+    Raise if a tensor in ``values`` carries a forward-mode tangent.
+
+    Inside ``torch.compile``, Dynamo inlines the ``forward`` of a
+    ``torch.autograd.Function`` under forward-mode transforms (``jacfwd``,
+    ``jvp``) and ignores its ``jvp`` rule, so the tangents are those of the
+    plain forward computation and silently wrong for Functions whose
+    ``forward`` does not express the dependence on their inputs (PyTorch 2.7
+    to 2.14). Call this in the ``torch.compile`` branch of such Functions.
+
+    Parameters
+    ----------
+    name : str
+        Name of the function, for the error message.
+    *values : Any
+        Inputs of the Function; values that are not differentiable tensors
+        are ignored.
+
+    Raises
+    ------
+    NotImplementedError
+        A tensor carries a forward-mode tangent.
     """
-    return [
-        i
-        for i, p in enumerate(params)
-        if is_differentiable(p) and needs_input_grad[offset + i]
-    ]
+    for value in values:
+        if is_differentiable(value) and has_forward_dual_tangent(value):
+            raise NotImplementedError(
+                f"Forward-mode derivatives (jacfwd, jvp) of '{name}' inside "
+                "torch.compile are not supported. Use reverse mode (jacrev) "
+                "inside compiled code, or differentiate outside of it."
+            )
 
 
-def save_function_params(
-    ctx: Any, output: Tensor, params: list[Any] | tuple[Any, ...]
-) -> None:
+def _raise_not_implemented(message: str) -> NoReturn:
+    """Raise ``NotImplementedError`` with ``message``."""
+    raise NotImplementedError(message)
+
+
+# Before PyTorch 2.13, a graph break inside a compiled `jacrev` loses the
+# gradient of an input that also requires a gradient outside of it. Dynamo turns
+# a traced `raise` into such a break (without `fullgraph=True`). It calls a
+# function with this mark instead of tracing it, so the error reaches the user.
+if __tversion__ < "2.13.0":
+    setattr(_raise_not_implemented, "_dynamo_marked_constant", True)
+
+
+def reject_nested_derivatives(name: str, *values: Any) -> None:
     """
-    Save ``output`` and mixed tensor/static ``params`` on a Function context.
+    Raise if a traced call takes part in more than a first derivative.
 
-    Tensors are saved via ``save_for_backward`` and ``save_for_forward``
-    (preserving higher-order dependencies on ``output``), while non-tensor
-    arguments stay on ``ctx``. Reconstruct with :func:`unpack_function_params`.
+    Inside ``torch.compile``, the ``backward`` of a
+    ``torch.autograd.Function`` sees its saved tensors and cotangents without
+    their dependence on an enclosing derivative, so nested derivatives (e.g.
+    compiled ``jacrev(jacrev(f))``, or a backward pass through a compiled
+    ``grad(f)``) miss terms and are silently wrong (PyTorch 2.11 to 2.14;
+    earlier versions mostly raise). Under ``vmap``, Dynamo ignores the rules of
+    the Function, so already first derivatives are wrong. Call this in the
+    ``torch.compile`` branch of such Functions, together with
+    :func:`reject_forward_mode`.
+
+    The check knows the active transforms, but not which derivatives are used.
+    It therefore also rejects some calls without a wrong result:
+
+    - a gradient inside of an unrelated outer one;
+    - ``jacrev`` of an input that requires a gradient, even without a backward
+      pass through the result (detach the input);
+    - calls inside of ``jvp`` or ``jacfwd`` over another transform, even if they
+      do not depend on the variables, since the tangents of outer transforms
+      are not visible.
+
+    Without ``fullgraph=True``, Dynamo from PyTorch 2.13 on can fall back to
+    the (correct) eager derivatives instead of raising.
+
+    Not visible while tracing, and therefore still silently wrong, are
+
+    - a backward pass through a compiled gradient by a variable that only
+      enters the cotangent, e.g. ``s`` in ``torch.compile(grad(s * f(x)))``;
+    - derivatives of a pullback by its cotangent, if ``torch.func.vjp`` has
+      already returned: ``_, pull = vjp(f, x); jacrev(pull)(v)``;
+    - a second derivative of an already compiled function with the debugging
+      backend ``"eager"`` (AOTAutograd backends raise);
+    - ``torch.autograd.grad(..., create_graph=True)`` inside of compiled code
+      with the Dynamo option ``trace_autograd_ops`` (see
+      :attr:`CustomFunction.series` for Functions that provide one).
+
+    Parameters
+    ----------
+    name : str
+        Name of the function, for the error message.
+    *values : Any
+        Inputs of the Function; values that are not differentiable tensors
+        are ignored.
+
+    Raises
+    ------
+    NotImplementedError
+        The values are differentiated more than once or under ``vmap``, or
+        forward mode encloses another transform.
     """
-    ctx.tensor_index = [
-        i for i, p in enumerate(params) if isinstance(p, Tensor)
-    ]
-    ctx.static_params = [None if isinstance(p, Tensor) else p for p in params]
-    tensors = [params[i] for i in ctx.tensor_index]
-    ctx.save_for_backward(output, *tensors)
-    ctx.save_for_forward(output, *tensors)
-
-
-def unpack_function_params(ctx: Any) -> tuple[Tensor, tuple[Any, ...]]:
-    """Reconstruct ``(output, params)`` saved by :func:`save_function_params`."""
-    output, *tensors = ctx.saved_tensors
-    return output, replace_at(ctx.static_params, ctx.tensor_index, tensors)
+    traced = traced_derivatives(*filter(is_differentiable, values))
+    outer_tangents = "Jvp" in traced.layers[:-1]
+    transformed = "Jvp" in traced.layers or "Vmap" in traced.layers
+    if outer_tangents or (
+        traced.tracked and (traced.nested > 1 or transformed)
+    ):
+        _raise_not_implemented(
+            f"Nested derivatives (e.g. a Hessian) of '{name}' and derivatives "
+            "under vmap are not supported inside torch.compile. Compile only "
+            "a first derivative of inputs that do not require a gradient "
+            "themselves, and use vmap and higher derivatives outside of "
+            "compiled code."
+        )
 
 
 def jvp_tangent(
-    fn: Callable[..., Tensor],
-    primals: tuple[Tensor, ...],
-    tangents: tuple[Tensor, ...],
-) -> Tensor:
+    fn: Callable[..., _T],
+    primals: tuple[Any, ...],
+    tangents: tuple[Any, ...],
+) -> _T:
     """
-    Directional derivative of ``fn`` at ``primals`` along ``tangents``.
+    Directional derivative of ``fn(*primals)`` along ``tangents``.
 
-    Works inside both ``torch.func`` forward-mode transforms and eager
-    ``torch.autograd.forward_ad``: in eager forward mode, ``torch.func.jvp``
-    would nest a second forward-mode level, so the JVP is evaluated as the
-    pullback of the pullback instead.
+    Supports flat tuples of tensors as well as arbitrary pytrees of primals,
+    tangents, and outputs. Works inside both ``torch.func`` forward-mode
+    transforms and eager ``torch.autograd.forward_ad``: inside an eager
+    forward-AD level (which ``torch.func.jvp`` cannot nest), the JVP is
+    evaluated as the pullback of the pullback without detaching so outer
+    dual levels remain intact.
+
+    Parameters
+    ----------
+    fn : Callable[..., _T]
+        Function to differentiate.
+    primals : tuple[Any, ...]
+        Arguments of ``fn``.
+    tangents : tuple[Any, ...]
+        Direction of the derivative, with the structure of ``primals``.
+
+    Returns
+    -------
+    _T
+        Tangent of the output, with the structure of the output.
     """
-    if peek_interpreter_stack() is not None:
+    if not in_eager_forward_ad():
         return torch.func.jvp(fn, primals, tangents)[1]
 
-    recorded = torch.func.vjp(fn, *primals)
-    out, pullback = recorded[0], recorded[1]
-    double = torch.func.vjp(pullback, torch.zeros_like(out))[1]
-    return double(tangents)[0]
-
-
-def param_vjp(
-    fn: Callable[..., Tensor],
-    fixed: Tensor,
-    params: tuple[Any, ...],
-    index: Sequence[int],
-    cotangent: Tensor,
-    *,
-    negate: bool = False,
-) -> list[Tensor | None]:
-    """
-    Pull ``cotangent`` back through ``fn(fixed, *params)`` into ``params`` at
-    ``index``, returning a parameter-aligned list (negated when ``negate`` is
-    set).
-    """
-    grads: list[Tensor | None] = [None] * len(params)
-    if len(index) == 0:
-        return grads
-
-    def fn_params(*values: Tensor) -> Tensor:
-        return fn(fixed, *replace_at(params, index, values))
-
-    pullback = torch.func.vjp(fn_params, *(params[i] for i in index))[1]
-    for i, grad in zip(index, pullback(cotangent)):
-        grads[i] = -grad if negate else grad
-
-    return grads
-
-
-def param_jvp(
-    fn: Callable[..., Tensor],
-    fixed: Tensor,
-    params: tuple[Any, ...],
-    params_dot: tuple[Tensor | None, ...],
-) -> Tensor | None:
-    """
-    Directional derivative of ``fn(fixed, *params)`` along ``params_dot``, or
-    ``None`` when no differentiable parameter carries a tangent.
-    """
-    active = [
-        (i, p, t)
-        for i, (p, t) in enumerate(zip(params, params_dot))
-        if is_differentiable(p) and t is not None
-    ]
-    if len(active) == 0:
-        return None
-
-    index = [i for i, _, _ in active]
-    primals = tuple(p for _, p, _ in active)
-    tangents = tuple(t for _, _, t in active)
-
-    def fn_params(*values: Tensor) -> Tensor:
-        return fn(fixed, *replace_at(params, index, values))
-
-    return jvp_tangent(fn_params, primals, tangents)
+    with torch.enable_grad():
+        recorded = torch.func.vjp(fn, *primals)
+        out, pullback = recorded[0], recorded[1]
+        zeros = pytree.tree_map_only(Tensor, torch.zeros_like, out)
+        double = torch.func.vjp(pullback, zeros)[1]
+        return double(tangents)[0]

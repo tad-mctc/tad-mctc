@@ -27,13 +27,10 @@ whitespace -- real Gaussian output can abut large or negative numbers
 without a separating space. Coordinates are already in bohr (Gaussian's
 external interface, unlike most geometry formats, never uses Angstrom).
 
-The header also carries a charge and spin multiplicity; both are parsed
-(so a malformed header still raises) but, unlike lattice/periodicity in
-the VASP/Turbomole/aims readers, not propagated -- see the module's tests
-for why: threading them through would collide with the existing
-(numbers, positions, lattice, periodic) 4-tuple meaning shared by
-Turbomole and aims. A caller that needs them uses ``.CHRG``/``.UHF``
-sidecar files, as for every other format.
+The header also carries a charge and spin multiplicity, which is ``1`` for a
+closed shell. mctc-lib instead writes and reads the number of unpaired
+electrons there. Only its ``0`` for a closed shell can be told from a
+multiplicity, and is accepted.
 """
 
 from __future__ import annotations
@@ -44,7 +41,8 @@ import torch
 
 from ...exceptions import FormatErrorGaussian
 from ..structure import Structure
-from ._finalize import finalize_geometry, resolve_dd
+from ._finalize import finalize_structure, resolve_dd
+from ._parse import unpaired_electrons
 from .frompath import create_path_reader
 
 __all__ = ["read_gaussian"]
@@ -97,11 +95,15 @@ def read_gaussian_fileobj(
         Floating point data type of the tensor. Defaults to `None`.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------
     Structure
-        Atomic numbers and positions (shape ``(nat, 3)``, bohr).
+        Atomic numbers, positions (shape ``(nat, 3)``, bohr), charge and
+        number of unpaired electrons.
 
     Raises
     ------
@@ -116,8 +118,14 @@ def read_gaussian_fileobj(
 
     natoms = _read_int(header, 0, 10, fileobj, "number of atoms")
     # columns 11-20 (calculation mode) are not needed downstream
-    _read_int(header, 20, 30, fileobj, "charge")
-    _read_int(header, 30, 40, fileobj, "spin multiplicity")
+    charge = _read_int(header, 20, 30, fileobj, "charge")
+    multiplicity = _read_int(header, 30, 40, fileobj, "spin multiplicity")
+    # zero is the closed shell of mctc-lib, see the module docstring
+    uhf = (
+        0
+        if multiplicity == 0
+        else unpaired_electrons(multiplicity, fileobj, FormatErrorGaussian)
+    )
 
     if natoms <= 0:
         raise FormatErrorGaussian(
@@ -157,9 +165,9 @@ def read_gaussian_fileobj(
     numbers = torch.tensor(numbers_list, **ddi)
     positions = torch.tensor(coords, **dd)
 
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-
-    return Structure(numbers=numbers, positions=positions)
+    return finalize_structure(
+        numbers, positions, fileobj, kwargs, charge=charge, uhf=uhf
+    )
 
 
 read_gaussian = create_path_reader(read_gaussian_fileobj)

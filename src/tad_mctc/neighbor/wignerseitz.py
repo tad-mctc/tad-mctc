@@ -66,48 +66,52 @@ from typing import NamedTuple
 
 import torch
 
-from ..autograd.unwrap import unwrap_all, unwrap_primal, without_transforms
+from ..autograd.unwrap import outside_transforms, unwrap_primal
 from ..math import squared_norm
 from ..typing import Tensor
-from ._distance_kernels import active_lattice
-from .images import (
-    _active_metric,
-    _mctclib_shifts_batched,
-    _reduce_basis_transform,
-    _validate_active_lattice,
-    lattice_shifts_mctclib,
-)
+from .cell import ActiveCell, active_lattice
+from .images import _mctclib_shifts_batched, lattice_shifts_mctclib
 
 __all__ = ["WignerSeitzCell", "wignerseitz_cell"]
 
 
 _THRESHOLD = math.sqrt(torch.finfo(torch.float64).eps)
-"""Squared distance below which an image is the atom itself, and not a
-neighbour (``thr`` of mctc-lib's ``wignerseitz.f90``)."""
+"""
+Squared distance below which an image is the atom itself, and not a
+neighbour (``thr`` of mctc-lib's ``wignerseitz.f90``).
+"""
 
 _TOLERANCE = 0.3
-"""Squared-distance interval, in Bohr², over which the weight of a
-competing image goes to zero (``tol`` of mctc-lib's ``wignerseitz.f90``)."""
+"""
+Squared-distance interval, in Bohr², over which the weight of a
+competing image goes to zero (``tol`` of mctc-lib's ``wignerseitz.f90``).
+"""
 
 _MAX_WSC_TRANS = 100_000
-"""Maximum number of candidate translations, matching ``max_wsc_trans`` of
-mctc-lib's ``wignerseitz.f90``."""
+"""
+Maximum number of candidate translations, matching ``max_wsc_trans`` of
+mctc-lib's ``wignerseitz.f90``.
+"""
 
 
 class WignerSeitzCell(NamedTuple):
     """The nearest periodic images of all pairs of atoms."""
 
     shifts: Tensor
-    """Integer lattice shifts searched in the caller's original ``lattice``
+    """
+    Integer lattice shifts searched in the caller's original ``lattice``
     basis, shape ``(..., n_shift, 3)`` (``(n_shift, 3)`` for unbatched
     inputs), ``torch.long``, ordered by :func:`.lattice_shifts_mctclib` in
     the reduced basis. In heterogeneous batches, shorter lanes are
-    zero-padded to ``max(n_shift)`` with zero weight on padded slots."""
+    zero-padded to ``max(n_shift)`` with zero weight on padded slots.
+    """
 
     weights: Tensor
-    """Weight of each shift for pair ``(i, j)``, i.e., of the image
+    """
+    Weight of each shift for pair ``(i, j)``, i.e., of the image
     ``x_j - x_i + shift @ lattice``, shape ``(..., nat, nat, n_shift)``. The
-    weights of a pair sum to one."""
+    weights of a pair sum to one.
+    """
 
 
 def _switch(x: Tensor) -> Tensor:
@@ -188,8 +192,8 @@ def _wsc_reduced_shifts(
     bound = bound + _THRESHOLD * (1.0 + bound)
 
     rep = bound.trunc()
-    with without_transforms():
-        rep_u = unwrap_all(rep).reshape(-1, 3)
+    with outside_transforms(rep, all_layers=True) as rep_raw:
+        rep_u = rep_raw.reshape(-1, 3)
         counts_u = (2.0 * rep_u + 1.0).prod(dim=-1)
         lanes_ok = torch.isfinite(rep_u).all(dim=-1) & (
             counts_u <= _MAX_WSC_TRANS
@@ -264,8 +268,9 @@ def wignerseitz_cell(
     Raises
     ------
     RuntimeError
-        ``lattice`` or ``periodic`` has an invalid shape, or active lattice
-        vectors are non-finite or linearly dependent.
+        ``lattice`` or ``periodic`` has an invalid shape.
+    StructureError
+        Active lattice vectors are non-finite or linearly dependent.
     ValueError
         The adaptive candidate box of any lane exceeds :data:`_MAX_WSC_TRANS`
         (``100_000``) translations or yields non-finite bounds.
@@ -273,36 +278,35 @@ def wignerseitz_cell(
     with torch.no_grad():
         pos_det = unwrap_primal(positions)
         per_det = unwrap_primal(periodic)
-        a_act64, _, _ = _validate_active_lattice(
-            unwrap_primal(lattice), per_det
-        )
-        with without_transforms():
-            per_u = unwrap_all(per_det)
+        lat_det = unwrap_primal(lattice)
+        with outside_transforms(
+            (per_det, pos_det, lat_det), all_layers=True
+        ) as (per_u, pos_u, lat_u):
             n_per = int(per_u.sum().item())
-            empty_or_0d = (
-                unwrap_all(pos_det).numel() == 0
-                or unwrap_all(a_act64).numel() == 0
-                or n_per == 0
-            )
+            empty_or_0d = pos_u.numel() == 0 or lat_u.numel() == 0 or n_per == 0
             all_pbc = n_per == per_u.numel()
 
         if empty_or_0d:
+            ActiveCell.from_lattice(lat_det, per_det)
             shifts = torch.zeros(
                 (1, 3), dtype=torch.long, device=positions.device
             )
             shift_valid: Tensor | None = None
         else:
-            transform = _reduce_basis_transform(a_act64)
-            reduced64 = transform.to(dtype=torch.float64) @ a_act64
-            inv_metric = torch.linalg.inv(_active_metric(reduced64, per_det))
-            pinv = reduced64.mT @ inv_metric
-            inv_spacing = torch.where(
-                per_det, inv_metric.diagonal(dim1=-2, dim2=-1).sqrt(), 0.0
+            reduced_cell, transform = ActiveCell.from_reduced_lattice(
+                lat_det, per_det
             )
             n_red, shift_valid = _wsc_reduced_shifts(
-                pos_det, reduced64, pinv, inv_spacing, per_det, all_pbc
+                pos_det,
+                reduced_cell.a_act,
+                reduced_cell.pinv,
+                reduced_cell.inv_spacing,
+                per_det,
+                all_pbc,
             )
-            shifts = n_red @ transform
+            # CUDA has no matrix product of integers. These small ones are
+            # exact in float64.
+            shifts = (n_red.double() @ transform.double()).long()
 
     # (..., n_shift, 3): `active_lattice` masks inactive rows so non-periodic
     # axes never leak values or gradients.

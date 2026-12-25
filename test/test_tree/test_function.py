@@ -28,12 +28,12 @@ import torch
 from torch.func import grad, jacfwd, jacrev, vmap
 from torch.utils import _pytree as pytree
 
+from tad_mctc._version import __tversion__
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.tree import Node, NodeFunction, child, context
-from tad_mctc.tree import function as function_module
 
 from ..conftest import DEVICE
-from ..utils import COMPILE_BACKEND, compile_fullgraph
+from ..utils import compile_fullgraph
 
 DTYPE = torch.float64
 
@@ -93,6 +93,7 @@ class Product(NodeFunction):
 
 class GeneratedProduct(Product):
     generate_vmap_rule = True
+    differentiable_forward = True
 
 
 class CustomVmapProduct(Product):
@@ -180,13 +181,16 @@ def test_gradients_reach_node_leaves() -> None:
         assert torch.allclose(got.grad, ref.grad)
 
 
-def test_needs_input_grad_is_structured() -> None:
-    """Only the leaves that require gradients get one."""
+def test_needs_input_grad_is_structured_and_retain_graph() -> None:
+    """Only leaves requiring grad get one, and `ctx.needs_input_grad` survives
+    repeated backward calls with `retain_graph=True`."""
     x, y, z = _values()
     x = x.clone().requires_grad_()
     out = Product.apply(_pair(x, y), z)
-    (dx,) = torch.autograd.grad(out.sum(), x)
-    assert torch.allclose(dx, 2.0 * y * z)
+    expected = 2.0 * y * z
+    for _ in range(2):
+        (dx,) = torch.autograd.grad(out.sum(), x, retain_graph=True)
+        assert torch.allclose(dx, expected)
 
 
 @pytest.mark.parametrize("transform", [jacrev, jacfwd], ids=["rev", "fwd"])
@@ -221,13 +225,16 @@ def test_vmap(cls: type[NodeFunction]) -> None:
     x, y, z = _values()
     xs = torch.stack([x, 2 * x])
 
-    out = vmap(lambda x: cls.apply(_pair(x, y), z))(xs)
+    def eval_pair(x_i: torch.Tensor) -> torch.Tensor:
+        return cls.apply(_pair(x_i, y), z)
+
+    out = vmap(eval_pair)(xs)
     assert torch.allclose(out[0], _reference(x, y, z))
     assert torch.allclose(out[1], _reference(2 * x, y, z))
 
 
 def test_second_order() -> None:
-    """Hessians through the Function's own derivatives."""
+    """Hessians through the Function's own derivatives, in reverse and forward mode."""
     x, y, z = _values()
 
     def loss(x: torch.Tensor) -> torch.Tensor:
@@ -235,6 +242,8 @@ def test_second_order() -> None:
 
     expected = torch.diag(2 * (2.0 * y * z) ** 2)
     assert torch.allclose(jacfwd(grad(loss))(x), expected)
+    assert torch.allclose(jacfwd(jacfwd(loss))(x), expected)
+    assert torch.allclose(jacrev(jacfwd(loss))(x), expected)
 
 
 def test_nested_nodes_and_containers() -> None:
@@ -293,73 +302,33 @@ def test_containers_with_their_own_keys() -> None:
 
 
 def test_forward_skips_a_leading_context() -> None:
-    """Dynamo may pass the context first (PyTorch 2.14, without gradients)."""
+    """Dynamo may pass a FunctionCtx first (PyTorch 2.7–2.14, without gradients)."""
+    from torch.autograd.function import FunctionCtx
+
     x, y, z = _values()
     leaves, spec = pytree.tree_flatten((_pair(x, y), z))
-    function = Product._function  # pylint: disable=protected-access
-    out = function.forward(None, spec, *leaves)
+    function = Product._function._reverse  # pylint: disable=protected-access
+    out = function.forward(FunctionCtx(), spec, *leaves)
     assert torch.allclose(out, _reference(x, y, z))
 
 
-def test_custom_jvp_breaks_the_graph_only_with_gradients(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    The check breaks the graph only while compiling and recording gradients
-    of a leaf. Dynamo traces this code without running it, so it is called
-    with compilation faked here.
-    """
-    messages: list[str] = []
-    monkeypatch.setattr(function_module, "is_compiling", lambda: True)
-    monkeypatch.setattr(
-        torch._dynamo,  # pylint: disable=protected-access
-        "graph_break",
-        lambda msg="": messages.append(msg),
-    )
-    x, y, z = _values()
-
-    function_module._check_compiled_jvp(Product, [x, y, z])
-    with torch.no_grad():
-        function_module._check_compiled_jvp(Product, [x.requires_grad_(), y])
-    assert not messages
-
-    function_module._check_compiled_jvp(Product, [x, y, z])
-    assert (
-        len(messages) == 1 and "Product defines a custom `jvp`" in messages[0]
-    )
-
-
-def test_other_arguments_pass_through() -> None:
-    """Values that are no tensors reach `forward` unchanged."""
-
-    class Shift(NodeFunction):
-        @staticmethod
-        def forward(t: torch.Tensor, offset: int, label: str) -> torch.Tensor:
-            assert label == "shift"
-            return t + offset
-
-        @staticmethod
-        def backward(ctx: Any, g: torch.Tensor) -> Any:
-            return g, None, None
-
-    t = torch.zeros(2, requires_grad=True)
-    Shift.apply(t, 3, "shift").sum().backward()
-    assert t.grad is not None and torch.equal(t.grad, torch.ones(2))
-
-
-def test_save_restores_structures() -> None:
-    """`save` and `saved` restore Nodes, containers and other values."""
+def test_other_args_and_save_restores_structures() -> None:
+    """Non-tensor args pass through unchanged; `save`/`saved` restore Nodes,
+    containers, and `None`."""
 
     class Check(NodeFunction):
         @staticmethod
-        def forward(pair: Pair, items: list[Any]) -> torch.Tensor:
-            return pair.x.clone()
+        def forward(
+            pair: Pair, items: list[Any], offset: int, label: str
+        ) -> torch.Tensor:
+            assert label == "shift"
+            return pair.x + offset
 
         @staticmethod
         def setup_context(
             ctx: Any, inputs: tuple[Any, ...], output: Any
         ) -> None:
-            NodeFunction.save(ctx, *inputs, None)
+            NodeFunction.save(ctx, inputs[0], inputs[1], None)
 
         @staticmethod
         def backward(ctx: Any, g: torch.Tensor) -> Any:
@@ -367,30 +336,34 @@ def test_save_restores_structures() -> None:
             assert isinstance(pair, Pair) and pair.scale == 2.0
             assert items[0] == "label" and torch.equal(items[1], pair.y)
             assert nothing is None
-            return {"x": g}, None
+            return {"x": g}, None, None, None
 
     x, y, _ = _values()
     x = x.clone().requires_grad_()
-    Check.apply(_pair(x, y), ["label", y]).sum().backward()
-    assert x.grad is not None
+    Check.apply(_pair(x, y), ["label", y], 3, "shift").sum().backward()
+    assert x.grad is not None and torch.equal(x.grad, torch.ones_like(x))
 
 
-def test_wrong_gradient_structure() -> None:
-    """A gradient for something that is no tensor argument is refused."""
+def test_wrong_gradient_and_non_tensor_output() -> None:
+    """Wrong or missing gradients and non-tensor forward outputs raise
+    `TypeError`."""
 
     class Wrong(NoJvpProduct):
         @staticmethod
         def backward(ctx: Any, g: torch.Tensor) -> Any:
             return {"z": g}
 
-    x, y, _ = _values()
-    out = Wrong.apply(_pair(x.clone().requires_grad_(), y))
-    with pytest.raises(TypeError, match="no tensor of the arguments"):
-        out.sum().backward()
+    class Missing(NodeFunction):
+        @staticmethod
+        def forward(pair: Pair, scale: torch.Tensor) -> torch.Tensor:
+            return pair.x * scale
 
+        @staticmethod
+        def setup_context(ctx: Any, inputs: Any, output: Any) -> None: ...
 
-def test_forward_must_return_tensors() -> None:
-    """A Node output is refused with an explanation."""
+        @staticmethod
+        def backward(ctx: Any, g: torch.Tensor) -> Any:
+            return {"x": g}
 
     class ReturnsNode(NodeFunction):
         @staticmethod
@@ -398,6 +371,14 @@ def test_forward_must_return_tensors() -> None:
             return pair
 
     x, y, _ = _values()
+    out = Wrong.apply(_pair(x.clone().requires_grad_(), y))
+    with pytest.raises(TypeError, match="no tensor of the arguments"):
+        out.sum().backward()
+
+    out = Missing.apply(_pair(x.clone().requires_grad_(), y), y)
+    with pytest.raises(TypeError, match=r"1 gradient\(s\) for 2 arguments"):
+        out.sum().backward()
+
     with pytest.raises(TypeError, match="tensor or a tuple of tensors"):
         ReturnsNode.apply(_pair(x, y))
 
@@ -406,70 +387,153 @@ def test_methods_left_out_keep_torch_defaults() -> None:
     """Without `jvp` or `vmap`, forward mode and batching fail as for a
     plain Function."""
     x, y, _ = _values()
+
+    def eval_no_jvp(t: torch.Tensor) -> torch.Tensor:
+        return NoJvpProduct.apply(_pair(t, y))
+
     with pytest.raises(Exception, match="jvp"):
-        torch.func.jvp(lambda x: NoJvpProduct.apply(_pair(x, y)), (x,), (x,))
+        torch.func.jvp(eval_no_jvp, (x,), (x,))
     with pytest.raises(Exception, match="vmap"):
-        vmap(lambda x: NoJvpProduct.apply(_pair(x, y)))(x[None])
+        vmap(eval_no_jvp)(x[None])
 
 
 @requires_compile
-def test_compile_without_gradients() -> None:
-    """Fullgraph compile of a NodeFunction (also with a custom `jvp`)."""
-    x, y, z = _values()
-    compiled = compile_fullgraph(lambda p, z: Product.apply(p, z))
-    assert torch.allclose(compiled(_pair(x, y), z), _reference(x, y, z))
-
-
-@requires_compile
-def test_compile_forward_mode_and_vmap() -> None:
-    """Compiled forward mode and generated batching rules."""
+@pytest.mark.usefixtures("reset_dynamo")
+def test_compile_primal_backward_and_vmap() -> None:
+    """Fullgraph compile of primal, backward, `jacrev`, `jacfwd` (when opted
+    in), and generated `vmap` on `NodeFunction`."""
     x, y, z = _values()
 
-    def jac(x: torch.Tensor) -> torch.Tensor:
-        return jacfwd(lambda x: GeneratedProduct.apply(_pair(x, y), z))(x)
+    def sum_no_jvp(p: Pair) -> torch.Tensor:
+        return NoJvpProduct.apply(p).sum()
 
-    assert torch.allclose(compile_fullgraph(jac)(x), torch.diag(2.0 * y * z))
+    def sum_product(p: Pair, z_arg: torch.Tensor) -> torch.Tensor:
+        return Product.apply(p, z_arg).sum()
 
-    def product(x: torch.Tensor) -> torch.Tensor:
-        return GeneratedProduct.apply(_pair(x, y), z)
+    def sum_of_x(t: torch.Tensor) -> torch.Tensor:
+        return Product.apply(_pair(t, y), z).sum()
 
-    batched = compile_fullgraph(vmap(product))(torch.stack([x, 2 * x]))
+    def gen_of_x(t: torch.Tensor) -> torch.Tensor:
+        return GeneratedProduct.apply(_pair(t, y), z)
+
+    assert torch.allclose(
+        compile_fullgraph(Product.apply, backend="aot_eager")(_pair(x, y), z),
+        _reference(x, y, z),
+    )
+
+    x1 = x.clone().requires_grad_()
+    compile_fullgraph(sum_no_jvp, backend="aot_eager")(_pair(x1, y)).backward()
+    assert x1.grad is not None and torch.allclose(x1.grad, y)
+
+    x2 = x.clone().requires_grad_()
+    expected = 2.0 * y * z
+    compile_fullgraph(sum_product, backend="aot_eager")(
+        _pair(x2, y), z
+    ).backward()
+    assert x2.grad is not None and torch.allclose(x2.grad, expected)
+    if __tversion__ >= "2.11.0":
+        assert torch.allclose(
+            compile_fullgraph(jacrev(sum_of_x), backend="aot_eager")(x),
+            expected,
+        )
+
+    # Explicit `differentiable_forward = True` enables compiled `jacfwd`
+    assert torch.allclose(
+        compile_fullgraph(jacfwd(gen_of_x), backend="aot_eager")(x),
+        torch.diag(expected),
+    )
+    batched = compile_fullgraph(vmap(gen_of_x), backend="aot_eager")(
+        torch.stack([x, 2 * x])
+    )
     assert torch.allclose(batched[1], _reference(2 * x, y, z))
 
 
 @requires_compile
-def test_compile_with_backward() -> None:
-    """Compiled reverse mode of a NodeFunction without a custom `jvp`."""
+@pytest.mark.usefixtures("reset_dynamo")
+def test_compile_backward_ctx_forwarding() -> None:
+    """Compiled backward exposes structured `needs_input_grad`, `saved_tensors`,
+    and user attributes set in `setup_context`."""
+
+    class ScaledPair(NodeFunction):
+        @staticmethod
+        def forward(pair: Pair) -> torch.Tensor:
+            return pair.scale * pair.x * pair.y
+
+        @staticmethod
+        def setup_context(
+            ctx: Any, inputs: tuple[Any, ...], output: Any
+        ) -> None:
+            del output
+            (pair,) = inputs
+            ctx.save_for_backward(pair.x, pair.y)
+            ctx.scale = pair.scale
+
+        @staticmethod
+        def backward(ctx: Any, g: torch.Tensor) -> Any:
+            x_saved, y_saved = ctx.saved_tensors
+            needs = ctx.needs_input_grad[0]
+            grads: dict[str, torch.Tensor] = {}
+            if needs.x:
+                grads["x"] = g * ctx.scale * y_saved
+            if needs.y:
+                grads["y"] = g * ctx.scale * x_saved
+            return grads
+
     x, y, _ = _values()
-    x = x.clone().requires_grad_()
-    compiled = compile_fullgraph(lambda p: NoJvpProduct.apply(p).sum())
-    compiled(_pair(x, y)).backward()
-    assert x.grad is not None and torch.allclose(x.grad, y)
+    xl = x.clone().requires_grad_()
+
+    def fn(pair: Pair) -> torch.Tensor:
+        return ScaledPair.apply(pair).sum()
+
+    compiled = compile_fullgraph(fn, backend="aot_eager")
+    (gx,) = torch.autograd.grad(compiled(_pair(xl, y)), xl)
+    assert torch.allclose(gx, 2.0 * y)
 
 
 @requires_compile
-@pytest.mark.skipif(
-    not function_module._COMPILE_FAILS_WITH_CUSTOM_JVP,
-    reason="this PyTorch version traces custom `jvp` methods",
-)
-def test_compile_with_backward_and_jvp_explains() -> None:
-    """The PyTorch limitation is reported with an explanation."""
+@pytest.mark.usefixtures("reset_dynamo")
+def test_compile_fail_closed_forward_mode_default() -> None:
+    """`NodeFunction` defaults to `differentiable_forward = False`, rejecting
+    compiled `jacfwd` while preserving reverse-mode gradients."""
+
+    class DetachedProduct(Product):
+        @staticmethod
+        def forward(pair: Pair, z: torch.Tensor) -> torch.Tensor:
+            return pair.scale * pair.x.detach() * pair.y.detach() * z.detach()
+
+    assert NodeFunction.differentiable_forward is False
+    assert DetachedProduct.differentiable_forward is False
+
     x, y, z = _values()
-    x = x.clone().requires_grad_()
-    compiled = compile_fullgraph(lambda p, z: Product.apply(p, z).sum())
-    with pytest.raises(Exception, match="defines a custom `jvp`"):
-        compiled(_pair(x, y), z)
+    expected = 2.0 * y * z
 
+    def detached_sum(t: torch.Tensor) -> torch.Tensor:
+        return DetachedProduct.apply(_pair(t, y), z).sum()
 
-@requires_compile
-def test_compile_with_backward_and_jvp_without_fullgraph() -> None:
-    """Without `fullgraph`, the function runs eagerly at the graph break."""
-    x, y, z = _values()
-    x = x.clone().requires_grad_()
-    (expected,) = torch.autograd.grad(Product.apply(_pair(x, y), z).sum(), x)
+    # Eager jacrev works on all PyTorch versions
+    assert torch.allclose(jacrev(detached_sum)(x), expected)
 
-    compiled = torch.compile(
-        lambda p, z: Product.apply(p, z).sum(), backend=COMPILE_BACKEND
+    # Compiled backward works on all PyTorch versions
+    xl = x.clone().requires_grad_()
+    compiled_sum = compile_fullgraph(detached_sum, backend="aot_eager")
+    (gx,) = torch.autograd.grad(compiled_sum(xl), xl)
+    assert torch.allclose(gx, expected)
+
+    # Compiled jacrev over an opaque Function requires PyTorch >= 2.11
+    # (earlier Dynamo lowers autograd.Function via an ApplyTemplate without
+    # `setup_context`).
+    if __tversion__ >= "2.11.0":
+        assert torch.allclose(
+            compile_fullgraph(jacrev(detached_sum), backend="aot_eager")(x),
+            expected,
+        )
+
+    # Compiled forward mode fails closed
+    compiled_fwd = compile_fullgraph(jacfwd(detached_sum), backend="aot_eager")
+    pattern = (
+        "Forward-mode derivatives.*DetachedProduct"
+        if __tversion__ >= "2.10.0"
+        else "Forward-mode derivatives|NotImplementedError"
     )
-    compiled(_pair(x, y), z).backward()
-    assert x.grad is not None and torch.allclose(x.grad, expected)
+    with pytest.raises(Exception, match=pattern):
+        compiled_fwd(x)

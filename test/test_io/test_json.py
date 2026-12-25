@@ -31,7 +31,7 @@ from typing import Any
 import pytest
 import torch
 
-from tad_mctc.exceptions import StructureWarning
+from tad_mctc.exceptions import FormatError, StructureWarning
 from tad_mctc.io import read
 
 
@@ -197,9 +197,10 @@ def test_read_fail_notfound() -> None:
 
 
 def test_read_fail_malformed_json() -> None:
+    """Malformed JSON raises ``FormatError``."""
     tmpdir = tempfile.TemporaryDirectory()
     filepath = Path(tmpdir.name) / "mol.json"
     filepath.write_text("{not valid json", encoding="utf-8")
     with tmpdir:
-        with pytest.raises(ValueError):
+        with pytest.raises(FormatError):
             read.read_json(filepath)

@@ -59,17 +59,15 @@ others (and of itself), each with its integer image shift:
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
 
 import torch
 
-from ..autograd.unwrap import unwrap_primal
+from ..autograd.unwrap import outside_transforms
+from ..io.structure import Structure
 from ..typing import Tensor
-from ._distance_kernels import pair_distance_squared, split_lattice
-from .list import SearchKernelName, _outside_transforms, build_neighborlist
-
-if TYPE_CHECKING:
-    from ..io.structure import Structure  # circular import at runtime
+from ._index import VMAP_BUILD_ERROR
+from .list import SearchKernelName, build_neighborlist
+from .pairs import PairGeometry
 
 __all__ = ["pairs_within_radii", "periodic_pairs_within_radii"]
 
@@ -211,7 +209,7 @@ def _pairs_within_radii(
 ) -> tuple[Tensor, Tensor, Tensor]:
     """
     Pairs of atoms within their radii and the image shift of the second
-    atom (zero for a molecule)
+    atom (zero for a molecule).
     """
     if radii.shape != structure.numbers.shape:
         raise ValueError(
@@ -219,18 +217,21 @@ def _pairs_within_radii(
             f"{tuple(structure.numbers.shape)}, got {tuple(radii.shape)}."
         )
 
-    radii = unwrap_primal(radii)
-    real_radii = radii[structure.numbers != 0]
-    if not torch.all(torch.isfinite(real_radii) & (real_radii >= 0)):
-        raise ValueError("Radii must be finite and non-negative.")
-
     # Everything below runs outside the transforms: in older PyTorch (2.7),
     # operations on plain tensors inside `jacrev` return wrapped ones.
-    with _outside_transforms(structure) as plain:
+    with outside_transforms(
+        (structure, radii), vmap_error=VMAP_BUILD_ERROR
+    ) as (plain, plain_radii):
+        real_radii = plain_radii[plain.numbers != 0]
+        if not torch.all(torch.isfinite(real_radii) & (real_radii >= 0)):
+            raise ValueError("Radii must be finite and non-negative.")
+
         if real_radii.numel() == 0 or real_radii.max() == 0:
-            no_pairs = torch.zeros(0, dtype=torch.long, device=radii.device)
+            no_pairs = torch.zeros(
+                0, dtype=torch.long, device=plain_radii.device
+            )
             no_shifts = torch.zeros(
-                (0, 3), dtype=torch.long, device=radii.device
+                (0, 3), dtype=torch.long, device=plain_radii.device
             )
             return no_pairs, no_pairs, no_shifts
 
@@ -241,18 +242,9 @@ def _pairs_within_radii(
         )
         i, j, shift = (idx.long() for idx in neighbors.real_entries())
 
-        shared_lattice, system_lattices = split_lattice(
-            plain.lattice, plain.periodic
+        distance2 = PairGeometry.from_structure(plain).distance_squared(
+            i, j, shift
         )
-        distance2 = pair_distance_squared(
-            i,
-            j,
-            shift,
-            plain.positions.reshape(-1, 3),
-            shared_lattice=shared_lattice,
-            system_lattices=system_lattices,
-            atoms_per_system=plain.numbers.shape[-1],
-        )
-        radii2 = radii.reshape(-1) ** 2
+        radii2 = plain_radii.reshape(-1) ** 2
         within = distance2 <= radii2[i] + radii2[j]
         return i[within], j[within], shift[within]

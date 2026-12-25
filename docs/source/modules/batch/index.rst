@@ -4,7 +4,7 @@
 
 .. toctree::
 
-   agnostic
-   mask/index
-   pack
-   unpack
+   mask
+   packing
+   sorting
+   unpacking

@@ -45,11 +45,11 @@ from typing import IO, Any
 
 import torch
 
-from ...convert import symbol_to_number
 from ...exceptions import FormatErrorGenFormat
 from ...units import length
 from ..structure import Structure
-from ._finalize import finalize_geometry, resolve_dd
+from ._finalize import finalize_structure, resolve_dd
+from ._parse import next_line, parse_symbol
 from .frompath import create_path_reader
 
 __all__ = ["read_genformat"]
@@ -64,12 +64,7 @@ def _iter_meaningful_lines(fileobj: IO[Any]) -> Iterator[str]:
 
 
 def _next_line(lines: Iterator[str], fileobj: IO[Any], context: str) -> str:
-    try:
-        return next(lines)
-    except StopIteration as e:
-        raise FormatErrorGenFormat(
-            f"Unexpected end of file '{fileobj}' while reading {context}."
-        ) from e
+    return next_line(lines, fileobj, context, FormatErrorGenFormat)
 
 
 def read_genformat_fileobj(
@@ -94,6 +89,9 @@ def read_genformat_fileobj(
         Floating point data type of the tensor. Defaults to `None`.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------
@@ -148,14 +146,10 @@ def read_genformat_fileobj(
     # `_iter_meaningful_lines` never yields a blank/comment-only line, so
     # `.split()` here always has at least one token.
     species_tokens = _next_line(lines, fileobj, "the species line").split()
-    species_numbers = []
-    for token in species_tokens:
-        number = symbol_to_number(token)
-        if number is None:
-            raise FormatErrorGenFormat(
-                f"Unknown element symbol {token!r} in '{fileobj}'."
-            )
-        species_numbers.append(number)
+    species_numbers = [
+        parse_symbol(token, fileobj, FormatErrorGenFormat)
+        for token in species_tokens
+    ]
 
     numbers_list: list[int] = []
     coords: list[list[float]] = []
@@ -179,9 +173,9 @@ def read_genformat_fileobj(
     coords_t = torch.tensor(coords, **dd)
 
     if not periodic_flag:
-        positions = coords_t * length.AA2AU
-        positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-        return Structure(numbers=numbers, positions=positions)
+        return finalize_structure(
+            numbers, coords_t * length.AA2AU, fileobj, kwargs
+        )
 
     origin_tokens = _next_line(lines, fileobj, "the origin").split()
     try:
@@ -217,12 +211,8 @@ def read_genformat_fileobj(
         positions = coords_t @ lattice
     positions = positions - origin_t
 
-    periodic = torch.ones(3, dtype=torch.bool, device=device)
-
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-
-    return Structure(
-        numbers=numbers, positions=positions, lattice=lattice, periodic=periodic
+    return finalize_structure(
+        numbers, positions, fileobj, kwargs, lattice=lattice
     )
 
 

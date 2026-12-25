@@ -25,93 +25,110 @@ See https://en.wikipedia.org/wiki/XYZ_file_format.
 from __future__ import annotations
 
 from typing import IO, Any
+from warnings import warn
 
+from ...batch import real_atoms
 from ...data import pse
+from ...exceptions import StructureError, StructureWarning
 from ...typing import Tensor
 from ...units import length
-from ..checks import content_checks, shape_checks
-from .topath import create_path_writer
+from ..checks import content_checks
+from ..structure import Structure
+from .topath import DEFAULT_COORD_FMT, create_path_writer, require_molecular
 
 __all__ = ["write_xyz"]
 
 
 def write_xyz_fileobj(
     fileobj: IO[Any],
-    numbers: Tensor,
-    positions: Tensor,
-    **kwargs: Any,
+    structure: Structure,
+    *,
+    fmt: str = DEFAULT_COORD_FMT,
+    comment: str = "",
 ) -> None:
     """
-    Write atomic coordinates in XYZ format to a file object. The input
-    positions are expected to be in atomic units (bohrs).
+    Write a molecular :class:`~tad_mctc.io.structure.Structure` in XYZ format,
+    a batch with one frame per molecule. Positions are expected in atomic units
+    (bohrs) and are written in Angstrom.
+
+    The format has no place for the charge and the number of unpaired
+    electrons. If one is not zero, a
+    :class:`~tad_mctc.exceptions.StructureWarning` is issued.
 
     Parameters
     ----------
     fileobj : IO[Any]
-        The file-like object to which the XYZ data will be written.
-    numbers : Tensor
-        A 1D tensor containing atomic numbers or symbols.
-    positions : Tensor
-        A 2D tensor of shape ``(nat, 3)`` containing atomic positions in
-        atomic units (bohrs).
+        The file-like object to write to.
+    structure : Structure
+        Single or batched molecular structure (positions in bohrs).
     fmt : str, optional
-        Format string for the position coordinates.
+        Format string for the position coordinates. Defaults to
+        :data:`~tad_mctc.io.write.topath.DEFAULT_COORD_FMT`.
     comment : str, optional
         A comment string for the XYZ file header.
 
     Raises
     ------
+    NotImplementedError
+        If ``structure`` carries a periodic ``lattice``.
     ValueError
         If the comment contains line breaks.
+    StructureError
+        If atomic numbers are out of range, contain unbatched padding, or a
+        frame has no real atoms.
     """
-    positions = positions * length.AU2AA
+    require_molecular(structure)
 
-    fmt = kwargs.pop("fmt", "%20.14f")
-    comment = kwargs.pop("comment", "").rstrip()
-
-    if "\n" in comment:
+    clean_comment = comment.rstrip()
+    if "\n" in clean_comment:
         raise ValueError("Comment line should not have line breaks.")
 
-    def _write(num: Tensor, pos: Tensor) -> None:
-        shape_checks(num, pos, allow_batched=False)
-        content_checks(num, pos)
+    electrons = {"charge": structure.charge, "uhf": structure.uhf}
+    lost = {
+        name: value.tolist()
+        for name, value in electrons.items()
+        if value is not None and bool(value.any())
+    }
+    if lost:
+        warn(
+            f"The XYZ format cannot store {lost}. `read_structure` reads the "
+            "charge and the number of unpaired electrons from `.CHRG` and "
+            "`.UHF` files next to the XYZ file.",
+            StructureWarning,
+        )
 
-        fileobj.write(f"{len(num)}\n{comment}\n")
-        for n, p in zip(num, pos):
-            sym = pse.Z2S[int(n.item())].title()
-            fileobj.write(f"{sym:<2} {fmt % p[0]} {fmt % p[1]} {fmt % p[2]}\n")
+    numbers = structure.numbers
+    pos_aa = structure.positions * length.AU2AA
+
+    # Collect and validate every frame before writing byte 0 so a malformed
+    # frame never leaves a half-written file on disk.
+    frames: list[tuple[Tensor, Tensor]]
 
     # single frame
-    if len(numbers.shape) == 1 and len(positions.shape) == 2:
-        _write(numbers, positions)
-        return
+    if numbers.ndim == 1:
+        if numbers.numel() == 0:
+            raise StructureError("Cannot write an empty structure to XYZ.")
+        content_checks(numbers, allow_batched=False)
+        frames = [(numbers, pos_aa)]
+    else:
+        # batch: one frame per system, without its padding atoms
+        frames = []
+        for num, pos in zip(numbers, pos_aa):
+            real = real_atoms(num)
+            frame_num = num[real]
+            if frame_num.numel() == 0:
+                raise StructureError(
+                    "Cannot write an all-padded frame with no real atoms to "
+                    "XYZ."
+                )
+            content_checks(frame_num, allow_batched=False)
+            frames.append((frame_num, pos[real]))
 
-    # check shapes
-    if len(numbers.shape) != 1 and len(positions.shape) == 2:
-        raise ValueError(
-            "Invalid shapes: Atomic positions is 2D (not batched), but atomic "
-            "numbers are not 1D (batched?)."
-        )
-    if len(numbers.shape) == 1 and len(positions.shape) != 2:
-        raise ValueError(
-            "Invalid shapes: Atomic numbers are 1D (not batched), but atomic "
-            "positions are not 2D (batched?)."
-        )
-
-    # actual batched write
-    if len(numbers.shape) == 2 and len(positions.shape) == 3:
-        # pylint: disable=import-outside-toplevel
-        from tad_mctc.batch import deflate
-
-        for num, pos in zip(numbers, positions):
-            _write(deflate(num), deflate(pos))
-
-        return
-
-    raise ValueError(
-        f"Invalid shapes of atomic numbers ({numbers.shape}) and positions "
-        f"({positions.shape})."
-    )
+    for num, pos in frames:
+        fileobj.write(f"{len(num)}\n{clean_comment}\n")
+        for n, p in zip(num.tolist(), pos.tolist()):
+            sym = pse.Z2S[n].title()
+            fileobj.write(f"{sym:<2} {fmt % p[0]} {fmt % p[1]} {fmt % p[2]}\n")
 
 
 write_xyz = create_path_writer(write_xyz_fileobj)

@@ -29,9 +29,58 @@ import torch
 
 from ..tools import is_compiling
 from ..typing import Tensor
-from .utils import get_eps
 
 __all__ = ["safe_divide", "safe_pow", "safe_reciprocal", "safe_sqrt"]
+
+
+def _resolve_eps(
+    x: Tensor,
+    eps: Tensor | float | int | None,
+    *,
+    strictly_positive: bool | None = None,
+) -> Tensor | float | int:
+    """
+    Resolve ``eps`` for safe elementwise ops without copying Python scalars
+    to the device (which would synchronize a GPU stream).
+
+    When ``strictly_positive`` is ``True``, require ``eps > 0`` (rejecting
+    NaN); when ``False``, require ``eps >= 0``; when ``None``, skip the
+    domain check. Tensor checks are skipped while ``torch.compile`` traces
+    to avoid data-dependent control flow.
+    """
+    if eps is None:
+        return torch.finfo(x.dtype).eps
+
+    if isinstance(eps, (float, int)):
+        invalid = (
+            (not eps > 0 if strictly_positive else not eps >= 0.0)
+            if strictly_positive is not None
+            else False
+        )
+    elif isinstance(eps, Tensor):
+        eps = eps.to(device=x.device, dtype=x.dtype)
+        invalid = (
+            (
+                not bool((eps > 0).all())
+                if strictly_positive
+                else not bool((eps >= 0.0).all())
+            )
+            if strictly_positive is not None and not is_compiling()
+            else False
+        )
+    else:
+        raise TypeError(
+            "Value for clamping must be None (default), Tensor, float, or int, "
+            f"but {type(eps)} was given."
+        )
+
+    if invalid:
+        constraint = "larger than 0.0" if strictly_positive else "non-negative"
+        raise ValueError(
+            f"Value for clamping must be {constraint}, but {eps} was given."
+        )
+
+    return eps
 
 
 def safe_divide(
@@ -43,7 +92,7 @@ def safe_divide(
 ) -> Tensor:
     """
     Safe divide operation.
-    Only adds a small value to the denominator where it is zero.
+    Only replaces the denominator by a small value where it is zero.
 
     Parameters
     ----------
@@ -52,30 +101,28 @@ def safe_divide(
     y : Tensor
         Input tensor (denominator).
     eps : Tensor | float | int | None, optional
-        Value added to the denominator. Defaults to `None`, which resolves to
-        `torch.finfo(x.dtype).eps`.
+        Replacement for a denominator of zero. Defaults to `None`, which
+        resolves to `torch.finfo(x.dtype).eps`.
+    **kwargs : Any
+        Additional arguments of :func:`torch.divide`.
 
     Returns
     -------
     Tensor
-        Square root of the input tensor.
+        Quotient of the input tensors.
 
     Raises
     ------
     TypeError
-        Value for addition to denominator has wrong type.
+        Value for the replacement of the denominator has wrong type.
     """
-    if eps is None:
-        eps = get_eps(x)
-    elif isinstance(eps, (float, int)):
-        eps = torch.tensor(eps, device=x.device, dtype=x.dtype)
-    elif isinstance(eps, Tensor):
-        eps = eps.to(device=x.device, dtype=x.dtype)
-    else:
-        raise TypeError(
-            "Value for clamping must be None (default), Tensor, float, or int, "
-            f"but {type(eps)} was given."
-        )
+    eps = _resolve_eps(x, eps)
+
+    # `torch.where` with a Python scalar converts an integer denominator to
+    # the default dtype, which may be less precise than the numerator.
+    is_integer = not (y.is_floating_point() or y.is_complex())
+    if is_integer and (x.is_floating_point() or x.is_complex()):
+        y = y.to(x.dtype)
 
     y_safe = torch.where(y != 0, y, eps)
     return torch.divide(x, y_safe, **kwargs)
@@ -92,8 +139,10 @@ def safe_reciprocal(
     x : Tensor
         Input tensor (denominator).
     eps : Tensor | float | int | None, optional
-        Value added to the denominator. Defaults to `None`, which resolves to
-        `torch.finfo(x.dtype).eps`.
+        Replacement for a denominator of zero. Defaults to `None`, which
+        resolves to `torch.finfo(x.dtype).eps`.
+    **kwargs : Any
+        Additional arguments of :func:`torch.reciprocal`.
 
     Returns
     -------
@@ -103,22 +152,11 @@ def safe_reciprocal(
     Raises
     ------
     TypeError
-        Value for addition to denominator has wrong type.
+        Value for the replacement of the denominator has wrong type.
     """
-    if eps is None:
-        eps = get_eps(x)
-    elif isinstance(eps, (float, int)):
-        eps = torch.tensor(eps, device=x.device, dtype=x.dtype)
-    elif isinstance(eps, Tensor):
-        eps = eps.to(device=x.device, dtype=x.dtype)
-    else:
-        raise TypeError(
-            "Value for clamping must be None (default), Tensor, float, or int, "
-            f"but {type(eps)} was given."
-        )
-
-    one = torch.tensor(1.0, device=x.device, dtype=x.dtype)
-    return torch.divide(one, x + eps, **kwargs)
+    eps = _resolve_eps(x, eps)
+    x_safe = torch.where(x != 0, x, eps)
+    return torch.reciprocal(x_safe, **kwargs)
 
 
 def safe_pow(
@@ -177,35 +215,7 @@ def safe_pow(
     TypeError
         If ``eps`` has an unsupported type.
     """
-    if eps is None:
-        eps = get_eps(x)
-    elif isinstance(eps, (float, int)):
-        # A Python number is a constant to Dynamo, so this check also runs
-        # under `torch.compile`.
-        if not eps > 0:
-            raise ValueError(
-                "Value for clamping must be larger than 0.0, but "
-                f"{eps} was given."
-            )
-        eps = torch.tensor(eps, device=x.device, dtype=x.dtype)
-    elif isinstance(eps, Tensor):
-        eps = eps.to(device=x.device, dtype=x.dtype)
-        # `(eps > 0).all()` reads a tensor's value, which is data-dependent
-        # control flow that `torch.compile(fullgraph=True)` (Dynamo)
-        # rejects. Skip the domain check of a `Tensor` eps while compiling,
-        # same as `safe_sqrt`; eager mode still validates. Only a
-        # user-supplied `eps` is checked, so the default path never syncs
-        # with the device. Negating `> 0` also rejects NaN.
-        if not is_compiling() and not (eps > 0).all():
-            raise ValueError(
-                "Value for clamping must be larger than 0.0, but "
-                f"{eps} was given."
-            )
-    else:
-        raise TypeError(
-            "Value for clamping must be None (default), Tensor, float, or int, "
-            f"but {type(eps)} was given."
-        )
+    eps = _resolve_eps(x, eps, strictly_positive=True)
 
     def _int(x: Tensor, exponent: int) -> Tensor:
         # integer positive exponents are safe
@@ -290,39 +300,12 @@ def safe_sqrt(x: Tensor, *, eps: Tensor | float | int | None = None) -> Tensor:
     Returns
     -------
     Tensor
-        Square root of the input tensor.
+        Square root of the input tensor, clamped from below by ``eps``.
 
     Raises
     ------
     TypeError
         Value for clamping has wrong type.
     """
-    if eps is None:
-        eps = get_eps(x)
-    elif isinstance(eps, (float, int)):
-        # A Python number is a constant to Dynamo, so this check also runs
-        # under `torch.compile`.
-        if eps < 0.0:
-            raise ValueError(
-                "Value for clamping must be larger than 0.0, but "
-                f"{eps} was given."
-            )
-        eps = torch.tensor(eps, device=x.device, dtype=x.dtype)
-    elif isinstance(eps, Tensor):
-        eps = eps.to(device=x.device, dtype=x.dtype)
-    else:
-        raise TypeError(
-            "Value for clamping must be None (default), Tensor, float, or int, "
-            f"but {type(eps)} was given."
-        )
-
-    # `eps < 0.0` reads a tensor's value, which is data-dependent control
-    # flow that `torch.compile(fullgraph=True)` (Dynamo) rejects. Skip the
-    # domain check of a `Tensor` eps while compiling; eager mode still
-    # validates.
-    if not is_compiling() and eps < 0.0:
-        raise ValueError(
-            f"Value for clamping must be larger than 0.0, but {eps} was given."
-        )
-
+    eps = _resolve_eps(x, eps, strictly_positive=False)
     return torch.sqrt(torch.clamp(x, min=eps))

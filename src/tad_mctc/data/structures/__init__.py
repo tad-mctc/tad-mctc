@@ -65,8 +65,10 @@ collections: dict[str, Mapping[str, dict[str, Tensor]]] = {
     "other": other,
     "glu_ala": glu_ala,
 }
-"""Every collection, keyed by collection name, each mapping record ids to
-the fields of one :class:`~tad_mctc.io.structure.Structure`."""
+"""
+Every collection, keyed by collection name, each mapping record ids to
+the fields of one :class:`~tad_mctc.io.structure.Structure`.
+"""
 
 
 V = TypeVar("V")
@@ -111,7 +113,8 @@ def get_structure(
         parameter names.
     dtype : torch.dtype | None, optional
         Floating dtype for the structure's floating-point fields. ``None``
-        keeps the default dtype.
+        keeps the canonical ``torch.float64`` base dtype shared by all
+        collections.
     charge : Tensor | float | None, optional
         Total charge, replacing the record's own. ``None`` (default) keeps
         the record's charge (absent means neutral).
@@ -131,7 +134,12 @@ def get_structure(
     fields = _lookup_or_raise(
         records, record, "record", context=f"collection '{collection}'"
     )
-    structure = Structure(**fields).to(device=device, dtype=dtype)
+    # Clone every tensor so callers never alias module-global record storage.
+    cloned: dict[str, Tensor] = {
+        key: value.clone() for key, value in fields.items()
+    }
+
+    structure = Structure(**cloned).to(device=device, dtype=dtype)
     if charge is None:
         return structure
 

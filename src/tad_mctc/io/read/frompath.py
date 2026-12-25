@@ -30,15 +30,27 @@ Example
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import IO, Any, Literal, Protocol, TypeVar
+from typing import IO, Any, Protocol, TypeVar
 
 import torch
 
-from ...typing import PathLike, Tensor
+from ...typing import PathLike
+from .._wrap import describe_path_function
 
-__all__ = ["create_path_reader", "create_path_reader_dotfiles"]
+__all__ = ["create_path_reader", "open_for_read"]
 
+
+_PATH_ENTRIES = """\
+filepath : PathLike
+    Path of the file to read.
+mode : str, optional
+    Mode in which the file is opened: ``"r"`` (the default) or ``"rt"``.
+encoding : str, optional
+    Encoding of the file. Defaults to ``"utf-8"``."""
+"""What the reader of a path takes instead of ``fileobj``."""
 
 T_co = TypeVar("T_co", covariant=True)
 """What the wrapped reader returns (a `Structure`, a `Tensor`, ...)."""
@@ -52,7 +64,8 @@ class ReaderFunction(Protocol[T_co]):
         fileobj: IO[Any],
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
-    ) -> T_co: ...
+    ) -> T_co:
+        """Read the structure or data in `fileobj`."""
 
 
 class FileReaderFunction(Protocol[T_co]):
@@ -66,21 +79,52 @@ class FileReaderFunction(Protocol[T_co]):
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
         **kwargs: Any,
-    ) -> T_co: ...
+    ) -> T_co:
+        """Open `filepath` and read the structure or data in it."""
 
 
-class DotfileReaderFunction(Protocol):
-    """A ``.CHRG``/``.UHF`` reader that takes a path (see
-    :func:`create_path_reader_dotfiles`)."""
+@contextmanager
+def open_for_read(
+    filepath: PathLike,
+    mode: str = "r",
+    encoding: str = "utf-8",
+) -> Iterator[IO[Any]]:
+    """
+    Open an existing file for reading, raising :exc:`FileNotFoundError` with
+    a consistent message when the path does not exist.
 
-    def __call__(
-        self,
-        filepath: PathLike,
-        mode: str = "r",
-        encoding: str = "utf-8",
-        device: torch.device | None = None,
-        dtype: torch.dtype | None = None,
-    ) -> Tensor: ...
+    Parameters
+    ----------
+    filepath : PathLike
+        Path of the file to open.
+    mode : str, optional
+        Mode in which the file is opened: ``"r"`` (the default) or ``"rt"``.
+    encoding : str, optional
+        Encoding of the file. Defaults to ``"utf-8"``.
+
+    Yields
+    ------
+    IO[Any]
+        The open file object.
+
+    Raises
+    ------
+    FileNotFoundError
+        The file specified in ``filepath`` does not exist.
+    ValueError
+        ``mode`` is not for reading text.
+    """
+    if mode not in ("r", "rt"):
+        raise ValueError(f"Files are read in mode 'r', not in '{mode}'.")
+
+    path = Path(filepath)
+
+    # Check if the file exists
+    if not path.exists():
+        raise FileNotFoundError(f"The file '{path}' does not exist.")
+
+    with open(path, mode=mode, encoding=encoding) as fileobj:
+        yield fileobj
 
 
 def create_path_reader(
@@ -111,110 +155,10 @@ def create_path_reader(
         dtype: torch.dtype | None = None,
         **kwargs: Any,
     ) -> T_co:
-        """
-        Read the file at the given path.
-
-        Parameters
-        ----------
-        filepath : PathLike
-            Path of the file.
-        mode : str, optional
-            Mode in which the file is opened. Defaults to ``"r"``.
-        encoding : str, optional
-            Encoding of the file. Defaults to ``"utf-8"``.
-        device : :class:`torch.device` | None, optional
-            Device to store the tensors on. Defaults to ``None``.
-        dtype : :class:`torch.dtype` | None, optional
-            Floating point data type of the tensors. Defaults to ``None``.
-
-        Returns
-        -------
-        T_co
-            What the wrapped reader returns.
-
-        Raises
-        ------
-        FileNotFoundError
-            The file specified in ``filepath`` cannot be found.
-        """
-        path = Path(filepath)
-        if not path.exists():
-            raise FileNotFoundError(f"The file '{path}' does not exist.")
-
-        with open(path, mode=mode, encoding=encoding) as fileobj:
+        with open_for_read(filepath, mode=mode, encoding=encoding) as fileobj:
             return reader_function(fileobj, device, dtype, **kwargs)
 
-    return read_from_path
-
-
-def create_path_reader_dotfiles(
-    reader_function: ReaderFunction[Tensor], name: Literal[".CHRG", ".UHF"]
-) -> DotfileReaderFunction:
-    """
-    Create a reader for a ``.CHRG``/``.UHF`` sidecar file. Unlike
-    :func:`create_path_reader`, the path may also be the structure file or
-    its directory (the sidecar is then looked up next to it), and a missing
-    sidecar gives zero instead of an error.
-
-    Parameters
-    ----------
-    reader_function : ReaderFunction[Tensor]
-        The reader that parses the open sidecar file.
-    name : Literal[".CHRG", ".UHF"]
-        Name of the sidecar file.
-
-    Returns
-    -------
-    DotfileReaderFunction
-        A function taking a path, the open ``mode``/``encoding``, ``device``
-        and ``dtype``.
-    """
-    # must be an integer so that integer dtypes work (0.0 fails for long)
-    default_value = 0
-
-    def read_from_path(
-        filepath: PathLike,
-        mode: str = "r",
-        encoding: str = "utf-8",
-        device: torch.device | None = None,
-        dtype: torch.dtype | None = None,
-    ) -> Tensor:
-        """
-        Read the sidecar file for the given path.
-
-        Parameters
-        ----------
-        filepath : PathLike
-            Path of the sidecar file, of the structure file next to it, or
-            of their directory.
-        mode : str, optional
-            Mode in which the file is opened. Defaults to ``"r"``.
-        encoding : str, optional
-            Encoding of the file. Defaults to ``"utf-8"``.
-        device : :class:`torch.device` | None, optional
-            Device to store the tensor on. Defaults to ``None``.
-        dtype : :class:`torch.dtype` | None, optional
-            Data type of the tensor. Defaults to ``None``.
-
-        Returns
-        -------
-        Tensor
-            Value stored in the file, or zero if there is no such file.
-        """
-        path = Path(filepath)
-
-        # possibly coordinate file given -> search dotfile in same directory
-        if path.is_file():
-            if path.name not in (".CHRG", ".UHF"):
-                path = path.parent / name
-
-        if path.is_dir():
-            path = path / name
-
-        if not path.exists():
-            return torch.tensor(default_value, device=device, dtype=dtype)
-
-        with open(path, mode=mode, encoding=encoding) as fileobj:
-            return reader_function(fileobj, device, dtype)
-
+    describe_path_function(
+        read_from_path, reader_function, {"fileobj": _PATH_ENTRIES}
+    )
     return read_from_path

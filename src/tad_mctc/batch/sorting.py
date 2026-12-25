@@ -21,7 +21,8 @@
 Batch Utility: Sorting
 ======================
 
-Sort a packed ``tensor`` while ignoring any padding values.
+Sort a packed ``tensor`` while ignoring any padding values, and number the
+entries of each group of a sorted one.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ import torch
 
 from tad_mctc.typing import Tensor
 
-__all__ = ["pargsort", "psort"]
+__all__ = ["pargsort", "psort", "rank_in_groups"]
 
 
 class _SortResult(NamedTuple):
@@ -54,7 +55,7 @@ def pargsort(
     ----------
     tensor : Tensor
         The input tensor to be sorted.
-    mask : Tensor, optional
+    mask : Tensor | None, optional
         A boolean tensor where ``True`` indicates real values and ``False``
         indicates padding values. If not provided, the function will redirect to ``torch.argsort``. Default is None.
     dim : int, optional
@@ -74,12 +75,11 @@ def pargsort(
         return torch.argsort(tensor, dim=dim)
     else:
         # A secondary sorter is used to reorder the primary sorter so that
-        # padding values are moved to the end.
-        n = tensor.shape[dim]
+        # padding values are moved to the end. It is stable, i.e. it keeps the
+        # order of the real values.
         s1 = tensor.argsort(dim)
-        s2 = (
-            torch.arange(n, device=tensor.device) + (~mask.gather(dim, s1) * n)
-        ).argsort(dim)
+        is_padding = ~mask.gather(dim, s1)
+        s2 = is_padding.to(torch.uint8).argsort(dim=dim, stable=True)
         return s1.gather(dim, s2)
 
 
@@ -97,7 +97,7 @@ def psort(
     ----------
     tensor : Tensor
         The input tensor to be sorted.
-    mask : Tensor, optional
+    mask : Tensor | None, optional
         A boolean tensor where ``True`` indicates real values and ``False``
         indicates padding values. If not provided, the function will redirect
         to ``torch.sort``. Default is ``None``.
@@ -123,3 +123,34 @@ def psort(
     indices = pargsort(tensor, mask, dim)
     sorted_tensor = tensor.gather(dim, indices)
     return _SortResult(values=sorted_tensor, indices=indices)
+
+
+def rank_in_groups(group: Tensor, counts: Tensor) -> Tensor:
+    """
+    The position of each entry within its group, for entries sorted by
+    their `group`, group ``g`` holding ``counts[g]`` entries.
+
+    Parameters
+    ----------
+    group : Tensor
+        The group of each entry, ``(n,)``, in ascending order.
+    counts : Tensor
+        The number of entries of each group, e.g.
+        ``torch.bincount(group)``.
+
+    Returns
+    -------
+    Tensor
+        The position of each entry within its group, ``(n,)``, counted from
+        zero.
+
+    Examples
+    --------
+    >>> import torch
+    >>> from tad_mctc.batch import rank_in_groups
+    >>> group = torch.tensor([0, 0, 0, 2, 2])
+    >>> rank_in_groups(group, torch.bincount(group))
+    tensor([0, 1, 2, 0, 1])
+    """
+    start = torch.cumsum(counts, dim=0) - counts
+    return torch.arange(group.shape[0], device=group.device) - start[group]

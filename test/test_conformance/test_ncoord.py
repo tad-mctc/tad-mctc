@@ -61,6 +61,8 @@ from tad_mctc.ncoord import (
     ErfCount,
     ExpCount,
     GFN2Count,
+    cn_d3,
+    cn_d4,
 )
 from tad_mctc.ncoord.common import (
     CNModel,
@@ -74,7 +76,7 @@ from tad_mctc.typing import DD
 
 from ..conftest import DEVICE
 from ..test_ncoord._variants import PRESETS as NCOORD_PRESETS
-from ..utils import compile_fullgraph
+from ..utils import COMPILE_BACKEND, NATIVE_BACKEND, compile_fullgraph
 
 DD_DOUBLE: DD = {"device": DEVICE, "dtype": torch.float64}
 
@@ -217,21 +219,42 @@ def test_forward_matches_reverse(model: CNModel, path: PathMode) -> None:
 # -- compile --------------------------------------------------------------
 
 
-@pytest.mark.filterwarnings(
-    "ignore:remat_using_tags_for_fwd_loss_bwd_graph:UserWarning"
-)
-@requires_compile
-@pytest.mark.parametrize("path", PATHS)
-@pytest.mark.parametrize("model", PRESETS)
-def test_compile_matches_eager(model: CNModel, path: PathMode) -> None:
+def _assert_compiled_matches_eager(
+    model: CNModel, path: PathMode, backend: str
+) -> None:
     f = _evaluation(model, _molecule(), path)
     positions = _molecule().positions
 
     # the closures share one code object: start from a clean cache, or
     # Dynamo's recompilation limit is reached
     torch._dynamo.reset()  # pylint: disable=protected-access
-    compiled = compile_fullgraph(f)
+    compiled = compile_fullgraph(f, backend=backend)
     assert torch.allclose(compiled(positions), f(positions), atol=1e-12)
+
+
+@requires_compile
+@pytest.mark.parametrize("model", PRESETS)
+def test_compile_graph(model: CNModel) -> None:
+    """Every preset compiles on the neighbour list."""
+    _assert_compiled_matches_eager(model, "graph", COMPILE_BACKEND)
+
+
+@pytest.mark.filterwarnings(
+    "ignore:remat_using_tags_for_fwd_loss_bwd_graph:UserWarning"
+)
+@requires_compile
+@pytest.mark.parametrize("path", ["dense", "recompute"])
+@pytest.mark.parametrize("model", [cn_d3, cn_d4], ids=["cn_d3", "cn_d4"])
+def test_compile_other_paths(model: CNModel, path: PathMode) -> None:
+    """The other paths compile without (D3) and with (D4) a pair weight."""
+    _assert_compiled_matches_eager(model, path, COMPILE_BACKEND)
+
+
+@requires_compile
+@pytest.mark.parametrize("path", ["dense", "graph"])
+def test_compile_native(path: PathMode) -> None:
+    """The dense and the sparse pair sum compile to native code."""
+    _assert_compiled_matches_eager(cn_d3, path, NATIVE_BACKEND)
 
 
 # -- padding --------------------------------------------------------------

@@ -17,10 +17,7 @@
 """
 Test the Gaussian external (.ein) file reader, mirroring mctc-lib's
 ``mctc_io_read_gaussian`` test cases. Coordinates in this format are
-already given in bohr (no Angstrom conversion applies), and the header's
-embedded charge/spin are parsed (so a malformed header still raises) but
-not propagated -- unlike every other geometry field, this repository
-threads charge/uhf only via the ``.CHRG``/``.UHF`` sidecar mechanism.
+already given in bohr (no Angstrom conversion applies).
 """
 
 from __future__ import annotations
@@ -57,15 +54,21 @@ _VALID1 = (
 )
 
 
-def test_read_valid() -> None:
+@pytest.mark.parametrize("multiplicity", [1, 0])
+def test_read_valid(multiplicity: int) -> None:
     """mctc-lib's own ``valid1-ein`` fixture (ammonia); coordinates are
-    already in bohr, and the trailing bond-connectivity lines are ignored."""
+    already in bohr, and the trailing bond-connectivity lines are ignored.
+    mctc-lib itself writes a multiplicity of 0 for a closed shell."""
     dd: DD = {"device": None, "dtype": torch.double}
 
-    tmpdir, filepath = _write(_VALID1)
+    header, _, atoms = _VALID1.partition("\n")
+    assert header.endswith("1")
+    tmpdir, filepath = _write(f"{header[:-1]}{multiplicity}\n{atoms}")
     with tmpdir:
         structure = read.read_gaussian(filepath, **dd)
         numbers, positions = structure.numbers, structure.positions
+
+    assert structure.uhf is not None and structure.uhf.item() == 0
 
     ref_numbers = torch.tensor([7, 1, 1, 1])
     ref_positions = torch.tensor(
@@ -79,7 +82,7 @@ def test_read_valid() -> None:
     )
 
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_fail_notfound() -> None:

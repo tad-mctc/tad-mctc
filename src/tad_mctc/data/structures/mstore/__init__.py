@@ -27,28 +27,36 @@ than any locally-invented naming. Records mirror geometry and, where
 mstore's source subroutine sets them, lattice, charge and uhf; see each
 generated module's docstring for its exact source file and commit.
 
-This package only supplies data; look records up through
-:func:`tad_mctc.data.structures.get_structure`.
+Datasets are loaded lazily on first access so importing this package does
+not parse all ~32k lines of coordinate literals up front. Look records up
+through :func:`tad_mctc.data.structures.get_structure`.
 """
 
 from __future__ import annotations
 
+import importlib
+import sys
+import types
+from collections.abc import Iterator, Mapping
+from typing import TYPE_CHECKING, Any
+
 from torch import Tensor
 
-from .amino20x4 import amino20x4
-from .amylose import amylose
-from .but14diol import but14diol
-from .f_block import f_block
-from .heavy28 import heavy28
-from .ice10 import ice10
-from .il16 import il16
-from .mb16_43 import mb16_43
-from .polyalanine import polyalanine
-from .rc21 import rc21
-from .upu23 import upu23
-from .x23 import x23
+if TYPE_CHECKING:
+    from .amino20x4 import amino20x4
+    from .amylose import amylose
+    from .but14diol import but14diol
+    from .f_block import f_block
+    from .heavy28 import heavy28
+    from .ice10 import ice10
+    from .il16 import il16
+    from .mb16_43 import mb16_43
+    from .polyalanine import polyalanine
+    from .rc21 import rc21
+    from .upu23 import upu23
+    from .x23 import x23
 
-__all__ = [
+_DATASET_NAMES: tuple[str, ...] = (
     "amino20x4",
     "amylose",
     "but14diol",
@@ -61,21 +69,77 @@ __all__ = [
     "rc21",
     "upu23",
     "x23",
-    "datasets",
-]
+)
+
+_DATASET_SET: frozenset[str] = frozenset(_DATASET_NAMES)
+
+__all__ = [*_DATASET_NAMES, "datasets"]
 
 
-datasets: dict[str, dict[str, dict[str, Tensor]]] = {
-    "amino20x4": amino20x4,
-    "amylose": amylose,
-    "but14diol": but14diol,
-    "f_block": f_block,
-    "heavy28": heavy28,
-    "ice10": ice10,
-    "il16": il16,
-    "mb16_43": mb16_43,
-    "polyalanine": polyalanine,
-    "rc21": rc21,
-    "upu23": upu23,
-    "x23": x23,
+class _MStoreModule(types.ModuleType):
+    """
+    Module class that unwraps submodule bindings for dataset names.
+
+    Importing ``tad_mctc.data.structures.mstore.<name>`` directly causes
+    Python's import machinery to bind the submodule object onto this package
+    under ``<name>``, which would shadow the exported dataset ``dict`` and
+    bypass ``__getattr__``. Intercepting that assignment keeps
+    ``mstore.<name>`` and ``from ...mstore import <name>`` consistently
+    returning the dataset ``dict`` in every import order without eagerly
+    loading any submodule.
+    """
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if (
+            name in _DATASET_SET
+            and isinstance(value, types.ModuleType)
+            and hasattr(value, name)
+        ):
+            value = getattr(value, name)
+        super().__setattr__(name, value)
+
+
+class _LazyDataset(Mapping[str, dict[str, Tensor]]):
+    """Read-only lazy proxy for one generated mstore dataset module."""
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+        self._records: dict[str, dict[str, Tensor]] | None = None
+
+    def _load(self) -> dict[str, dict[str, Tensor]]:
+        if self._records is None:
+            mod = importlib.import_module(f".{self._name}", __name__)
+            records: dict[str, dict[str, Tensor]] = getattr(mod, self._name)
+            self._records = records
+            globals()[self._name] = records
+        return self._records
+
+    def __getitem__(self, record: str) -> dict[str, Tensor]:
+        return self._load()[record]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._load())
+
+    def __len__(self) -> int:
+        return len(self._load())
+
+
+datasets: dict[str, Mapping[str, dict[str, Tensor]]] = {
+    name: _LazyDataset(name) for name in _DATASET_NAMES
 }
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily import a single mstore dataset dict on attribute access."""
+    if name in datasets:
+        value = datasets[name]._load()
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
+
+sys.modules[__name__].__class__ = _MStoreModule

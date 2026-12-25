@@ -92,4 +92,4 @@ class FormatErrorVASP(FormatError):
 
 
 class FormatErrorXYZ(FormatError):
-    """Format error for a Turbomole file."""
+    """Format error for an XYZ file."""

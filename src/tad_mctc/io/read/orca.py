@@ -29,6 +29,7 @@ import torch
 
 from ...exceptions import EmptyFileError, FormatErrorORCA
 from ...typing import Tensor
+from ._finalize import resolve_dd
 from .frompath import create_path_reader
 
 __all__ = ["read_orca_engrad"]
@@ -49,18 +50,21 @@ def read_orca_engrad_fileobj(
     device : :class:`torch.device` | None, optional
         Device to store the tensor on. Defaults to `None`.
     dtype : :class:`torch.dtype` | None, optional
-        Floating point data type of the tensor. Defaults to `None`.
+        Floating point data type of the tensors. Defaults to `None`, which
+        resolves to ``torch.double``.
 
     Returns
     -------
-    Tensor
-        Tensor of energy
+    tuple[Tensor, Tensor]
+        Energy (scalar) and gradient, shape ``(nat, 3)``.
 
     Raises
     ------
     ValueError
         File does not conform with the expected format.
     """
+    dd, _ = resolve_dd(device, dtype, torch.long)
+
     start_grad = -1
     grad = []
 
@@ -77,7 +81,7 @@ def read_orca_engrad_fileobj(
             l = line.strip()
             if len(l) == 0:
                 raise FormatErrorORCA(f"No energy found in {fileobj}.")
-            energy = torch.tensor(float(l), device=device, dtype=dtype)
+            energy = torch.tensor(float(l), **dd)
             start_energy = -1
 
         # gradient
@@ -99,7 +103,7 @@ def read_orca_engrad_fileobj(
     if energy is None:
         raise EmptyFileError(f"File '{fileobj}' appears to be empty.")
 
-    return energy, torch.tensor(grad, device=device, dtype=dtype).reshape(-1, 3)
+    return energy, torch.tensor(grad, **dd).reshape(-1, 3)
 
 
 read_orca_engrad = create_path_reader(read_orca_engrad_fileobj)

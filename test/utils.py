@@ -32,7 +32,7 @@ from tad_mctc.batch import pack
 from tad_mctc.convert import numpy_to_tensor, symmetrizef
 from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure, pack_structures
-from tad_mctc.ncoord import common as ncoord_common
+from tad_mctc.neighbor import pairs as neighbor_pairs
 from tad_mctc.tools.compile import compile_fullgraph as _compile_fullgraph
 from tad_mctc.tools.compile import get_compile_backend, is_compile_supported
 from tad_mctc.tools.testing import COMPILE_UNSUPPORTED_REASON
@@ -42,6 +42,8 @@ __all__ = [
     "_rng",
     "_symrng",
     "COMPILE_BACKEND",
+    "NATIVE_BACKEND",
+    "TRACE_BACKEND",
     "assert_compiled_matches_eager",
     "compile_fullgraph",
     "hydrogens",
@@ -51,6 +53,7 @@ __all__ = [
     "load_pair",
     "load_sample",
     "load_structure",
+    "nest_jac",
     "run_compiled_or_skip",
     "set_chunk_size",
 ]
@@ -68,6 +71,17 @@ def jacfwd(
 ) -> Callable[..., Any]:
     """`torch.func.jacfwd` typed to return `Any` instead of a `PyTree` union."""
     return torch.func.jacfwd(f, *args, **kwargs)
+
+
+def nest_jac(
+    fn: Callable[..., Any],
+    modes: str,
+    argnums: int | tuple[int, ...] = 0,
+) -> Callable[..., Any]:
+    """Apply a sequence of ``'r'`` (``jacrev``) / ``'f'`` (``jacfwd``) wraps."""
+    for mode in modes:
+        fn = (jacrev if mode == "r" else jacfwd)(fn, argnums=argnums)
+    return fn
 
 
 def _rng(size: tuple[int, ...] | int, dd: DD) -> Tensor:
@@ -134,9 +148,22 @@ def load_batch(sources: Sequence[tuple[str, str]], dd: DD) -> Structure:
     return pack_structures([load_structure(*source, dd) for source in sources])
 
 
-COMPILE_BACKEND = get_compile_backend()
-"""The ``torch.compile`` backend for tests (see
-:func:`tad_mctc.tools.compile.get_compile_backend`)."""
+COMPILE_BACKEND = "aot_eager"
+"""The default ``torch.compile`` backend for tests. It traces ``fn`` and its
+derivatives like every backend, which is what can fail in this library, but
+generates no C++ code. A native compile takes 3 to 30 s per graph and a C++
+compiler process with several hundred MiB of memory."""
+
+TRACE_BACKEND = "eager"
+"""Traces the function with Dynamo and runs the graph as it is, in half the
+time. Used where another test already takes a similar graph further, and for a
+compiled `jacrev`, whose derivatives Dynamo itself traces."""
+
+NATIVE_BACKEND = get_compile_backend()
+"""The backend that generates native code, if possible here (see
+:func:`tad_mctc.tools.compile.get_compile_backend`). One small test per kind of
+kernel uses it: the dense and the sparse pair sum, and the exact ladder of the
+Ewald parameter."""
 
 
 def compile_fullgraph(
@@ -162,25 +189,26 @@ def assert_compiled_matches_eager(
     tol: float = 1e-8,
     check_jacrev: bool = True,
 ) -> None:
-    """Assert compiled forward, `.backward()`, and `jacrev` match eager."""
-    torch.testing.assert_close(
-        compile_fullgraph(fn, backend=backend)(*args),
-        fn(*args),
-        atol=tol,
-        rtol=tol,
-    )
-
+    """
+    Assert compiled forward, `.backward()`, and `jacrev` match eager. Value
+    and backward share one compiled graph; `jacrev` is only traced
+    (:data:`TRACE_BACKEND`).
+    """
     rg_cmp = tuple(t.clone().requires_grad_(True) for t in args)
-    compile_fullgraph(fn, backend=backend)(*rg_cmp).backward()
+    out_cmp = compile_fullgraph(fn, backend=backend)(*rg_cmp)
     rg_ref = tuple(t.clone().requires_grad_(True) for t in args)
-    fn(*rg_ref).backward()
+    out_ref = fn(*rg_ref)
+    torch.testing.assert_close(out_cmp, out_ref, atol=tol, rtol=tol)
+
+    out_cmp.backward()
+    out_ref.backward()
     for t_cmp, t_ref in zip(rg_cmp, rg_ref):
         assert t_cmp.grad is not None and t_ref.grad is not None
         torch.testing.assert_close(t_cmp.grad, t_ref.grad, atol=tol, rtol=tol)
 
     if check_jacrev and __tversion__ >= (2, 11, 0):
         grad_fn = jacrev(fn, argnums=tuple(range(len(args))))
-        got = compile_fullgraph(grad_fn, backend=backend)(*args)
+        got = compile_fullgraph(grad_fn, backend=TRACE_BACKEND)(*args)
         ref = grad_fn(*args)
         for g_cmp, g_ref in zip(got, ref):
             torch.testing.assert_close(g_cmp, g_ref, atol=tol, rtol=tol)
@@ -191,9 +219,10 @@ def run_compiled_or_skip(
     *args: Any,
     fullgraph: bool = True,
     dynamic: bool = False,
+    backend: str = COMPILE_BACKEND,
 ) -> Any:
     """
-    Compile ``fn`` with ``torch.compile`` on :data:`COMPILE_BACKEND` and call
+    Compile ``fn`` with ``torch.compile`` on ``backend`` and call
     it, skipping the test when this Python/PyTorch combination does not
     support Dynamo (:func:`~tad_mctc.tools.compile.is_compile_supported`).
     """
@@ -201,13 +230,13 @@ def run_compiled_or_skip(
         pytest.skip(COMPILE_UNSUPPORTED_REASON)
 
     compiled = torch.compile(
-        fn, fullgraph=fullgraph, dynamic=dynamic, backend=COMPILE_BACKEND
+        fn, fullgraph=fullgraph, dynamic=dynamic, backend=backend
     )
     return compiled(*args)
 
 
 def set_chunk_size(monkeypatch: pytest.MonkeyPatch, size: int) -> None:
-    """Patch all sparse CN chunk-size thresholds to ``size``."""
-    monkeypatch.setattr(ncoord_common, "_CHUNK_SIZE_CPU_PER_THREAD", size)
-    monkeypatch.setattr(ncoord_common, "_CHUNK_SIZE_CPU_MAX", size)
-    monkeypatch.setattr(ncoord_common, "_CHUNK_SIZE_GPU", size)
+    """Patch all sparse neighbour-list chunk-size thresholds to ``size``."""
+    monkeypatch.setattr(neighbor_pairs, "_CHUNK_SIZE_CPU_PER_THREAD", size)
+    monkeypatch.setattr(neighbor_pairs, "_CHUNK_SIZE_CPU_MAX", size)
+    monkeypatch.setattr(neighbor_pairs, "_CHUNK_SIZE_GPU", size)

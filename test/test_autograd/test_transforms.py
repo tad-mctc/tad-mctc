@@ -48,7 +48,6 @@ import torch
 from torch.func import vmap
 
 from tad_mctc.batch import psort
-from tad_mctc.batch.mask import zero_masked_pairs
 from tad_mctc.convert import reshape_fortran, symmetrize
 from tad_mctc.data import getters
 from tad_mctc.io.structure import Structure
@@ -88,6 +87,8 @@ from tad_mctc.typing import DD, Callable, Tensor
 
 from ..conftest import DEVICE
 from ..utils import (
+    TRACE_BACKEND,
+    compile_fullgraph,
     jacfwd,
     jacrev,
     run_compiled_or_skip,
@@ -161,7 +162,7 @@ def _assert_fd(f: Callable[[Tensor], Tensor], x: Tensor) -> None:
         plus = f(shifted)
         shifted[idx] -= 2e-6
         minus = f(shifted)
-        numeric[(..., *idx)] = (plus - minus) / 2e-6
+        numeric[(...,) + idx] = (plus - minus) / 2e-6
 
     assert torch.allclose(jacobian, numeric, atol=1e-5, rtol=1e-5)
 
@@ -169,14 +170,14 @@ def _assert_fd(f: Callable[[Tensor], Tensor], x: Tensor) -> None:
 def _assert_compile(f: Callable[..., Tensor], *args: Tensor) -> None:
     """Compiled value equals eager value, ``fullgraph=True``."""
     torch._dynamo.reset()
-    compiled = run_compiled_or_skip(f, *args)
+    compiled = run_compiled_or_skip(f, *args, backend=TRACE_BACKEND)
     assert torch.allclose(compiled, f(*args), atol=1e-10, rtol=1e-10)
 
 
 def _assert_compile_jacrev(f: Callable[..., Tensor], *args: Tensor) -> None:
     """``torch.compile(jacrev(f))`` equals eager ``jacrev(f)``."""
     torch._dynamo.reset()
-    compiled = run_compiled_or_skip(jacrev(f), *args)
+    compiled = run_compiled_or_skip(jacrev(f), *args, backend=TRACE_BACKEND)
     assert torch.allclose(compiled, jacrev(f)(*args), atol=1e-8, rtol=1e-8)
 
 
@@ -388,10 +389,29 @@ def test_eighb_compile() -> None:
 
     _assert_compile(f, a)
     _assert_compile(g, a)
-    # `compile(jacrev(f))` is not covered: Dynamo rejects an autograd
-    # `Function` that defines a `jvp` ("Unsupported custom jvp"), which
-    # `eighb` needs for `jacfwd`. `jacrev(compile(f))` is not supported by
-    # PyTorch either.
+
+    # Compiled backward works on all PyTorch versions
+    for fn in (f, g):
+        torch._dynamo.reset()
+        al = a.clone().requires_grad_(True)
+        compiled_fn = compile_fullgraph(fn)
+        (got_grad,) = torch.autograd.grad(compiled_fn(al).sum(), al)
+        ar = a.clone().requires_grad_(True)
+        (ref_grad,) = torch.autograd.grad(fn(ar).sum(), ar)
+        assert torch.allclose(got_grad, ref_grad, atol=1e-8, rtol=1e-8)
+
+    _assert_compile(jacrev(f), a)
+    _assert_compile(jacrev(g), a)
+
+    # Compiled forward mode must not inline the unbroadened
+    # `torch.linalg.eigh`, which gives NaN at degeneracies.
+    degenerate = torch.eye(2, dtype=torch.double, device=a.device)
+
+    def eighb_vecs(m: Tensor) -> Tensor:
+        return eighb(m, broadening_method="cond")[1]
+
+    tangent = compile_fullgraph(jacfwd(eighb_vecs))(degenerate)
+    assert (tangent == 0).all()
 
 
 @requires_compile
@@ -550,27 +570,6 @@ def test_guess_bond_order_compile() -> None:
 # ---------------------------------------------------------------------------
 # batch / convert / data
 # ---------------------------------------------------------------------------
-
-
-def test_zero_masked_pairs_transforms() -> None:
-    t = torch.randn(BATCH, NAT, NAT, 3, **dd)
-
-    def f(x: Tensor) -> Tensor:
-        return zero_masked_pairs(NUMBERS, x)
-
-    _assert_vmap(f, t)
-    _assert_jac(f, t[0])
-
-
-@requires_compile
-def test_zero_masked_pairs_compile() -> None:
-    t = torch.randn(BATCH, NAT, NAT, 3, **dd)[0]
-
-    def f(x: Tensor) -> Tensor:
-        return zero_masked_pairs(NUMBERS, x)
-
-    _assert_compile(f, t)
-    _assert_compile_jacrev(f, t)
 
 
 def test_psort_transforms() -> None:

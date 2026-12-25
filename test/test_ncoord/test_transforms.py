@@ -15,20 +15,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-`vmap` and `jacrev` of every coordination-number variant, over positions
-and over the lattice, through every evaluation path that can be traced
-(see `_paths.py`). The dense path cannot be traced on a periodic
-structure, since it builds its periodic shifts inside the call, so cells
-are only run through the `precomputed` and `sparse` paths. The case lists
-below spell out which path runs on which sample. `torch.compile` is in
+`vmap`, `jacrev`, and `jacfwd` of structural coordination-number presets over
+positions and lattices through every traceable evaluation path (`dense` for
+molecules; `precomputed` and `sparse` for cells). `torch.compile` lives in
 `test_compile.py`.
-
-Each check compares against something that needs no reference: a plain
-Python loop for `vmap`, finite differences for `jacrev`. Every check runs
-on single structures, on batches, and on a bulk cell batched with a slab;
-a check has one helper and one thin test per kind of structure. The
-one-atom cell has thin tests of its own, for the variants that are not
-identically zero on it.
 """
 
 from __future__ import annotations
@@ -42,81 +32,21 @@ from tad_mctc.ncoord.common import CNModel
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
-from ..utils import load_batch, load_structure
-from ._paths import (
-    Bind,
-    bind_dense,
-    bind_precomputed,
-    bind_sparse,
-)
+from ..utils import jacfwd, jacrev, load_batch, load_structure
+from ._paths import Bind, bind_dense, bind_precomputed, bind_sparse
 from ._variants import PRESETS
-from .samples import (
-    CELL_PAIR,
-    MOLECULE_PAIR,
-    Source,
-    SourcePair,
-    bulk_and_slab,
-)
+from .samples import CELL_PAIR, MOLECULE_PAIR, bulk_and_slab
 
 DD_DOUBLE: DD = {"device": DEVICE, "dtype": torch.double}
 
-SINGLE_CASES = [
-    pytest.param(bind_dense, ("mb16_43", "SiH4"), id="dense-SiH4"),
-    pytest.param(bind_dense, ("mb16_43", "01"), id="dense-01"),
-    pytest.param(
-        bind_precomputed,
-        ("other", "periodic_triclinic"),
-        id="precomputed-periodic_triclinic",
-    ),
-    pytest.param(bind_sparse, ("mb16_43", "SiH4"), id="sparse-SiH4"),
-    pytest.param(bind_sparse, ("mb16_43", "01"), id="sparse-01"),
-    pytest.param(
-        bind_sparse,
-        ("other", "periodic_triclinic"),
-        id="sparse-periodic_triclinic",
-    ),
-]
-
-CELL_CASES = [
-    pytest.param(
-        bind_precomputed,
-        ("other", "periodic_triclinic"),
-        id="precomputed-periodic_triclinic",
-    ),
-    pytest.param(
-        bind_sparse,
-        ("other", "periodic_triclinic"),
-        id="sparse-periodic_triclinic",
-    ),
-]
-
-# A cell of a single atom, which interacts only with its own images. Any
-# variant whose pair weight vanishes whenever both atoms have identical
-# electronegativity (e.g. antisymmetric EN-difference weights) gives an
-# identically zero CN on this cell, so transform checks there would pass
-# trivially. Those presets are excluded by mathematical behavior below;
-# `CELL_CASES` covers them on a multi-element cell.
-ONE_ATOM_CELL_CASES = [
-    pytest.param(
-        bind_precomputed,
-        ("other", "periodic_one_atom"),
-        id="precomputed-periodic_one_atom",
-    ),
-    pytest.param(
-        bind_sparse,
-        ("other", "periodic_one_atom"),
-        id="sparse-periodic_one_atom",
-    ),
-]
+# Structural representatives covering every counting function, pair-weight
+# symmetry (none / symmetric / antisymmetric), and CN cap.
+REP_PRESETS = ["cn_d3", "cn_d4", "cn_eeq", "cn_eeq_en", "cn_gfn2"]
 
 
 def _vanishes_for_homonuclear_pairs(model: CNModel) -> bool:
-    """Return True when ``model`` assigns zero weight to pairs of atoms with
-    equal electronegativity, making any homonuclear system or single-atom
-    periodic cell identically zero."""
     if model.pair_weight is None:
         return False
-
     probe = torch.tensor([1.0, 2.5, 3.98], dtype=torch.double)
     return bool(torch.all(model.pair_weight(probe, probe) == 0.0))
 
@@ -126,52 +56,72 @@ ONE_ATOM_PRESETS = [
     for name, model in PRESETS.items()
     if not _vanishes_for_homonuclear_pairs(model)
 ]
-
-BATCH_CASES = [
-    pytest.param(bind_dense, MOLECULE_PAIR, id="dense-01+SiH4"),
-    pytest.param(
-        bind_precomputed,
-        CELL_PAIR,
-        id="precomputed-periodic_triclinic+periodic_one_atom",
-    ),
-    pytest.param(bind_sparse, MOLECULE_PAIR, id="sparse-01+SiH4"),
-    pytest.param(
-        bind_sparse,
-        CELL_PAIR,
-        id="sparse-periodic_triclinic+periodic_one_atom",
-    ),
+ONE_ATOM_REP_PRESETS = [
+    name for name in REP_PRESETS if name in ONE_ATOM_PRESETS
 ]
 
-CELL_BATCH_CASES = [
+
+def _load_target(kind: str) -> Structure:
+    if kind == "SiH4":
+        return load_structure("mb16_43", "SiH4", DD_DOUBLE)
+    if kind == "01":
+        return load_structure("mb16_43", "01", DD_DOUBLE)
+    if kind == "triclinic":
+        return load_structure("other", "periodic_triclinic", DD_DOUBLE)
+    if kind == "one_atom":
+        return load_structure("other", "periodic_one_atom", DD_DOUBLE)
+    if kind == "mol_batch":
+        return load_batch(MOLECULE_PAIR, DD_DOUBLE)
+    if kind == "cell_batch":
+        return load_batch(CELL_PAIR, DD_DOUBLE)
+    if kind == "bulk_and_slab":
+        return bulk_and_slab(DD_DOUBLE)
+    raise ValueError(kind)
+
+
+POS_CASES = [
+    pytest.param(bind_dense, "SiH4", id="dense-SiH4"),
+    pytest.param(bind_dense, "mol_batch", id="dense-mol_batch"),
+    pytest.param(bind_precomputed, "triclinic", id="precomputed-triclinic"),
+    pytest.param(bind_precomputed, "cell_batch", id="precomputed-cell_batch"),
     pytest.param(
-        bind_precomputed,
-        CELL_PAIR,
-        id="precomputed-periodic_triclinic+periodic_one_atom",
+        bind_precomputed, "bulk_and_slab", id="precomputed-bulk_and_slab"
     ),
-    pytest.param(
-        bind_sparse,
-        CELL_PAIR,
-        id="sparse-periodic_triclinic+periodic_one_atom",
-    ),
+    pytest.param(bind_sparse, "01", id="sparse-01"),
+    pytest.param(bind_sparse, "mol_batch", id="sparse-mol_batch"),
+    pytest.param(bind_sparse, "triclinic", id="sparse-triclinic"),
+    pytest.param(bind_sparse, "cell_batch", id="sparse-cell_batch"),
+    pytest.param(bind_sparse, "bulk_and_slab", id="sparse-bulk_and_slab"),
 ]
 
-# The paths that accept a batch of cells and can be traced.
-bulk_and_slab_paths = pytest.mark.parametrize(
-    "bind",
-    [bind_precomputed, bind_sparse],
-    ids=["precomputed", "sparse"],
-)
+CELL_CASES = [
+    pytest.param(bind_precomputed, "triclinic", id="precomputed-triclinic"),
+    pytest.param(bind_precomputed, "cell_batch", id="precomputed-cell_batch"),
+    pytest.param(
+        bind_precomputed, "bulk_and_slab", id="precomputed-bulk_and_slab"
+    ),
+    pytest.param(bind_sparse, "triclinic", id="sparse-triclinic"),
+    pytest.param(bind_sparse, "cell_batch", id="sparse-cell_batch"),
+    pytest.param(bind_sparse, "bulk_and_slab", id="sparse-bulk_and_slab"),
+]
+
+ONE_ATOM_CASES = [
+    pytest.param(bind_precomputed, "one_atom", id="precomputed-one_atom"),
+    pytest.param(bind_sparse, "one_atom", id="sparse-one_atom"),
+]
 
 
-########################################################################
-# The checks
+def test_one_atom_cell_exclusion_matches_zero_cn() -> None:
+    """Presets excluded from one-atom cell checks evaluate to exact zero."""
+    cell = _load_target("one_atom")
+    included = set(ONE_ATOM_PRESETS)
+    for name, model in PRESETS.items():
+        cn = model(cell)
+        assert bool(torch.all(cn != 0.0 if name in included else cn == 0.0))
 
 
-def _check_vmap_over_positions(
-    model: CNModel, bind: Bind, structure: Structure
-) -> None:
-    """`vmap` over a batch of `positions`, with everything else fixed,
-    matches a plain Python loop."""
+def _check_vmap_positions(model: CNModel, bind: Bind, kind: str) -> None:
+    structure = _load_target(kind)
     cn = bind(model, structure)
 
     def f(positions: Tensor) -> Tensor:
@@ -187,14 +137,10 @@ def _check_vmap_over_positions(
     assert vmap_matches_loop(f, batch)
 
 
-def _check_vmap_over_lattices(
-    model: CNModel, bind: Bind, structure: Structure
+def _check_vmap_and_jacrev_lattice(
+    model: CNModel, bind: Bind, kind: str
 ) -> None:
-    """`vmap` over a batch of `lattice`s, with the periodic shifts or the
-    neighbour list built once for the unscaled one, matches a plain Python
-    loop. Scaling
-    a lattice up only moves images out of the cutoff, so what was built
-    for the smallest lattice covers the others."""
+    structure = _load_target(kind)
     assert structure.lattice is not None
     cn = bind(model, structure)
 
@@ -205,167 +151,66 @@ def _check_vmap_over_lattices(
         [structure.lattice * scale for scale in (1.0, 1.01, 1.02)]
     )
     assert vmap_matches_loop(f, batch)
+    assert jacrev_matches_finite_diff(f, 1.013 * structure.lattice)
 
 
-def _check_jacrev_wrt_lattice(
-    model: CNModel, bind: Bind, structure: Structure
+@pytest.mark.parametrize("variant_name", REP_PRESETS)
+@pytest.mark.parametrize("bind,kind", POS_CASES)
+def test_vmap_over_positions(variant_name: str, bind: Bind, kind: str) -> None:
+    _check_vmap_positions(PRESETS[variant_name], bind, kind)
+
+
+@pytest.mark.parametrize("variant_name", REP_PRESETS)
+@pytest.mark.parametrize("bind,kind", CELL_CASES)
+def test_vmap_and_jacrev_over_lattices(
+    variant_name: str, bind: Bind, kind: str
 ) -> None:
-    """`jacrev` with respect to `lattice`, through the `shifts @ lattice`
-    term, matches a finite-difference Jacobian."""
-    assert structure.lattice is not None
-    cn = bind(model, structure)
-
-    def f(lattice: Tensor) -> Tensor:
-        return cn(structure.replace(lattice=lattice))
-
-    # Off the cell as loaded: the one-atom cell is 5 Bohr wide, so its
-    # fifth image lies at exactly `cn_d3`'s 25 Bohr cutoff. There the hard
-    # cutoff makes the CN a step, which finite differences see and the
-    # derivative rightly ignores. Scaling up only removes images, so the
-    # shifts or the list built for the loaded cell still cover it.
-    lattice = 1.013 * structure.lattice
-    assert jacrev_matches_finite_diff(f, lattice)
+    _check_vmap_and_jacrev_lattice(PRESETS[variant_name], bind, kind)
 
 
-########################################################################
-# One-atom exclusion sanity check
-
-
-def test_one_atom_cell_exclusion_matches_zero_cn() -> None:
-    """Presets excluded from one-atom cell checks evaluate to exact zero
-    on ``periodic_one_atom``, while all included presets are non-zero."""
-    cell = load_structure("other", "periodic_one_atom", DD_DOUBLE)
-    included = set(ONE_ATOM_PRESETS)
-
-    for name, model in PRESETS.items():
-        cn = model(cell)
-        if name in included:
-            assert bool(torch.all(cn != 0.0)), name
-        else:
-            assert bool(torch.all(cn == 0.0)), name
-
-
-########################################################################
-# vmap over positions
-
-
-@pytest.mark.parametrize("variant_name", list(PRESETS))
-@pytest.mark.parametrize("bind,source", SINGLE_CASES)
-def test_vmap_over_positions(
-    variant_name: str, bind: Bind, source: Source
+@pytest.mark.parametrize("variant_name", ONE_ATOM_REP_PRESETS)
+@pytest.mark.parametrize("bind,kind", ONE_ATOM_CASES)
+def test_one_atom_cell_vmap_and_jacrev(
+    variant_name: str, bind: Bind, kind: str
 ) -> None:
-    structure = load_structure(*source, DD_DOUBLE)
-    _check_vmap_over_positions(PRESETS[variant_name], bind, structure)
+    model = PRESETS[variant_name]
+    _check_vmap_positions(model, bind, kind)
+    _check_vmap_and_jacrev_lattice(model, bind, kind)
 
 
-@pytest.mark.parametrize("variant_name", ONE_ATOM_PRESETS)
-@pytest.mark.parametrize("bind,source", ONE_ATOM_CELL_CASES)
-def test_vmap_over_positions_one_atom_cell(
-    variant_name: str, bind: Bind, source: Source
+@pytest.mark.parametrize("variant_name", REP_PRESETS)
+@pytest.mark.parametrize(
+    "bind,kind",
+    [
+        pytest.param(bind_dense, "SiH4", id="dense-SiH4"),
+        pytest.param(bind_sparse, "SiH4", id="sparse-SiH4"),
+        pytest.param(bind_precomputed, "triclinic", id="precomputed-triclinic"),
+        pytest.param(bind_sparse, "triclinic", id="sparse-triclinic"),
+    ],
+)
+def test_jacfwd_matches_jacrev(
+    variant_name: str, bind: Bind, kind: str
 ) -> None:
-    structure = load_structure(*source, DD_DOUBLE)
-    _check_vmap_over_positions(PRESETS[variant_name], bind, structure)
+    """`jacfwd` matches `jacrev` w.r.t. positions (and lattice for cells)."""
+    structure = _load_target(kind)
+    cn = bind(PRESETS[variant_name], structure)
 
+    def f_pos(positions: Tensor) -> Tensor:
+        return cn(structure.replace(positions=positions))
 
-@pytest.mark.parametrize("variant_name", list(PRESETS))
-@pytest.mark.parametrize("bind,pair", BATCH_CASES)
-def test_vmap_over_positions_batch(
-    variant_name: str,
-    bind: Bind,
-    pair: SourcePair,
-) -> None:
-    structure = load_batch(pair, DD_DOUBLE)
-    _check_vmap_over_positions(PRESETS[variant_name], bind, structure)
+    torch.testing.assert_close(
+        jacfwd(f_pos)(structure.positions),
+        jacrev(f_pos)(structure.positions),
+        atol=1e-12,
+        rtol=0,
+    )
 
+    if structure.lattice is not None:
 
-@pytest.mark.parametrize("variant_name", list(PRESETS))
-@bulk_and_slab_paths
-def test_vmap_over_positions_bulk_and_slab(
-    variant_name: str, bind: Bind
-) -> None:
-    structure = bulk_and_slab(DD_DOUBLE)
-    _check_vmap_over_positions(PRESETS[variant_name], bind, structure)
+        def f_lat(lattice: Tensor) -> Tensor:
+            return cn(structure.replace(lattice=lattice))
 
-
-########################################################################
-# vmap over lattices
-
-
-@pytest.mark.parametrize("variant_name", list(PRESETS))
-@pytest.mark.parametrize("bind,source", CELL_CASES)
-def test_vmap_over_lattices(
-    variant_name: str, bind: Bind, source: Source
-) -> None:
-    structure = load_structure(*source, DD_DOUBLE)
-    _check_vmap_over_lattices(PRESETS[variant_name], bind, structure)
-
-
-@pytest.mark.parametrize("variant_name", ONE_ATOM_PRESETS)
-@pytest.mark.parametrize("bind,source", ONE_ATOM_CELL_CASES)
-def test_vmap_over_lattices_one_atom_cell(
-    variant_name: str, bind: Bind, source: Source
-) -> None:
-    structure = load_structure(*source, DD_DOUBLE)
-    _check_vmap_over_lattices(PRESETS[variant_name], bind, structure)
-
-
-@pytest.mark.parametrize("variant_name", list(PRESETS))
-@pytest.mark.parametrize("bind,pair", CELL_BATCH_CASES)
-def test_vmap_over_lattices_batch(
-    variant_name: str,
-    bind: Bind,
-    pair: SourcePair,
-) -> None:
-    structure = load_batch(pair, DD_DOUBLE)
-    _check_vmap_over_lattices(PRESETS[variant_name], bind, structure)
-
-
-@pytest.mark.parametrize("variant_name", list(PRESETS))
-@bulk_and_slab_paths
-def test_vmap_over_lattices_bulk_and_slab(
-    variant_name: str, bind: Bind
-) -> None:
-    structure = bulk_and_slab(DD_DOUBLE)
-    _check_vmap_over_lattices(PRESETS[variant_name], bind, structure)
-
-
-########################################################################
-# jacrev with respect to the lattice
-
-
-@pytest.mark.parametrize("variant_name", list(PRESETS))
-@pytest.mark.parametrize("bind,source", CELL_CASES)
-def test_jacrev_wrt_lattice(
-    variant_name: str, bind: Bind, source: Source
-) -> None:
-    structure = load_structure(*source, DD_DOUBLE)
-    _check_jacrev_wrt_lattice(PRESETS[variant_name], bind, structure)
-
-
-@pytest.mark.parametrize("variant_name", ONE_ATOM_PRESETS)
-@pytest.mark.parametrize("bind,source", ONE_ATOM_CELL_CASES)
-def test_jacrev_wrt_lattice_one_atom_cell(
-    variant_name: str, bind: Bind, source: Source
-) -> None:
-    structure = load_structure(*source, DD_DOUBLE)
-    _check_jacrev_wrt_lattice(PRESETS[variant_name], bind, structure)
-
-
-@pytest.mark.parametrize("variant_name", list(PRESETS))
-@pytest.mark.parametrize("bind,pair", CELL_BATCH_CASES)
-def test_jacrev_wrt_lattice_batch(
-    variant_name: str,
-    bind: Bind,
-    pair: SourcePair,
-) -> None:
-    structure = load_batch(pair, DD_DOUBLE)
-    _check_jacrev_wrt_lattice(PRESETS[variant_name], bind, structure)
-
-
-@pytest.mark.parametrize("variant_name", list(PRESETS))
-@bulk_and_slab_paths
-def test_jacrev_wrt_lattice_bulk_and_slab(
-    variant_name: str, bind: Bind
-) -> None:
-    structure = bulk_and_slab(DD_DOUBLE)
-    _check_jacrev_wrt_lattice(PRESETS[variant_name], bind, structure)
+        lat = 1.013 * structure.lattice
+        torch.testing.assert_close(
+            jacfwd(f_lat)(lat), jacrev(f_lat)(lat), atol=1e-12, rtol=0
+        )

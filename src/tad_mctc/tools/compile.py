@@ -24,9 +24,12 @@ Introspection of the current ``torch.compile`` tracing state, and a
 
 from __future__ import annotations
 
+import functools
 import shutil
 import sys
+import sysconfig
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -35,17 +38,27 @@ __all__ = [
     "compile_fullgraph",
     "get_compile_backend",
     "has_cxx_compiler",
+    "has_python_headers",
     "is_compile_supported",
     "is_compiling",
-    "reject_forward_mode",
 ]
 
 
-def _probe_compile_supported() -> bool:
+@functools.lru_cache(maxsize=1)
+def is_compile_supported() -> bool:
     """
-    Whether ``torch.compile``/Dynamo tracing is usable on this Python/PyTorch
-    combination -- a one-time capability probe, unlike :func:`is_compiling`'s
-    per-call "are we being traced right now" query.
+    Whether ``torch.compile``/Dynamo tracing is usable in this environment.
+
+    Probed lazily on first call so importing ``tad_mctc`` does not pay the
+    ``torch._dynamo`` import cost. Unlike :func:`is_compiling`, this is not
+    safe to call from code that is itself traced under
+    ``torch.compile(fullgraph=True)`` -- it is meant for deciding, ahead of
+    time, whether to attempt compiling at all.
+
+    Returns
+    -------
+    bool
+        ``True`` if ``torch.compile`` can be used.
     """
     import torch._dynamo as dynamo  # pylint: disable=protected-access
 
@@ -55,57 +68,16 @@ def _probe_compile_supported() -> bool:
         return False
 
 
-_compile_supported = _probe_compile_supported()
-
-
-def is_compile_supported() -> bool:
-    """
-    Whether ``torch.compile``/Dynamo tracing is usable in this environment.
-
-    Unlike :func:`is_compiling`, this is not safe to call from code that
-    is itself traced under ``torch.compile(fullgraph=True)`` -- it is meant
-    for deciding, ahead of time, whether to attempt compiling at all.
-    """
-    return _compile_supported
-
-
 def is_compiling() -> bool:
-    """Whether we are currently being traced by ``torch.compile``."""
+    """
+    Whether we are currently being traced by ``torch.compile``.
+
+    Returns
+    -------
+    bool
+        ``True`` while tracing.
+    """
     return torch.compiler.is_compiling()
-
-
-def reject_forward_mode(name: str, *values: Any) -> None:
-    """
-    Raise if a tensor in ``values`` carries a forward-mode tangent.
-
-    Inside ``torch.compile``, Dynamo inlines the ``forward`` of a
-    ``torch.autograd.Function`` under forward-mode transforms (``jacfwd``,
-    ``jvp``) and ignores its ``jvp`` rule, so the tangents are those of the
-    plain forward computation and silently wrong for Functions whose
-    ``forward`` does not express the dependence on their inputs (PyTorch 2.7
-    to 2.14). Call this in the ``torch.compile`` branch of such Functions.
-
-    Parameters
-    ----------
-    name : str
-        Name of the function, for the error message.
-    *values : Any
-        Inputs of the Function; values that are not tensors are ignored.
-
-    Raises
-    ------
-    NotImplementedError
-        A tensor carries a forward-mode tangent.
-    """
-    for value in values:
-        if not isinstance(value, torch.Tensor):
-            continue
-        if torch.autograd.forward_ad.unpack_dual(value).tangent is not None:
-            raise NotImplementedError(
-                f"Forward-mode derivatives (jacfwd, jvp) of '{name}' inside "
-                "torch.compile are not supported. Use reverse mode (jacrev) "
-                "inside compiled code, or differentiate outside of it."
-            )
 
 
 def has_cxx_compiler() -> bool:
@@ -114,20 +86,69 @@ def has_cxx_compiler() -> bool:
 
     On Windows, that is MSVC's ``cl``, which a plain CI runner does not
     expose (``InvalidCxxCompiler: Compiler: cl is not found``).
+
+    Returns
+    -------
+    bool
+        ``True`` if a compiler was found.
     """
     names = ["cl"] if sys.platform == "win32" else ["c++", "g++", "clang++"]
     return any(shutil.which(name) is not None for name in names)
+
+
+def has_python_headers() -> bool:
+    """
+    Whether Python's C development headers (``Python.h``) are installed.
+
+    TorchInductor and Triton compile generated C/C++ wrappers against
+    ``Python.h``; a host with a compiler on ``PATH`` but without Python
+    development headers (e.g. ``python3-dev``) fails during compilation.
+
+    Returns
+    -------
+    bool
+        ``True`` if the headers were found.
+    """
+    candidates: list[Path] = []
+    schemes: list[str | None] = [None]
+    if sysconfig.get_default_scheme() == "posix_local":
+        schemes.append("posix_prefix")
+
+    for scheme in schemes:
+        for name in ("include", "platinclude"):
+            path = (
+                sysconfig.get_path(name)
+                if scheme is None
+                else sysconfig.get_path(name, scheme=scheme)
+            )
+            if path is not None:
+                candidates.append(Path(path))
+
+    if sys.platform == "darwin":
+        stdlib = sysconfig.get_path("stdlib")
+        if stdlib is not None:
+            candidates.append(Path(stdlib).parent.parent / "Headers")
+
+    return any((directory / "Python.h").is_file() for directory in candidates)
 
 
 def get_compile_backend() -> str:
     """
     The ``torch.compile`` backend usable in this environment.
 
-    ``"inductor"`` if a C++ compiler is available (:func:`has_cxx_compiler`),
-    otherwise ``"aot_eager"``, which still traces with Dynamo and runs
-    AOTAutograd, just without generating C++ code.
+    Returns
+    -------
+    str
+        ``"inductor"`` if both a C++ compiler (:func:`has_cxx_compiler`) and
+        Python C headers (:func:`has_python_headers`) are available, otherwise
+        ``"aot_eager"``, which still traces with Dynamo and runs AOTAutograd
+        without generating C++ code.
     """
-    return "inductor" if has_cxx_compiler() else "aot_eager"
+    return (
+        "inductor"
+        if has_cxx_compiler() and has_python_headers()
+        else "aot_eager"
+    )
 
 
 def compile_fullgraph(

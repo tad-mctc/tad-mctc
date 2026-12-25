@@ -34,6 +34,7 @@ from tad_mctc.kpoints import (
     to_cartesian,
     to_fractional,
 )
+from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
 from ..utils import compile_fullgraph
@@ -128,6 +129,12 @@ def test_conversions() -> None:
     b = reciprocal_lattice(LATTICE)
     assert torch.allclose(LATTICE @ b.mT, 2 * math.pi * torch.eye(3, **dd))
 
+    # an integer lattice that is not periodic along the last axis
+    lengths = torch.tensor([8, 9, 7], device=LATTICE.device)
+    b = reciprocal_lattice(torch.diag(lengths), lengths > 7)
+    inverse = torch.tensor([1 / 8, 1 / 9, 0.0], device=LATTICE.device)
+    assert torch.allclose(b, 2 * math.pi * torch.diag(inverse))
+
     fractional = _points(5, seed=7)
     cartesian = to_cartesian(fractional, LATTICE)
     assert torch.allclose(to_fractional(cartesian, LATTICE), fractional)
@@ -157,6 +164,7 @@ def test_conversions_jacrev() -> None:
     assert torch.allclose(jac[..., 1, 2], numerical, atol=1e-5)
 
 
+@requires_compile
 def test_compile() -> None:
     """Consuming a set compiles as one graph and equals eager."""
     kpts = KPoints(points=_points(4, seed=9))

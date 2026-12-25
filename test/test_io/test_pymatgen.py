@@ -198,7 +198,7 @@ def test_read_molecule() -> None:
     ref_first = torch.tensor([1.1847029, 1.1150792, -0.0344641], **dd) * (
         length.AA2AU
     )
-    assert pytest.approx(ref_first.cpu()) == positions[0].cpu()
+    torch.testing.assert_close(positions[0], ref_first, atol=1e-12, rtol=1e-6)
 
 
 def test_read_structure() -> None:
@@ -225,7 +225,7 @@ def test_read_structure() -> None:
         ).unsqueeze(-1)
         * length.AA2AU
     )
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
 
     ref_second = (
         torch.tensor(
@@ -233,7 +233,44 @@ def test_read_structure() -> None:
         )
         * length.AA2AU
     )
-    assert pytest.approx(ref_second.cpu()) == positions[1].cpu()
+    torch.testing.assert_close(positions[1], ref_second, atol=1e-12, rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "pbc, expected",
+    [([True, False, True], [True, False, True]), ([False] * 3, None)],
+    ids=["slab", "molecule-in-a-box"],
+)
+def test_read_structure_pbc(
+    pbc: list[bool], expected: list[bool] | None
+) -> None:
+    """``pbc`` marks the periodic axes. Without any, there is no lattice. The
+    charge is kept in both cases."""
+    lattice = {**_VALID_SOL1["lattice"], "pbc": pbc}
+    tmpdir, filepath = _write({**_VALID_SOL1, "lattice": lattice, "charge": 1})
+    with tmpdir:
+        structure = read.read_pymatgen(filepath)
+
+    assert structure.charge is not None
+    assert structure.charge.item() == 1
+
+    mask = structure.periodic
+    assert (None if mask is None else mask.tolist()) == expected
+    assert (structure.lattice is None) == (expected is None)
+
+
+def test_read_element_from_species() -> None:
+    """The label of a site is free text: ``CA1`` can be a carbon atom."""
+    site = {
+        "species": [{"element": "C", "occu": 1}],
+        "xyz": [0.0, 0.0, 1.0],
+        "label": "CA1",
+    }
+    tmpdir, filepath = _write({**_VALID_MOL1, "sites": [site]})
+    with tmpdir:
+        structure = read.read_pymatgen(filepath)
+
+    assert structure.numbers.tolist() == [6]
 
 
 def test_read_fail_notfound() -> None:
@@ -280,6 +317,27 @@ _DELETE = object()
         _mutated(sites=[{"xyz": [0.0, 0.0, 0.0]}]),  # missing label
         _mutated(sites=[{"label": "Xx", "xyz": [0.0, 0.0, 0.0]}]),
         _mutated(sites=[{"label": "O", "xyz": [0.0, 0.0]}]),  # size 2
+        _mutated(
+            sites=[
+                {
+                    "species": [
+                        {"element": "Fe", "occu": 0.5},
+                        {"element": "Ni", "occu": 0.5},
+                    ],
+                    "xyz": [0.0, 0.0, 0.0],
+                    "label": "Fe",
+                }
+            ]
+        ),
+        _mutated(
+            sites=[
+                {
+                    "species": [{"element": "Fe", "occu": 0.5}],
+                    "xyz": [0.0, 0.0, 0.0],
+                    "label": "Fe",
+                }
+            ]
+        ),
         # mctc-lib's "incorrect-sites-entry": a site entry that is itself a
         # JSON array (e.g. a bare ["O", x, y, z] tuple) rather than an
         # object.
@@ -322,6 +380,8 @@ _DELETE = object()
         "incorrect-sites-entry-no-label",
         "unknown-element",
         "incorrect-xyz-size",
+        "mixed-occupancy",
+        "partial-occupancy",
         "incorrect-sites-entry",
         "incorrect-label",
         "incorrect-xyz",
@@ -393,6 +453,7 @@ def _lattice_mutated(matrix: Any = None, lattice: Any = None) -> dict[str, Any]:
         _lattice_mutated(
             matrix=[5.59003664376222, 8.68089159045265, 8.68089159045265]
         ),
+        _lattice_mutated(lattice={**_VALID_SOL1["lattice"], "pbc": True}),
     ],
     ids=[
         "incorrect-lattice",
@@ -401,6 +462,7 @@ def _lattice_mutated(matrix: Any = None, lattice: Any = None) -> dict[str, Any]:
         "incorrect-lattice-size",
         "incorrect-lattice-dim",
         "incorrect-lattice-rank",
+        "incorrect-pbc",
     ],
 )
 def test_read_fail_lattice_format(data: dict[str, Any]) -> None:

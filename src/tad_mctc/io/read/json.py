@@ -44,17 +44,14 @@ The already-parsed JSON object is passed directly to each delegate's
 
 from __future__ import annotations
 
-import json
 from typing import IO, Any
 
 import torch
 
+from ...exceptions import FormatError
 from ..structure import Structure
-from ._finalize import resolve_dd
-from .cjson import read_cjson_from_dict
+from ._parse import load_json
 from .frompath import create_path_reader
-from .pymatgen import read_pymatgen_from_dict
-from .qcschema import read_qcschema_from_dict
 
 __all__ = ["read_json"]
 
@@ -81,6 +78,9 @@ def read_json_fileobj(
         Floating point data type of the tensor. Defaults to `None`.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------
@@ -92,34 +92,32 @@ def read_json_fileobj(
 
     Raises
     ------
-    ValueError
-        The file is not valid JSON (``json.JSONDecodeError``, a
-        ``ValueError`` subclass).
+    FormatError
+        The file is not valid JSON or fails the matched schema reader.
     """
-    dd, ddi = resolve_dd(device, dtype, dtype_int)
-
-    data = json.load(fileobj)
+    data = load_json(fileobj, FormatError)
+    keys = set(data) if isinstance(data, dict) else set()
 
     # QCSchema JSON uses "schema_name" and "schema_version" keys -- checked
     # first to match mctc-lib's own precedence (json.F90) for the case
-    # where an object carries keys identifying more than one schema
-    if isinstance(data, dict) and (
-        "schema_name" in data or "schema_version" in data
-    ):
-        return read_qcschema_from_dict(data, fileobj, dd, ddi, **kwargs)
+    # where an object carries keys identifying more than one schema.
+    if keys & {"schema_name", "schema_version"}:
+        from .qcschema import read_qcschema_from_dict as read_from_dict
+    elif keys & {"@module", "@class"}:
+        from .pymatgen import read_pymatgen_from_dict as read_from_dict
+    elif keys & {"chemicalJson", "chemical json"}:
+        from .cjson import read_cjson_from_dict as read_from_dict
+    else:
+        from .qcschema import read_qcschema_from_dict as read_from_dict
 
-    if isinstance(data, dict) and ("@module" in data or "@class" in data):
-        return read_pymatgen_from_dict(
-            data, fileobj, dd, ddi, device=device, **kwargs
-        )
-    if isinstance(data, dict) and (
-        "chemicalJson" in data or "chemical json" in data
-    ):
-        return read_cjson_from_dict(
-            data, fileobj, dd, ddi, device=device, **kwargs
-        )
-
-    return read_qcschema_from_dict(data, fileobj, dd, ddi, **kwargs)
+    return read_from_dict(
+        data,
+        fileobj,
+        device=device,
+        dtype=dtype,
+        dtype_int=dtype_int,
+        **kwargs,
+    )
 
 
 read_json = create_path_reader(read_json_fileobj)

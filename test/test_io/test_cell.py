@@ -21,8 +21,10 @@ cjson readers' periodic-cell handling.
 
 from __future__ import annotations
 
+import pytest
 import torch
 
+from tad_mctc.exceptions import StructureError
 from tad_mctc.io.read._cell import cell_to_lattice
 from tad_mctc.typing import DD
 
@@ -34,9 +36,18 @@ def test_negative_vol2_flips_dvol_sign() -> None:
     handles it anyway ("this should not happen, but who knows") by
     flipping the sign of the computed volume rather than raising."""
     dd: DD = {"device": DEVICE, "dtype": torch.double}
-    cellpar = (1.0, 1.0, 1.0, 0.1, 0.1, 3.0)
+    cellpar = (1.0, 1.0, 1.0, 6.0, 6.0, 172.0)
 
     lattice = cell_to_lattice(cellpar, dd)
 
     assert lattice.shape == (3, 3)
     assert bool(lattice.isfinite().all())
+
+
+@pytest.mark.parametrize("a, gamma", [(0.0, 90.0), (1.0, 0.0)])
+def test_parameters_without_a_cell(a: float, gamma: float) -> None:
+    """A length or an angle of zero is an error of the structure, not a
+    division by zero."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    with pytest.raises(StructureError, match="do not span a cell"):
+        cell_to_lattice((a, 1.0, 1.0, 90.0, 90.0, gamma), dd)

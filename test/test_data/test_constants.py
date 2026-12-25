@@ -20,21 +20,26 @@ Test physical constants.
 
 from __future__ import annotations
 
-import pytest
+import torch
 
 from tad_mctc.units.codata import CODATA, get_constant
 
 
 def test_codata() -> None:
-    assert pytest.approx(6.62607015e-34, rel=1e-10, abs=1e-34) == CODATA.h
-    assert pytest.approx(9.10938356e-31, rel=1e-10, abs=1e-31) == CODATA.me
-    assert pytest.approx(299792458) == CODATA.c
-    assert pytest.approx(1.380649e-23, rel=1e-10, abs=1e-23) == CODATA.kb
-    assert pytest.approx(6.02214076e23) == CODATA.na
-
-    assert pytest.approx(1.602176634e-19, rel=1e-10, abs=1e-20) == get_constant(
-        "elementary charge"
+    torch.testing.assert_close(CODATA.h, 6.62607015e-34, atol=1e-34, rtol=1e-10)
+    torch.testing.assert_close(
+        CODATA.me, 9.10938356e-31, atol=1e-31, rtol=1e-10
     )
-    assert pytest.approx(6.62607015e-34, rel=1e-10, abs=1e-34) == get_constant(
-        "planck constant"
+    torch.testing.assert_close(CODATA.c, 299792458.0, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(CODATA.kb, 1.380649e-23, atol=1e-23, rtol=1e-10)
+    torch.testing.assert_close(CODATA.na, 6.02214076e23, atol=1e-12, rtol=1e-6)
+
+    torch.testing.assert_close(
+        get_constant("elementary charge"),
+        1.602176634e-19,
+        atol=1e-20,
+        rtol=1e-10,
+    )
+    torch.testing.assert_close(
+        get_constant("planck constant"), 6.62607015e-34, atol=1e-34, rtol=1e-10
     )

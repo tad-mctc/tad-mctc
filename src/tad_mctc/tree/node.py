@@ -117,6 +117,7 @@ from torch import Tensor
 from torch.utils import _pytree as pytree
 from typing_extensions import dataclass_transform
 
+from ..exceptions import DeviceError
 from ..tools import is_compiling
 from ..typing import DD
 from ..typing.compat import Self
@@ -129,6 +130,12 @@ _CHILD = "child"
 _CONTEXT = "context"
 _RESERVED = frozenset({"to", "type", "replace", "dtype", "device", "dd"})
 _LAYOUT = "_node_leaf_fields"
+# Plain `str` (non-identifier, so never auto-interned): Dynamo's
+# `SourcelessBuilder` handles `str` defaults in dataclass `__init__`
+# signatures, whereas `Node` / `Tensor` / `object()` defaults fail
+# `torch.compile` when constructing a `Node`.
+_NODE_DEFAULT_SENTINEL = "<tad_mctc.Node.default>"
+_NODE_DEFAULT_PREFIX = "_node_default__"
 
 
 class NodeLayoutError(TypeError):
@@ -258,6 +265,7 @@ class Node:
     _child_names: ClassVar[tuple[str, ...]] = ()
     _context_names: ClassVar[tuple[str, ...]] = ()
     _keep_dtype_names: ClassVar[frozenset[str]] = frozenset()
+    _node_default_names: ClassVar[tuple[str, ...]] = ()
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -268,6 +276,7 @@ class Node:
                     " must not; use `_normalize`, `_validate` or a classmethod "
                     "constructor instead."
                 )
+        _extract_node_defaults(cls)
         dataclasses.dataclass(frozen=True, eq=False, kw_only=True, repr=False)(
             cls
         )
@@ -291,8 +300,10 @@ class Node:
         device: torch.device | str | None,
         dtype: torch.dtype | None,
     ) -> Any:
-        """Convert one child field for `to()`. Subclasses may override for
-        a specific field and call `super()` for all others."""
+        """
+        Convert one child field for `to()`. Subclasses may override for
+        a specific field and call `super()` for all others.
+        """
         keep = name in self._keep_dtype_names
         return _convert_value(value, device, None if keep else dtype)
 
@@ -486,7 +497,11 @@ def _convert_value(
         if all(n is o for n, o in zip(new_items, items)):
             return value
         if isinstance(value, dict):
-            return dict(zip(value.keys(), new_items))
+            # A copy keeps the type and its options, e.g., the default factory
+            # of a `defaultdict`.
+            converted = value.copy()
+            converted.update(zip(value.keys(), new_items))
+            return converted
         if isinstance(value, tuple) and hasattr(value, "_fields"):
             return type(value)(*new_items)
 
@@ -503,6 +518,43 @@ def _copy_with(node: Node, changes: dict[str, Any]) -> Any:
 
     object.__setattr__(new, _LAYOUT, getattr(node, _LAYOUT))
     return new
+
+
+def _extract_node_defaults(cls: type[Node]) -> None:
+    """
+    Move ``Node``- and tensor-valued field defaults out of dataclass
+    ``Field.default`` into class attributes so ``torch.compile`` does not hit
+    Dynamo's ``SourcelessBuilder`` when constructing ``cls`` (see
+    :func:`_finish_init`).
+    """
+    # Inherit extracted defaults from bases unless redeclared on `cls`.
+    names: list[str] = []
+    for base in reversed(cls.__mro__[1:]):
+        if issubclass(base, Node):
+            for name in base._node_default_names:
+                if name not in cls.__dict__ and name not in names:
+                    names.append(name)
+
+    for name, value in list(cls.__dict__.items()):
+        if (
+            isinstance(value, dataclasses.Field)
+            and value.default is not dataclasses.MISSING
+            and _holds_array(value.default)
+        ):
+            setattr(cls, f"{_NODE_DEFAULT_PREFIX}{name}", value.default)
+            # Fresh Field carrying the sentinel so shared Field objects are
+            # never mutated in place.
+            setattr(
+                cls,
+                name,
+                dataclasses.field(
+                    default=_NODE_DEFAULT_SENTINEL,
+                    metadata=dict(value.metadata),
+                ),
+            )
+            names.append(name)
+
+    cls._node_default_names = tuple(names)
 
 
 def _set_layout(cls: type[Node]) -> None:
@@ -565,6 +617,13 @@ def _wrap_init(cls: type[Node]) -> None:
 
 
 def _finish_init(node: Node) -> None:
+    cls = type(node)
+    for name in cls._node_default_names:
+        if getattr(node, name) is _NODE_DEFAULT_SENTINEL:
+            object.__setattr__(
+                node, name, getattr(cls, f"{_NODE_DEFAULT_PREFIX}{name}")
+            )
+
     updates = node._normalize()
     names = {f.name for f in dataclasses.fields(node)}
     for name, value in updates.items():
@@ -621,7 +680,7 @@ def _check_values(node: Node) -> None:
             pass  # object without a device: nothing to compare
 
     if len(devices) > 1:
-        raise RuntimeError(
+        raise DeviceError(
             f"{cls_name}: tensors are on different devices "
             f"{sorted(str(d) for d in devices)}."
         )
@@ -692,8 +751,10 @@ def _register(cls: type[Node]) -> None:
 
 
 def _leaf_fields_from_values(node: Node) -> tuple[str, ...]:
-    """Child fields whose values become pytree leaves. Called once, when a
-    node is constructed; afterwards the result is stored on the node."""
+    """
+    Child fields whose values become pytree leaves. Called once, when a
+    node is constructed; afterwards the result is stored on the node.
+    """
     return tuple(
         name
         for name in node._child_names

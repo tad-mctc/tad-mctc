@@ -153,12 +153,12 @@ def test_select_before_nonlinear_downstream_operations() -> None:
 
 def test_reverse_only_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise the compiled dispatch in Python as well as the real Dynamo test."""
-    from tad_mctc.storch.linsolve import _mask
+    from tad_mctc.autograd import _function
 
     # Dynamo executes these lines while tracing bytecode, so coverage does
     # not see them in the compile test. Force just the dispatch decision
     # here to check its reverse-only AD class with normal autograd too.
-    monkeypatch.setattr(_mask, "is_compiling", lambda: True)
+    monkeypatch.setattr(_function, "is_compiling", lambda: True)
     values = torch.tensor(
         [1.0, 2.0], dtype=torch.double, device=DEVICE, requires_grad=True
     )
@@ -317,17 +317,9 @@ def test_convergence_mask_compile_jacrev() -> None:
 
 
 @requires_compile
-@pytest.mark.skipif(
-    __tversion__ < (2, 11, 0),
-    reason="Compiled jacrev of custom Functions needs PyTorch >= 2.11",
-)
 @pytest.mark.usefixtures("reset_dynamo")
-@pytest.mark.xfail(
-    strict=True,
-    reason="Dynamo inlines the custom Function under compiled vmap and loses its VJP",
-)
-def test_compiled_vmap_mask_derivatives_are_unsupported() -> None:
-    """Track the upstream limitation separately from supported compiled batching."""
+def test_compiled_vmap_mask_derivatives_raise() -> None:
+    """Dynamo ignores the rules of the mask under a compiled `vmap`."""
     values = torch.tensor([0.7, 1.2], dtype=torch.double, device=DEVICE)
     statuses = torch.tensor([True, False], device=DEVICE)
 
@@ -336,9 +328,6 @@ def test_compiled_vmap_mask_derivatives_are_unsupported() -> None:
             values, statuses
         )
 
-    jacobian = torch.compile(jacrev(batch), backend="eager", fullgraph=True)(
-        values
-    )
-    reference = jacrev(lambda value: _solution(value, 1))(values[0])
-    assert torch.allclose(jacobian[0, :, 0], reference, atol=1e-12, rtol=0)
-    assert torch.isnan(jacobian[1, :, 1]).all()
+    jacobian = torch.compile(jacrev(batch), backend="eager", fullgraph=True)
+    with pytest.raises(Exception, match="under vmap|NotImplemented"):
+        jacobian(values)

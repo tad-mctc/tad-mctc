@@ -27,20 +27,58 @@ from typing import Any
 
 import torch
 
-from ..typing import Tensor
+from ..typing import Tensor, get_default_device
 
 __all__ = ["normalize_device", "str_to_device", "any_to_tensor"]
+
+
+def normalize_device(device: torch.device | str | None) -> torch.device:
+    """
+    Convert any device input to :class:`torch.device`. Critically, this also
+    sets the index for unindexed CUDA devices to
+    :func:`torch.cuda.current_device`.
+
+    Parameters
+    ----------
+    device : :class:`torch.device` | str | None
+        Device specifier or ``None`` (resolved via
+        :func:`~tad_mctc.typing.get_default_device`).
+
+    Returns
+    -------
+    :class:`torch.device`
+        Normalized PyTorch device.
+
+    Raises
+    ------
+    KeyError
+        Unknown device name is given or CUDA is requested without availability.
+    """
+    if device is None:
+        dev = get_default_device()
+    else:
+        try:
+            dev = torch.device(device)
+        except RuntimeError as exc:
+            raise KeyError(f"Unknown device '{device}' given.") from exc
+
+    if dev.type == "cuda" and getattr(dev, "index", None) is None:
+        if not torch.cuda.is_available():
+            raise KeyError("No CUDA devices available.")
+        return torch.device("cuda", index=torch.cuda.current_device())
+
+    return dev
 
 
 def str_to_device(s: str | None) -> torch.device:
     """
     Convert device name to :class:`torch.device`. Critically, this also sets
-    the index for CUDA devices to :func:`torch.cuda.current_device`.
+    the index for unindexed CUDA devices to :func:`torch.cuda.current_device`.
 
     Parameters
     ----------
-    s : str
-        Name of the device as string.
+    s : str | None
+        Name of the device as string, or ``None`` for the default device.
 
     Returns
     -------
@@ -50,46 +88,9 @@ def str_to_device(s: str | None) -> torch.device:
     Raises
     ------
     KeyError
-        Unknown device name is given.
+        Unknown device name is given or CUDA is requested without availability.
     """
-    if s is None:
-        return torch.tensor(1).device
-
-    if "cpu" in s:
-        return torch.device("cpu")
-
-    if "cuda" in s:
-        if not torch.cuda.is_available():
-            raise KeyError("No CUDA devices available.")
-        return torch.device("cuda", index=torch.cuda.current_device())
-
-    raise KeyError(f"Unknown device '{s}' given.")
-
-
-def normalize_device(s: torch.device | str | None) -> torch.device:
-    """
-    Convert any device input to :class:`torch.device`. Critically, this also
-    sets the index for CUDA devices to :func:`torch.cuda.current_device`.
-
-    Parameters
-    ----------
-    s : :class:`torch.device` | str | None
-        Name of the device as string.
-
-    Returns
-    -------
-    :class:`torch.device`
-        Device as torch class.
-
-    Raises
-    ------
-    KeyError
-        Unknown device name is given.
-    """
-    if isinstance(s, torch.device):
-        return s
-
-    return str_to_device(s)
+    return normalize_device(s)
 
 
 def any_to_tensor(
@@ -108,10 +109,10 @@ def any_to_tensor(
     x : Any
         The input to convert. Can be of type Tensor, float, int, bool, or str,
         or a list containing float, int, or bool.
-    device : :class:`torch.device`, optional
+    device : :class:`torch.device` | None, optional
         The device on which to place the created tensor. If None, the default
         device is used.
-    dtype : :class:`torch.dtype`, optional
+    dtype : :class:`torch.dtype` | None, optional
         The desired data type for the tensor. If None, the default data type is
         used or inferred from the input.
 

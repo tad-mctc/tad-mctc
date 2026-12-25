@@ -46,8 +46,9 @@ Only real floating point tensors are supported.
 Under ``torch.compile``, the forward pass and first derivatives through
 ``Tensor.backward`` / ``torch.autograd.grad`` work, and
 ``torch.compile(jacrev(f))`` works from PyTorch 2.11 on (earlier versions
-raise). Forward-mode transforms inside compiled code are rejected (see
-:func:`~tad_mctc.tools.reject_forward_mode`).
+raise). Forward-mode transforms and nested derivatives inside compiled code
+are rejected (see :func:`~tad_mctc.autograd.reject_forward_mode` and
+:func:`~tad_mctc.autograd.reject_nested_derivatives`).
 
 The formulation follows ``jaxopt.implicit_diff`` (``custom_root``,
 ``custom_fixed_point``) and ``torchopt.diff.implicit``
@@ -62,26 +63,24 @@ from typing import Any
 
 import torch
 
-from ...autograd._function import (
-    differentiable_grad_indices,
-    jvp_tangent,
-    param_jvp,
-    param_vjp,
-    save_function_params,
-    unpack_function_params,
-    vmap_to_front,
-)
-from ...autograd.nested import nested_jvp
-from ...tools.compile import is_compiling, reject_forward_mode
+from ...autograd._function import jvp_tangent
 from ...typing import Tensor
-from ..linsolve.implicit import Method, _SolveOptions, implicit_solve
-from ..linsolve.result import (
-    LinearSolveResult,
-    converged_mask,
+from ..linsolve._common import (
+    Unflatten,
+    flatten_params,
     require_like,
     require_real,
     require_real_params,
 )
+from ..linsolve.implicit import (
+    Method,
+    SolveOptions,
+    attach_implicit,
+    build_linear_system,
+    vmapped,
+    vmapped_optional,
+)
+from ..linsolve.result import LinearSolveResult
 
 __all__ = ["implicit_root", "implicit_fixed_point", "implicit_argmin"]
 
@@ -92,29 +91,37 @@ Residual = Callable[..., Tensor]
 
 @dataclass(frozen=True)
 class _Root:
-    """Static description of the root problem and its response solves."""
+    """
+    Static description of the root problem and its response solves.
 
-    residual: Residual
+    ``unflatten`` restores the arguments ``(z, *params)`` of ``function``
+    from their leaves.
+    """
+
+    function: Residual
     symmetric: bool
     method: Method | Callable[..., LinearSolveResult]
     preconditioner: Callable[..., Tensor] | None
     transpose_preconditioner: Callable[..., Tensor] | None
-    options: _SolveOptions
+    options: SolveOptions
+    unflatten: Unflatten
+    compile_name: str = "implicit_root"
 
-    def batched(self, dims: tuple[Any, ...]) -> _Root:
+    def residual(self, solution: Tensor, /, *params: Any) -> Tensor:
+        """``F(z, *params)`` for :class:`_ImplicitSpec`."""
+        return self.function(*self.unflatten((solution, *params)))
+
+    def batched(self, dims: tuple[Any, ...], /) -> _Root:
         """The problem for a leading batch dimension of the root."""
-
-        def vmapped(fn: Callable[..., Tensor] | None, *extra: int) -> Any:
-            if fn is None:
-                return None
-            return torch.vmap(fn, in_dims=(*extra, 0, *dims))
-
-        # residual(z, *p); preconditioners (r, z, *p)
+        # function(z, *p); preconditioners (r, z, *p)
+        dims = self.unflatten((0, *dims))
         return replace(
             self,
-            residual=vmapped(self.residual),
-            preconditioner=vmapped(self.preconditioner, 0),
-            transpose_preconditioner=vmapped(self.transpose_preconditioner, 0),
+            function=vmapped(self.function, dims[1:]),
+            preconditioner=vmapped_optional(self.preconditioner, dims),
+            transpose_preconditioner=vmapped_optional(
+                self.transpose_preconditioner, dims
+            ),
         )
 
     # Operators of the response equations, as functions of the vector `v`,
@@ -122,7 +129,12 @@ class _Root:
     # with respect to `z` and the parameters for nested derivatives.
 
     def _f(self, params: tuple[Any, ...]) -> Callable[[Tensor], Tensor]:
-        return lambda z: self.residual(z, *params)
+        """``F`` as a function of the root alone."""
+
+        def residual_at(z: Tensor) -> Tensor:
+            return self.function(z, *params)
+
+        return residual_at
 
     def tangent(self, v: Tensor, z: Tensor, *params: Any) -> Tensor:
         """``F_z v``."""
@@ -135,21 +147,29 @@ class _Root:
     def adjoint_linearization(
         self, z: Tensor, *params: Any
     ) -> Callable[[Tensor], Tensor]:
+        """``v -> F_z^T v`` for a fixed root, from one recorded pullback."""
         recorded = torch.func.vjp(self._f(params), z)
-        require_like("residual", recorded[0], "root", z)
-        pullback = recorded[1]
-        return lambda v: pullback(v)[0]
+        out, pullback = recorded[0], recorded[1]
+        require_like("residual", out, "root", z)
+
+        def adjoint_product(v: Tensor) -> Tensor:
+            return pullback(v)[0]
+
+        return adjoint_product
 
     def tangent_linearization(
         self, z: Tensor, *params: Any
     ) -> Callable[[Tensor], Tensor]:
+        """``v -> F_z v`` for a fixed root."""
         # The pullback is linear in the cotangent, so its own pullback is the
         # JVP. Both are recorded once; no product re-evaluates `F`.
-        recorded = torch.func.vjp(self._f(params), z)
-        out, pullback = recorded[0], recorded[1]
-        require_like("residual", out, "root", z)
-        jvp = torch.func.vjp(lambda c: pullback(c)[0], torch.zeros_like(out))[1]
-        return lambda v: jvp(v)[0]
+        adjoint_product = self.adjoint_linearization(z, *params)
+        pushforward = torch.func.vjp(adjoint_product, torch.zeros_like(z))[1]
+
+        def tangent_product(v: Tensor) -> Tensor:
+            return pushforward(v)[0]
+
+        return tangent_product
 
     def solve(
         self, rhs: Tensor, z: Tensor, params: tuple[Any, ...], adjoint: bool
@@ -159,8 +179,10 @@ class _Root:
         did not converge.
         """
         if self.symmetric:
-            ops = (self.adjoint, self.adjoint)
-            lins = (self.adjoint_linearization, self.adjoint_linearization)
+            op = self.adjoint
+            lin = self.adjoint_linearization
+            ops = (op, op)
+            lins = (lin, lin)
         else:
             ops = (self.tangent, self.adjoint)
             lins = (self.tangent_linearization, self.adjoint_linearization)
@@ -169,11 +191,8 @@ class _Root:
         if adjoint:
             ops, lins, precs = ops[::-1], lins[::-1], precs[::-1]
 
-        result = implicit_solve(
+        return build_linear_system(
             ops[0],
-            rhs,
-            z,
-            *params,
             method=self.method,
             rmatvec=ops[1],
             symmetric=self.symmetric,
@@ -181,111 +200,21 @@ class _Root:
             transpose_preconditioner=precs[1],
             linearize=lins[0],
             rlinearize=lins[1],
-            rtol=self.options.rtol,
-            atol=self.options.atol,
-            maxiter=self.options.maxiter,
-            vdims=self.options.vdims,
-        )
-        converged = converged_mask(result.status, self.options.vdims)
-        return torch.where(
-            converged,
-            result.solution,
-            torch.full_like(result.solution, torch.nan),
-        )
+            options=self.options,
+            unflatten=self.unflatten,
+        ).derivative(rhs, (z, *params))
 
-    def attach(self, root: Tensor, params: tuple[Any, ...]) -> Tensor:
-        if is_compiling():  # pragma: no cover - Dynamo-traced
-            reject_forward_mode("implicit_root", root, *params)
-            # Dynamo drops derivatives of graph inputs that reach a Function
-            # unused by its `forward`; a view avoids it (see `implicit_solve`).
-            params = tuple(
-                p.view_as(p) if isinstance(p, Tensor) else p for p in params
-            )
-            return _ImplicitRootReverse.apply(root, self, *params)
-        return _ImplicitRoot.apply(root, self, *params)
-
-
-class _ImplicitRootReverse(torch.autograd.Function):
-    """
-    Attach implicit reverse-mode derivatives to a (detached) root. The
-    forward is the identity on the root.
-    """
-
-    @staticmethod
-    def forward(root: Tensor, problem: _Root, *params: Any) -> Tensor:
-        return root.clone()
-
-    @staticmethod
-    def setup_context(
-        ctx: Any, inputs: tuple[Any, ...], output: Tensor
-    ) -> None:
-        _, problem, *params = inputs
-        ctx.problem = problem
-        save_function_params(ctx, output, params)
-
-    @staticmethod
-    def backward(  # pyright: ignore[reportIncompatibleMethodOverride]
-        ctx: Any, grad: Tensor
-    ) -> tuple[Any, ...]:
-        root, params = unpack_function_params(ctx)
-        problem: _Root = ctx.problem
-
-        index = differentiable_grad_indices(params, ctx.needs_input_grad, 2)
-        if len(index) == 0:  # pragma: no cover - the root is detached
-            return (None, None, *([None] * len(params)))
-
-        # F_z^T lambda = grad, grad_p = -F_p^T lambda
-        adjoint = problem.solve(grad, root, params, adjoint=True)
-        grads = param_vjp(
-            problem.residual, root, params, index, adjoint, negate=True
-        )
-        return (None, None, *grads)
-
-    @staticmethod
-    def vmap(
-        info: Any,
-        in_dims: tuple[Any, ...],
-        root: Tensor,
-        problem: _Root,
-        *params: Any,
-    ) -> tuple[Tensor, int]:
-        # The `vmap` dimension becomes a leading batch dimension of the root,
-        # and the residual is `vmap`-ped over it.
-        root = vmap_to_front(root, in_dims[0], info.batch_size)
-
-        dims = tuple(in_dims[2:])
-        params = tuple(
-            p.movedim(d, 0) if d is not None else p
-            for p, d in zip(params, dims)
-        )
-        dims = tuple(None if d is None else 0 for d in dims)
-        return problem.batched(dims).attach(root, params), 0
-
-
-class _ImplicitRoot(_ImplicitRootReverse):
-    """Attach implicit reverse- and forward-mode derivatives to a root."""
-
-    @staticmethod
-    @nested_jvp
-    def jvp(  # pyright: ignore[reportIncompatibleMethodOverride]
-        ctx: Any,
-        root_dot: Tensor | None,
-        problem_dot: None,
-        *params_dot: Tensor | None,
+    def solve_adjoint(
+        self, grad: Tensor, solution: Tensor, params: tuple[Any, ...], /
     ) -> Tensor:
-        # The tangent of the detached root is meaningless; the root is
-        # defined by the equation alone.
-        del root_dot, problem_dot
+        """Solve ``F_z^T lambda = grad`` for :class:`_ImplicitSpec`."""
+        return self.solve(grad, solution, params, adjoint=True)
 
-        root, params = unpack_function_params(ctx)
-        problem: _Root = ctx.problem
-
-        # F_z z_dot = -F_p p_dot
-        rhs = param_jvp(problem.residual, root, params, params_dot)
-        if rhs is None:  # pragma: no cover - the root is detached
-            return torch.zeros_like(root)
-
-        return problem.solve(-rhs, root, params, adjoint=False)
+    def solve_tangent(
+        self, rhs: Tensor, solution: Tensor, params: tuple[Any, ...], /
+    ) -> Tensor:
+        """Solve ``F_z z_dot = rhs`` for :class:`_ImplicitSpec`."""
+        return self.solve(rhs, solution, params, adjoint=False)
 
 
 def implicit_root(
@@ -323,7 +252,9 @@ def implicit_root(
         The root :math:`z^*`. It is detached.
     *params : Any
         Arguments of ``residual``. Floating point tensors receive
-        derivatives; other arguments are passed through.
+        derivatives, also in containers (see
+        :func:`~tad_mctc.storch.linsolve.implicit_solve`); other arguments are
+        passed through.
     method : {"gmres", "cg"} | Callable, optional
         Krylov method for the response equations with :math:`F_z` and
         :math:`F_z^T` (see :func:`~tad_mctc.storch.linsolve.implicit_solve`).
@@ -358,6 +289,9 @@ def implicit_root(
     ------
     DtypeError
         ``root`` is not real floating point.
+    ValueError
+        ``vdims`` is outside ``1..max(root.ndim, 1)``, or ``maxiter`` is
+        negative.
 
     Example
     -------
@@ -373,8 +307,16 @@ def implicit_root(
     """
     require_real("root", root)
     require_real_params(params)
+    (_, *leaves), unflatten = flatten_params((root, *params))
+
+    max_vdims = max(root.ndim, 1)
     if vdims is None:
-        vdims = max(root.ndim, 1)
+        vdims = max_vdims
+    elif vdims < 1 or vdims > max_vdims:
+        raise ValueError(
+            f"The number of vector dimensions ({vdims}) must be between 1 "
+            f"and the number of dimensions of the root ({max_vdims})."
+        )
     squeeze = root.ndim == 0
 
     if squeeze:
@@ -386,17 +328,21 @@ def implicit_root(
 
         root = root.unsqueeze(-1)
 
+    if transpose_preconditioner is None:
+        transpose_preconditioner = preconditioner
+
     problem = _Root(
-        residual=residual,
+        function=residual,
         symmetric=symmetric,
         method=method,
         preconditioner=preconditioner,
         transpose_preconditioner=transpose_preconditioner,
-        options=_SolveOptions(
+        options=SolveOptions(
             rtol=rtol, atol=atol, maxiter=maxiter, vdims=vdims
         ),
+        unflatten=unflatten,
     )
-    out = problem.attach(root.detach(), params)
+    out = attach_implicit(root.detach(), problem, tuple(leaves))
     return out.squeeze(-1) if squeeze else out
 
 
@@ -430,9 +376,22 @@ def implicit_fixed_point(
         The fixed point :math:`x^*`, found by any solver. It is detached.
     *params : Any
         Arguments of ``fixed_point_map``.
-    method, preconditioner, transpose_preconditioner, rtol, atol, maxiter, vdims
-        See :func:`implicit_root`. Preconditioners approximate
-        :math:`(I - G_x)^{-1}`.
+    method : {"gmres", "cg"} | Callable[..., LinearSolveResult], optional
+        Solver of the response equations, see :func:`implicit_root`. Defaults
+        to ``"gmres"``.
+    preconditioner : Callable[..., Tensor] | None, optional
+        Approximation of :math:`(I - G_x)^{-1}`, see :func:`implicit_root`.
+    transpose_preconditioner : Callable[..., Tensor] | None, optional
+        Approximation of :math:`(I - G_x)^{-T}`, see :func:`implicit_root`.
+    rtol : float, optional
+        Relative tolerance. Defaults to ``1e-10``.
+    atol : float, optional
+        Absolute tolerance. Defaults to ``1e-12``.
+    maxiter : int | None, optional
+        Iteration limit, see :func:`implicit_root`.
+    vdims : int | None, optional
+        Number of trailing dimensions forming the vector, see
+        :func:`implicit_root`.
 
     Returns
     -------
@@ -503,9 +462,20 @@ def implicit_argmin(
         The minimizer :math:`z^*`, found by any optimizer. It is detached.
     *params : Any
         Arguments of ``objective``.
-    method, preconditioner, rtol, atol, maxiter, vdims
-        See :func:`implicit_root`. The preconditioner approximates the
-        inverse Hessian.
+    method : {"gmres", "cg"} | Callable[..., LinearSolveResult], optional
+        Solver of the response equations, see :func:`implicit_root`. Defaults
+        to ``"cg"``.
+    preconditioner : Callable[..., Tensor] | None, optional
+        Approximation of the inverse Hessian, see :func:`implicit_root`.
+    rtol : float, optional
+        Relative tolerance. Defaults to ``1e-10``.
+    atol : float, optional
+        Absolute tolerance. Defaults to ``1e-12``.
+    maxiter : int | None, optional
+        Iteration limit, see :func:`implicit_root`.
+    vdims : int | None, optional
+        Number of trailing dimensions forming the vector, see
+        :func:`implicit_root`.
 
     Returns
     -------
@@ -527,7 +497,10 @@ def implicit_argmin(
     """
 
     def residual(z: Tensor, *p: Any) -> Tensor:
-        return torch.func.grad(lambda z: objective(z, *p).sum())(z)
+        def total(z: Tensor) -> Tensor:
+            return objective(z, *p).sum()
+
+        return torch.func.grad(total)(z)
 
     return implicit_root(
         residual,

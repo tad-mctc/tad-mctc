@@ -68,10 +68,74 @@ tensor([[2.6886, 2.6886, 2.6314, 2.6314, 0.8595, 0.9231, 0.8605, 0.8605, 0.8595,
 >>> torch.set_printoptions(profile="default")
 """
 
-from .common import *
-from .count import *
-from .d3 import *
-from .d4 import *
-from .eeq import *
-from .eeqbc import *
-from .gfn2 import *
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from .._lazy import lazy_exports
+
+if TYPE_CHECKING:
+    from . import common, count, d3, d4, defaults, eeq, eeqbc, gfn2
+    from ._presets import PRESETS
+    from .common import (
+        CNModel,
+        NeighborListMode,
+        PairWeightFunction,
+        cut_coordination_number,
+        sum_over_neighborlist,
+    )
+    from .count import CountingFunction, ErfCount, ExpCount, GFN2Count
+    from .d3 import cn_d3
+    from .d4 import D4ENWeight, cn_d4
+    from .eeq import ENDifference, cn_eeq, cn_eeq_en
+    from .eeqbc import (
+        cn_eeqbc2025,
+        cn_eeqbc2025_en,
+        cn_eeqbc_gxtb,
+        cn_eeqbc_gxtb_en,
+    )
+    from .gfn2 import cn_gfn2
+
+_EXPORTS: dict[str, tuple[str, ...]] = {
+    "._presets": ("PRESETS",),
+    ".common": (
+        "CNModel",
+        "NeighborListMode",
+        "PairWeightFunction",
+        "cut_coordination_number",
+        "sum_over_neighborlist",
+    ),
+    ".count": (
+        "CountingFunction",
+        "ErfCount",
+        "ExpCount",
+        "GFN2Count",
+    ),
+    ".d3": ("cn_d3",),
+    ".d4": ("D4ENWeight", "cn_d4"),
+    ".eeq": ("ENDifference", "cn_eeq", "cn_eeq_en"),
+    ".eeqbc": (
+        "cn_eeqbc2025",
+        "cn_eeqbc2025_en",
+        "cn_eeqbc_gxtb",
+        "cn_eeqbc_gxtb_en",
+    ),
+    ".gfn2": ("cn_gfn2",),
+}
+
+__all__ = sorted(name for names in _EXPORTS.values() for name in names)
+
+__getattr__, __dir__ = lazy_exports(
+    globals(),
+    submodules=(
+        "common",
+        "count",
+        "d3",
+        "d4",
+        "defaults",
+        "eeq",
+        "eeqbc",
+        "gfn2",
+    ),
+    attributes=_EXPORTS,
+)

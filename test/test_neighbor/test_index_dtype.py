@@ -27,7 +27,6 @@ not differ by a single bit from an ``int64`` list, under every transform.
 from __future__ import annotations
 
 import types
-from functools import partial
 
 import pytest
 import torch
@@ -35,20 +34,25 @@ import torch
 from tad_mctc._version import __tversion__
 from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.ncoord import cn_d3
-from tad_mctc.ncoord.common import (
-    _pad_atoms,
-    _sparse_pair_contributions,
-    resolve_table,
+from tad_mctc.neighbor import (
+    PairGeometry,
+    _index,
+    gather_index,
     sum_over_neighborlist,
 )
-from tad_mctc.neighbor import _distance_kernels, _native, gather_index
-from tad_mctc.neighbor._tiles import Tiles, tile_pairs
-from tad_mctc.neighbor.list import (
-    _IDX_DTYPE,
-    NeighborList,
-    _check_index_range,
-    build_neighborlist,
+from tad_mctc.neighbor import pairs as pairs_module
+from tad_mctc.neighbor._backends import native as _native
+from tad_mctc.neighbor._index import (
+    IDX_DTYPE,
+    SHIFT_DTYPE,
+    check_index_range,
+    check_shift_range,
 )
+from tad_mctc.neighbor._pair_filter import Padding, filter_tile_pairs
+from tad_mctc.neighbor._tiles import Tiles, tile_pairs
+from tad_mctc.neighbor.list import NeighborList, build_neighborlist
+from tad_mctc.neighbor.tile_triangles import TileTriangles
+from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
@@ -93,26 +97,25 @@ def _int64_view(nbl: NeighborList) -> types.SimpleNamespace:
     )
 
 
-def _cn_from(nbl: object, structure: Structure, positions: Tensor) -> Tensor:
-    """The sparse CN of ``positions``, summed over ``nbl`` by the library's
-    own walk, so only the index dtype differs between the callers."""
-    atoms = _pad_atoms(
-        structure.numbers,
+def _pair_sum_from(
+    nbl: object, structure: Structure, positions: Tensor
+) -> Tensor:
+    """A smooth pairwise sum over ``nbl`` using ``neighbor``'s own consumption
+    seam, so only the index dtype differs between int32 and int64 callers."""
+    geometry = PairGeometry.from_positions(
         positions,
-        rcov=resolve_table(cn_d3.rcov, positions),
-        en=None,
         lattice=structure.lattice,
         periodic=structure.periodic,
-        atoms_per_system=structure.numbers.shape[-1],
-        count=cn_d3.count,
-        pair_weight=None,
+        pad_phantom=True,
     )
-    contributions = partial(
-        _sparse_pair_contributions,
-        atoms=atoms,
-        count=cn_d3.count,
-        cutoff=cn_d3.cutoff,
-    )
+
+    def contributions(
+        idx_i: Tensor, idx_j: Tensor, mask: Tensor, shift: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        r2 = geometry.distance_squared(idx_i, idx_j, shift)
+        val = torch.where(mask, torch.exp(-0.25 * r2), 0.0)
+        return val, val
+
     return sum_over_neighborlist(nbl, contributions, positions)  # type: ignore[arg-type]
 
 
@@ -124,7 +127,7 @@ def test_a_build_stores_int32() -> None:
     cell = build_neighborlist(_cell(), cutoff=6.0)
 
     for nbl in (molecule, cell):
-        assert nbl.idx_i.dtype == torch.int32 == _IDX_DTYPE
+        assert nbl.idx_i.dtype == torch.int32 == IDX_DTYPE
         assert nbl.idx_j.dtype == torch.int32
         assert nbl.mask.dtype == torch.bool
     assert molecule.shift.dtype == torch.int16
@@ -154,15 +157,14 @@ def test_bytes_per_slot_are_nine_and_fifteen() -> None:
 
 
 @pytest.mark.parametrize("structure", [_molecule, _cell])
-def test_cn_matches_int64_indices_exactly(structure: object) -> None:
+def test_pair_sum_matches_int64_indices_exactly(structure: object) -> None:
     st = structure()  # type: ignore[operator]
     nbl = build_neighborlist(st, cutoff=cn_d3.cutoff)
 
-    with_int32 = _cn_from(nbl, st, st.positions)
-    with_int64 = _cn_from(_int64_view(nbl), st, st.positions)
+    with_int32 = _pair_sum_from(nbl, st, st.positions)
+    with_int64 = _pair_sum_from(_int64_view(nbl), st, st.positions)
 
     _assert_same(with_int32, with_int64)
-    _assert_same(with_int32, cn_d3(st, pairs=nbl))
 
 
 @pytest.mark.parametrize("structure", [_molecule, _cell])
@@ -176,18 +178,19 @@ def test_transforms_match_int64_indices_exactly(
 
     def run(source: object) -> Tensor:
         def f(p: Tensor) -> Tensor:
-            return _cn_from(source, st, p)
+            return _pair_sum_from(source, st, p)
 
         if transform == "jacrev":
-            return jacrev(f)(st.positions)  # type: ignore[no-any-return]
+            return jacrev(f)(st.positions)
         if transform == "jacfwd":
-            return jacfwd(f)(st.positions)  # type: ignore[no-any-return]
+            return jacfwd(f)(st.positions)
         batch = torch.stack([st.positions, 1.01 * st.positions])
-        return torch.func.vmap(f)(batch)  # type: ignore[no-any-return]
+        return torch.func.vmap(f)(batch)
 
     _assert_same(run(nbl), run(view))
 
 
+@requires_compile
 @pytest.mark.parametrize("structure", [_molecule, _cell])
 @pytest.mark.parametrize("wrap_jacrev", [False, True])
 def test_compiled_matches_int64_indices(
@@ -197,10 +200,10 @@ def test_compiled_matches_int64_indices(
     nbl = build_neighborlist(st, cutoff=cn_d3.cutoff)
 
     def f(p: Tensor) -> Tensor:
-        return _cn_from(nbl, st, p)
+        return _pair_sum_from(nbl, st, p)
 
     def reference(p: Tensor) -> Tensor:
-        return _cn_from(_int64_view(nbl), st, p)
+        return _pair_sum_from(_int64_view(nbl), st, p)
 
     fn, ref = (jacrev(f), jacrev(reference)) if wrap_jacrev else (f, reference)
     compiled = run_compiled_or_skip(fn, st.positions)
@@ -208,19 +211,22 @@ def test_compiled_matches_int64_indices(
     assert torch.allclose(compiled, ref(st.positions), rtol=1e-12, atol=1e-12)
 
 
-def test_gradient_through_the_public_model_matches_int64() -> None:
-    """The public ``cn_d3(structure, pairs=nbl)`` differentiates through the
-    chunk widening exactly like the int64 walk."""
+def test_gradient_through_the_public_model_matches_int64(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The public ``cn_d3(structure, pairs=nbl)`` differentiates through
+    direct ``int32`` slices identically to ``int64`` widening."""
     st = _molecule()
     nbl = build_neighborlist(st, cutoff=cn_d3.cutoff)
 
     def public(p: Tensor) -> Tensor:
         return cn_d3(st.replace(positions=p), pairs=nbl)
 
-    def widened(p: Tensor) -> Tensor:
-        return _cn_from(_int64_view(nbl), st, p)
+    direct = jacrev(public)(st.positions)
+    monkeypatch.setattr(pairs_module, "_INT32_INDEX_BACKWARD", False)
+    widened = jacrev(public)(st.positions)
 
-    _assert_same(jacrev(public)(st.positions), jacrev(widened)(st.positions))
+    _assert_same(direct, widened)
 
 
 def test_several_chunks_give_the_same_result(
@@ -231,8 +237,8 @@ def test_several_chunks_give_the_same_result(
     nbl = build_neighborlist(st, cutoff=cn_d3.cutoff)
     one_chunk = cn_d3(st, pairs=nbl)
 
-    set_chunk_size(monkeypatch, 1000)
-    assert nbl.idx_i.shape[0] > 3000
+    set_chunk_size(monkeypatch, 50)
+    assert int(nbl.mask.sum()) > 100, "test needs pairs in several chunks"
     many = cn_d3(st, pairs=nbl)
 
     assert torch.allclose(one_chunk, many, rtol=1e-13, atol=1e-13)
@@ -244,7 +250,7 @@ def test_several_chunks_give_the_same_result(
 def test_gather_index_passes_int32_through_when_the_backward_accepts_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(_distance_kernels, "_INT32_INDEX_BACKWARD", True)
+    monkeypatch.setattr(pairs_module, "_INT32_INDEX_BACKWARD", True)
     index = torch.arange(5, dtype=torch.int32)
     assert gather_index(index) is index
 
@@ -252,7 +258,7 @@ def test_gather_index_passes_int32_through_when_the_backward_accepts_it(
 def test_gather_index_widens_when_the_backward_needs_int64(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(_distance_kernels, "_INT32_INDEX_BACKWARD", False)
+    monkeypatch.setattr(pairs_module, "_INT32_INDEX_BACKWARD", False)
     index = torch.arange(5, dtype=torch.int32)
     gathered = gather_index(index)
     assert gathered.dtype == torch.int64
@@ -285,7 +291,7 @@ def test_forced_widening_gives_the_same_bits(
         return cn_d3(st.replace(positions=p), pairs=nbl)
 
     direct = f(st.positions), jacrev(f)(st.positions)
-    monkeypatch.setattr(_distance_kernels, "_INT32_INDEX_BACKWARD", False)
+    monkeypatch.setattr(pairs_module, "_INT32_INDEX_BACKWARD", False)
     widened = f(st.positions), jacrev(f)(st.positions)
 
     _assert_same(direct[0], widened[0])
@@ -331,7 +337,7 @@ def test_widening_keeps_one_int64_copy_of_the_list(
     mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The accounting above sees the copies when there are some."""
-    monkeypatch.setattr(_distance_kernels, "_INT32_INDEX_BACKWARD", False)
+    monkeypatch.setattr(pairs_module, "_INT32_INDEX_BACKWARD", False)
     st = _molecule()
     nbl = build_neighborlist(st, cutoff=cn_d3.cutoff)
 
@@ -383,13 +389,13 @@ def test_batched_cells_with_offsets_stay_int32(
     """A pair budget of 1 searches one cell per chunk, so the second and
     third cell are renumbered by a non-zero offset (``first * nat``)."""
     monkeypatch.setattr(
-        "tad_mctc.neighbor.list._PAIRS_PER_CELL_SEARCH", pair_budget
+        "tad_mctc.neighbor._search._PAIRS_PER_CELL_SEARCH", pair_budget
     )
     cells = _cells()
     batch = pack_structures(cells)
     nat = batch.numbers.shape[-1]
 
-    nbl = build_neighborlist(batch, cutoff=4.0, skin=0.5)
+    nbl = build_neighborlist(batch, cutoff=4.0, skin=0.5, min_capacity=100)
 
     assert nbl.idx_i.dtype == torch.int32
     assert nbl.idx_j.dtype == torch.int32
@@ -452,65 +458,43 @@ def test_batched_cn_matches_the_single_systems() -> None:
 
 
 def test_check_index_range_is_a_pure_size_check() -> None:
-    _check_index_range(0)
-    _check_index_range(_INT32_MAX)
+    check_index_range(0)
+    check_index_range(_INT32_MAX)
 
     with pytest.raises(ValueError, match=str(_INT32_MAX + 1)) as info:
-        _check_index_range(_INT32_MAX + 1)
+        check_index_range(_INT32_MAX + 1)
     assert str(_INT32_MAX) in str(info.value)
 
     with pytest.raises(ValueError, match="ghost pool"):
-        _check_index_range(2**40, "ghost pool")
+        check_index_range(2**40, "ghost pool")
 
 
-def test_a_build_beyond_the_index_range_raises(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The limit is lowered instead of allocating a huge system. The 16
-    atoms plus the phantom index exceed it."""
-    monkeypatch.setattr("tad_mctc.neighbor.list._IDX_MAX", 10)
+def test_index_range_guards_on_builds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lowering `_index.IDX_MAX` guards single, batched, and periodic builds
+    for both `NeighborList` and `TileTriangles`, while accepting exact fits."""
     st = _molecule()
-    assert st.numbers.shape[-1] > 10
+    n_mol = int(st.numbers.numel())
+    assert n_mol > 10
 
+    monkeypatch.setattr(_index, "IDX_MAX", 10)
     with pytest.raises(ValueError, match="int32 maximum"):
         build_neighborlist(st, cutoff=6.0)
+    with pytest.raises(ValueError, match="int32 maximum"):
+        TileTriangles.build(st, cutoff=6.0)
 
-
-def test_a_batch_beyond_the_index_range_raises(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Each system fits, but the flattened batch (``b * nat + i``, plus
-    the phantom) does not."""
     batch = _molecule_batch()
-    nat = batch.numbers.shape[-1]
-    monkeypatch.setattr("tad_mctc.neighbor.list._IDX_MAX", 2 * nat)
-
+    monkeypatch.setattr(_index, "IDX_MAX", 2 * batch.numbers.shape[-1])
     with pytest.raises(ValueError, match=str(batch.numbers.numel())):
         build_neighborlist(batch, cutoff=6.0)
 
-
-def test_a_ghost_pool_beyond_the_index_range_raises(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Few atoms, many images: the atom count passes, the ghost pool of the
-    periodic search does not."""
     cell = _cell()
-    n_atoms = int(cell.numbers.numel())
-    monkeypatch.setattr("tad_mctc.neighbor.list._IDX_MAX", n_atoms + 1)
-
+    monkeypatch.setattr(_index, "IDX_MAX", int(cell.numbers.numel()) + 1)
     with pytest.raises(ValueError, match="ghost pool"):
         build_neighborlist(cell, cutoff=12.0)
 
-
-def test_the_limit_itself_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
-    st = _molecule()
-    monkeypatch.setattr(
-        "tad_mctc.neighbor.list._IDX_MAX", int(st.numbers.numel())
-    )
-
+    monkeypatch.setattr(_index, "IDX_MAX", n_mol)
     nbl = build_neighborlist(st, cutoff=6.0)
-
-    assert int(nbl.idx_i.max()) == int(st.numbers.numel())
+    assert int(nbl.idx_i.max()) == n_mol
 
 
 @pytest.mark.native
@@ -522,16 +506,14 @@ def test_the_native_kernel_refuses_a_padding_value_beyond_int32() -> None:
     tile_a, tile_b = tile_pairs(tiles, 4.0)
 
     with pytest.raises(RuntimeError, match="int32"):
-        _native.atom_pairs_within_thresholds_native(
-            tiles.index,
-            tiles.valid,
+        filter_tile_pairs(
+            tiles,
             tile_a,
             tile_b,
             positions,
             (4.0,),
-            None,
-            (4096, _INT32_MAX + 1),
-            4096,
+            distance_kernel="native",
+            padding=Padding(capacity=4096, value=_INT32_MAX + 1),
         )
 
 
@@ -543,24 +525,20 @@ def test_the_native_kernel_writes_int32() -> None:
     tiles = Tiles(positions, tile=8)
     tile_a, tile_b = tile_pairs(tiles, 4.0)
 
-    ((idx_i, idx_j, pair_shift, n_found),) = (
-        _native.atom_pairs_within_thresholds_native(  # type: ignore[misc]
-            tiles.index,
-            tiles.valid,
-            tile_a,
-            tile_b,
-            positions,
-            (4.0,),
-            None,
-            (4096, 40),
-            4096,
-        )
+    (pairs,) = filter_tile_pairs(
+        tiles,
+        tile_a,
+        tile_b,
+        positions,
+        (4.0,),
+        distance_kernel="native",
+        padding=Padding(capacity=4096, value=40),
     )
 
-    assert pair_shift is None
-    assert idx_i.dtype == torch.int32 == idx_j.dtype
-    assert n_found > 0
-    assert bool((idx_i[n_found:] == 40).all())
+    assert pairs.shift is None
+    assert pairs.idx_i.dtype == torch.int32 == pairs.idx_j.dtype
+    assert pairs.n_found > 0
+    assert bool((pairs.idx_i[pairs.n_found :] == 40).all())
 
 
 # ------------------------------------------------------ int64 still loads
@@ -591,7 +569,7 @@ def test_an_int64_list_beyond_the_range_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     built = build_neighborlist(_molecule(), cutoff=6.0)
-    monkeypatch.setattr("tad_mctc.neighbor.list._IDX_MAX", 5)
+    monkeypatch.setattr(_index, "IDX_MAX", 5)
 
     with pytest.raises(ValueError, match="int32 maximum"):
         NeighborList.create(
@@ -629,3 +607,10 @@ def test_hydrogens_helper_still_builds_int32() -> None:
     nbl = build_neighborlist(hydrogens(positions), cutoff=3.0, tile=4)
 
     assert nbl.idx_i.dtype == torch.int32
+
+
+def test_shift_range_of_nothing_to_check() -> None:
+    """An empty tensor and one already stored as ``SHIFT_DTYPE`` always fit."""
+    assert check_shift_range(torch.zeros((0, 3), dtype=torch.long)) is None
+    assert check_shift_range(torch.ones((2, 3), dtype=SHIFT_DTYPE)) is None
+    assert check_shift_range(torch.tensor([[-2, 0, 5]])) == (-2, 5)

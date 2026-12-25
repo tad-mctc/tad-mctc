@@ -21,5 +21,4 @@ I/O: Checks
 This module contains various checkers for readers/writers.
 """
 
-from .shape import *
 from .structure import *

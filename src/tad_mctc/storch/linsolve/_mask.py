@@ -22,16 +22,16 @@ from typing import Any
 
 import torch
 
-from ...autograd._function import vmap_to_front
-from ...autograd.nested import nested_jvp
-from ...tools.compile import is_compiling, reject_forward_mode
+from ...autograd._function import CustomFunction, vmap_to_front
 from ...typing import Tensor
 
 __all__ = ["mask_converged"]
 
 
-class _ConvergenceMaskReverse(torch.autograd.Function):
+class _ConvergenceMask(CustomFunction):
     """Identity for accepted values, NaNs for failed values and their VJPs."""
+
+    compile_name = "convergence mask"
 
     @staticmethod
     def forward(solution: Tensor, converged: Tensor) -> Tensor:
@@ -44,17 +44,23 @@ class _ConvergenceMaskReverse(torch.autograd.Function):
         # Save the output rather than a detached NaN factor: its dependence
         # on the solution keeps failed higher derivatives invalid, even for
         # an otherwise linear solution whose Hessian would be zero.
-        ctx.save_for_backward(output, inputs[1])
-        ctx.save_for_forward(output, inputs[1])
+        CustomFunction.save(ctx, output, inputs[1])
 
     @staticmethod
     def backward(ctx: Any, grad: Tensor) -> tuple[Tensor, None]:
-        output, converged = ctx.saved_tensors
+        output, converged = CustomFunction.saved(ctx)
         factor = torch.where(converged, 1.0, output)
         # A joint Jacobian supplies zero cotangents for unrelated output
         # lanes. Preserve those zeros before they reach a shared input;
         # multiplying them by NaN would contaminate successful output rows.
         return torch.where(grad == 0, grad, grad * factor), None
+
+    @staticmethod
+    def jvp(ctx: Any, solution_dot: Tensor, converged_dot: None) -> Tensor:
+        output, converged = CustomFunction.saved(ctx)
+        # Keep this as an AD operation too: a plain product with NaN would
+        # poison valid shared-input derivatives in reverse-over-forward.
+        return _ConvergenceTangent.apply(solution_dot, output, converged)
 
     @staticmethod
     def vmap(
@@ -72,19 +78,7 @@ class _ConvergenceMaskReverse(torch.autograd.Function):
         )
 
 
-class _ConvergenceMask(_ConvergenceMaskReverse):
-    """Add the forward-mode rule, including nested eager forward transforms."""
-
-    @staticmethod
-    @nested_jvp
-    def jvp(ctx: Any, solution_dot: Tensor, converged_dot: None) -> Tensor:
-        output, converged = ctx.saved_tensors
-        # Keep this as an AD operation too: a plain product with NaN would
-        # poison valid shared-input derivatives in reverse-over-forward.
-        return _ConvergenceTangent.apply(solution_dot, output, converged)
-
-
-class _ConvergenceTangent(torch.autograd.Function):
+class _ConvergenceTangent(CustomFunction):
     """Invalid tangents with a primal dependency for further differentiation."""
 
     @staticmethod
@@ -96,12 +90,11 @@ class _ConvergenceTangent(torch.autograd.Function):
         ctx: Any, inputs: tuple[Tensor, Tensor, Tensor], output: Tensor
     ) -> None:
         _, primal, converged = inputs
-        ctx.save_for_backward(primal, converged)
-        ctx.save_for_forward(primal, converged)
+        CustomFunction.save(ctx, primal, converged)
 
     @staticmethod
     def backward(ctx: Any, grad: Tensor) -> tuple[Tensor, Tensor, None]:
-        primal, converged = ctx.saved_tensors
+        primal, converged = CustomFunction.saved(ctx)
         # Ignore inactive output cotangents in both input paths. The primal
         # path is zero for valid systems and invalid for active failed ones,
         # keeping higher derivatives invalid even when the true tangent is
@@ -114,11 +107,10 @@ class _ConvergenceTangent(torch.autograd.Function):
         )
 
     @staticmethod
-    @nested_jvp
     def jvp(
         ctx: Any, tangent_dot: Tensor, primal_dot: Tensor, converged_dot: None
     ) -> Tensor:
-        primal, converged = ctx.saved_tensors
+        primal, converged = CustomFunction.saved(ctx)
         return _ConvergenceTangent.apply(tangent_dot, primal, converged)
 
     @staticmethod
@@ -177,8 +169,7 @@ def mask_converged(solution: Tensor, converged: Tensor) -> Tensor:
     Eager ``vmap``, ``jacrev``, ``jacfwd`` and their tested nested
     compositions are supported. Compiled first reverse derivatives with
     ordinary batch dimensions are supported on PyTorch >= 2.11. Compiled
-    ``vmap`` differentiation is known incorrect and unsupported; compiled
-    forward mode and higher derivatives are unsupported too.
+    forward mode, higher derivatives and derivatives of a ``vmap`` raise.
 
     Select accepted systems *before* applying nonlinear operations to a
     masked result. For example, ``masked[0].square()`` is safe when entry 0
@@ -206,11 +197,4 @@ def mask_converged(solution: Tensor, converged: Tensor) -> Tensor:
         raise TypeError("The convergence mask must have boolean dtype.")
     # Prevent a mask from expanding the solution to an unintended shape.
     converged = converged.expand_as(solution)
-    if is_compiling():
-        reject_forward_mode("convergence mask", solution)
-        # As for implicit_solve, the view preserves compiled jacrev's input
-        # dependence when the Function's forward does not define its VJP.
-        return _ConvergenceMaskReverse.apply(
-            solution.view_as(solution), converged
-        )
     return _ConvergenceMask.apply(solution, converged)

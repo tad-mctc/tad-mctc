@@ -30,12 +30,12 @@ a comment line is only treated as an Extended XYZ header if it contains a
 ``pbc`` overriding the all-``True`` default that ``Lattice`` alone
 implies) are both optional and, together, are how periodicity is
 declared. A ``pbc`` marking a periodic axis needs a ``Lattice``, whereas
-mctc-lib accepts it and keeps a zero cell. Unlike every other case in this reader, mctc-lib's own
-``read_xyz`` handles exactly one frame -- multi-frame batching is this
-package's own pre-existing extension, so a periodic frame is only
-supported when the whole file is a single frame; a multi-frame file with
-periodicity in any frame raises :class:`FormatErrorXYZ` rather than
-inventing a per-frame-batched lattice/periodic convention.
+mctc-lib accepts it and keeps a zero cell. Unlike every other case in this
+reader, mctc-lib's own ``read_xyz`` handles exactly one frame -- multi-frame
+batching is this package's own pre-existing extension, so a periodic frame is
+only supported when the whole file is a single frame; a multi-frame file with
+periodicity in any frame raises :class:`FormatErrorXYZ` rather than inventing
+a per-frame-batched lattice/periodic convention.
 """
 
 from __future__ import annotations
@@ -49,33 +49,13 @@ import numpy as np
 import torch
 
 from ...batch import pack
-from ...convert import symbol_to_number
 from ...exceptions import EmptyFileError, FormatErrorXYZ
 from ...typing import DD, Tensor
 from ...units import length
 from ..structure import Structure
-from ._finalize import finalize_geometry, resolve_dd
+from ._finalize import finalize_geometry, finalize_structure, resolve_dd
+from ._parse import parse_symbol
 from .frompath import create_path_reader
-
-
-def _resolve_xyz_symbol(symbol: str) -> int:
-    """
-    Resolve one XYZ first-column token to an atomic number the way
-    mctc-lib's ``read_xyz`` does: the quirky ``symbol_to_number`` lookup
-    (digit-stripping, decorations, D/T) first, falling back to parsing the
-    token as a raw atomic number if that fails (mctc-lib's
-    ``test_valid5_xyz``, e.g. "8"/"1" instead of "O"/"H").
-    """
-    number = symbol_to_number(symbol)
-    if number is not None:
-        return number
-    try:
-        return int(symbol)
-    except ValueError:
-        raise FormatErrorXYZ(
-            f"Could not map symbol {symbol!r} to an atomic number."
-        ) from None
-
 
 __all__ = ["read_xyz", "read_xyz_qm9"]
 
@@ -297,9 +277,11 @@ def _parse_lattice_value(value: str, dd: DD, fileobj: IO[Any]) -> Tensor:
 
 
 def _parse_pbc_value(value: str, fileobj: IO[Any]) -> list[bool]:
-    """Parse a ``pbc="..."`` value into 3 booleans, mirroring mctc-lib's
+    """
+    Parse a ``pbc="..."`` value into 3 booleans, mirroring mctc-lib's
     ``parse_pbc`` (Fortran list-directed logical input: a token starting
-    with ``t``/``T`` is true, ``f``/``F`` is false)."""
+    with ``t``/``T`` is true, ``f``/``F`` is false).
+    """
     tokens = _strip_list_delims(value).split()
     if len(tokens) != 3:
         raise FormatErrorXYZ(
@@ -382,10 +364,12 @@ def _parse_extxyz_header(
 def _parse_extxyz_atom(
     line: str, header: _ExtxyzHeader, fileobj: IO[Any]
 ) -> tuple[int, float, float, float]:
-    """Parse one Extended XYZ atom line according to the column layout
+    """
+    Parse one Extended XYZ atom line according to the column layout
     from :func:`_parse_properties_spec`, mirroring mctc-lib's
     ``read_extxyz_atom``: exactly ``header.ncols`` whitespace-separated
-    tokens must be present, no more, no fewer."""
+    tokens must be present, no more, no fewer.
+    """
     tokens = line.split()
     if len(tokens) != header.ncols:
         raise FormatErrorXYZ(
@@ -426,12 +410,7 @@ def _parse_extxyz_atom(
 
     if header.species_col:
         assert symbol is not None
-        number = symbol_to_number(symbol)
-        if number is None:
-            raise FormatErrorXYZ(
-                f"Cannot map symbol {symbol!r} to an atomic number in "
-                f"'{fileobj}'."
-            )
+        number = parse_symbol(symbol, fileobj, FormatErrorXYZ)
     else:
         if atomic_number is None or atomic_number <= 0:
             raise FormatErrorXYZ(
@@ -466,15 +445,20 @@ def _parse_atom_block(
     if natoms == 0 or not block.strip():
         return np.empty(0, dtype=np.int64), np.empty((0, 3), dtype=np.float64)
 
-    data = np.loadtxt(
-        _io.StringIO(block),
-        dtype={
-            "names": ("symbol", "x", "y", "z"),
-            "formats": ("U8", "f8", "f8", "f8"),
-        },
-        usecols=(0, 1, 2, 3),
-        ndmin=1,
-    )
+    try:
+        data = np.loadtxt(
+            _io.StringIO(block),
+            dtype={
+                "names": ("symbol", "x", "y", "z"),
+                "formats": ("U8", "f8", "f8", "f8"),
+            },
+            usecols=(0, 1, 2, 3),
+            ndmin=1,
+        )
+    except (ValueError, IndexError) as e:
+        raise FormatErrorXYZ(
+            f"Malformed coordinate block in '{fileobj}': {e}"
+        ) from e
 
     coords = np.stack([data["x"], data["y"], data["z"]], axis=-1)
 
@@ -482,7 +466,12 @@ def _parse_atom_block(
     # of distinct symbols, not once per atom.
     unique_symbols, inverse = np.unique(data["symbol"], return_inverse=True)
     z_per_unique = np.array(
-        [_resolve_xyz_symbol(str(s)) for s in unique_symbols],
+        [
+            parse_symbol(
+                str(s), fileobj, FormatErrorXYZ, allow_atomic_number=True
+            )
+            for s in unique_symbols
+        ],
         dtype=np.int64,
     )
     numbers = z_per_unique[inverse]
@@ -495,6 +484,8 @@ def read_xyz_fileobj(
     device: torch.device | None = None,
     dtype: torch.dtype | None = None,
     dtype_int: torch.dtype = torch.long,
+    *,
+    batch_agnostic: bool = False,
     **kwargs: Any,
 ) -> Structure:
     """
@@ -514,6 +505,13 @@ def read_xyz_fileobj(
         Floating point data type of the tensor. Defaults to `None`.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    batch_agnostic : bool, optional
+        If ``True`` and the file contains a single non-periodic frame, add a
+        leading batch dimension of size 1 so single-frame and multi-frame
+        structures have uniform rank. Defaults to ``False``.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------
@@ -543,13 +541,20 @@ def read_xyz_fileobj(
     n_periodic_frames = 0
 
     while True:
-        # Stripping here also covers additional trailing new lines; otherwise,
-        # a blank line would be interpreted as the start of a new image. This
-        # is only a legitimate end-of-file marker once at least one image was
+        natoms_line = fileobj.readline()
+
+        # Skip blank lines between images and additional trailing new lines;
+        # otherwise, a blank line would be interpreted as the end of the file.
+        after_blank_line = False
+        while numbers_images and natoms_line.isspace():
+            natoms_line = fileobj.readline()
+            after_blank_line = True
+
+        # The end of the file is only legitimate once at least one image was
         # already read -- a blank line before any image means the file never
         # contained a usable first frame (covers both a genuinely empty file
         # and one whose very first, non-comment line is blank).
-        natoms_line = fileobj.readline().strip()
+        natoms_line = natoms_line.strip()
         if not natoms_line:
             if not numbers_images:
                 raise EmptyFileError(f"No valid data found in '{fileobj}'.")
@@ -557,11 +562,19 @@ def read_xyz_fileobj(
 
         # Check if line is a number (must strip newline character before)
         if not natoms_line.isdigit():
+            # Some programs append bonds or notes behind a blank line.
+            if after_blank_line:
+                break
+
             raise FormatErrorXYZ(
                 "The first line in an xyz file should be the number of atoms "
                 f"in the structure, but is {repr(natoms_line)}."
             )
         natoms = int(natoms_line)
+        if natoms <= 0:
+            raise FormatErrorXYZ(
+                f"Atom count in '{fileobj}' must be positive, got {natoms}."
+            )
 
         comment_line = fileobj.readline()
         header = _parse_extxyz_header(comment_line, dd, fileobj)
@@ -600,7 +613,7 @@ def read_xyz_fileobj(
         numbers = torch.tensor(numbers_np, **ddi)
         positions = torch.tensor(coords, **dd) * length.AA2AU
 
-        positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
+        positions = finalize_geometry(numbers, positions, fileobj, kwargs)
 
         numbers_images.append(numbers)
         positions_images.append(positions)
@@ -625,7 +638,7 @@ def read_xyz_fileobj(
                 periodic=frame_periodic,
             )
 
-        if kwargs.get("batch_agnostic", False):
+        if batch_agnostic:
             return Structure(numbers=n.unsqueeze(0), positions=p.unsqueeze(0))
 
         return Structure(numbers=n, positions=p)
@@ -661,11 +674,21 @@ def read_xyz_qm9_fileobj(
         Floating point data type of the tensor. Defaults to `None`.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------
     Structure
         Atomic numbers and positions (shape ``(nat, 3)``, bohr).
+
+    Raises
+    ------
+    EmptyFileError
+        The file is empty.
+    FormatErrorXYZ
+        The file does not conform with the expected format.
     """
     line: list[str]
     natoms_line: str
@@ -673,26 +696,65 @@ def read_xyz_qm9_fileobj(
     dd, ddi = resolve_dd(device, dtype, dtype_int)
 
     natoms_line = fileobj.readline()
-    natoms = int(natoms_line.strip())
+    if not natoms_line.strip():
+        raise EmptyFileError(f"File '{fileobj}' is empty.")
+
+    try:
+        natoms = int(natoms_line.strip())
+    except ValueError as e:
+        raise FormatErrorXYZ(
+            f"Expected integer atom count in '{fileobj}', got "
+            f"{natoms_line.strip()!r}."
+        ) from e
+
+    if natoms <= 0:
+        raise FormatErrorXYZ(
+            f"Atom count in '{fileobj}' must be positive, got {natoms}."
+        )
 
     # Skip comment line
-    fileobj.readline()
+    if fileobj.readline() == "":
+        raise FormatErrorXYZ(
+            f"Unexpected end of file '{fileobj}' while reading comment line."
+        )
 
     symbols = []
     coords = []
-    for _ in range(natoms):
-        line = fileobj.readline().split()
+    for i in range(natoms):
+        raw = fileobj.readline()
+        if raw == "":
+            raise FormatErrorXYZ(
+                f"Unexpected end of file '{fileobj}' at atom {i + 1} of "
+                f"{natoms}."
+            )
+
+        line = raw.split()
+        if len(line) < 4:
+            raise FormatErrorXYZ(
+                f"Expected symbol and 3 coordinates in '{fileobj}' at atom "
+                f"{i + 1}, got {raw.strip()!r}."
+            )
+
         symbols.append(line[0])
-        coords.append([float(x.replace("*^", "e")) for x in line[1:4]])
+        try:
+            coords.append([float(x.replace("*^", "e")) for x in line[1:4]])
+        except ValueError as e:
+            raise FormatErrorXYZ(
+                f"Malformed coordinates in '{fileobj}' at atom {i + 1}: {e}"
+            ) from e
 
     numbers = torch.tensor(
-        [_resolve_xyz_symbol(symbol) for symbol in symbols], **ddi
+        [
+            parse_symbol(
+                symbol, fileobj, FormatErrorXYZ, allow_atomic_number=True
+            )
+            for symbol in symbols
+        ],
+        **ddi,
     )
     positions = torch.tensor(coords, **dd) * length.AA2AU
 
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-
-    return Structure(numbers=numbers, positions=positions)
+    return finalize_structure(numbers, positions, fileobj, kwargs)
 
 
 read_xyz_qm9 = create_path_reader(read_xyz_qm9_fileobj)

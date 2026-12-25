@@ -29,7 +29,7 @@ from torch.func import jacfwd, jacrev, vmap
 from torch.utils import _pytree as pytree
 
 from tad_mctc.tools.testing import requires_compile
-from tad_mctc.tree import combine, partition, stack
+from tad_mctc.tree import Node, child, combine, context, partition, stack
 
 from ..conftest import DEVICE
 from ..utils import compile_fullgraph
@@ -178,3 +178,77 @@ def test_replace_inside_compile() -> None:
     node = _sub()
     compiled = compile_fullgraph(fn)
     assert torch.allclose(compiled(node), fn(node))
+
+
+class _Scale(Node):
+    factor: float = context(default=2.0)
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        return x * self.factor
+
+
+_DEFAULT_SCALE = _Scale(factor=3.0)
+_ALT_SCALE = _Scale(factor=5.0)
+
+
+class _WithNodeDefault(Node):
+    x: torch.Tensor = child()
+    scale: _Scale | None = child(default=_DEFAULT_SCALE)
+
+
+class _SubWithInheritedNodeDefault(_WithNodeDefault):
+    bias: float = context(default=1.0)
+
+
+class _SubOverridingNodeDefault(_WithNodeDefault):
+    scale: _Scale | None = child(default=None)
+
+
+@requires_compile
+def test_node_default_field_inside_compile() -> None:
+    """`Node`-valued field defaults work under `torch.compile(fullgraph=True)`,
+    across subclasses, while preserving explicit `None` and overrides."""
+
+    def fn_default(x: torch.Tensor) -> torch.Tensor:
+        obj = _WithNodeDefault(x=x)
+        assert obj.scale is not None
+        return obj.scale(obj.x)
+
+    def fn_inherited(x: torch.Tensor) -> torch.Tensor:
+        obj = _SubWithInheritedNodeDefault(x=x)
+        assert obj.scale is not None
+        return obj.scale(obj.x) + obj.bias
+
+    def fn_explicit_none(x: torch.Tensor) -> torch.Tensor:
+        obj = _WithNodeDefault(x=x, scale=None)
+        return obj.x if obj.scale is None else obj.scale(obj.x)
+
+    def fn_override(x: torch.Tensor) -> torch.Tensor:
+        obj = _WithNodeDefault(x=x, scale=_ALT_SCALE)
+        assert obj.scale is not None
+        return obj.scale(obj.x)
+
+    def fn_redeclared(x: torch.Tensor) -> torch.Tensor:
+        obj = _SubOverridingNodeDefault(x=x)
+        return obj.x if obj.scale is None else obj.scale(obj.x)
+
+    x = torch.tensor([1.0, 2.0, 3.0], dtype=DTYPE, device=DEVICE)
+    for fn in (
+        fn_default,
+        fn_inherited,
+        fn_explicit_none,
+        fn_override,
+        fn_redeclared,
+    ):
+        torch.testing.assert_close(compile_fullgraph(fn)(x), fn(x))
+
+
+def test_context_node_default_still_rejected() -> None:
+    """Extracting `Node` defaults still validates `context()` fields."""
+
+    class _Bad(Node):
+        x: torch.Tensor = child()
+        scale: _Scale = context(default=_DEFAULT_SCALE)
+
+    with pytest.raises(TypeError, match="context field"):
+        _Bad(x=torch.ones(2, dtype=DTYPE, device=DEVICE))

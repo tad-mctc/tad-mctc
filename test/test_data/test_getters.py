@@ -15,185 +15,251 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-Test getters for atomic data.
+Test real (unmocked) getters for atomic data.
 """
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 import torch
+from torch.func import vmap
 
+from tad_mctc import data
+from tad_mctc.convert import normalize_device
+from tad_mctc.data import (
+    ATOMIC_MASS,
+    ATOMIC_RADII,
+    ECORE,
+    GAM,
+    VDW_PAIRWISE,
+    ZVALENCE,
+    getters,
+)
 from tad_mctc.data.getters import (
     get_atomic_masses,
+    get_atomic_radii,
     get_ecore,
     get_hardness,
     get_vdw_pairwise,
     get_zvalence,
 )
+from tad_mctc.data.table import _TABLE_CACHE
+from tad_mctc.tools.testing import requires_compile
 from tad_mctc.units import GMOL2AU
 
+from ..conftest import DEVICE
+from ..utils import compile_fullgraph
 
-@pytest.fixture
-def atomic_numbers() -> torch.Tensor:
-    return torch.tensor([1, 2, 3], dtype=torch.long)
+_FLOAT_GETTERS: list[
+    tuple[Callable[..., torch.Tensor], Callable[..., torch.Tensor]]
+] = [
+    (get_atomic_masses, ATOMIC_MASS),
+    (get_atomic_radii, ATOMIC_RADII),
+    (get_hardness, GAM),
+]
+
+_INT_GETTERS: list[
+    tuple[Callable[..., torch.Tensor], Callable[..., torch.Tensor]]
+] = [
+    (get_zvalence, ZVALENCE),
+    (get_ecore, ECORE),
+]
 
 
-@pytest.fixture
-def mock_mass_tensor() -> torch.Tensor:
-    return torch.tensor([1.0, 4.0, 7.0, 10.0], dtype=torch.float)
+def test_getters_all_exports_complete() -> None:
+    """Every public getter is listed in ``getters.__all__`` and re-exported on
+    ``tad_mctc.data``."""
+    expected = {
+        "get_atomic_masses",
+        "get_atomic_radii",
+        "get_ecore",
+        "get_hardness",
+        "get_vdw_pairwise",
+        "get_zvalence",
+    }
+    assert set(getters.__all__) == expected
+    for name in expected:
+        assert hasattr(data, name)
 
 
-@pytest.fixture
-def mock_zeff_tensor() -> torch.Tensor:
-    return torch.tensor([1, 2, 3, 4], dtype=torch.long)
+@pytest.mark.parametrize(
+    "getter, table_fn",
+    _FLOAT_GETTERS,
+    ids=["masses", "radii", "hardness"],
+)
+@pytest.mark.parametrize("dtype", [None, torch.float32, torch.float64])
+def test_float_getters_match_tables_and_inherit_device(
+    getter: Callable[..., torch.Tensor],
+    table_fn: Callable[..., torch.Tensor],
+    dtype: torch.dtype | None,
+) -> None:
+    """Float getters match their real tables on single & batched inputs and
+    inherit ``numbers.device`` when ``device=None``."""
+    numbers = torch.tensor(
+        [[1, 6, 8], [0, 7, 1]], dtype=torch.long, device=DEVICE
+    )
+    expected_dtype = torch.double if dtype is None else dtype
+
+    got = getter(numbers, dtype=dtype)
+    ref = table_fn(device=DEVICE, dtype=expected_dtype)[numbers]
+
+    assert got.device == numbers.device
+    assert got.dtype == expected_dtype
+    assert got.shape == numbers.shape
+    torch.testing.assert_close(got, ref)
+    assert got[1, 0].item() == 0.0
 
 
-@pytest.fixture
-def mock_hardness_tensor() -> torch.Tensor:
-    return torch.tensor(
-        [
-            0.00000000,
-            0.4725929,
-            0.92203391,
-            0.17452888,
-        ],
-        dtype=torch.float,
+def test_get_atomic_masses_units() -> None:
+    """``atomic_units=False`` converts atomic masses back to g/mol. The mass
+    of Te is larger than that of I."""
+    numbers = torch.tensor([1, 6, 8, 52, 53], dtype=torch.long, device=DEVICE)
+    in_au = get_atomic_masses(numbers, atomic_units=True)
+    in_gmol = get_atomic_masses(numbers, atomic_units=False)
+
+    torch.testing.assert_close(in_gmol * GMOL2AU, in_au)
+    torch.testing.assert_close(
+        in_gmol,
+        torch.tensor(
+            [1.00797, 12.011, 15.9994, 127.60, 126.9045],
+            dtype=torch.double,
+            device=DEVICE,
+        ),
     )
 
 
-@pytest.fixture
-def mock_vdw_pairwise_tensor() -> torch.Tensor:
-    return torch.tensor(
-        [
-            [1.0, 1.5, 2.0, 2.5],
-            [1.0, 1.5, 2.0, 2.5],
-            [1.0, 1.5, 2.0, 2.5],
-            [1.0, 1.5, 2.0, 2.5],
-        ],
-        dtype=torch.float64,
+@pytest.mark.parametrize(
+    "getter, table_fn",
+    _INT_GETTERS,
+    ids=["zvalence", "ecore"],
+)
+@pytest.mark.parametrize(
+    "dtype", [None, torch.int8, torch.int64, torch.float64]
+)
+def test_int_getters_match_tables_and_inherit_device(
+    getter: Callable[..., torch.Tensor],
+    table_fn: Callable[..., torch.Tensor],
+    dtype: torch.dtype | None,
+) -> None:
+    """Integer getters default to ``torch.int8``, support explicit dtypes, and
+    inherit ``numbers.device`` when ``device=None``."""
+    numbers = torch.tensor([0, 1, 6, 8, 17], dtype=torch.long, device=DEVICE)
+    expected_dtype = torch.int8 if dtype is None else dtype
+
+    got = getter(numbers, dtype=dtype)
+    ref = table_fn(device=DEVICE, dtype=expected_dtype)[numbers]
+
+    assert got.device == numbers.device
+    assert got.dtype == expected_dtype
+    assert torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("dtype", [None, torch.float32, torch.float64])
+def test_get_vdw_pairwise_matches_table_and_inherits_device(
+    dtype: torch.dtype | None,
+) -> None:
+    """``get_vdw_pairwise`` returns symmetric ``(..., nat, nat)`` radii on
+    ``numbers.device`` when ``device=None``."""
+    numbers = torch.tensor(
+        [[1, 6, 8], [0, 7, 1]], dtype=torch.long, device=DEVICE
     )
+    expected_dtype = torch.double if dtype is None else dtype
+
+    got = get_vdw_pairwise(numbers, dtype=dtype)
+    ref = VDW_PAIRWISE(device=DEVICE, dtype=expected_dtype)[
+        numbers.unsqueeze(-1), numbers.unsqueeze(-2)
+    ]
+
+    assert got.device == numbers.device
+    assert got.dtype == expected_dtype
+    assert got.shape == (2, 3, 3)
+    torch.testing.assert_close(got, ref)
+    torch.testing.assert_close(got, got.transpose(-1, -2))
 
 
-def test_get_atomic_masses(
-    atomic_numbers: torch.Tensor, mock_mass_tensor: torch.Tensor
+@pytest.mark.parametrize("elements", [[1, 6, 8], 6])
+def test_getters_use_table_cache_and_return_independent_tensors(
+    elements: list[int] | int,
 ) -> None:
-    # patch the name that `get_atomic_masses()` dereferences
-    with patch(
-        "tad_mctc.data.mass.ATOMIC_MASS",
-        side_effect=lambda dtype=torch.float64, device=None: mock_mass_tensor,
-    ):
-        ref = mock_mass_tensor[atomic_numbers]
-        assert (
-            pytest.approx(ref.cpu()) == get_atomic_masses(atomic_numbers).cpu()
-        )
+    """Getters populate ``_TABLE_CACHE`` and return independent tensors whose
+    in-place mutation never corrupts the cache, also for a 0-dim tensor."""
+    numbers = torch.tensor(elements, dtype=torch.long, device=DEVICE)
+    _TABLE_CACHE.clear()
 
-        ref_no_au = mock_mass_tensor[atomic_numbers] / GMOL2AU
-        assert (
-            pytest.approx(ref_no_au.cpu())
-            == get_atomic_masses(atomic_numbers, atomic_units=False).cpu()
-        )
+    first = get_hardness(numbers)
+    assert GAM in _TABLE_CACHE
+    cached_table = _TABLE_CACHE[GAM][(numbers.device, torch.double)]
+
+    first.zero_()
+    second = get_hardness(numbers)
+    assert _TABLE_CACHE[GAM][(numbers.device, torch.double)] is cached_table
+    assert bool((second > 0).all())
 
 
-def test_get_atomic_radii(
-    atomic_numbers: torch.Tensor, mock_mass_tensor: torch.Tensor
-) -> None:
-    # patch the name that `get_atomic_radii()` dereferences
-    with patch(
-        "tad_mctc.data.radii.ATOMIC_RADII",
-        side_effect=lambda dtype=torch.float64, device=None: mock_mass_tensor,
-    ):
-        ref = mock_mass_tensor[atomic_numbers]
-        from tad_mctc.data.getters import get_atomic_radii
-
-        assert (
-            pytest.approx(ref.cpu()) == get_atomic_radii(atomic_numbers).cpu()
-        )
-
-
-def test_get_zvalence(
-    atomic_numbers: torch.Tensor, mock_zeff_tensor: torch.Tensor
-) -> None:
-    with patch(
-        "tad_mctc.data.zeff.ZVALENCE",
-        side_effect=lambda dtype=torch.long, device=None: mock_zeff_tensor,
-    ):
-        ref = mock_zeff_tensor[atomic_numbers]
-        assert pytest.approx(ref.cpu()) == get_zvalence(atomic_numbers).cpu()
-
-
-def test_get_ecore(
-    atomic_numbers: torch.Tensor, mock_zeff_tensor: torch.Tensor
-) -> None:
-    with patch(
-        "tad_mctc.data.zeff.ECORE",
-        side_effect=lambda dtype=torch.long, device=None: mock_zeff_tensor,
-    ):
-        ref = mock_zeff_tensor[atomic_numbers]
-        assert pytest.approx(ref.cpu()) == get_ecore(atomic_numbers).cpu()
-
-
-def test_get_hardness(
-    atomic_numbers: torch.Tensor, mock_hardness_tensor: torch.Tensor
-) -> None:
-    with patch(
-        "tad_mctc.data.hardness.GAM",
-        side_effect=lambda dtype=torch.float64, device=None: mock_hardness_tensor,
-    ):
-        ref = mock_hardness_tensor[atomic_numbers]
-        assert pytest.approx(ref.cpu()) == get_hardness(atomic_numbers).cpu()
-
-
-def test_get_vdw_pairwise(
-    atomic_numbers: torch.Tensor, mock_vdw_pairwise_tensor: torch.Tensor
-) -> None:
-    # patch the name that `get_vdw_pairwise()` dereferences
-    with patch(
-        "tad_mctc.data.radii.VDW_PAIRWISE",
-        side_effect=lambda dtype=torch.float64, device=None: mock_vdw_pairwise_tensor,
-    ):
-        ref = mock_vdw_pairwise_tensor[
-            atomic_numbers.unsqueeze(-1), atomic_numbers.unsqueeze(-2)
-        ]
-        assert (
-            pytest.approx(ref.cpu()) == get_vdw_pairwise(atomic_numbers).cpu()
-        )
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, None])
-def test_load(dtype: torch.dtype | None) -> None:
-    from tad_mctc.data import (
-        ATOMIC_MASS,
-        ATOMIC_RADII,
-        ECORE,
-        GAM,
-        VDW_D3,
-        VDW_PAIRWISE,
-        ZEFF,
-        ZVALENCE,
+def test_getters_under_vmap() -> None:
+    """1D and 2D getters work under ``torch.func.vmap`` with ``device=None``."""
+    batch = torch.tensor(
+        [[1, 6, 8], [7, 1, 0]], dtype=torch.long, device=DEVICE
     )
+    for getter in (
+        get_atomic_masses,
+        get_atomic_radii,
+        get_hardness,
+        get_zvalence,
+        get_ecore,
+        get_vdw_pairwise,
+    ):
+        vmapped = vmap(getter)(batch)
+        eager = getter(batch)
+        assert torch.equal(vmapped, eager)
 
-    atomic = ATOMIC_MASS(dtype=dtype)
-    assert atomic.dtype == dtype or dtype is None
 
-    atomic = ATOMIC_RADII(dtype=dtype)
-    assert atomic.dtype == dtype or dtype is None
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_getters_under_compile() -> None:
+    """Getters trace cleanly under ``torch.compile(fullgraph=True)``."""
+    numbers = torch.tensor([1, 6, 8], dtype=torch.long, device=DEVICE)
 
-    ecore = ECORE(dtype=dtype)
-    assert ecore.dtype == dtype or dtype is None
+    def fn(n: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return (
+            get_atomic_masses(n),
+            get_atomic_radii(n),
+            get_hardness(n),
+            get_zvalence(n),
+            get_ecore(n),
+            get_vdw_pairwise(n),
+        )
 
-    gam = GAM(dtype=dtype)
-    assert gam.dtype == dtype or dtype is None
+    compiled = compile_fullgraph(fn)(numbers)
+    eager = fn(numbers)
+    for got, ref in zip(compiled, eager):
+        torch.testing.assert_close(got, ref)
 
-    vdw_d3 = VDW_D3(dtype=dtype)
-    assert vdw_d3.dtype == dtype or dtype is None
 
-    vdw_pairwise = VDW_PAIRWISE(dtype=dtype)
-    assert vdw_pairwise.dtype == dtype or dtype is None
+@pytest.mark.cuda
+def test_getters_on_cuda_with_default_device() -> None:
+    """All six getters work on CUDA tensors with ``device=None``."""
+    numbers = torch.tensor([1, 6, 8], dtype=torch.long, device="cuda")
+    for getter in (
+        get_atomic_masses,
+        get_atomic_radii,
+        get_hardness,
+        get_zvalence,
+        get_ecore,
+        get_vdw_pairwise,
+    ):
+        out = getter(numbers)
+        assert out.device == numbers.device
 
-    zeff = ZEFF(dtype=dtype)
-    assert zeff.dtype == dtype or dtype is None
 
-    zvalence = ZVALENCE(dtype=dtype)
-    assert zvalence.dtype == dtype or dtype is None
+def test_explicit_device_override() -> None:
+    """Passing an explicit ``device`` moves lookup indices and returns on that
+    device."""
+    numbers = torch.tensor([1, 6, 8], dtype=torch.long, device="cpu")
+    target = normalize_device(DEVICE)
+    out: Any = get_hardness(numbers, device=target)
+    assert out.device == target
+    assert get_hardness(numbers, device="cpu").device == torch.device("cpu")

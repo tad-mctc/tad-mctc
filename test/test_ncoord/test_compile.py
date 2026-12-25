@@ -41,6 +41,8 @@ from tad_mctc.ncoord import (
     cn_d3,
     cn_d4,
     cn_eeq,
+    cn_eeq_en,
+    cn_gfn2,
     defaults,
 )
 from tad_mctc.neighbor import build_neighborlist
@@ -69,8 +71,6 @@ def _assert_compiles_like_eager(
 ) -> None:
     cn = bind(model, structure)
 
-    # A fresh `Structure`, not `structure.replace`: Dynamo in older
-    # PyTorch cannot trace `dataclasses.replace`.
     def f(positions: Tensor, lattice: Tensor | None = None) -> Tensor:
         return cn(
             Structure(
@@ -85,64 +85,92 @@ def _assert_compiles_like_eager(
     if structure.lattice is not None:
         args = (structure.positions, structure.lattice)
 
-    torch._dynamo.reset()  # pylint: disable=protected-access
-    compiled_value = compile_fullgraph(f)(*args)
-
-    assert torch.allclose(compiled_value, f(*args), atol=1e-12, rtol=0)
+    compiled_value = compile_fullgraph(f, backend="aot_eager")(*args)
+    torch.testing.assert_close(compiled_value, f(*args), atol=1e-12, rtol=0)
 
 
-# Every path that can be traced on each sample. The dense path builds the
-# periodic shifts of a cell inside the call, so it takes only molecules.
 @requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
 @pytest.mark.parametrize(
     "bind,source",
     [
         pytest.param(bind_dense, ("mb16_43", "SiH4"), id="dense-SiH4"),
         pytest.param(
-            bind_precomputed,
-            ("other", "periodic_triclinic"),
-            id="precomputed-periodic_triclinic",
+            bind_precomputed, ("other", "periodic_triclinic"), id="pre-tri"
         ),
         pytest.param(bind_sparse, ("mb16_43", "SiH4"), id="sparse-SiH4"),
         pytest.param(
-            bind_sparse,
-            ("other", "periodic_triclinic"),
-            id="sparse-periodic_triclinic",
+            bind_sparse, ("other", "periodic_triclinic"), id="sparse-tri"
         ),
+        pytest.param(bind_precomputed, None, id="pre-bulk_slab"),
+        pytest.param(bind_sparse, None, id="sparse-bulk_slab"),
     ],
 )
-def test_compiles_fullgraph(bind: Bind, source: tuple[str, str]) -> None:
-    structure = load_structure(*source, DD_DOUBLE)
+def test_compiles_fullgraph(bind: Bind, source: tuple[str, str] | None) -> None:
+    structure = (
+        bulk_and_slab(DD_DOUBLE)
+        if source is None
+        else load_structure(*source, DD_DOUBLE)
+    )
     _assert_compiles_like_eager(cn_d3, bind, structure)
 
 
-# The paths that accept a batch of cells and can be traced.
 @requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("tensor_cap", [False, True], ids=["float", "tensor"])
+def test_compiles_fullgraph_with_cn_max(tensor_cap: bool) -> None:
+    """`cn_eeq` compiles fullgraph for both float and 0-d Tensor `cn_max`."""
+    mol = load_structure("mb16_43", "SiH4", DD_DOUBLE)
+    if not tensor_cap:
+        _assert_compiles_like_eager(cn_eeq, bind_dense, mol)
+        return
+
+    w = torch.linspace(0.5, 1.5, mol.numbers.numel(), **DD_DOUBLE)
+
+    def fn(positions: Tensor, cn_max: Tensor) -> Tensor:
+        out = cn_eeq.replace(cn_max=cn_max)(
+            Structure(numbers=mol.numbers, positions=positions)
+        )
+        return (out * w).sum()
+
+    assert_compiled_matches_eager(
+        fn,
+        mol.positions,
+        torch.tensor(defaults.CUTOFF_EEQ_MAX, **DD_DOUBLE),
+        backend="aot_eager",
+        tol=1e-12,
+        check_jacrev=True,
+    )
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
 @pytest.mark.parametrize(
-    "bind",
-    [bind_precomputed, bind_sparse],
-    ids=["precomputed", "sparse"],
+    "model", [cn_d3, cn_eeq_en, cn_gfn2], ids=["d3", "eeq_en", "gfn2"]
 )
-def test_compiles_fullgraph_bulk_and_slab(bind: Bind) -> None:
-    _assert_compiles_like_eager(cn_d3, bind, bulk_and_slab(DD_DOUBLE))
+def test_sparse_presets_compile_fullgraph_with_jacrev(model: CNModel) -> None:
+    """Sparse presets (`ExpCount`, antisymmetric LUT, `GFN2Count`) compile
+    fullgraph with matching `jacrev` gradients."""
+    mol = load_structure("other", "C2H4F+", DD_DOUBLE)
+    nbl = build_neighborlist(mol, cutoff=model.cutoff, tile=4, capacity=64)
+    w = torch.linspace(0.5, 1.5, mol.numbers.numel(), **DD_DOUBLE)
 
+    def fn(positions: Tensor) -> Tensor:
+        out = model(
+            Structure(numbers=mol.numbers, positions=positions), pairs=nbl
+        )
+        return (out * w).sum()
 
-@requires_compile
-def test_compiles_fullgraph_with_cn_max() -> None:
-    """The capped `cn_eeq` preset: `cn_max` is a plain float here, so the
-    cap must trace without a data-dependent branch."""
-    structure = load_structure("mb16_43", "SiH4", DD_DOUBLE)
-    _assert_compiles_like_eager(cn_eeq, bind_dense, structure)
+    assert_compiled_matches_eager(
+        fn, mol.positions, backend="aot_eager", tol=1e-12, check_jacrev=True
+    )
 
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
 def test_cnmodel_node_callables_compile_fullgraph() -> None:
-    """
-    A weighted sparse `CNModel` with tensor `rcov`, `ErfCount`, and
-    `D4ENWeight` leaves compiles under ``fullgraph=True`` and matches eager
-    values and `jacrev` gradients.
-    """
+    """Weighted sparse `CNModel` with tensor `rcov`, `ErfCount`, and
+    `D4ENWeight` leaves compiles fullgraph with matching `jacrev`."""
     mol = load_structure("other", "C2H4F+", DD_DOUBLE)
     nbl = build_neighborlist(mol, cutoff=cn_d4.cutoff, tile=4, capacity=64)
     rcov_base = radii.COV_D3(**DD_DOUBLE)
@@ -160,7 +188,9 @@ def test_cnmodel_node_callables_compile_fullgraph() -> None:
             rcov=rcov,
             pair_weight=D4ENWeight(k4=k4),
         )
-        out = model(mol.replace(positions=positions), pairs=nbl)
+        out = model(
+            Structure(numbers=mol.numbers, positions=positions), pairs=nbl
+        )
         return (out * weight).sum()
 
     assert_compiled_matches_eager(
@@ -170,17 +200,16 @@ def test_cnmodel_node_callables_compile_fullgraph() -> None:
         torch.tensor(2.0, **DD_DOUBLE),
         torch.tensor(0.75, **DD_DOUBLE),
         torch.tensor(defaults.D4_K4, **DD_DOUBLE),
+        backend="aot_eager",
         tol=1e-12,
+        check_jacrev=True,
     )
 
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
 def test_sparse_custom_pair_weight_compile_fullgraph() -> None:
-    """
-    Custom singular-at-zero `pair_weight` compiles under ``fullgraph=True``
-    with matching `jacrev` gradients.
-    """
+    """Custom singular-at-zero `pair_weight` compiles fullgraph with `jacrev`."""
     mol = load_structure("other", "C2H4F+", DD_DOUBLE)
     nbl = build_neighborlist(mol, cutoff=25.0, tile=4, capacity=64)
     en_base = eneg.PAULING(**DD_DOUBLE)
@@ -193,7 +222,9 @@ def test_sparse_custom_pair_weight_compile_fullgraph() -> None:
             en=en,
             pair_weight=InverseENSumWeight(scale=scale),
         )
-        out = model(mol.replace(positions=positions), pairs=nbl)
+        out = model(
+            Structure(numbers=mol.numbers, positions=positions), pairs=nbl
+        )
         return (out * weight).sum()
 
     assert_compiled_matches_eager(

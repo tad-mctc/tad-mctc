@@ -30,7 +30,12 @@ import torch
 
 from tad_mctc.batch import pack
 from tad_mctc.data.structures import get_structure
-from tad_mctc.exceptions import EmptyFileError, FormatErrorXYZ, StructureWarning
+from tad_mctc.exceptions import (
+    EmptyFileError,
+    FormatErrorXYZ,
+    StructureError,
+    StructureWarning,
+)
 from tad_mctc.io import read, write
 from tad_mctc.io.read.xyz import _parse_atom_block
 from tad_mctc.io.structure import Structure
@@ -81,20 +86,28 @@ def test_write_batch_fail() -> None:
         # numbers batched, positions not
         numbers = pack((sample.numbers, sample.numbers))
         positions = sample.positions
-        with pytest.raises(ValueError):
+        with pytest.raises(RuntimeError):
             write.write_xyz(filepath, numbers, positions, overwrite=True)
 
         # positions batched, numbers not
         numbers = sample.numbers
         positions = pack((sample.positions, sample.positions))
-        with pytest.raises(ValueError):
+        with pytest.raises(RuntimeError):
             write.write_xyz(filepath, numbers, positions, overwrite=True)
 
         # too many dimensions
-        numbers = torch.rand(2, 3, 4)
+        numbers = torch.ones(2, 3, 4, dtype=torch.long)
         positions = torch.rand(2, 3, 4, 3)
-        with pytest.raises(ValueError):
+        with pytest.raises(RuntimeError):
             write.write_xyz(filepath, numbers, positions, overwrite=True)
+
+        # unbatched residual zero padding
+        padded_numbers = torch.tensor([8, 1, 0])
+        padded_positions = torch.zeros(3, 3)
+        with pytest.raises(StructureError):
+            write.write_xyz(
+                filepath, padded_numbers, padded_positions, overwrite=True
+            )
 
 
 def test_write_comment_fail() -> None:
@@ -142,7 +155,7 @@ def test_write_and_read(
     assert read_numbers.dtype == numbers.dtype
     assert read_numbers.shape == numbers.shape
     assert (read_numbers == numbers).all()
-    assert pytest.approx(positions.cpu()) == read_positions.cpu()
+    torch.testing.assert_close(read_positions, positions, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -179,7 +192,9 @@ def test_write_and_read_batch(
 
     # Check if the read data matches the written data
     assert (read_numbers == numbers_batch).all()
-    assert pytest.approx(positions_batch.cpu()) == read_positions.cpu()
+    torch.testing.assert_close(
+        read_positions, positions_batch, atol=1e-12, rtol=1e-6
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -213,7 +228,7 @@ def test_write_batch_and_read_batch(
     assert read_numbers.dtype == numbers.dtype
     assert read_numbers.shape == numbers.shape
     assert (read_numbers == numbers).all()
-    assert pytest.approx(positions.cpu()) == read_positions.cpu()
+    torch.testing.assert_close(read_positions, positions, atol=1e-12, rtol=1e-6)
 
 
 def test_parse_atom_block_zero_atoms() -> None:
@@ -225,6 +240,23 @@ def test_parse_atom_block_zero_atoms() -> None:
     assert coords.shape == (0, 3)
     assert numbers.dtype == np.int64
     assert coords.dtype == np.float64
+
+
+def test_parse_atom_block_truncated_line_raises_format_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Truncated XYZ lines raise ``FormatErrorXYZ`` on both modern NumPy
+    (``ValueError``) and older NumPy ``< 1.23`` (``IndexError``)."""
+    truncated = "1\ncomment\nH 0.0 0.0\n"
+    with pytest.raises(FormatErrorXYZ, match="Malformed coordinate block"):
+        _read(truncated)
+
+    def raise_index_error(*args: object, **kwargs: object) -> object:
+        raise IndexError("list index out of range")
+
+    monkeypatch.setattr(np, "loadtxt", raise_index_error)
+    with pytest.raises(FormatErrorXYZ, match="Malformed coordinate block"):
+        _read(truncated)
 
 
 ##############################################################################
@@ -276,14 +308,15 @@ def test_valid1_xyz() -> None:
                 [-0.1633508, -1.0289346, -1.2401808],
                 [0.4914771, -0.3248733, -1.0784838],
                 [-0.5400907, -0.8496512, -2.1052499],
-            ]
+            ],
+            dtype=torch.double,
         )
         * length.AA2AU
     )
 
     assert numbers.shape == (9,)
     assert (numbers == ref_numbers).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_valid2_xyz_exotic_symbols() -> None:
@@ -376,27 +409,33 @@ def test_valid3_xyz_lowercase_and_extra_column() -> None:
     assert (numbers == ref_numbers).all()
 
 
-def test_valid4_xyz_trajectory() -> None:
+@pytest.mark.parametrize(
+    "blank, tail", [("", ""), ("\n \n", "\n1 2 1\n1 3 1\n")]
+)
+def test_valid4_xyz_trajectory(blank: str, tail: str) -> None:
     """mctc-lib's ``test_valid4_xyz``: three literal, hand-written water
     frames read back-to-back from the same stream (unlike
     ``test_write_and_read_batch``, which round-trips through ``write_xyz``
-    and so cannot catch a symmetric symbol<->number bug)."""
+    and so cannot catch a symmetric symbol<->number bug). Blank lines
+    between the frames do not end the trajectory, unlike text such as a bond
+    list behind a blank line."""
     text = (
         "3\n"
         "WATER27, H2O\n"
         "O     1.1847029    1.1150792   -0.0344641 \n"
         "H     0.4939088    0.9563767    0.6340089 \n"
         "H     2.0242676    1.0811246    0.4301417 \n"
-        "3\n"
+        f"{blank}3\n"
         "WATER27, H2O\n"
         "O    -1.1469443    0.0697649    1.1470196 \n"
         "H    -1.2798308   -0.5232169    1.8902833 \n"
         "H    -1.0641398   -0.4956693    0.3569250 \n"
-        "3\n"
+        f"{blank}3\n"
         "WATER27, H2O\n"
         "O    -0.1633508   -1.0289346   -1.2401808 \n"
         "H     0.4914771   -0.3248733   -1.0784838 \n"
         "H    -0.5400907   -0.8496512   -2.1052499 \n"
+        f"{tail}"
     )
 
     structure = _read(text)
@@ -422,14 +461,15 @@ def test_valid4_xyz_trajectory() -> None:
                     [0.4914771, -0.3248733, -1.0784838],
                     [-0.5400907, -0.8496512, -2.1052499],
                 ],
-            ]
+            ],
+            dtype=torch.double,
         )
         * length.AA2AU
     )
 
     assert numbers.shape == (3, 3)
     assert (numbers == ref_numbers).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_valid5_xyz_numeric_symbol() -> None:
@@ -450,11 +490,13 @@ def test_valid5_xyz_numeric_symbol() -> None:
     assert (numbers == ref_numbers).all()
 
 
-def test_invalid1_xyz_atom_count_mismatch() -> None:
+@pytest.mark.parametrize("natoms", [9, 5])
+def test_invalid1_xyz_atom_count_mismatch(natoms: int) -> None:
     """mctc-lib's ``test_invalid1_xyz``: declared atom count (9) exceeds the
-    number of atom lines actually present (6)."""
+    number of atom lines actually present (6). Neither may a line be left
+    over, since it would be lost."""
     text = (
-        "9\n"
+        f"{natoms}\n"
         "WATER27, (H2O)3\n"
         "O     1.1847029    1.1150792   -0.0344641 \n"
         "H     0.4939088    0.9563767    0.6340089 \n"
@@ -470,9 +512,8 @@ def test_invalid1_xyz_atom_count_mismatch() -> None:
 
 def test_invalid2_xyz_blank_first_line() -> None:
     """mctc-lib's ``test_invalid2_xyz``: the very first (natoms) line is
-    blank. Unlike a *trailing* blank line (a legitimate end-of-trajectory
-    marker for this reader), a blank line before any frame was read means no
-    usable data was found at all."""
+    blank. Unlike the blank lines behind a frame, which are skipped, a blank
+    line before any frame was read means no usable data was found at all."""
     text = (
         "\n"
         "WATER27, (H2O)3\n"
@@ -512,6 +553,51 @@ def test_invalid4_xyz_negative_natoms() -> None:
         read.xyz.read_xyz_fileobj(io.StringIO(text))
 
 
+def test_invalid_xyz_zero_atoms() -> None:
+    """An XYZ frame declaring zero atoms raises ``FormatErrorXYZ``."""
+    with pytest.raises(FormatErrorXYZ, match="positive"):
+        read.xyz.read_xyz_fileobj(io.StringIO("0\nempty\n"))
+
+
+def test_write_xyz_rejects_empty_and_all_padded_frames(
+    tmp_path: Path,
+) -> None:
+    """Writing a 0-atom structure or an all-padded batch frame raises
+    ``StructureError`` without creating a file."""
+    out = tmp_path / "empty.xyz"
+    empty = Structure(
+        numbers=torch.empty(0, dtype=torch.long),
+        positions=torch.empty(0, 3, dtype=torch.double),
+    )
+    with pytest.raises(StructureError, match="empty"):
+        write.write_xyz(out, empty)
+    assert not out.exists()
+
+    all_padded_frame = Structure(
+        numbers=torch.tensor([[8, 1, 1], [0, 0, 0]], dtype=torch.long),
+        positions=torch.zeros(2, 3, 3, dtype=torch.double),
+    )
+    with pytest.raises(StructureError, match="all-padded"):
+        write.write_xyz(out, all_padded_frame)
+    assert not out.exists()
+
+
+def test_write_xyz_zero_frame_batch_truncates_stale_file(
+    tmp_path: Path,
+) -> None:
+    """Writing a 0-frame batched structure with ``overwrite=True`` truncates
+    any stale contents on disk."""
+    out = tmp_path / "empty_batch.xyz"
+    out.write_text("stale\n", encoding="utf-8")
+
+    empty_batch = Structure(
+        numbers=torch.empty((0, 3), dtype=torch.long),
+        positions=torch.empty((0, 3, 3), dtype=torch.double),
+    )
+    write.write_xyz(out, empty_batch, overwrite=True)
+    assert out.read_text(encoding="utf-8") == ""
+
+
 def test_invalid5_xyz_unknown_symbol() -> None:
     """mctc-lib's ``test_invalid5_xyz``: element symbols corrupted with a
     ``****`` prefix that cannot be mapped to an atomic number."""
@@ -538,10 +624,7 @@ def test_invalid6_xyz_reversed_columns() -> None:
         "2.0242676    1.0811246    0.4301417      H\n"
     )
 
-    # Not wrapped in `FormatErrorXYZ`: this fails inside `numpy.loadtxt`
-    # trying to parse "O"/"H" as the first column's float, since the first
-    # four columns are always assumed to be `symbol x y z`.
-    with pytest.raises(ValueError):
+    with pytest.raises(FormatErrorXYZ):
         read.xyz.read_xyz_fileobj(io.StringIO(text))
 
 
@@ -592,17 +675,21 @@ def test_valid6_extxyz_forces_column_before_species() -> None:
     lattice, periodic = structure.lattice, structure.periodic
     assert lattice is not None and periodic is not None
 
-    ref_lattice = torch.diag(torch.tensor([5.0, 6.0, 7.0])) * length.AA2AU
+    ref_lattice = (
+        torch.diag(torch.tensor([5.0, 6.0, 7.0], dtype=torch.double))
+        * length.AA2AU
+    )
     ref_positions = (
-        torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]) * length.AA2AU
+        torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.double)
+        * length.AA2AU
     )
 
     assert numbers.shape == (2,)
     assert (numbers == torch.tensor([1, 8])).all()
     assert periodic.dtype == torch.bool
     assert (periodic == torch.tensor([True, False, True])).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_valid7_extxyz_z_column_bracket_pbc_all_false() -> None:
@@ -622,11 +709,12 @@ def test_valid7_extxyz_z_column_bracket_pbc_all_false() -> None:
     numbers, positions = structure.numbers, structure.positions
 
     ref_positions = (
-        torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]) * length.AA2AU
+        torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.double)
+        * length.AA2AU
     )
     assert numbers.shape == (2,)
     assert (numbers == torch.tensor([1, 8])).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_invalid1_extxyz_bad_lattice_value_count() -> None:
@@ -825,8 +913,11 @@ def test_extxyz_lattice_three_values_is_diagonal() -> None:
     assert (numbers == torch.tensor([1])).all()
     assert positions.shape == (1, 3)
     assert periodic is not None and periodic.all()
-    ref_lattice = torch.diag(torch.tensor([1.0, 2.0, 3.0])) * length.AA2AU
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
+    ref_lattice = (
+        torch.diag(torch.tensor([1.0, 2.0, 3.0], dtype=torch.double))
+        * length.AA2AU
+    )
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
 
 
 def test_invalid_extxyz_pbc_invalid_token() -> None:

@@ -27,34 +27,29 @@ import argparse
 
 import torch
 
-from ..ncoord import (
-    cn_d3,
-    cn_d4,
-    cn_eeq,
-    cn_eeqbc2025,
-    cn_eeqbc_gxtb,
-    cn_gfn2,
-)
+from ..ncoord import PRESETS
 from ..ncoord.common import CNModel
 
-__all__ = ["CN_MODELS", "DTYPES", "build_parser"]
+__all__ = ["CN_MODELS", "DTYPES", "build_parser", "positive_int"]
 
 CN_MODELS: dict[str, CNModel] = {
-    "d3": cn_d3,
-    "d4": cn_d4,
-    "eeq": cn_eeq,
-    "eeqbc2025": cn_eeqbc2025,
-    "eeqbc_gxtb": cn_eeqbc_gxtb,
-    "gfn2": cn_gfn2,
+    name.removeprefix("cn_"): model
+    for name, model in PRESETS.items()
+    if not name.endswith("_en")
 }
-"""Available ``--cn`` choices, keyed by the name used on the command line."""
+"""
+Available ``--cn`` choices, derived from :data:`tad_mctc.ncoord.PRESETS`
+(omitting auxiliary ``*_en`` difference models).
+"""
 
 DTYPES: dict[str, torch.dtype] = {
     "float32": torch.float32,
     "float64": torch.float64,
 }
-"""Available ``--dtype`` choices, keyed by the name used on the command
-line."""
+"""
+Available ``--dtype`` choices, keyed by the name used on the command
+line.
+"""
 
 _EPILOG = """\
 The native CPU neighbour search is opt-in: TAD_MCTC_NATIVE=1 compiles it
@@ -67,10 +62,28 @@ extension" section of the output lists the flags of the build in use.
 """
 
 
-def _positive_int(value: str) -> int:
-    """An ``argparse`` type for a count that must be at least one, so a
-    bad value is reported as a usage error instead of a traceback from
-    wherever it is first used."""
+def positive_int(value: str) -> int:
+    """
+    An ``argparse`` type for a count that must be at least one.
+
+    A bad value is thereby reported as a usage error instead of a traceback from
+    wherever it is first used.
+
+    Parameters
+    ----------
+    value : str
+        Text of the command line argument.
+
+    Returns
+    -------
+    int
+        The parsed count.
+
+    Raises
+    ------
+    argparse.ArgumentTypeError
+        The text is not an integer, or the integer is smaller than one.
+    """
     try:
         number = int(value)
     except ValueError as e:
@@ -81,7 +94,14 @@ def _positive_int(value: str) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """The parser of the ``tad_mctc`` command line."""
+    """
+    The parser of the ``tad_mctc`` command line.
+
+    Returns
+    -------
+    argparse.ArgumentParser
+        The parser, with all options registered.
+    """
     parser = argparse.ArgumentParser(
         prog="tad_mctc",
         description="Calculate the coordination number of a structure.",
@@ -190,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--omp",
-        type=_positive_int,
+        type=positive_int,
         default=None,
         metavar="N",
         help=(

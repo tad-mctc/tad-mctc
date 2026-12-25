@@ -21,6 +21,36 @@ I/O: Write
 This module contains functions for writing files.
 """
 
-from .turbomole import *
-from .writer import *
-from .xyz import *
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from ..._lazy import lazy_exports
+
+if TYPE_CHECKING:
+    from . import topath, turbomole, writer, xyz
+    from .turbomole import write_turbomole
+    from .writer import write, write_to_fileobj
+    from .xyz import write_xyz
+
+_EXPORTS: dict[str, tuple[str, ...]] = {
+    ".turbomole": ("write_turbomole",),
+    ".writer": (
+        "write",
+        "write_to_fileobj",
+    ),
+    ".xyz": ("write_xyz",),
+}
+
+__all__ = sorted(name for names in _EXPORTS.values() for name in names)
+
+__getattr__, __dir__ = lazy_exports(
+    globals(),
+    submodules=(
+        "topath",
+        "turbomole",
+        "writer",
+        "xyz",
+    ),
+    attributes=_EXPORTS,
+)

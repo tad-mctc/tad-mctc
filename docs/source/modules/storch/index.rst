@@ -9,4 +9,3 @@
    implicit
    linalg
    linsolve
-   utils
