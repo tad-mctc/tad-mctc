@@ -38,7 +38,7 @@ from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
 from ..conftest import DEVICE
-from ..utils import compile_fullgraph, jacfwd, jacrev
+from ..utils import compile_fullgraph, jacfwd, jacrev, nest_jac
 
 DD: dict[str, Any] = {"dtype": torch.double, "device": DEVICE}
 
@@ -499,6 +499,145 @@ def test_compile_differentiable_forward_and_variadic() -> None:
         compile_fullgraph(cube_a_sum, backend="aot_eager")(xl), xl
     )
     torch.testing.assert_close(gx, 3.0 * x**2 + a)
+
+
+class _Reciprocal(CustomFunction):
+    """``1 / x`` with a detached forward and a series for compiled code."""
+
+    compile_name = "reciprocal"
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(x: Tensor) -> Tensor:
+        return 1.0 / x.detach()
+
+    @staticmethod
+    def setup_context(
+        ctx: Any, inputs: tuple[Any, ...], output: Tensor
+    ) -> None:
+        del inputs
+        CustomFunction.save(ctx, output)
+
+    @staticmethod
+    def backward(ctx: Any, grad: Tensor) -> Tensor:
+        (y,) = CustomFunction.saved(ctx)
+        return -grad * y**2
+
+    @staticmethod
+    def jvp(ctx: Any, x_dot: Tensor) -> Tensor:
+        (y,) = CustomFunction.saved(ctx)
+        return -x_dot * y**2
+
+    @staticmethod
+    def series(order: int, x: Tensor) -> Tensor:
+        """Neumann series around the current value."""
+        y = 1.0 / x.detach()
+        out = y
+        for _ in range(order):
+            out = y - y * (x - x.detach()) * out
+        return out
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("modes", ["", "r", "f", "rr", "rf", "rrr", "rrrr"])
+def test_compile_series_to_any_order(modes: str) -> None:
+    """The series replaces the rules of the Function in compiled transforms."""
+
+    def energy(x: Tensor) -> Tensor:
+        return (_Reciprocal.apply(x[[0, 1, 0]]) * x[[1, 2, 2]]).sum()
+
+    def reference(x: Tensor) -> Tensor:
+        return (x[[1, 2, 2]] / x[[0, 1, 0]]).sum()
+
+    x = torch.tensor([1.2, -0.8, 0.3], **DD)
+    ref = nest_jac(reference, modes)(x)
+    torch.testing.assert_close(nest_jac(energy, modes)(x), ref)
+    torch.testing.assert_close(
+        compile_fullgraph(nest_jac(energy, modes))(x), ref
+    )
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_compile_series_backward() -> None:
+    """Plain autograd through a compiled value and a compiled gradient, by the
+    input and by a variable that only enters the cotangent."""
+
+    def gradient(s: Tensor, x: Tensor) -> Tensor:
+        return jacrev(lambda y: s * _Reciprocal.apply(y))(x)
+
+    x = torch.tensor(1.2, **DD, requires_grad=True)
+    s = torch.tensor(0.7, **DD, requires_grad=True)
+
+    value = compile_fullgraph(_Reciprocal.apply)(x)
+    torch.testing.assert_close(torch.autograd.grad(value, x)[0], -(x**-2))
+
+    out = compile_fullgraph(gradient)(s, x)
+    ds, dx = torch.autograd.grad(out, (s, x))
+    torch.testing.assert_close(ds, -(x**-2))
+    torch.testing.assert_close(dx, 2.0 * s * x**-3)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("nested", [False, True])
+def test_compile_series_with_dual_numbers(nested: bool) -> None:
+    """A level of ``torch.autograd.forward_ad`` counts as a derivative."""
+
+    def slope(x: Tensor) -> Tensor:
+        with forward_ad.dual_level():
+            dual = forward_ad.make_dual(x, torch.ones_like(x))
+            return forward_ad.unpack_dual(_Reciprocal.apply(dual)).tangent
+
+    x = torch.tensor(1.2, **DD)
+    ref = 2.0 * x**-3 if nested else -(x**-2)
+    fn = grad(slope) if nested else slope
+    torch.testing.assert_close(fn(x), ref)
+    torch.testing.assert_close(compile_fullgraph(fn)(x), ref)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_compiled_gradient_with_dual_numbers() -> None:
+    """The level can also be opened around compiled code, which was already
+    traced without it."""
+    x = torch.tensor(1.2, **DD)
+    gradient = compile_fullgraph(grad(_Reciprocal.apply))
+    torch.testing.assert_close(gradient(x), -(x**-2))
+
+    with forward_ad.dual_level():
+        dual = forward_ad.make_dual(x, torch.ones_like(x))
+        out = forward_ad.unpack_dual(gradient(dual))
+    torch.testing.assert_close(out.primal, -(x**-2))
+    torch.testing.assert_close(out.tangent, 2.0 * x**-3)
+
+    torch.testing.assert_close(gradient(x), -(x**-2))
+
+
+@requires_compile
+@pytest.mark.skipif(
+    __tversion__ < (2, 11, 0), reason="Dynamo cannot trace `autograd.grad`"
+)
+@pytest.mark.usefixtures("reset_dynamo")
+def test_compile_series_with_traced_autograd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calls of ``torch.autograd.grad`` inside of compiled code are not visible
+    while tracing, but exact through third order."""
+    config = torch._dynamo.config  # pylint: disable=protected-access
+    monkeypatch.setattr(config, "trace_autograd_ops", True)
+
+    def third(x: Tensor) -> Tensor:
+        y = _Reciprocal.apply(x)
+        (y,) = torch.autograd.grad(y, x, create_graph=True)
+        (y,) = torch.autograd.grad(y, x, create_graph=True)
+        return torch.autograd.grad(y, x)[0]
+
+    x = torch.tensor(1.2, **DD, requires_grad=True)
+    ref = -6.0 * x.detach() ** -4
+    torch.testing.assert_close(third(x), ref)
+    torch.testing.assert_close(compile_fullgraph(third)(x), ref)
 
 
 def test_vmap_over_custom_function() -> None:

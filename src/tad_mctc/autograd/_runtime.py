@@ -435,8 +435,17 @@ class TracedDerivatives(NamedTuple):
     cotangents may.
     """
 
+    order: int
+    """
+    Highest order of a derivative by the inputs: ``nested`` and the
+    forward-mode layers.
+    """
+
     layers: tuple[str, ...]
-    """Kinds of the active ``torch.func`` layers, outermost first."""
+    """
+    Kinds of the active ``torch.func`` layers, outermost first. An open level of
+    ``torch.autograd.forward_ad`` is reported as the outermost ``"Jvp"``.
+    """
 
     autograd_ops: bool
     """Whether compiled code can itself call ``torch.autograd.grad``."""
@@ -457,18 +466,29 @@ def traced_derivatives(*tensors: Tensor) -> TracedDerivatives:
         The derivatives by ``tensors`` and the transforms around the call.
     """
     layers = _traced_layers()
+
+    # Forward-mode layers open a level of `forward_ad`, too. The position of any
+    # other level among the layers is unknown. Dynamo only recompiles for another
+    # level if it traces this check, so it cannot be a part of the constant above.
+    if has_eager_forward_ad() and "Jvp" not in [kind for kind, *_ in layers]:
+        layers = (("Jvp", 0, True), *layers)
+
     # Dynamo does not report that a differentiated input is tracked if it is
     # passed on as it is, but only for tensors computed from it.
     tensors = tuple(x.view_as(x) for x in tensors)
     recording = torch.is_grad_enabled()
     tracked = False
     nested = 0
+    tangents = 0
 
     # pylint: disable=protected-access
     for kind, level, enabled_outside in reversed(layers):
         if kind == "Vmap":
             tensors = tuple(_ft._unwrap_batched(x, level)[0] for x in tensors)
             continue
+
+        if kind == "Jvp":
+            tangents += 1
 
         if kind == "Grad" and recording:
             nested += 1
@@ -483,7 +503,11 @@ def traced_derivatives(*tensors: Tensor) -> TracedDerivatives:
         tracked = True
 
     return TracedDerivatives(
-        tracked, nested, tuple(kind for kind, *_ in layers), _traces_autograd()
+        tracked,
+        nested,
+        nested + tangents,
+        tuple(kind for kind, *_ in layers),
+        _traces_autograd(),
     )
 
 

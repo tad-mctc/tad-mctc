@@ -31,9 +31,9 @@ PyTorch 2.7–2.14 require several workarounds around ``torch.autograd.Function`
   execution.
 - Under ``torch.compile``, Dynamo inlines ``forward`` during forward-mode AD
   and ignores ``jvp``. For Functions whose ``forward`` does not express their
-  true derivatives (``differentiable_forward = False``, the default),
-  :meth:`CustomFunction.apply` rejects compiled forward mode via
-  :func:`reject_forward_mode` and aliases differentiable tensor inputs with
+  true derivatives (``differentiable_forward = False``, the default) and that
+  have no ``series``, :meth:`CustomFunction.apply` rejects compiled forward mode
+  via :func:`reject_forward_mode` and aliases differentiable tensor inputs with
   ``.view_as(...)`` so compiled ``jacrev`` preserves gradients for inputs
   unused by ``forward``.
 - Under ``torch.compile``, the ``backward`` of a Function sees its saved
@@ -41,9 +41,9 @@ PyTorch 2.7–2.14 require several workarounds around ``torch.autograd.Function`
   and is ignored under ``vmap``. Nested derivatives and derivatives of a
   ``vmap`` are therefore silently wrong (PyTorch 2.11 to 2.14; earlier
   versions mostly raise). :meth:`CustomFunction.apply` traces a differentiable
-  ``forward`` itself inside transforms, and rejects these derivatives of the
-  others via :func:`reject_nested_derivatives`, which lists what it cannot
-  see.
+  ``forward`` itself inside transforms, or a ``series`` with the same
+  derivatives, and rejects these derivatives of the others via
+  :func:`reject_nested_derivatives`, which lists what it cannot see.
 - Without gradients, Dynamo prepends a :class:`~torch.autograd.function.FunctionCtx`
   as ``args[0]`` to a ``forward`` whose signature uses ``*args`` or default
   parameter values. :class:`CustomFunction` strips that leading context
@@ -83,6 +83,12 @@ _T = TypeVar("_T")
 
 _TENSOR = object()
 """Placeholder for a tensor leaf saved by :meth:`CustomFunction.save`."""
+
+_AUTOGRAD_OPS_ORDER = 3
+"""
+Order of the derivatives assumed for calls of ``torch.autograd.grad`` inside
+of compiled code, which are not visible while tracing.
+"""
 
 
 def _noop_setup_context(  # pylint: disable=unused-argument
@@ -190,6 +196,17 @@ class CustomFunction:
     function (its memory is that of the custom rule).
     """
 
+    series: ClassVar[Callable[..., Any] | None] = None
+    """
+    Optional ``series(order, *args)`` for a ``forward`` that does not express
+    the derivatives: plain differentiable PyTorch with the value of ``forward``
+    and its exact derivatives up to the total order ``order``, usually a
+    perturbation series. Compiled transforms differentiate it, with the number
+    of enclosing derivatives as ``order``, instead of raising. Calls of
+    ``torch.autograd.grad`` in compiled code (with the Dynamo option
+    ``trace_autograd_ops``) are not visible: they are exact through third order.
+    """
+
     generate_vmap_rule: ClassVar[bool] = False
     """Let PyTorch generate the ``vmap`` rule (as ``torch.autograd.Function``)."""
 
@@ -232,8 +249,8 @@ class CustomFunction:
         ------
         NotImplementedError
             The class does not define ``forward``, or a compiled call without
-            :attr:`differentiable_forward` is differentiated in forward mode,
-            more than once, or under ``vmap``.
+            :attr:`differentiable_forward` and :attr:`series` is differentiated
+            in forward mode, more than once, or under ``vmap``.
         """
         if not hasattr(cls, "_full"):
             raise NotImplementedError(
@@ -242,13 +259,23 @@ class CustomFunction:
         if not is_compiling():
             return cls._full.apply(*args)
 
-        if cls.differentiable_forward:
-            # The custom rule only for the backward pass of compiled code. A
-            # value also traces `forward`: transforms may reuse its graph.
+        if cls.differentiable_forward or cls.series is not None:
+            # The custom rule only for the backward pass of compiled code, not
+            # for transforms inside of it.
             traced = traced_derivatives(*filter(is_differentiable, args))
-            if traced.layers or traced.autograd_ops or not traced.tracked:
+            transformed = traced.layers or traced.autograd_ops
+
+            # A value also traces `forward`: transforms may reuse its graph.
+            if cls.differentiable_forward and (
+                transformed or not traced.tracked
+            ):
                 return cls.forward(*args)
-        else:
+
+            if cls.series is not None and transformed:
+                unseen = _AUTOGRAD_OPS_ORDER if traced.autograd_ops else 0
+                return cls.series(traced.order + unseen, *args)
+
+        if not cls.differentiable_forward:
             name = cls.compile_name or cls.__name__
             reject_forward_mode(name, *args)
             reject_nested_derivatives(name, *args)
@@ -444,7 +471,8 @@ def reject_nested_derivatives(name: str, *values: Any) -> None:
     - a second derivative of an already compiled function with the debugging
       backend ``"eager"`` (AOTAutograd backends raise);
     - ``torch.autograd.grad(..., create_graph=True)`` inside of compiled code
-      with the Dynamo option ``trace_autograd_ops``.
+      with the Dynamo option ``trace_autograd_ops`` (see
+      :attr:`CustomFunction.series` for Functions that provide one).
 
     Parameters
     ----------
