@@ -34,12 +34,13 @@ from tad_mctc.storch.linsolve import dense_solve
 from tad_mctc.storch.linsolve.dense import (
     Method,
     _DenseSolve,
-    _lu_factor_each,
+    _lu_factor_op,
 )
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
 from ..conftest import DEVICE
+from ..utils import NATIVE_BACKEND
 
 DD = {"dtype": torch.double, "device": DEVICE}
 
@@ -165,7 +166,7 @@ def test_lu_operator(batch: tuple[int, ...]) -> None:
     memory layout of the factors."""
     a0, _, _ = _system(n=5)
     a = a0[0].expand(*batch, 5, 5).mT
-    results = torch.library.opcheck(_lu_factor_each, (a, True))
+    results = torch.library.opcheck(_lu_factor_op, (a, True))
     assert set(results.values()) == {"SUCCESS"}
 
 
@@ -230,8 +231,8 @@ def test_hessian_vector_parameter(lead: bool, outer) -> None:
     )
 
 
-def _compile(f):
-    return torch.compile(f, fullgraph=True, backend="aot_eager")
+def _compile(f, backend: str = "aot_eager"):
+    return torch.compile(f, fullgraph=True, backend=backend)
 
 
 @requires_compile
@@ -295,6 +296,26 @@ def test_compile_vmap(method: Method, modes: str) -> None:
     ref = vmap(_nest(_f(_inv, False), modes), in_dims=(None, 0, 0, 0))
     torch.testing.assert_close(
         _compile(mapped)(t, a0, c, m), ref(t, a0, c, m), atol=0, rtol=1e-10
+    )
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_native_vmap() -> None:
+    """
+    With a single tangent, native code solves with the factors of the right
+    system, although it chooses the memory layout of intermediate results.
+    """
+    a0, c, m = _system(n=3)
+    t = torch.tensor(0.1, **DD)
+
+    mapped = vmap(jacfwd(_f(dense_solve, False)), in_dims=(None, 0, 0, 0))
+    ref = vmap(jacfwd(_f(_inv, False)), in_dims=(None, 0, 0, 0))
+    torch.testing.assert_close(
+        _compile(mapped, NATIVE_BACKEND)(t, a0, c, m),
+        ref(t, a0, c, m),
+        atol=0,
+        rtol=1e-10,
     )
 
 

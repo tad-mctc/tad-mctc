@@ -162,8 +162,8 @@ compiled `jacrev`, whose derivatives Dynamo itself traces."""
 NATIVE_BACKEND = get_compile_backend()
 """The backend that generates native code, if possible here (see
 :func:`tad_mctc.tools.compile.get_compile_backend`). One small test per kind of
-kernel uses it: the dense and the sparse pair sum, and the exact ladder of the
-Ewald parameter."""
+kernel uses it: the dense and the sparse pair sum, a mapped LU solve, and the
+exact ladder of the Ewald parameter."""
 
 
 def compile_fullgraph(

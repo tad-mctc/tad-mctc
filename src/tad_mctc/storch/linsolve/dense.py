@@ -56,6 +56,7 @@ from typing import Any, Literal
 import torch
 
 from ...autograd._function import CustomFunction, vmap_to_front
+from ...tools.compile import is_compiling
 from ...typing import Tensor
 from ._common import require_real
 
@@ -68,6 +69,11 @@ Method = Literal["lu", "cholesky"]
 
 _MAX_BATCHED_LU = 128
 """Largest matrices of which the CPU factorizes a batch at once."""
+
+
+def _is_large(a: Tensor) -> bool:
+    """Whether the CPU cannot factorize a batch of these matrices at once."""
+    return a.device.type == "cpu" and a.shape[-1] > _MAX_BATCHED_LU
 
 
 def _lu_factor_batch(a: Tensor, check_errors: bool) -> tuple[Tensor, Tensor]:
@@ -86,9 +92,10 @@ def _lu_factor_batch(a: Tensor, check_errors: bool) -> tuple[Tensor, Tensor]:
     mutates_args=(),
     schema="(Tensor a, bool check_errors) -> (Tensor, Tensor)",
 )
-def _lu_factor_each(a: Tensor, check_errors: bool) -> tuple[Tensor, Tensor]:
+def _lu_factor_op(a: Tensor, check_errors: bool) -> tuple[Tensor, Tensor]:
     """
-    LU factors and pivots of ``(..., n, n)``, one matrix at a time.
+    Row-major LU factors and pivots of ``(..., n, n)``, for large matrices on
+    the CPU one matrix at a time.
 
     With several threads, the CPU returns wrong pivots or hangs for a batch of
     matrices with 150 or more rows (pytorch/pytorch#142815, PyTorch 2.7 to
@@ -96,7 +103,7 @@ def _lu_factor_each(a: Tensor, check_errors: bool) -> tuple[Tensor, Tensor]:
     belongs to the batch, too.
     """
     batch = a.shape[:-2]
-    if math.prod(batch) < 2:
+    if math.prod(batch) < 2 or not _is_large(a):
         factor, pivots = _lu_factor_batch(a, check_errors)
     else:
         single = [
@@ -110,24 +117,26 @@ def _lu_factor_each(a: Tensor, check_errors: bool) -> tuple[Tensor, Tensor]:
     return factor.contiguous(), pivots
 
 
-@_lu_factor_each.register_fake
+@_lu_factor_op.register_fake
 def _(a: Tensor, check_errors: bool) -> tuple[Tensor, Tensor]:
     del check_errors
     return a.new_empty(a.shape), a.new_empty(a.shape[:-1], dtype=torch.int32)
 
 
-@_lu_factor_each.register_vmap
+@_lu_factor_op.register_vmap
 def _(
     info: Any, in_dims: tuple[int, None], a: Tensor, check_errors: bool
 ) -> tuple[tuple[Tensor, Tensor], tuple[int, int]]:
     del info
-    return _lu_factor_each(a.movedim(in_dims[0], 0), check_errors), (0, 0)
+    return _lu_factor_op(a.movedim(in_dims[0], 0), check_errors), (0, 0)
 
 
 def _lu_factor(a: Tensor, check_errors: bool) -> tuple[Tensor, Tensor]:
     """LU factors and pivots of ``(..., n, n)``."""
-    if a.device.type == "cpu" and a.shape[-1] > _MAX_BATCHED_LU:
-        return _lu_factor_each(a, check_errors)
+    # Native code would keep the column-major factors of PyTorch (see `_solve`),
+    # but not change the memory layout of those from the operator.
+    if is_compiling() or _is_large(a):
+        return _lu_factor_op(a, check_errors)
     return _lu_factor_batch(a, check_errors)
 
 
@@ -143,8 +152,9 @@ def _cholesky(a: Tensor, check_errors: bool) -> Tensor:
 def _solve(
     factor: Tensor, pivots: Tensor | None, b: Tensor, transpose: bool
 ) -> Tensor:
-    # The factors must be contiguous: `lu_solve` is wrong for factors with a
-    # non-standard stride on a size-1 batch dimension, which `vmap` produces
+    # LU factors must be row-major, so that `lu_solve` copies them. Otherwise,
+    # it finds the matrices of a batch by the stride of the last batch dimension,
+    # which is not the size of a matrix if `vmap` adds a dimension of size 1
     # (PyTorch 2.7-2.14).
     factor = factor.contiguous()
     if pivots is None:
