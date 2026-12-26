@@ -30,6 +30,7 @@ import pytest
 import torch
 from torch.func import grad, vmap
 
+from tad_mctc.autograd import native
 from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.ncoord import cn_d3
 from tad_mctc.ncoord.common import sum_over_neighborlist as ncoord_sum
@@ -38,7 +39,6 @@ from tad_mctc.neighbor import (
     PairGeometry,
     TileTriangles,
     Triangles,
-    _index,
     add_rows,
     build_neighborlist,
     gather_rows,
@@ -591,7 +591,7 @@ def test_traces_beyond_gradient_outside() -> None:
 def test_native_derivatives_of_rows(order: str) -> None:
     """Derivatives through lookups and sums of rows are right in native code, in
     which those of `index_select`, `table[index]` and `index_add` are not."""
-    if order != "third" and _index._NATIVE_CODE_BUGS:
+    if order != "third" and native._NATIVE_CODE_BUGS:
         pytest.skip("Forward mode can crash native code before PyTorch 2.14.")
 
     index_in = torch.tensor([3, 0, 1, 3, 2, 3], device=DEVICE)
@@ -682,8 +682,8 @@ def test_native_check(
     """Lists of all kinds and the sums over them refuse native code for several
     systems and in forward mode before PyTorch 2.14, but not for one system and
     its gradient."""
-    monkeypatch.setattr(_index, "_NATIVE_CODE_BUGS", True)
-    monkeypatch.setattr(_index, "compiles_natively", _always_true)
+    monkeypatch.setattr(native, "_NATIVE_CODE_BUGS", True)
+    monkeypatch.setattr(native, "compiles_natively", _always_true)
 
     dd: DD = {"device": torch.device("cpu"), "dtype": torch.double}
     single = load_structure("mb16_43", "SiH4", dd)
@@ -726,7 +726,7 @@ def test_native_batch() -> None:
     pairs = build_neighborlist(batch, 40.0)
     gradient = jacrev(partial(_energy_of_batch, structure=batch, pairs=pairs))
 
-    if _index._NATIVE_CODE_BUGS and batch.positions.device.type == "cpu":
+    if native._NATIVE_CODE_BUGS and batch.positions.device.type == "cpu":
         with pytest.raises(Exception, match="Before PyTorch 2.14"):
             run_compiled_or_skip(
                 gradient, batch.positions, backend=NATIVE_BACKEND

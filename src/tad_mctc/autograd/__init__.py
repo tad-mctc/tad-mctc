@@ -24,6 +24,7 @@ includes:
 - unwrapping of function-transformed tensors
 - functions with a known, differentiable gradient (``attach_gradient``)
 - forward-mode rules that nest (``nested_jvp``)
+- refusal of native code that PyTorch generates wrongly (``reject_native_code``)
 
 For Jacobians, Hessians and vectorization, use PyTorch's own function
 transforms in ``torch.func`` directly, e.g. ``jacrev(jacrev(f))`` for a
@@ -40,5 +41,6 @@ from ._function import (
 from .attach import *
 from .checks import *
 from .gradcheck import *
+from .native import *
 from .nested import *
 from .unwrap import *

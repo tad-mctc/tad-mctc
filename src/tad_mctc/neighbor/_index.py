@@ -44,13 +44,9 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import torch
 
-from .._version import __tversion__
-from ..autograd._runtime import (
-    compiles_natively,
-    raise_while_tracing,
-    traced_derivatives,
-)
+from ..autograd._runtime import traced_derivatives
 from ..autograd.checks import is_active_transform
+from ..autograd.native import is_unreliable_native_code, reject_native_code
 from ..autograd.unwrap import outside_transforms
 from ..batch import real_atoms
 from ..convert.pytorch import normalize_device
@@ -125,19 +121,6 @@ SHIFT_DTYPE = torch.int16
 # zero-stride single-row shift view).
 MOLECULAR_BYTES_PER_SLOT = 2 * IDX_DTYPE.itemsize + torch.bool.itemsize
 PERIODIC_BYTES_PER_SLOT = MOLECULAR_BYTES_PER_SLOT + 3 * SHIFT_DTYPE.itemsize
-
-# Before PyTorch 2.14, native code (the default backend of `torch.compile`) has
-# two bugs that no choice of operations avoids:
-#
-# - On the CPU, it can read the sums of a batch or of `vmap` before all pairs were
-#   added. If a loop over the flat sums of all systems is merged with a loop over
-#   systems and atoms (a value per atom times one per system), it forgets that the
-#   merged loop has to wait for the sums. One system has no such loops.
-# - In forward mode, sums over pairs start from a zero tensor without memory in
-#   place of a missing tangent. PyTorch replaces it by true zeros while tracing,
-#   except if another tensor of the same shape was expanded before. Then, native
-#   code crashes.
-_NATIVE_CODE_BUGS = __tversion__ < "2.14.0"
 
 # Relative slack, in units of the machine epsilon of the positions' dtype,
 # on a squared distance threshold. Different distance kernels (the `baddbmm`
@@ -537,7 +520,7 @@ def check_native_code(
 ) -> None:
     """
     Raise if native code for sums over an index can crash or be wrong (see
-    :data:`_NATIVE_CODE_BUGS`).
+    :mod:`tad_mctc.autograd.native`), which no choice of operations avoids.
 
     Parameters
     ----------
@@ -552,19 +535,15 @@ def check_native_code(
         The default backend of ``torch.compile`` before PyTorch 2.14 with a
         forward-mode derivative or, on the CPU, with a batch or ``vmap``.
     """
-    if not (_NATIVE_CODE_BUGS and compiles_natively()):
+    if not is_unreliable_native_code():
         return
 
-    layers = traced_derivatives().layers
-    several = "Vmap" in layers or math.prod(atoms_shape[:-1]) > 1
-    if "Jvp" in layers or (several and device.type == "cpu"):
-        raise_while_tracing(
-            "Before PyTorch 2.14, the default backend of `torch.compile` can "
-            "crash or return wrong results if a neighbour list is used with a "
-            "batch, `vmap` or forward-mode derivatives (`jvp`, `jacfwd`, "
-            "`hessian`). Compile one system with `grad` and `jacrev`, or use "
-            '`backend="aot_eager"` or a later version.'
-        )
+    reject_native_code("sums over a neighbour list", only_forward_mode=True)
+
+    # One system has no loop over systems and atoms to merge the sums with.
+    mapped = "Vmap" in traced_derivatives().layers
+    if device.type == "cpu" and (mapped or math.prod(atoms_shape[:-1]) > 1):
+        reject_native_code("sums over a neighbour list in a batch or `vmap`")
 
 
 def check_snapshot_compatible(
