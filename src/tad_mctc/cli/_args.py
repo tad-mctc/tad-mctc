@@ -169,8 +169,9 @@ def build_parser() -> argparse.ArgumentParser:
             "'torch.compile(fullgraph=True)'. The first call traces and "
             "compiles, and is timed as its own step; the compiled "
             "function is then called again for the reported result and "
-            "its time. Requires '--mode graph'. Compiling needs a C++ "
-            "compiler on the CPU (the one named by CXX)."
+            "its time. Requires '--mode graph'. Native code needs PyTorch "
+            "2.14, a C++ compiler on the PATH and the headers of Python; "
+            "otherwise, the traced operations run one by one."
         ),
     )
     parser.add_argument(

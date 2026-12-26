@@ -34,7 +34,12 @@ from tad_mctc.data.structures import get_structure
 from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.neighbor import pairs as neighbor_pairs
 from tad_mctc.tools.compile import compile_fullgraph as _compile_fullgraph
-from tad_mctc.tools.compile import get_compile_backend, is_compile_supported
+from tad_mctc.tools.compile import (
+    get_compile_backend,
+    has_cxx_compiler,
+    has_python_headers,
+    is_compile_supported,
+)
 from tad_mctc.tools.testing import COMPILE_UNSUPPORTED_REASON
 from tad_mctc.typing import DD, Tensor
 
@@ -43,6 +48,7 @@ __all__ = [
     "_symrng",
     "COMPILE_BACKEND",
     "NATIVE_BACKEND",
+    "RELIABLE_BACKEND",
     "TRACE_BACKEND",
     "assert_compiled_matches_eager",
     "compile_fullgraph",
@@ -159,11 +165,19 @@ TRACE_BACKEND = "eager"
 time. Used where another test already takes a similar graph further, and for a
 compiled `jacrev`, whose derivatives Dynamo itself traces."""
 
-NATIVE_BACKEND = get_compile_backend()
-"""The backend that generates native code, if possible here (see
-:func:`tad_mctc.tools.compile.get_compile_backend`). One small test per kind of
-kernel uses it: the dense and the sparse pair sum, lookups and sums of rows, a
-mapped LU solve, and the exact ladder of the Ewald parameter."""
+NATIVE_BACKEND = (
+    "inductor"
+    if has_cxx_compiler() and has_python_headers()
+    else COMPILE_BACKEND
+)
+"""The backend that generates native code, if possible here. One small test per
+kind of kernel uses it or :data:`RELIABLE_BACKEND`: the dense and the sparse pair
+sum, lookups and sums of rows, a mapped LU solve, and the exact ladder of the
+Ewald parameter."""
+
+RELIABLE_BACKEND = get_compile_backend()
+""":data:`NATIVE_BACKEND` from PyTorch 2.14 on. Before, functions with sums over
+pairs of atoms refuse it (see :mod:`tad_mctc.autograd.native`)."""
 
 
 def compile_fullgraph(

@@ -19,33 +19,36 @@ Autograd Utility: Native Code
 =============================
 
 The default backend of ``torch.compile`` generates native code. Before PyTorch
-2.14, this code can crash or silently return wrong results, mostly for
-derivatives beyond a gradient:
+2.14, this code can crash or silently return wrong results, even for energies
+and gradients. The errors come from sums and lookups by an index, such as
+``index_add``, ``scatter_add`` and ``x[index]``:
 
-- On the CPU, it can read the sums of a batch or of ``vmap``, which also maps
-  over the rows of a Jacobian, before all terms were added. If a loop over the
-  flat sums is merged with a loop over the systems and their atoms (a value per
-  atom times one per system), it forgets that the merged loop has to wait for
-  the sums.
-- In forward mode, lookups by an index (``x[index]``) have wrong derivatives if
-  they were differentiated in reverse mode before, as in ``hessian``.
-- In forward mode, a missing tangent is a zero tensor without memory. PyTorch
-  replaces it by true zeros while tracing, except if another tensor of the same
-  shape was expanded before. Then, native code crashes.
+- On the CPU, a loop can read a sum before all terms were added. PyTorch loses
+  track of their order if it merges a loop over the flat sums with one over
+  their rows and columns.
+- Sums that start from zeros without memory of their own add up the wrong rows.
+  All rows of a Jacobian or ``vmap`` share such zeros. The derivative of a lookup
+  ``x[index]`` is such a sum, too.
+- In forward mode, lookups by an index have wrong derivatives if they were
+  differentiated in reverse mode before, as in ``hessian``.
+- In forward mode, a missing tangent is a zero tensor without memory, which can
+  crash the code.
 
-Whether a function is affected also depends on the code around it.
-:func:`reject_native_code` raises an error instead. Other backends, such as
-``"aot_eager"``, have none of these errors.
+Whether a function is affected also depends on the code around it, and no
+choice of operations avoids all of these errors. Functions that add up or look
+up values of atoms or pairs by an index, as all sums over a neighbour list do,
+therefore call :func:`reject_native_code`, which raises an error instead. So do
+the functions from which sums over all pairs of atoms start. PyTorch's own
+operations are not checked, so code that uses them directly has to do the same.
+
+Other backends, such as ``"aot_eager"``, are not affected. A function that is
+passed as the backend and generates native code itself is not recognized.
 """
 
 from __future__ import annotations
 
 from .._version import __tversion__
-from ._runtime import (
-    compiles_natively,
-    raise_while_tracing,
-    traced_derivatives,
-)
+from ._runtime import compiles_natively, raise_while_tracing
 
 __all__ = ["reject_native_code"]
 
@@ -54,35 +57,18 @@ __all__ = ["reject_native_code"]
 _NATIVE_CODE_BUGS = __tversion__ < "2.14.0"
 
 
-def is_unreliable_native_code() -> bool:
-    """
-    Whether native code with the errors described in this module is generated
-    for the call.
-
-    Returns
-    -------
-    bool
-        ``True`` while ``torch.compile`` traces with its default backend before
-        PyTorch 2.14.
-    """
-    return _NATIVE_CODE_BUGS and compiles_natively()
-
-
-def reject_native_code(name: str, *, only_forward_mode: bool = False) -> None:
+def reject_native_code(name: str) -> None:
     """
     Raise if ``torch.compile`` traces the call with its default backend before
     PyTorch 2.14.
 
-    Call this in functions, or for derivatives, whose native code can crash or
-    be wrong (see the description of this module).
+    Call this in functions that add up or look up values by an index, since their
+    native code can crash or be wrong (see the description of this module).
 
     Parameters
     ----------
     name : str
         What is compiled, for the error message.
-    only_forward_mode : bool, optional
-        Raise only inside of forward-mode transforms (``jvp``, ``jacfwd``,
-        ``hessian``). Defaults to ``False``.
 
     Raises
     ------
@@ -90,20 +76,9 @@ def reject_native_code(name: str, *, only_forward_mode: bool = False) -> None:
         The default backend of ``torch.compile`` before PyTorch 2.14 traces the
         call.
     """
-    if not is_unreliable_native_code():
-        return
-
-    remedy = '`backend="aot_eager"` or a later version'
-    if only_forward_mode:
-        if "Jvp" not in traced_derivatives().layers:
-            return
-
-        name = (
-            f"forward-mode derivatives (`jvp`, `jacfwd`, `hessian`) of {name}"
+    if _NATIVE_CODE_BUGS and compiles_natively():
+        raise_while_tracing(
+            "Before PyTorch 2.14, the default backend of `torch.compile` can "
+            f'return wrong results for {name}. Use `backend="aot_eager"` or a '
+            "later version."
         )
-        remedy = f"reverse mode (`grad`, `jacrev`), {remedy}"
-
-    raise_while_tracing(
-        "Before PyTorch 2.14, the default backend of `torch.compile` can crash "
-        f"or return wrong results for {name}. Use {remedy}."
-    )

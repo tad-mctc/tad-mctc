@@ -76,7 +76,7 @@ from tad_mctc.typing import DD
 
 from ..conftest import DEVICE
 from ..test_ncoord._variants import PRESETS as NCOORD_PRESETS
-from ..utils import COMPILE_BACKEND, NATIVE_BACKEND, compile_fullgraph
+from ..utils import COMPILE_BACKEND, RELIABLE_BACKEND, compile_fullgraph
 
 DD_DOUBLE: DD = {"device": DEVICE, "dtype": torch.float64}
 
@@ -254,7 +254,7 @@ def test_compile_other_paths(model: CNModel, path: PathMode) -> None:
 @pytest.mark.parametrize("path", ["dense", "graph"])
 def test_compile_native(path: PathMode) -> None:
     """The dense and the sparse pair sum compile to native code."""
-    _assert_compiled_matches_eager(cn_d3, path, NATIVE_BACKEND)
+    _assert_compiled_matches_eager(cn_d3, path, RELIABLE_BACKEND)
 
 
 # -- padding --------------------------------------------------------------

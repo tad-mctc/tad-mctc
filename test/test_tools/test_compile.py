@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from torch.torch_version import TorchVersion
 
 from tad_mctc import tools as tools_pkg
 from tad_mctc.tools import compile as compile_module
@@ -91,21 +92,24 @@ def test_has_cxx_compiler(
 
 
 @pytest.mark.parametrize(
-    "compiler,headers,expected",
+    "version,compiler,headers,expected",
     [
-        (True, True, "inductor"),
-        (True, False, "aot_eager"),
-        (False, True, "aot_eager"),
-        (False, False, "aot_eager"),
+        ("2.14.0", True, True, "inductor"),
+        ("2.14.0", True, False, "aot_eager"),
+        ("2.14.0", False, True, "aot_eager"),
+        ("2.13.0", True, True, "aot_eager"),
     ],
 )
 def test_get_compile_backend(
     monkeypatch: pytest.MonkeyPatch,
+    version: str,
     compiler: bool,
     headers: bool,
     expected: str,
 ) -> None:
-    """Select `inductor` only when both C++ compiler and `Python.h` exist."""
+    """Select `inductor` only from PyTorch 2.14 on and when both C++ compiler
+    and `Python.h` exist."""
+    monkeypatch.setattr(compile_module, "__tversion__", TorchVersion(version))
     monkeypatch.setattr(compile_module, "has_cxx_compiler", lambda: compiler)
     monkeypatch.setattr(compile_module, "has_python_headers", lambda: headers)
     assert get_compile_backend() == expected
@@ -119,6 +123,7 @@ def test_has_python_headers(
 
     inc_dir = tmp_path / "inc"
     inc_dir.mkdir()
+    monkeypatch.setattr(compile_module, "__tversion__", TorchVersion("2.14.0"))
     monkeypatch.setattr(compile_module.sys, "platform", "linux")
     monkeypatch.setattr(compile_module, "has_cxx_compiler", lambda: True)
     monkeypatch.setattr(

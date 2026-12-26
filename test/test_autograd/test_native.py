@@ -20,19 +20,19 @@ Test :mod:`tad_mctc.autograd.native`.
 
 from __future__ import annotations
 
-from functools import partial
 from typing import Any
 
 import pytest
 import torch
 from torch.func import grad
 
+from tad_mctc._version import __tversion__
 from tad_mctc.autograd import native, reject_native_code
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
 
 from ..conftest import DEVICE
-from ..utils import NATIVE_BACKEND, compile_fullgraph, jacfwd, jacrev
+from ..utils import RELIABLE_BACKEND, compile_fullgraph, jacfwd
 
 DD: dict[str, Any] = {"dtype": torch.double, "device": DEVICE}
 
@@ -41,50 +41,50 @@ def _always_true() -> bool:
     return True
 
 
-def _cubes(x: Tensor, *, only_forward_mode: bool) -> Tensor:
+def _cubes(x: Tensor) -> Tensor:
     """A function that is known to be wrong in unreliable native code."""
-    reject_native_code("cubes", only_forward_mode=only_forward_mode)
+    reject_native_code("cubes")
     return x**3
 
 
 def test_reject_native_code(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unreliable native code is refused always or in forward mode only, and
-    all other code never."""
+    """Unreliable native code is refused, and all other code is not."""
     x = torch.tensor([1.2, 0.7], **DD)
-    slope = torch.diag(3.0 * x**2)
-    always = partial(_cubes, only_forward_mode=False)
-    forward = partial(_cubes, only_forward_mode=True)
-    torch.testing.assert_close(always(x), x**3)
-    torch.testing.assert_close(jacfwd(forward)(x), slope)
+    torch.testing.assert_close(_cubes(x), x**3)
 
     monkeypatch.setattr(native, "_NATIVE_CODE_BUGS", True)
+    torch.testing.assert_close(_cubes(x), x**3)
+
     monkeypatch.setattr(native, "compiles_natively", _always_true)
     with pytest.raises(RuntimeError, match="wrong results for cubes"):
-        always(x)
+        _cubes(x)
 
-    torch.testing.assert_close(jacrev(forward)(x), slope)
-    with pytest.raises(RuntimeError, match="`hessian`\\) of cubes"):
-        jacfwd(forward)(x)
+    monkeypatch.setattr(native, "_NATIVE_CODE_BUGS", False)
+    torch.testing.assert_close(_cubes(x), x**3)
 
 
 def _energy(x: Tensor) -> Tensor:
-    return _cubes(x, only_forward_mode=True).sum()
+    return _cubes(x).sum()
 
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
-def test_reject_native_code_while_compiling() -> None:
-    """Compiled forward mode only raises for the default backend and before
-    PyTorch 2.14."""
+@pytest.mark.parametrize("order", ["value", "gradient", "hessian"])
+def test_reject_native_code_while_compiling(order: str) -> None:
+    """Before PyTorch 2.14, the default backend raises an error for a function
+    and its derivatives. Other backends and later versions are not affected."""
+    fn, factor, power = {
+        "value": (_cubes, 1.0, 3),
+        "gradient": (grad(_energy), 3.0, 2),
+        "hessian": (jacfwd(grad(_energy)), 6.0, 1),
+    }[order]
     x = torch.tensor([1.2, 0.7], **DD)
-    hessian = jacfwd(grad(_energy))
-    ref = torch.diag(6.0 * x)
-    torch.testing.assert_close(compile_fullgraph(hessian)(x), ref)
+    ref = factor * x**power
+    ref = torch.diag(ref) if order == "hessian" else ref
+    torch.testing.assert_close(
+        compile_fullgraph(fn, backend=RELIABLE_BACKEND)(x), ref
+    )
 
-    compiled = compile_fullgraph(hessian, backend=NATIVE_BACKEND)
-    if native._NATIVE_CODE_BUGS and NATIVE_BACKEND == "inductor":
+    if __tversion__ < (2, 14, 0):
         with pytest.raises(Exception, match="Before PyTorch 2.14"):
-            compiled(x)
-        return
-
-    torch.testing.assert_close(compiled(x), ref)
+            compile_fullgraph(fn, backend="inductor")(x)

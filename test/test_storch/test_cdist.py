@@ -25,6 +25,7 @@ import pytest
 import torch
 
 from tad_mctc import storch
+from tad_mctc.autograd import native
 from tad_mctc.convert import numpy_to_tensor
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD
@@ -131,6 +132,19 @@ def test_ps(dtype: torch.dtype, p: int) -> None:
     d2 = torch.cdist(x, y, p=p)
 
     torch.testing.assert_close(d2, d1, atol=tol, rtol=0)
+
+
+def _always_true() -> bool:
+    return True
+
+
+def test_native_code_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Distances of all pairs are refused in native code before PyTorch 2.14,
+    which can be wrong for sums over them."""
+    monkeypatch.setattr(native, "_NATIVE_CODE_BUGS", True)
+    monkeypatch.setattr(native, "compiles_natively", _always_true)
+    with pytest.raises(RuntimeError, match="functions of pair distances"):
+        storch.cdist(torch.zeros(2, 3))
 
 
 @requires_compile

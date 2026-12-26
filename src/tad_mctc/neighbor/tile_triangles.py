@@ -648,8 +648,7 @@ class TileTriangles(Node):
             The index does not match the structure or does not cover the cutoff.
         RuntimeError
             ``torch.compile`` is used with its default backend before PyTorch
-            2.14, and the code is a forward-mode derivative or, on the CPU, for
-            several systems (a batch or ``vmap``). It could crash or be wrong.
+            2.14, whose code could crash or be wrong.
         """
         check_snapshot_compatible(
             self,

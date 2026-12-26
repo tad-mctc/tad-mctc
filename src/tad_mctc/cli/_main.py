@@ -43,6 +43,7 @@ from ..neighbor import native_build_info, native_is_available
 from ..neighbor.images import build_periodic_shifts
 from ..neighbor.list import NeighborList, build_neighborlist
 from ..neighbor.pairs import validate_neighborlist_mode
+from ..tools import compile_fullgraph
 from ..typing import Tensor
 from ._args import CN_MODELS, DTYPES, build_parser
 from ._report import RunReport, Timings, render_report
@@ -167,7 +168,7 @@ def _evaluate(
         with timings.stage(label):
             return func(structure, pairs)
 
-    compiled = torch.compile(func, fullgraph=True)
+    compiled = compile_fullgraph(func)
     with timings.stage(f"torch.compile ({label})"):
         compiled(structure, pairs)
     with timings.stage(f"{label}, compiled"):

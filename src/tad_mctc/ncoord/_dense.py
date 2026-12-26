@@ -30,6 +30,7 @@ from typing import NamedTuple
 
 import torch
 
+from ..autograd.native import reject_native_code
 from ..batch import real_pairs
 from ..io.structure import Structure
 from ..math import squared_norm
@@ -180,7 +181,15 @@ def cn_dense(
     -------
     Tensor
         Coordination numbers of shape ``(..., nat)``.
+
+    Raises
+    ------
+    RuntimeError
+        Native code before PyTorch 2.14 (see
+        :func:`~tad_mctc.autograd.reject_native_code`).
     """
+    reject_native_code("coordination numbers")
+
     images = _dense_images(structure, shifts, cutoff=cutoff)
     numbers = structure.numbers
     species = table_index(numbers)

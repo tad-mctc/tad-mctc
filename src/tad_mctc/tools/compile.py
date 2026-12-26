@@ -34,6 +34,8 @@ from typing import Any
 
 import torch
 
+from .._version import __tversion__
+
 __all__ = [
     "compile_fullgraph",
     "get_compile_backend",
@@ -139,16 +141,18 @@ def get_compile_backend() -> str:
     Returns
     -------
     str
-        ``"inductor"`` if both a C++ compiler (:func:`has_cxx_compiler`) and
-        Python C headers (:func:`has_python_headers`) are available, otherwise
-        ``"aot_eager"``, which still traces with Dynamo and runs AOTAutograd
-        without generating C++ code.
+        ``"inductor"`` from PyTorch 2.14 on (earlier versions can generate wrong
+        code, see :mod:`tad_mctc.autograd.native`), if both a C++ compiler
+        (:func:`has_cxx_compiler`) and Python C headers
+        (:func:`has_python_headers`) are available. Otherwise ``"aot_eager"``,
+        which still traces with Dynamo and runs AOTAutograd without generating
+        C++ code.
     """
-    return (
-        "inductor"
-        if has_cxx_compiler() and has_python_headers()
-        else "aot_eager"
-    )
+    reliable = __tversion__ >= "2.14.0"
+    if reliable and has_cxx_compiler() and has_python_headers():
+        return "inductor"
+
+    return "aot_eager"
 
 
 def compile_fullgraph(

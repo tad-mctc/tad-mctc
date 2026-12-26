@@ -168,14 +168,15 @@ differentiable to any order, in reverse and forward mode, under `vmap`
 and forces), and its memory does not grow with the number of triangles,
 so that higher derivatives, as for fitting to forces, stay affordable.
 
-Before PyTorch 2.14, the default backend of `torch.compile` generates wrong
-or crashing code for some sums over neighbour lists. There, it is limited to
-reverse mode (`grad`, `jacrev`) and, on the CPU, to one system (without
-`vmap`), and raises an error for anything else. Later versions and
-`backend="aot_eager"` have no such limits. For compiled derivatives beyond a
-gradient, we recommend PyTorch 2.16 (Python 3.11 or later): it compiles faster,
-and raises an error for some derivatives of user-defined functions that are
-silently wrong before.
+Before PyTorch 2.14, the default backend of `torch.compile` can silently
+generate wrong code for sums and lookups by an index (`index_add`, `scatter_add`,
+`x[index]`), also for energies and gradients. Our sums over pairs of atoms
+therefore raise an error if they are compiled with it. Your own code with such
+operations is not checked. Later versions and `backend="aot_eager"` have no such
+limit.
+For compiled derivatives beyond a gradient, we recommend PyTorch 2.16 (Python
+3.11 or later): it compiles faster, and raises an error for some derivatives of
+user-defined functions that are silently wrong before.
 
 The following dependencies are required
 

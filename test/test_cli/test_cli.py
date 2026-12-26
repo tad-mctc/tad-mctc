@@ -45,6 +45,7 @@ from tad_mctc.ncoord import PRESETS
 from tad_mctc.neighbor import NativeBuildInfo
 from tad_mctc.neighbor._backends import native as _native
 from tad_mctc.neighbor.list import build_neighborlist
+from tad_mctc.tools import compile as compile_module
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD
 
@@ -550,11 +551,8 @@ def test_compiled_run_matches_the_eager_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``compile=True`` times compilation separately and matches eager CN."""
-    compile_ = torch.compile
     monkeypatch.setattr(
-        torch,
-        "compile",
-        lambda fn, **kwargs: compile_(fn, **kwargs, backend=COMPILE_BACKEND),
+        compile_module, "get_compile_backend", lambda: COMPILE_BACKEND
     )
     structure = tmp_path / "water.xyz"
     structure.write_text(_WATER)

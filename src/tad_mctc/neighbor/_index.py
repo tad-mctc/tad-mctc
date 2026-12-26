@@ -32,21 +32,17 @@ Internal leaf helpers shared across :mod:`.list`, :mod:`.pairs`,
 * Build-snapshot validation, compatibility, and staleness helpers shared by
   :class:`~tad_mctc.neighbor.list.NeighborList` and
   :class:`~tad_mctc.neighbor.tile_triangles.TileTriangles`.
-* Refusal of native code that PyTorch generates wrongly for sums over an index
-  (:func:`check_native_code`).
 """
 
 from __future__ import annotations
 
 import contextlib
-import math
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import torch
 
-from ..autograd._runtime import traced_derivatives
 from ..autograd.checks import is_active_transform
-from ..autograd.native import is_unreliable_native_code, reject_native_code
+from ..autograd.native import reject_native_code
 from ..autograd.unwrap import outside_transforms
 from ..batch import real_atoms
 from ..convert.pytorch import normalize_device
@@ -71,7 +67,6 @@ __all__ = [
     "box_distance_squared",
     "bucket_capacity",
     "check_index_range",
-    "check_native_code",
     "check_shift_range",
     "check_snapshot_compatible",
     "convert_broadcast_child",
@@ -515,37 +510,6 @@ def validate_build_snapshot(index: _BuildSnapshot, *, label: str) -> None:
         raise ValueError("`periodic_axes` must have dtype `bool`.")
 
 
-def check_native_code(
-    atoms_shape: tuple[int, ...], device: torch.device
-) -> None:
-    """
-    Raise if native code for sums over an index can crash or be wrong (see
-    :mod:`tad_mctc.autograd.native`), which no choice of operations avoids.
-
-    Parameters
-    ----------
-    atoms_shape : tuple[int, ...]
-        Shape of the atoms the index was built for, ``(..., nat)``.
-    device : torch.device
-        Device of the sums.
-
-    Raises
-    ------
-    RuntimeError
-        The default backend of ``torch.compile`` before PyTorch 2.14 with a
-        forward-mode derivative or, on the CPU, with a batch or ``vmap``.
-    """
-    if not is_unreliable_native_code():
-        return
-
-    reject_native_code("sums over a neighbour list", only_forward_mode=True)
-
-    # One system has no loop over systems and atoms to merge the sums with.
-    mapped = "Vmap" in traced_derivatives().layers
-    if device.type == "cpu" and (mapped or math.prod(atoms_shape[:-1]) > 1):
-        reject_native_code("sums over a neighbour list in a batch or `vmap`")
-
-
 def check_snapshot_compatible(
     index: _BuildSnapshot,
     structure: Structure,
@@ -575,10 +539,10 @@ def check_snapshot_compatible(
     ValueError
         The index does not match the structure or does not cover the cutoff.
     RuntimeError
-        Native code for sums over the index can crash or be wrong (see
-        :func:`check_native_code`).
+        Native code before PyTorch 2.14 (see
+        :func:`~tad_mctc.autograd.reject_native_code`).
     """
-    check_native_code(index.numbers_shape, structure.positions.device)
+    reject_native_code("sums over a neighbour list")
 
     if tuple(structure.numbers.shape) != index.numbers_shape:
         raise ValueError(

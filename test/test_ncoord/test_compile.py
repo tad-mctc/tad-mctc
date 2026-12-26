@@ -31,6 +31,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from tad_mctc.autograd import native
 from tad_mctc.data import en as eneg
 from tad_mctc.data import radii
 from tad_mctc.io.structure import Structure
@@ -113,6 +114,19 @@ def test_compiles_fullgraph(bind: Bind, source: tuple[str, str] | None) -> None:
         else load_structure(*source, DD_DOUBLE)
     )
     _assert_compiles_like_eager(cn_d3, bind, structure)
+
+
+def _always_true() -> bool:
+    return True
+
+
+def test_dense_refuses_native_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without a neighbour list, native code before PyTorch 2.14 is refused, too."""
+    structure = load_structure("mb16_43", "SiH4", DD_DOUBLE)
+    monkeypatch.setattr(native, "_NATIVE_CODE_BUGS", True)
+    monkeypatch.setattr(native, "compiles_natively", _always_true)
+    with pytest.raises(RuntimeError, match="results for coordination numbers"):
+        cn_d3(structure)
 
 
 @requires_compile

@@ -33,9 +33,9 @@ from typing import Any, NamedTuple
 
 import torch
 
+from ..autograd.native import reject_native_code
 from ..tools import is_compiling
 from ..typing import Tensor
-from ._index import check_native_code
 from .pairs import add_rows, gather_index, gather_rows
 from .tile_triangles import TILE_SIZE, TileTriangles
 from .triangles import Triangles, decode_candidates, native_decode_available
@@ -562,17 +562,13 @@ def prepare_index(
         A tensor is on another device or has the wrong leading shape, or
         ``chunk`` is smaller than one.
     RuntimeError
-        Native code for the sums can crash or be wrong (see
-        :func:`~tad_mctc.neighbor._index.check_native_code`).
+        Native code before PyTorch 2.14 (see
+        :func:`~tad_mctc.autograd.reject_native_code`).
     """
+    reject_native_code("sums over a neighbour list")
+
     device = triangles.device
     _check_devices(device, entry, point, params)
-
-    # The points of bare pairs count as one system.
-    atoms = (
-        triangles if isinstance(triangles, TileTriangles) else triangles.pairs
-    )
-    check_native_code(() if atoms is None else atoms.numbers_shape, device)
 
     resolved_chunk = _resolve_chunk(device, chunk)
 

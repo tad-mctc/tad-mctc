@@ -36,6 +36,8 @@ over a built :class:`.list.NeighborList`:
 Everything in this module is pure, fixed-shape tensor algebra with no
 ``.item()`` or data-dependent control flow, so it composes with autograd to
 any order, ``vmap``, ``jacrev``, ``jacfwd``, and ``torch.compile(fullgraph=True)``.
+The default backend of ``torch.compile`` needs PyTorch 2.14 (see
+:mod:`tad_mctc.autograd.native`).
 """
 
 from __future__ import annotations
@@ -50,10 +52,10 @@ import torch.utils.checkpoint
 from .._version import __tversion__
 from ..autograd._runtime import traced_derivatives
 from ..autograd.checks import in_transform
+from ..autograd.native import reject_native_code
 from ..io.structure import Structure
 from ..tools import is_compiling
 from ..typing import Tensor
-from ._index import check_native_code
 from .cell import active_lattice
 
 if TYPE_CHECKING:
@@ -169,14 +171,6 @@ def _chunk_size(
 _INT32_INDEX_BACKWARD = __tversion__ >= "2.8.0"
 
 
-# `torch.compile(torch.func.jacrev(f))` returns wrong gradients (every output
-# row is the sum of the rows, not the row of its own input) for an `f` that
-# calls `Tensor.index_select`, on PyTorch 2.5 to 2.13 (2.14 is correct). Plain
-# `torch.compile`, eager `jacrev` and `jacfwd` are fine, and so is `table[idx]`.
-# Read when a consumer runs, like `_INT32_INDEX_BACKWARD`.
-_COMPILED_INDEX_SELECT_JACREV_BUG = __tversion__ < "2.14.0"
-
-
 def _row_index(index: Tensor, rows: Tensor) -> Tensor:
     """
     ``index`` as ``gather`` and ``scatter_add`` need it to address whole rows
@@ -186,39 +180,25 @@ def _row_index(index: Tensor, rows: Tensor) -> Tensor:
     return index.expand(-1, *rows.shape[1:])
 
 
-def _traces_beyond_gradient(x: Tensor) -> bool:
+def _traces_forward_mode() -> bool:
     """
-    Whether ``torch.compile`` traces more than a function of ``x`` and its
-    gradient: a higher or forward-mode derivative, or a mapped function.
+    Whether ``torch.compile`` traces a forward-mode derivative.
 
-    Derivatives of a pullback by its cotangent are not visible if
-    ``torch.func.vjp`` has already returned (see
+    One of a pullback by its cotangent is not visible if ``torch.func.vjp`` has
+    already returned (see
     :func:`~tad_mctc.autograd.reject_nested_derivatives`).
     """
-    if not is_compiling():
-        return False
-
-    traced = traced_derivatives(x)
-    return (
-        traced.autograd_ops
-        or traced.nested > 1
-        or "Jvp" in traced.layers
-        or "Vmap" in traced.layers
-    )
+    return is_compiling() and "Jvp" in traced_derivatives().layers
 
 
 def gather_rows(table: Tensor, index: Tensor) -> Tensor:
     """
-    ``table.index_select(0, index)``, but with other operations for compiled
-    derivatives that need them.
+    ``table.index_select(0, index)``, but ``gather`` for compiled forward-mode
+    derivatives, for which :func:`add_rows` needs ``scatter_add``.
 
-    Some compiled derivatives of an ``index_select`` are wrong (the causes are
-    in PyTorch, not here): before PyTorch 2.14 the one by ``jacrev``, for which
-    ``table[index]`` is right, and in all versions those for which
-    :func:`add_rows` needs ``scatter_add``. They need its counterpart ``gather``.
-    ``index_select`` is kept everywhere else: on CUDA the backward pass of
-    advanced indexing sorts all indices, and on CPU its gather is several times
-    slower.
+    ``index_select`` is preferred to ``table[index]``: on CUDA the backward pass
+    of advanced indexing sorts all indices, and on CPU its gather is several
+    times slower.
 
     Parameters
     ----------
@@ -231,35 +211,31 @@ def gather_rows(table: Tensor, index: Tensor) -> Tensor:
     -------
     Tensor
         ``(len(index), *table.shape[1:])``.
+
+    Raises
+    ------
+    RuntimeError
+        Native code before PyTorch 2.14 (see
+        :func:`~tad_mctc.autograd.reject_native_code`).
     """
-    if _traces_beyond_gradient(table):
+    reject_native_code("sums over a neighbour list")
+
+    if _traces_forward_mode():
         return table.gather(0, _row_index(index, table))
-    if _COMPILED_INDEX_SELECT_JACREV_BUG and is_compiling():
-        return table[index]
     return table.index_select(0, index)
 
 
 def add_rows(total: Tensor, index: Tensor, rows: Tensor) -> Tensor:
     """
     ``total.index_add(0, index, rows)``, but ``scatter_add`` for compiled
-    derivatives beyond a gradient.
+    forward-mode derivatives.
 
-    Native code adds up the wrong rows if an ``index_add`` starts from zeros
-    that have no memory of their own: those that all rows of a Jacobian or
-    ``vmap`` share (before PyTorch 2.14), or those that stand for a missing
-    tangent (PyTorch 2.16 raises an error instead). ``index_select`` is
-    affected, too, since its derivative is such a sum, and so is
-    ``table[index]`` in forward mode before PyTorch 2.14. ``scatter_add`` and
-    ``gather`` are the derivatives of each other and not affected, but with
-    several threads, a compiled ``scatter_add`` is slower.
-
-    Two problems of native code before PyTorch 2.14 remain. It can read the
-    sums of several systems too early, whatever the operation. A function with
-    its own sums over a list therefore has to call
-    :meth:`.list.NeighborList.check_compatible`, which raises an error in this
-    case. And derivatives of a pullback by its cotangent are wrong if
-    ``torch.func.vjp`` has already returned, since they are not visible here:
-    ``_, pull = vjp(f, x); jacrev(pull)(v)``.
+    An ``index_add`` to zeros that have no memory of their own, which stand for
+    a missing tangent, adds up the wrong rows in native code (PyTorch 2.16
+    raises an error instead). ``index_select`` is affected, too, since its
+    derivative is such a sum. ``scatter_add`` and ``gather`` are the derivatives
+    of each other and not affected, but with several threads, a compiled
+    ``scatter_add`` is slower.
 
     Parameters
     ----------
@@ -275,8 +251,16 @@ def add_rows(total: Tensor, index: Tensor, rows: Tensor) -> Tensor:
     -------
     Tensor
         The sums, same shape as ``total``.
+
+    Raises
+    ------
+    RuntimeError
+        Native code before PyTorch 2.14 (see
+        :func:`~tad_mctc.autograd.reject_native_code`).
     """
-    if _traces_beyond_gradient(rows):
+    reject_native_code("sums over a neighbour list")
+
+    if _traces_forward_mode():
         return total.scatter_add(0, _row_index(index, rows), rows)
     return total.index_add(0, index, rows)
 
@@ -618,8 +602,8 @@ def sum_over_neighborlist(
         If ``mode`` is unknown or ``positions`` does not have shape
         ``(total_atoms, 3)``.
     RuntimeError
-        If PyTorch before 2.14 would generate wrong or crashing native code,
-        see :meth:`.list.NeighborList.check_compatible`.
+        If PyTorch before 2.14 would generate native code, see
+        :meth:`.list.NeighborList.check_compatible`.
     """
     validate_neighborlist_mode(mode)
     if positions.ndim != 2 or positions.shape[-1] != 3:
@@ -628,7 +612,7 @@ def sum_over_neighborlist(
             f"{tuple(positions.shape)}."
         )
 
-    check_native_code(nbl.numbers_shape, positions.device)
+    reject_native_code("sums over a neighbour list")
 
     total_atoms = positions.shape[0]
 
