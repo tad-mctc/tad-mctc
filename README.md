@@ -168,6 +168,12 @@ differentiable to any order, in reverse and forward mode, under `vmap`
 and forces), and its memory does not grow with the number of triangles,
 so that higher derivatives, as for fitting to forces, stay affordable.
 
+Before PyTorch 2.14, the default backend of `torch.compile` generates wrong
+or crashing code for some sums over neighbour lists. There, it is limited to
+reverse mode (`grad`, `jacrev`) and, on the CPU, to one system (without
+`vmap`), and raises an error for anything else. PyTorch 2.14 and
+`backend="aot_eager"` have no such limits.
+
 The following dependencies are required
 
 - [numpy](https://numpy.org/)

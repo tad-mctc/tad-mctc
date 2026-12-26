@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from .pairs import (
         NeighborListMode,
         PairGeometry,
+        add_rows,
         gather_index,
         gather_index_dtype,
         gather_rows,
@@ -119,6 +120,7 @@ _EXPORTS: dict[str, tuple[str, ...]] = {
     ".pairs": (
         "NeighborListMode",
         "PairGeometry",
+        "add_rows",
         "gather_index",
         "gather_index_dtype",
         "gather_rows",

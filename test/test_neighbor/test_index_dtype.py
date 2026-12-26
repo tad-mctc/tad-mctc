@@ -88,12 +88,13 @@ def _cell() -> Structure:
 
 def _int64_view(nbl: NeighborList) -> types.SimpleNamespace:
     """What the list looked like before: ``int64`` indices, duck-typed for
-    :func:`sum_over_neighborlist`, which reads only these four fields."""
+    :func:`sum_over_neighborlist`, which reads only these fields."""
     return types.SimpleNamespace(
         idx_i=nbl.idx_i.long(),
         idx_j=nbl.idx_j.long(),
         mask=nbl.mask,
         shift=nbl.shift,
+        numbers_shape=nbl.numbers_shape,
     )
 
 

@@ -35,7 +35,8 @@ import torch
 
 from ..tools import is_compiling
 from ..typing import Tensor
-from .pairs import gather_index, gather_rows
+from ._index import check_native_code
+from .pairs import add_rows, gather_index, gather_rows
 from .tile_triangles import TILE_SIZE, TileTriangles
 from .triangles import Triangles, decode_candidates, native_decode_available
 
@@ -182,9 +183,7 @@ def _scatter_add(
     if acc is None:
         acc = value.new_zeros(shape)
     return (
-        acc.index_add_(0, idx, value)
-        if in_place
-        else acc.index_add(0, idx, value)
+        acc.index_add_(0, idx, value) if in_place else add_rows(acc, idx, value)
     )
 
 
@@ -562,9 +561,19 @@ def prepare_index(
     ValueError
         A tensor is on another device or has the wrong leading shape, or
         ``chunk`` is smaller than one.
+    RuntimeError
+        Native code for the sums can crash or be wrong (see
+        :func:`~tad_mctc.neighbor._index.check_native_code`).
     """
     device = triangles.device
     _check_devices(device, entry, point, params)
+
+    # The points of bare pairs count as one system.
+    atoms = (
+        triangles if isinstance(triangles, TileTriangles) else triangles.pairs
+    )
+    check_native_code(() if atoms is None else atoms.numbers_shape, device)
+
     resolved_chunk = _resolve_chunk(device, chunk)
 
     expected = triangles.entry_shape

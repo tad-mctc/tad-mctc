@@ -22,33 +22,43 @@ batched cells, autograd, ``vmap``, and ``torch.compile(fullgraph=True)``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import partial
+from typing import Any
 
 import pytest
 import torch
-from torch.func import vmap
+from torch.func import grad, vmap
 
-from tad_mctc.io.structure import Structure
+from tad_mctc.io.structure import Structure, pack_structures
+from tad_mctc.ncoord import cn_d3
 from tad_mctc.ncoord.common import sum_over_neighborlist as ncoord_sum
 from tad_mctc.neighbor import (
     NeighborList,
     PairGeometry,
+    TileTriangles,
+    Triangles,
+    _index,
+    add_rows,
     build_neighborlist,
     gather_rows,
-    sum_over_neighborlist,
 )
 from tad_mctc.neighbor import pairs as pairs_module
+from tad_mctc.neighbor import sum_over_neighborlist
+from tad_mctc.neighbor.trisum import triangle_sum
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
 from ..utils import (
+    NATIVE_BACKEND,
     compile_fullgraph,
     hydrogens,
     jacfwd,
     jacrev,
     load_batch,
     load_structure,
+    nest_jac,
     run_compiled_or_skip,
     set_chunk_size,
 )
@@ -58,7 +68,7 @@ SMALL_CHUNK = 37
 ONE_CHUNK = 2**40
 
 
-def _always_true() -> bool:
+def _always_true(*_: Tensor) -> bool:
     return True
 
 
@@ -476,15 +486,22 @@ def test_gather_rows_is_index_select_in_eager() -> None:
     assert torch.equal(gather_rows(table[:, 0], index), table[:, 0][index])
 
 
-@pytest.mark.parametrize("has_bug", [True, False])
+@pytest.mark.parametrize(
+    "has_bug,beyond", [(True, False), (True, True), (False, False)]
+)
 def test_gather_rows_compiling_dispatch(
-    monkeypatch: pytest.MonkeyPatch, has_bug: bool
+    monkeypatch: pytest.MonkeyPatch, has_bug: bool, beyond: bool
 ) -> None:
-    """Both tracing branches match eager values."""
+    """All tracing branches match eager values."""
     monkeypatch.setattr(
         pairs_module, "_COMPILED_INDEX_SELECT_JACREV_BUG", has_bug
     )
     monkeypatch.setattr(pairs_module, "is_compiling", _always_true)
+    if beyond:
+        monkeypatch.setattr(
+            pairs_module, "_traces_beyond_gradient", _always_true
+        )
+
     table = torch.arange(12.0, **DD_DOUBLE).reshape(4, 3)
     index = torch.tensor([3, 3, 0, 2], device=DEVICE)
     assert torch.equal(gather_rows(table, index), table[index])
@@ -504,6 +521,224 @@ def test_compiled_gather_rows_gradient() -> None:
     assert torch.equal(torch.func.jacrev(f)(x), expected)
     result = run_compiled_or_skip(torch.func.jacrev(f), x)
     assert torch.equal(result, expected)
+
+
+@pytest.mark.parametrize("beyond", [False, True])
+def test_add_rows(monkeypatch: pytest.MonkeyPatch, beyond: bool) -> None:
+    """Rows are added up as with `index_add`, also while tracing a higher
+    derivative."""
+    if beyond:
+        monkeypatch.setattr(
+            pairs_module, "_traces_beyond_gradient", _always_true
+        )
+
+    total = torch.ones((4, 3), **DD_DOUBLE)
+    index = torch.tensor([3, 3, 0, 2], device=DEVICE)
+    rows = torch.arange(12.0, **DD_DOUBLE).reshape(4, 3)
+
+    expected = total.index_add(0, index, rows)
+    assert torch.equal(add_rows(total, index, rows), expected)
+    assert torch.equal(add_rows(total[:, 0], index, rows[:, 0]), expected[:, 0])
+    assert (total == 1.0).all()
+
+
+def _doubled_beyond_gradient(x: Tensor) -> Tensor:
+    """``x**3``, but twice as much if more than a gradient is compiled."""
+    return 2.0 * x**3 if pairs_module._traces_beyond_gradient(x) else x**3
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize(
+    "modes, factor",
+    [("", 1.0), ("r", 1.0), ("rr", 2.0), ("f", 2.0), ("rf", 2.0)],
+)
+def test_traces_beyond_gradient(modes: str, factor: float) -> None:
+    """Compiled code knows if it is a part of more than a gradient."""
+    x = torch.tensor(1.2, **DD_DOUBLE)
+    derivative = nest_jac(_doubled_beyond_gradient, modes)
+    torch.testing.assert_close(
+        compile_fullgraph(derivative)(x), factor * derivative(x)
+    )
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_traces_beyond_gradient_outside() -> None:
+    """Mapped functions and derivatives of the caller count, too."""
+    x = torch.tensor([1.2, 0.7], **DD_DOUBLE)
+    mapped = compile_fullgraph(vmap(_doubled_beyond_gradient))
+    torch.testing.assert_close(mapped(x), 2.0 * x**3)
+
+    # A graph with its backward pass is a gradient, that of a gradient is not.
+    leaf = x[0].clone().requires_grad_(True)
+    value = compile_fullgraph(_doubled_beyond_gradient)(leaf)
+    torch.testing.assert_close(value, x[0] ** 3)
+    slope = compile_fullgraph(jacrev(_doubled_beyond_gradient))(leaf)
+    torch.testing.assert_close(slope, 6.0 * x[0] ** 2)
+
+    compiled = compile_fullgraph(_doubled_beyond_gradient, backend="eager")
+    torch.testing.assert_close(compiled(x), x**3)
+    with torch.autograd.forward_ad.dual_level():
+        torch.testing.assert_close(compiled(x), 2.0 * x**3)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize(
+    "order", ["third", "one_input", "jacobian", "hessian", "hessian_along_line"]
+)
+def test_native_derivatives_of_rows(order: str) -> None:
+    """Derivatives through lookups and sums of rows are right in native code, in
+    which those of `index_select`, `table[index]` and `index_add` are not."""
+    if order != "third" and _index._NATIVE_CODE_BUGS:
+        pytest.skip("Forward mode can crash native code before PyTorch 2.14.")
+
+    index_in = torch.tensor([3, 0, 1, 3, 2, 3], device=DEVICE)
+    index_out = torch.tensor([0, 1, 1, 2, 3, 0], device=DEVICE)
+
+    def rows(x: Tensor) -> Tensor:
+        looked = torch.sin(gather_rows(x, index_in)) * gather_rows(x, index_out)
+        return add_rows(looked.new_zeros((4, 3)), index_out, looked)
+
+    x = torch.arange(12.0, **DD_DOUBLE).reshape(4, 3) / 7.0
+
+    def stretched(factor: Tensor) -> Tensor:
+        return rows(factor * x)
+
+    def energy(x: Tensor) -> Tensor:
+        return (rows(x) ** 3).sum()
+
+    def stretched_gradient(factor: Tensor) -> Tensor:
+        return jacrev(energy)(factor * x)
+
+    factor = torch.tensor(1.1, **DD_DOUBLE)
+    derivative, at = {
+        "third": (jacrev(jacrev(grad(energy))), x),
+        "one_input": (jacfwd(stretched), factor),
+        "jacobian": (jacfwd(rows), x),
+        "hessian": (jacfwd(jacrev(energy)), x),
+        "hessian_along_line": (jacfwd(stretched_gradient), factor),
+    }[order]
+
+    compiled = run_compiled_or_skip(derivative, at, backend=NATIVE_BACKEND)
+    torch.testing.assert_close(compiled, derivative(at), rtol=1e-12, atol=1e-12)
+
+
+def _build_index(
+    kind: str, structure: Structure
+) -> NeighborList | Triangles | TileTriangles:
+    """List of the pairs, triangles or tiles within 8 Bohr."""
+    if kind == "tiles":
+        return TileTriangles.build(structure, 8.0).materialize_triples()
+
+    pairs = build_neighborlist(structure, 8.0)
+    return pairs if kind == "pairs" else Triangles.build(pairs)
+
+
+def _check_index(
+    positions: Tensor,
+    *,
+    structure: Structure,
+    index: NeighborList | Triangles | TileTriangles,
+) -> Tensor:
+    """Use a list with the check that needs a structure."""
+    index.check_compatible(structure.replace(positions=positions), 8.0)
+    return positions.sum()
+
+
+def _count_pairs(
+    _i: Tensor, _j: Tensor, mask: Tensor, _shift: Tensor
+) -> tuple[Tensor, Tensor]:
+    return mask.double(), mask.double()
+
+
+def _count_triangles(sides: Any, _vertices: Any, _params: Any) -> Tensor:
+    return sides[0][0] * sides[1][0] * sides[2][0]
+
+
+def _sum_over_index(
+    positions: Tensor,
+    *,
+    structure: Structure,
+    index: NeighborList | Triangles | TileTriangles,
+) -> Tensor:
+    """Sum over a list directly, which does not need the structure."""
+    del structure
+    if isinstance(index, NeighborList):
+        flat = positions.reshape(-1, 3)
+        counts = sum_over_neighborlist(index, _count_pairs, flat)
+    else:
+        ones = positions.new_ones(index.entry_shape)
+        counts = triangle_sum(index, _count_triangles, (ones,))
+    return counts.sum() * positions.sum()
+
+
+@pytest.mark.parametrize("use", [_check_index, _sum_over_index])
+@pytest.mark.parametrize("kind", ["pairs", "triangles", "tiles"])
+def test_native_check(
+    monkeypatch: pytest.MonkeyPatch, kind: str, use: Callable[..., Tensor]
+) -> None:
+    """Lists of all kinds and the sums over them refuse native code for several
+    systems and in forward mode before PyTorch 2.14, but not for one system and
+    its gradient."""
+    monkeypatch.setattr(_index, "_NATIVE_CODE_BUGS", True)
+    monkeypatch.setattr(_index, "compiles_natively", _always_true)
+
+    dd: DD = {"device": torch.device("cpu"), "dtype": torch.double}
+    single = load_structure("mb16_43", "SiH4", dd)
+    one = pack_structures([single])
+    use(one.positions, structure=one, index=_build_index(kind, one))
+
+    used = partial(use, structure=single, index=_build_index(kind, single))
+    jacrev(jacrev(used))(single.positions)
+    with pytest.raises(RuntimeError, match="Before PyTorch 2.14"):
+        jacfwd(used)(single.positions)
+    with pytest.raises(RuntimeError, match="Before PyTorch 2.14"):
+        vmap(used)(one.positions)
+
+    batch = pack_structures([single, single])
+    index = _build_index(kind, batch)
+    with pytest.raises(RuntimeError, match="Before PyTorch 2.14"):
+        use(batch.positions, structure=batch, index=index)
+
+
+def _energy_of_batch(
+    positions: Tensor, *, structure: Structure, pairs: NeighborList
+) -> Tensor:
+    """Coordination numbers next to values per atom times one per system."""
+    weights = 0.1 * structure.numbers
+    size = positions.square().sum((-2, -1)).sqrt().unsqueeze(-1)
+    counts = cn_d3(structure.replace(positions=positions), pairs)
+
+    scaled = torch.tanh(weights * size)
+    local = weights * torch.sqrt(counts + 0.1)
+    return torch.stack((scaled, local)).square().sum()
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.skipif(NATIVE_BACKEND != "inductor", reason="No C++ compiler.")
+def test_native_batch() -> None:
+    """The gradient of a batch is right in native code, or refused if the sums
+    over the pairs can be read before they are complete."""
+    batch = load_batch([("mb16_43", "SiH4"), ("mb16_43", "01")], DD_DOUBLE)
+    pairs = build_neighborlist(batch, 40.0)
+    gradient = jacrev(partial(_energy_of_batch, structure=batch, pairs=pairs))
+
+    if _index._NATIVE_CODE_BUGS and batch.positions.device.type == "cpu":
+        with pytest.raises(Exception, match="Before PyTorch 2.14"):
+            run_compiled_or_skip(
+                gradient, batch.positions, backend=NATIVE_BACKEND
+            )
+        return
+
+    compiled = run_compiled_or_skip(
+        gradient, batch.positions, backend=NATIVE_BACKEND
+    )
+    torch.testing.assert_close(
+        compiled, gradient(batch.positions), rtol=1e-12, atol=1e-12
+    )
 
 
 @pytest.mark.parametrize(

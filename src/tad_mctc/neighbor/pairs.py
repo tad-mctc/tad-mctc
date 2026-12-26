@@ -28,10 +28,10 @@ over a built :class:`.list.NeighborList`:
 - :func:`sum_over_neighborlist` walks a neighbour list in memory-bounded
   chunks (with ``mode="graph"`` or checkpointed ``mode="recompute"``) and
   accumulates per-pair contributions into one value per atom.
-- Low-level index and gather helpers (:func:`gather_index`,
-  :func:`gather_index_dtype`, :func:`gather_rows`) hide PyTorch-version quirks
-  (``int32`` backward support from 2.8 and compiled ``jacrev`` of
-  ``index_select`` before 2.14) behind one seam.
+- Low-level index helpers (:func:`gather_index`, :func:`gather_index_dtype`,
+  :func:`gather_rows`, :func:`add_rows`) hide PyTorch-version quirks (``int32``
+  backward support from 2.8 and compiled derivatives of ``index_select`` and
+  ``index_add``) behind one seam.
 
 Everything in this module is pure, fixed-shape tensor algebra with no
 ``.item()`` or data-dependent control flow, so it composes with autograd to
@@ -48,10 +48,12 @@ import torch
 import torch.utils.checkpoint
 
 from .._version import __tversion__
+from ..autograd._runtime import traced_derivatives
 from ..autograd.checks import in_transform
 from ..io.structure import Structure
 from ..tools import is_compiling
 from ..typing import Tensor
+from ._index import check_native_code
 from .cell import active_lattice
 
 if TYPE_CHECKING:
@@ -60,6 +62,7 @@ if TYPE_CHECKING:
 __all__ = [
     "NeighborListMode",
     "PairGeometry",
+    "add_rows",
     "gather_index",
     "gather_index_dtype",
     "gather_rows",
@@ -174,15 +177,48 @@ _INT32_INDEX_BACKWARD = __tversion__ >= "2.8.0"
 _COMPILED_INDEX_SELECT_JACREV_BUG = __tversion__ < "2.14.0"
 
 
+def _row_index(index: Tensor, rows: Tensor) -> Tensor:
+    """
+    ``index`` as ``gather`` and ``scatter_add`` need it to address whole rows
+    of ``rows``.
+    """
+    index = index.long().reshape(-1, *[1] * (rows.ndim - 1))
+    return index.expand(-1, *rows.shape[1:])
+
+
+def _traces_beyond_gradient(x: Tensor) -> bool:
+    """
+    Whether ``torch.compile`` traces more than a function of ``x`` and its
+    gradient: a higher or forward-mode derivative, or a mapped function.
+
+    Derivatives of a pullback by its cotangent are not visible if
+    ``torch.func.vjp`` has already returned (see
+    :func:`~tad_mctc.autograd.reject_nested_derivatives`).
+    """
+    if not is_compiling():
+        return False
+
+    traced = traced_derivatives(x)
+    return (
+        traced.autograd_ops
+        or traced.nested > 1
+        or "Jvp" in traced.layers
+        or "Vmap" in traced.layers
+    )
+
+
 def gather_rows(table: Tensor, index: Tensor) -> Tensor:
     """
-    ``table.index_select(0, index)``, except while ``torch.compile`` traces
-    on PyTorch before 2.14, where it is ``table[index]``.
+    ``table.index_select(0, index)``, but with other operations for compiled
+    derivatives that need them.
 
-    Compiled ``jacrev`` of an ``index_select`` is wrong there (the cause is
-    in PyTorch, not here), and ``table[index]`` is not. ``index_select`` is
-    kept everywhere else: on CUDA the backward pass of advanced indexing
-    sorts all indices, and on CPU its gather is several times slower.
+    Some compiled derivatives of an ``index_select`` are wrong (the causes are
+    in PyTorch, not here): before PyTorch 2.14 the one by ``jacrev``, for which
+    ``table[index]`` is right, and in all versions those for which
+    :func:`add_rows` needs ``scatter_add``. They need its counterpart ``gather``.
+    ``index_select`` is kept everywhere else: on CUDA the backward pass of
+    advanced indexing sorts all indices, and on CPU its gather is several times
+    slower.
 
     Parameters
     ----------
@@ -196,9 +232,53 @@ def gather_rows(table: Tensor, index: Tensor) -> Tensor:
     Tensor
         ``(len(index), *table.shape[1:])``.
     """
+    if _traces_beyond_gradient(table):
+        return table.gather(0, _row_index(index, table))
     if _COMPILED_INDEX_SELECT_JACREV_BUG and is_compiling():
         return table[index]
     return table.index_select(0, index)
+
+
+def add_rows(total: Tensor, index: Tensor, rows: Tensor) -> Tensor:
+    """
+    ``total.index_add(0, index, rows)``, but ``scatter_add`` for compiled
+    derivatives beyond a gradient.
+
+    Native code adds up the wrong rows if an ``index_add`` starts from zeros
+    that have no memory of their own: those that all rows of a Jacobian or
+    ``vmap`` share (before PyTorch 2.14), or those that stand for a missing
+    tangent (up to 2.14). ``index_select`` is affected, too, since its
+    derivative is such a sum, and so is ``table[index]`` in forward mode before
+    PyTorch 2.14. ``scatter_add`` and ``gather`` are the derivatives of each
+    other and not affected, but with several threads, a compiled
+    ``scatter_add`` is slower.
+
+    Two problems of native code before PyTorch 2.14 remain. It can read the
+    sums of several systems too early, whatever the operation. A function with
+    its own sums over a list therefore has to call
+    :meth:`.list.NeighborList.check_compatible`, which raises an error in this
+    case. And derivatives of a pullback by its cotangent are wrong if
+    ``torch.func.vjp`` has already returned, since they are not visible here:
+    ``_, pull = vjp(f, x); jacrev(pull)(v)``.
+
+    Parameters
+    ----------
+    total : Tensor
+        Start value of the sums. Not changed.
+    index : Tensor
+        Row of ``total`` that each row is added to, as :func:`gather_index`
+        returns them.
+    rows : Tensor
+        Rows to add, shape ``(len(index), *total.shape[1:])``.
+
+    Returns
+    -------
+    Tensor
+        The sums, same shape as ``total``.
+    """
+    if _traces_beyond_gradient(rows):
+        return total.scatter_add(0, _row_index(index, rows), rows)
+    return total.index_add(0, index, rows)
 
 
 def gather_index_dtype() -> torch.dtype:
@@ -537,6 +617,9 @@ def sum_over_neighborlist(
     ValueError
         If ``mode`` is unknown or ``positions`` does not have shape
         ``(total_atoms, 3)``.
+    RuntimeError
+        If PyTorch before 2.14 would generate wrong or crashing native code,
+        see :meth:`.list.NeighborList.check_compatible`.
     """
     validate_neighborlist_mode(mode)
     if positions.ndim != 2 or positions.shape[-1] != 3:
@@ -544,6 +627,8 @@ def sum_over_neighborlist(
             "Expected flattened `positions` of shape `(total_atoms, 3)`, got "
             f"{tuple(positions.shape)}."
         )
+
+    check_native_code(nbl.numbers_shape, positions.device)
 
     total_atoms = positions.shape[0]
 
@@ -595,8 +680,8 @@ def sum_over_neighborlist(
         # for a large system costs more than the pair kernel itself. In
         # place is not possible inside `torch.func` or `torch.compile`.
         if in_transform():
-            counts = counts.index_add(0, chunk_i, to_i)
-            counts = counts.index_add(0, chunk_j, to_j)
+            counts = add_rows(counts, chunk_i, to_i)
+            counts = add_rows(counts, chunk_j, to_j)
         else:
             counts.index_add_(0, chunk_i, to_i)
             counts.index_add_(0, chunk_j, to_j)

@@ -600,6 +600,10 @@ class Triangles(Node):
         ------
         ValueError
             The list does not match the structure or does not cover the cutoff.
+        RuntimeError
+            ``torch.compile`` is used with its default backend before PyTorch
+            2.14, and the code is a forward-mode derivative or, on the CPU, for
+            several systems (a batch or ``vmap``). It could crash or be wrong.
         """
         self._list().check_compatible(structure, cutoff)
 

@@ -390,6 +390,10 @@ class NeighborList(Node):
             invalid or exceeds ``self.cutoff``; ``self.overflow`` is
             ``True``; or the list's periodic axes differ from
             ``structure.periodic``.
+        RuntimeError
+            ``torch.compile`` is used with its default backend before PyTorch
+            2.14, and the code is a forward-mode derivative or, on the CPU, for
+            several systems (a batch or ``vmap``). It could crash or be wrong.
         """
         check_snapshot_compatible(
             self, structure, cutoff, label="nbl", kind="list"

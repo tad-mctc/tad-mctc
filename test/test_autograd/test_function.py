@@ -33,7 +33,7 @@ from torch.func import grad, jvp, vmap
 from tad_mctc._version import __tversion__
 from tad_mctc.autograd import _function, reject_forward_mode
 from tad_mctc.autograd._function import CustomFunction, jvp_tangent
-from tad_mctc.autograd._runtime import traced_derivatives
+from tad_mctc.autograd._runtime import compiles_natively, traced_derivatives
 from tad_mctc.autograd.nested import nested_jvp
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
@@ -693,6 +693,24 @@ def test_open_ended_backends(backend: Any, open_ended: bool) -> None:
 
     x = torch.tensor(1.2, **DD)
     assert compile_fullgraph(fn, backend=backend)(x) is open_ended
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize(
+    "backend, native",
+    [("inductor", True), ("aot_eager", False), (_run_graph, False)],
+)
+def test_compiles_natively(backend: Any, native: bool) -> None:
+    """Only the default backend generates native code."""
+
+    def fn(x: Tensor) -> bool:
+        del x
+        return compiles_natively()
+
+    x = torch.tensor(1.2, **DD)
+    assert compile_fullgraph(fn, backend=backend)(x) is native
+    assert not fn(x)
 
 
 @requires_compile

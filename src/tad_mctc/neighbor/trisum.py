@@ -841,6 +841,14 @@ def triangle_sum(
     -------
     Tensor
         ``(n_point,)``, the sum of ``e`` over the triangles of each point.
+
+    Raises
+    ------
+    ValueError
+        If the inputs do not fit the index, or ``chunk`` is smaller than one.
+    RuntimeError
+        If PyTorch before 2.14 would generate wrong or crashing native code,
+        see :meth:`.triangles.Triangles.check_compatible`.
     """
     spec, index = _setup(triangles, fn, entry, point, params, fill, chunk)
     (energy,) = _apply(spec, index, [*entry, *point, *params], fuse=True)

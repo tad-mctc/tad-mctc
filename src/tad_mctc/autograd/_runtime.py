@@ -419,10 +419,9 @@ def _traces_autograd() -> bool:
     return bool(getattr(config, "trace_autograd_ops", False))
 
 
-def _is_open_ended() -> bool:
+def _backend_name() -> str:
     """
-    Whether the backend may run the traced graph as it is, like ``"eager"``, and
-    not a graph of its first derivatives (AOTAutograd). Assumed for unknown
+    Name of the backend that compiles the traced code. Empty for unknown
     backends and other tracers, such as ``torch.export``.
     """
     # pylint: disable-next=import-outside-toplevel
@@ -431,15 +430,63 @@ def _is_open_ended() -> bool:
     try:
         backend = InstructionTranslator.current_tx().output.compiler_fn
     except AttributeError:
-        return True
+        return ""
 
-    name = getattr(backend, "__name__", "")
+    return str(getattr(backend, "__name__", ""))
+
+
+def _is_open_ended() -> bool:
+    """
+    Whether the backend may run the traced graph as it is, like ``"eager"``, and
+    not a graph of its first derivatives (AOTAutograd). Assumed for unknown
+    backends and other tracers.
+    """
+    name = _backend_name()
     return name != "inductor" and not name.startswith("aot_")
 
 
+def raise_while_tracing(message: str) -> None:
+    """
+    Raise a ``RuntimeError`` from code that ``torch.compile`` traces.
+
+    With a plain ``raise`` in traced code, users do not see the message on all
+    versions of PyTorch and only with ``fullgraph=True``.
+
+    Parameters
+    ----------
+    message : str
+        The error message.
+
+    Raises
+    ------
+    RuntimeError
+        Always. Dynamo reports it as an ``InternalTorchDynamoError``.
+    """
+    raise RuntimeError(message)
+
+
 # The mark of `torch.compiler.assume_constant_result`, which would import Dynamo.
-for _constant in (_traced_layers, _traces_autograd, _is_open_ended):
+for _constant in (
+    _traced_layers,
+    _traces_autograd,
+    _backend_name,
+    _is_open_ended,
+    raise_while_tracing,
+):
     setattr(_constant, "_dynamo_marked_constant", True)
+
+
+def compiles_natively() -> bool:
+    """
+    Whether code is traced by ``torch.compile`` with its default backend, which
+    generates native code.
+
+    Returns
+    -------
+    bool
+        ``True`` while tracing for the backend ``"inductor"``.
+    """
+    return is_compiling() and _backend_name() == "inductor"
 
 
 class TracedDerivatives(NamedTuple):

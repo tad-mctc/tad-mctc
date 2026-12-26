@@ -18,8 +18,9 @@
 Neighbour search: shared index schema, shift coding, and build snapshots
 ========================================================================
 
-Internal leaf helpers shared across :mod:`.list`, :mod:`.triangles`,
-:mod:`.tile_triangles`, :mod:`._search`, and :mod:`._pair_filter`:
+Internal leaf helpers shared across :mod:`.list`, :mod:`.pairs`,
+:mod:`.triangles`, :mod:`.tile_triangles`, :mod:`._search`,
+:mod:`._pair_filter` and :mod:`._trisum_walkers`:
 
 * Narrow integer storage schema (:data:`IDX_DTYPE`, :data:`IDX_MAX`,
   :data:`SHIFT_DTYPE`, derived bytes-per-slot, range guards, and build hook
@@ -31,15 +32,24 @@ Internal leaf helpers shared across :mod:`.list`, :mod:`.triangles`,
 * Build-snapshot validation, compatibility, and staleness helpers shared by
   :class:`~tad_mctc.neighbor.list.NeighborList` and
   :class:`~tad_mctc.neighbor.tile_triangles.TileTriangles`.
+* Refusal of native code that PyTorch generates wrongly for sums over an index
+  (:func:`check_native_code`).
 """
 
 from __future__ import annotations
 
 import contextlib
+import math
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import torch
 
+from .._version import __tversion__
+from ..autograd._runtime import (
+    compiles_natively,
+    raise_while_tracing,
+    traced_derivatives,
+)
 from ..autograd.checks import is_active_transform
 from ..autograd.unwrap import outside_transforms
 from ..batch import real_atoms
@@ -65,6 +75,7 @@ __all__ = [
     "box_distance_squared",
     "bucket_capacity",
     "check_index_range",
+    "check_native_code",
     "check_shift_range",
     "check_snapshot_compatible",
     "convert_broadcast_child",
@@ -114,6 +125,19 @@ SHIFT_DTYPE = torch.int16
 # zero-stride single-row shift view).
 MOLECULAR_BYTES_PER_SLOT = 2 * IDX_DTYPE.itemsize + torch.bool.itemsize
 PERIODIC_BYTES_PER_SLOT = MOLECULAR_BYTES_PER_SLOT + 3 * SHIFT_DTYPE.itemsize
+
+# Before PyTorch 2.14, native code (the default backend of `torch.compile`) has
+# two bugs that no choice of operations avoids:
+#
+# - On the CPU, it can read the sums of a batch or of `vmap` before all pairs were
+#   added. If a loop over the flat sums of all systems is merged with a loop over
+#   systems and atoms (a value per atom times one per system), it forgets that the
+#   merged loop has to wait for the sums. One system has no such loops.
+# - In forward mode, sums over pairs start from a zero tensor without memory in
+#   place of a missing tangent. PyTorch replaces it by true zeros while tracing,
+#   except if another tensor of the same shape was expanded before. Then, native
+#   code crashes.
+_NATIVE_CODE_BUGS = __tversion__ < "2.14.0"
 
 # Relative slack, in units of the machine epsilon of the positions' dtype,
 # on a squared distance threshold. Different distance kernels (the `baddbmm`
@@ -508,6 +532,41 @@ def validate_build_snapshot(index: _BuildSnapshot, *, label: str) -> None:
         raise ValueError("`periodic_axes` must have dtype `bool`.")
 
 
+def check_native_code(
+    atoms_shape: tuple[int, ...], device: torch.device
+) -> None:
+    """
+    Raise if native code for sums over an index can crash or be wrong (see
+    :data:`_NATIVE_CODE_BUGS`).
+
+    Parameters
+    ----------
+    atoms_shape : tuple[int, ...]
+        Shape of the atoms the index was built for, ``(..., nat)``.
+    device : torch.device
+        Device of the sums.
+
+    Raises
+    ------
+    RuntimeError
+        The default backend of ``torch.compile`` before PyTorch 2.14 with a
+        forward-mode derivative or, on the CPU, with a batch or ``vmap``.
+    """
+    if not (_NATIVE_CODE_BUGS and compiles_natively()):
+        return
+
+    layers = traced_derivatives().layers
+    several = "Vmap" in layers or math.prod(atoms_shape[:-1]) > 1
+    if "Jvp" in layers or (several and device.type == "cpu"):
+        raise_while_tracing(
+            "Before PyTorch 2.14, the default backend of `torch.compile` can "
+            "crash or return wrong results if a neighbour list is used with a "
+            "batch, `vmap` or forward-mode derivatives (`jvp`, `jacfwd`, "
+            "`hessian`). Compile one system with `grad` and `jacrev`, or use "
+            '`backend="aot_eager"` or PyTorch 2.14.'
+        )
+
+
 def check_snapshot_compatible(
     index: _BuildSnapshot,
     structure: Structure,
@@ -536,7 +595,12 @@ def check_snapshot_compatible(
     ------
     ValueError
         The index does not match the structure or does not cover the cutoff.
+    RuntimeError
+        Native code for sums over the index can crash or be wrong (see
+        :func:`check_native_code`).
     """
+    check_native_code(index.numbers_shape, structure.positions.device)
+
     if tuple(structure.numbers.shape) != index.numbers_shape:
         raise ValueError(
             f"`{label}` was built for atoms of shape {index.numbers_shape}, "
