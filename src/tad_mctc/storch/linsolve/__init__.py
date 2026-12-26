@@ -27,8 +27,8 @@ implicit differentiation.
   (reverse and forward mode, any order), independent of the iterations
 - :func:`dense_solve`: LU solve with the same implicit derivatives, a
   replacement for ``torch.linalg.solve``, whose derivatives over its
-  forward-mode rule and nested derivatives under ``vmap`` are wrong in
-  PyTorch 2.7 to 2.14
+  forward-mode rule and nested derivatives under ``vmap`` are wrong before
+  PyTorch 2.15
 - :func:`constrained_solve`: minimizer of a quadratic form under linear
   equality constraints (projected CG), with the same implicit derivatives
 - :func:`mask_converged`: apply the same derivative-aware failure mask to

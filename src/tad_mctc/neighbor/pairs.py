@@ -247,11 +247,11 @@ def add_rows(total: Tensor, index: Tensor, rows: Tensor) -> Tensor:
     Native code adds up the wrong rows if an ``index_add`` starts from zeros
     that have no memory of their own: those that all rows of a Jacobian or
     ``vmap`` share (before PyTorch 2.14), or those that stand for a missing
-    tangent (up to 2.14). ``index_select`` is affected, too, since its
-    derivative is such a sum, and so is ``table[index]`` in forward mode before
-    PyTorch 2.14. ``scatter_add`` and ``gather`` are the derivatives of each
-    other and not affected, but with several threads, a compiled
-    ``scatter_add`` is slower.
+    tangent (PyTorch 2.16 raises an error instead). ``index_select`` is
+    affected, too, since its derivative is such a sum, and so is
+    ``table[index]`` in forward mode before PyTorch 2.14. ``scatter_add`` and
+    ``gather`` are the derivatives of each other and not affected, but with
+    several threads, a compiled ``scatter_add`` is slower.
 
     Two problems of native code before PyTorch 2.14 remain. It can read the
     sums of several systems too early, whatever the operation. A function with

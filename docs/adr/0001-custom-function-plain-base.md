@@ -1,6 +1,6 @@
 # CustomFunction does not subclass torch.autograd.Function
 
-`tad_mctc.autograd._function.CustomFunction` is a plain Python base class that synthesizes paired `_full` and `_reverse` `torch.autograd.Function` classes in `__init_subclass__` rather than subclassing `torch.autograd.Function` itself. We chose this shape because TorchDynamo's `AutogradFunctionVariable.call_method` intercepts `.apply()` directly on `torch.autograd.Function` subclasses and bypasses any Python override, making it impossible to route compiled calls to a reverse-only twin (working around PyTorch 2.7–2.14's `"Unsupported custom jvp"` limitation) or apply compiled forward-mode guards and input `.view_as(...)` aliases in one place.
+`tad_mctc.autograd._function.CustomFunction` is a plain Python base class that synthesizes paired `_full` and `_reverse` `torch.autograd.Function` classes in `__init_subclass__` rather than subclassing `torch.autograd.Function` itself. We chose this shape because TorchDynamo's `AutogradFunctionVariable.call_method` intercepts `.apply()` directly on `torch.autograd.Function` subclasses and bypasses any Python override, making it impossible to route compiled calls to a reverse-only twin (working around PyTorch 2.7–2.16's `"Unsupported custom jvp"` limitation) or apply compiled forward-mode guards and input `.view_as(...)` aliases in one place.
 
 ## Considered Options
 

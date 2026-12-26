@@ -22,7 +22,7 @@ Internal :class:`CustomFunction` base and shared differentiation helpers for
 custom autograd rules that compose with ``torch.compile``, ``vmap``,
 ``jacrev``, ``jacfwd``, and ``torch.autograd.forward_ad``.
 
-PyTorch 2.7–2.14 require several workarounds around ``torch.autograd.Function``:
+PyTorch 2.7–2.16 require several workarounds around ``torch.autograd.Function``:
 
 - Dynamo cannot trace a ``Function`` with a custom ``jvp`` while gradients are
   recorded ("Unsupported custom jvp"). :class:`CustomFunction` synthesizes a
@@ -30,16 +30,17 @@ PyTorch 2.7–2.14 require several workarounds around ``torch.autograd.Function`
   (with ``jvp`` automatically wrapped in :func:`.nested.nested_jvp`) for eager
   execution.
 - Under ``torch.compile``, Dynamo inlines ``forward`` during forward-mode AD
-  and ignores ``jvp``. For Functions whose ``forward`` does not express their
-  true derivatives (``differentiable_forward = False``, the default) and that
-  have no ``series``, :meth:`CustomFunction.apply` rejects compiled forward mode
-  via :func:`reject_forward_mode` and aliases differentiable tensor inputs with
+  and ignores ``jvp`` (PyTorch 2.16 raises if there is one). For Functions
+  whose ``forward`` does not express their true derivatives
+  (``differentiable_forward = False``, the default) and that have no
+  ``series``, :meth:`CustomFunction.apply` rejects compiled forward mode via
+  :func:`reject_forward_mode` and aliases differentiable tensor inputs with
   ``.view_as(...)`` so compiled ``jacrev`` preserves gradients for inputs
   unused by ``forward``.
 - Under ``torch.compile``, the ``backward`` of a Function sees its saved
   tensors and cotangents without their dependence on an enclosing derivative,
   and is ignored under ``vmap``. Nested derivatives and derivatives of a
-  ``vmap`` are therefore silently wrong (PyTorch 2.11 to 2.14; earlier
+  ``vmap`` are therefore silently wrong (PyTorch 2.11 to 2.16; earlier
   versions mostly raise). :meth:`CustomFunction.apply` traces a differentiable
   ``forward`` itself inside transforms, or a ``series`` with the same
   derivatives, and rejects these derivatives of the others via
@@ -415,7 +416,8 @@ def reject_forward_mode(name: str, *values: Any) -> None:
     ``jvp``) and ignores its ``jvp`` rule, so the tangents are those of the
     plain forward computation and silently wrong for Functions whose
     ``forward`` does not express the dependence on their inputs (PyTorch 2.7
-    to 2.14). Call this in the ``torch.compile`` branch of such Functions.
+    to 2.16; PyTorch 2.16 raises for a Function with a ``jvp`` rule). Call this
+    in the ``torch.compile`` branch of such Functions.
 
     Parameters
     ----------
@@ -460,7 +462,7 @@ def reject_nested_derivatives(name: str, *values: Any) -> None:
     ``torch.autograd.Function`` sees its saved tensors and cotangents without
     their dependence on an enclosing derivative, so nested derivatives (e.g.
     compiled ``jacrev(jacrev(f))``, or a backward pass through a compiled
-    ``grad(f)``) miss terms and are silently wrong (PyTorch 2.11 to 2.14;
+    ``grad(f)``) miss terms and are silently wrong (PyTorch 2.11 to 2.16;
     earlier versions mostly raise). Under ``vmap``, Dynamo ignores the rules of
     the Function, so already first derivatives are wrong. Call this in the
     ``torch.compile`` branch of such Functions, together with

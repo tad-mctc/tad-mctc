@@ -563,7 +563,7 @@ def check_native_code(
             "crash or return wrong results if a neighbour list is used with a "
             "batch, `vmap` or forward-mode derivatives (`jvp`, `jacfwd`, "
             "`hessian`). Compile one system with `grad` and `jacrev`, or use "
-            '`backend="aot_eager"` or PyTorch 2.14.'
+            '`backend="aot_eager"` or a later version.'
         )
 
 

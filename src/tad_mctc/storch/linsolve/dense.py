@@ -21,11 +21,13 @@ SafeOps: Dense Linear Solve
 Dense LU or Cholesky solve whose derivatives of every order are again
 solves with the same factorization.
 
-``torch.linalg.solve`` returns wrong second and higher derivatives taken
-over its forward-mode rule (``jacfwd(jacfwd(f))``, ``jvp`` of ``jvp``) and
-wrong nested derivatives under ``vmap``; ``lu_solve`` is wrong under
-``vmap`` as well (PyTorch 2.7 to 2.14). An explicit inverse has correct
-derivatives, but its products round differently from a solve.
+Before PyTorch 2.15, ``torch.linalg.solve`` returns wrong second and higher
+derivatives taken over its forward-mode rule (``jacfwd(jacfwd(f))``, ``jvp`` of
+``jvp``) and wrong nested derivatives under ``vmap``. Up to PyTorch 2.16, its
+values are wrong if ``vmap`` maps over right-hand sides without the batch
+dimension of the matrices, and derivatives of ``lu_solve`` are wrong under
+``vmap``. An explicit inverse has correct derivatives, but its products round
+differently from a solve.
 
 :func:`dense_solve` factorizes once with ``torch.linalg.lu_factor`` (or
 ``torch.linalg.cholesky`` for symmetric positive definite matrices). The
@@ -99,7 +101,7 @@ def _lu_factor_op(a: Tensor, check_errors: bool) -> tuple[Tensor, Tensor]:
 
     With several threads, the CPU returns wrong pivots or hangs for a batch of
     matrices with 150 or more rows (pytorch/pytorch#142815, PyTorch 2.7 to
-    2.14). The ``vmap`` rule is needed because a dimension that ``vmap`` hides
+    2.16). The ``vmap`` rule is needed because a dimension that ``vmap`` hides
     belongs to the batch, too.
     """
     batch = a.shape[:-2]
@@ -155,7 +157,7 @@ def _solve(
     # LU factors must be row-major, so that `lu_solve` copies them. Otherwise,
     # it finds the matrices of a batch by the stride of the last batch dimension,
     # which is not the size of a matrix if `vmap` adds a dimension of size 1
-    # (PyTorch 2.7-2.14).
+    # (PyTorch 2.7 to 2.16).
     factor = factor.contiguous()
     if pivots is None:
         # `cholesky_solve` is slower for a single right-hand side, and PyTorch
@@ -399,7 +401,7 @@ def dense_solve(
     lead = b.shape[: max(b.ndim - a.ndim, 0)]
 
     # Equal batch shapes: under `vmap`, `torch.linalg.solve` mixes the
-    # `vmap` dimension into a broadcast batch dimension (PyTorch 2.14).
+    # `vmap` dimension into a broadcast batch dimension (PyTorch 2.7 to 2.16).
     batch = torch.broadcast_shapes(a.shape[:-2], b.shape[len(lead) : -2])
     a = a.expand(*batch, *a.shape[-2:])
     b = b.expand(*lead, *batch, *b.shape[-2:])

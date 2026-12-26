@@ -268,7 +268,7 @@ def reciprocal_lattice(
     metric = active_metric(a_act, periodic)
 
     # Not `torch.linalg.solve`: its nested forward derivatives, and those under
-    # `vmap`, are wrong (PyTorch 2.7 to 2.14).
+    # `vmap`, are wrong before PyTorch 2.15.
     reciprocal = 2.0 * math.pi * torch.linalg.inv(metric) @ a_act
     return reciprocal.to(active.dtype)
 

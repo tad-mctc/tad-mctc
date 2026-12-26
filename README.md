@@ -171,8 +171,11 @@ so that higher derivatives, as for fitting to forces, stay affordable.
 Before PyTorch 2.14, the default backend of `torch.compile` generates wrong
 or crashing code for some sums over neighbour lists. There, it is limited to
 reverse mode (`grad`, `jacrev`) and, on the CPU, to one system (without
-`vmap`), and raises an error for anything else. PyTorch 2.14 and
-`backend="aot_eager"` have no such limits.
+`vmap`), and raises an error for anything else. Later versions and
+`backend="aot_eager"` have no such limits. For compiled derivatives beyond a
+gradient, we recommend PyTorch 2.16 (Python 3.11 or later): it compiles faster,
+and raises an error for some derivatives of user-defined functions that are
+silently wrong before.
 
 The following dependencies are required
 
@@ -195,6 +198,8 @@ The following dependencies are required
 | 2.12.1           | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :white_check_mark: |
 | 2.13.0           | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :white_check_mark: |
 | 2.14.1           | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
+| 2.15.0           | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: |
+| 2.16.0           | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: |
 
 :white_check_mark: tested in CI &nbsp;&nbsp; :heavy_check_mark: supported, but not tested in CI (should still work) &nbsp;&nbsp; :x: not supported
 
