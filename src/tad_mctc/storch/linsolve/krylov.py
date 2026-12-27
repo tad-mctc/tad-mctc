@@ -82,6 +82,7 @@ from ._common import (
     guarded_divide,
     require_real,
     require_real_params,
+    unit_scale,
     vdot,
     vnorm,
 )
@@ -126,12 +127,15 @@ def _setup(
     rhs: Tensor,
     params: tuple[Any, ...],
     x0: Tensor | None,
+    rtol: float,
+    atol: float,
     maxiter: int | None,
     vdims: int,
-) -> tuple[Tensor, Tensor, int]:
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, int]:
     """
-    Validate the arguments, and return the initial guess, its residual and
-    the number of iterations.
+    Validate the arguments, and return the factor of all vectors (see
+    :func:`unit_scale`), the scaled right-hand side, initial guess, its
+    residual and target, and the number of iterations.
     """
     maxiter = _check_arguments(rhs, params, x0, maxiter, vdims)
     if x0 is None:
@@ -139,7 +143,12 @@ def _setup(
 
     image = matvec(x0, *params)
     check_image(image, rhs)
-    return x0, rhs - image, maxiter
+    residual = rhs - image
+
+    scale = unit_scale(rhs, residual, atol, vdims)
+    rhs = rhs * scale
+    target = convergence_target(rhs, rtol, atol * scale, vdims)
+    return scale, rhs, x0 * scale, residual * scale, target, maxiter
 
 
 def cg(
@@ -211,12 +220,13 @@ def cg(
     >>> result.converged.item(), result.iterations.item()
     (True, 2)
     """
-    x, r, maxiter = _setup(matvec, rhs, params, x0, maxiter, vdims)
+    scale, rhs, x, r, target, maxiter = _setup(
+        matvec, rhs, params, x0, rtol, atol, maxiter, vdims
+    )
 
     def precondition(v: Tensor) -> Tensor:
         return v if preconditioner is None else preconditioner(v, *params)
 
-    target = convergence_target(rhs, rtol, atol, vdims)
     z = precondition(r)
     p = z
     rz = vdot(r, z, vdims)
@@ -319,7 +329,14 @@ def cg(
         else vnorm(rhs - matvec(x, *params), vdims)
     )
     return finalize(
-        x, residual, target, iterations, breakdown, vdims, stagnation
+        x,
+        residual,
+        target,
+        iterations,
+        breakdown,
+        vdims,
+        stagnation,
+        scale=scale,
     )
 
 
@@ -441,7 +458,9 @@ def gmres(
     >>> result.converged.item(), result.iterations.item()
     (True, 2)
     """
-    x, residual, maxiter = _setup(matvec, rhs, params, x0, maxiter, vdims)
+    scale, rhs, x, residual, target, maxiter = _setup(
+        matvec, rhs, params, x0, rtol, atol, maxiter, vdims
+    )
     if restart < 1:
         raise ValueError(f"The restart length ({restart}) must be positive.")
     size = math.prod(rhs.shape[-vdims:])
@@ -450,7 +469,6 @@ def gmres(
     def precondition(v: Tensor) -> Tensor:
         return v if preconditioner is None else preconditioner(v, *params)
 
-    target = convergence_target(rhs, rtol, atol, vdims)
     norm = vnorm(residual, vdims)
     tiny = torch.finfo(rhs.dtype).tiny
 
@@ -553,4 +571,13 @@ def gmres(
 
     # GMRES has no breakdown other than the lucky one.
     breakdown = torch.zeros_like(stagnation)
-    return finalize(x, norm, target, iterations, breakdown, vdims, stagnation)
+    return finalize(
+        x,
+        norm,
+        target,
+        iterations,
+        breakdown,
+        vdims,
+        stagnation,
+        scale=scale,
+    )

@@ -43,7 +43,7 @@ from tad_mctc.storch.linsolve import (
     gmres,
     require_convergence,
 )
-from tad_mctc.storch.linsolve._common import finalize
+from tad_mctc.storch.linsolve._common import finalize, unit_scale
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
@@ -197,6 +197,49 @@ def test_zero_rhs(name: str) -> None:
     assert result.iterations[1] == 0
     assert (result.solution[1] == 0).all()
     assert torch.isfinite(result.solution).all()
+
+
+@pytest.mark.parametrize("name", SOLVERS)
+@pytest.mark.parametrize(
+    "dtype, factor",
+    [(torch.float, 1e-30), (torch.float, 1e30), (torch.double, 1e-300)],
+)
+def test_size_of_rhs(name: str, dtype: torch.dtype, factor: float) -> None:
+    """
+    The squares of a tiny (huge) right-hand side vanish (overflow). Its system
+    still converges, together with systems of another size in the same batch.
+    """
+    dd: DD = {"device": DEVICE, "dtype": dtype}
+    a, b = matrix(name, 8, dd), rhs((8,), dd)
+
+    result = SOLVERS[name](
+        matvec, torch.stack((b, factor * b, 0 * b)), a, atol=0.0
+    )
+
+    assert result.converged.all()
+    assert result.iterations[1] == result.iterations[0] > 0
+    assert (result.solution[2] == 0).all()
+
+    tol = 1e-6 if dtype == torch.float else 1e-14
+    torch.testing.assert_close(
+        result.solution[1] / factor, result.solution[0], atol=tol, rtol=0
+    )
+
+
+def test_unit_scale() -> None:
+    """The factor is a finite power of two, also at the limits of the dtype."""
+    dd: DD = {"device": DEVICE, "dtype": torch.float}
+    sizes = torch.tensor([3e-25, 0.7, 5e25, 0, 1e-45, 3e38], **dd)
+    invalid = torch.tensor([math.inf, math.nan], **dd)
+    vectors = torch.cat((sizes, invalid)).unsqueeze(-1)
+
+    scale = unit_scale(vectors, torch.zeros_like(vectors), 0.0, 1)
+
+    assert torch.isfinite(scale).all()
+    assert (torch.frexp(scale).mantissa == 0.5).all()
+
+    scaled = (vectors * scale)[:3]
+    assert ((scaled >= 1) & (scaled < 2)).all()
 
 
 @pytest.mark.parametrize("name", SOLVERS)

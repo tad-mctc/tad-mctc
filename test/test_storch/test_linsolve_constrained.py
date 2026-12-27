@@ -31,7 +31,7 @@ from typing import Any
 
 import pytest
 import torch
-from torch.func import jacfwd, jacrev, vmap
+from torch.func import jacfwd, jacrev, jvp, vmap
 
 from tad_mctc._version import __tversion__
 from tad_mctc.exceptions import DtypeError
@@ -658,6 +658,49 @@ def test_zero_tiny_rhs_and_zero_constraint_status() -> None:
         ).status.item()
         == STATUS_BREAKDOWN
     )
+
+
+@pytest.mark.parametrize("m", [1, 2])
+@pytest.mark.parametrize(
+    "dtype, factor",
+    [(torch.float, 1e-30), (torch.float, 1e30), (torch.double, 1e-300)],
+)
+def test_size_of_rhs(m: int, dtype: torch.dtype, factor: float) -> None:
+    """
+    The squares of a tiny (huge) right-hand side vanish (overflow). Its system
+    still converges, also that of a derivative.
+    """
+    n = 6
+    a = spd(n).to(dtype)
+    b, d = _randn(n, seed=1).to(dtype), _randn(m, seed=3).to(dtype)
+    c = _randn(m, n, seed=2).to(dtype)
+
+    def solve(rhs: Tensor, value: Tensor) -> ConstrainedSolveResult:
+        return constrained_solve(
+            matvec,
+            rhs,
+            c,
+            value,
+            a,
+            preconditioner=jacobi,
+            residual_scale=diag_scale,
+            rtol=1e-12,
+            atol=0.0,
+        )
+
+    def solution(rhs: Tensor) -> Tensor:
+        return solve(rhs, d).solution
+
+    result, expected = solve(factor * b, factor * d), solve(b, d)
+    assert result.status.item() == STATUS_CONVERGED
+    assert result.iterations == expected.iterations > 0
+
+    tol = 1e-6 if dtype == torch.float else 1e-14
+    assert_close(result.solution / factor, expected.solution, tol)
+    assert_close(result.multiplier / factor, expected.multiplier, 10 * tol)
+
+    tangent = jvp(solution, (b,), (factor * b,))[1]
+    assert_close(tangent / factor, jvp(solution, (b,), (b,))[1], tol)
 
 
 def test_projected_cg_single_preconditioner_call_per_step() -> None:

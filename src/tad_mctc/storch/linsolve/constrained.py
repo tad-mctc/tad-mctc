@@ -69,6 +69,7 @@ from ._common import (
     guarded_divide,
     require_real,
     require_real_params,
+    unit_scale,
     vdot,
     vnorm,
     within_target,
@@ -256,9 +257,18 @@ def _projected_cg_core(
         c, c_abs, mc = c.squeeze(-2), c_abs.squeeze(-2), mc.squeeze(-2)
         times, times_t, solve_factor = _dot, torch.mul, torch.mul
 
+    # Feasible start: the minimum-norm correction onto C x = d.
+    x = torch.zeros_like(b) if x0 is None else x0
+    x = x + times_t(c, solve_factor(gram_factor, d - times(c, x)))
+    ax0 = matvec(x, *params)
+    check_image(ax0, b)
+
+    scale = unit_scale(b, ax0 - b, atol, 1)
+    b, d, x, ax0 = b * scale, d * scale, x * scale, ax0 * scale
+
     roundoff_factor = EPS_MULTIPLIER * torch.finfo(b.dtype).eps
-    stat_base = convergence_target(b, rtol, atol, 1)
-    cons_base = convergence_target(d, rtol, atol, 1)
+    stat_base = convergence_target(b, rtol, atol * scale, 1)
+    cons_base = convergence_target(d, rtol, atol * scale, 1)
 
     def x_scale_and_cons_target(x_vec: Tensor) -> tuple[Tensor | None, Tensor]:
         x_abs = x_vec.abs()
@@ -304,15 +314,7 @@ def _projected_cg_core(
         lam_new = solve_factor(schur_factor, times(c, z_new))
         return r_new, mu_new, z_new - times_t(mc, lam_new)
 
-    # Feasible start: the minimum-norm correction onto C x = d.
-    x = torch.zeros_like(b) if x0 is None else x0
-    mu = torch.zeros_like(d)
-    x = x + times_t(c, solve_factor(gram_factor, d - times(c, x)))
-
-    ax0 = matvec(x, *params)
-    check_image(ax0, b)
-    r = ax0 - b
-    r, mu, g = project_step(r, mu)
+    r, mu, g = project_step(ax0 - b, torch.zeros_like(d))
 
     ctmu = times_t(c, mu)
     ctmu_norm = vnorm(ctmu, 1)
@@ -464,10 +466,11 @@ def _projected_cg_core(
         breakdown,
         1,
         stagnation,
+        scale=scale,
         converged=converged,
         finite=finite,
     )
-    return result, cons_norm.squeeze(-1)
+    return result, (cons_norm / scale).squeeze(-1)
 
 
 def _align_constraint(b: Tensor, c: Tensor) -> Tensor:

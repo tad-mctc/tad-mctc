@@ -59,6 +59,7 @@ __all__ = [
     "require_like",
     "require_real",
     "require_real_params",
+    "unit_scale",
     "vdot",
     "vnorm",
     "within_target",
@@ -352,8 +353,49 @@ def guarded_divide(numerator: Tensor, denominator: Tensor) -> Tensor:
     return numerator / safe
 
 
+def unit_scale(
+    rhs: Tensor, residual: Tensor, atol: float, vdims: int
+) -> Tensor:
+    """
+    Factor that brings the vectors of each system to a size of about one.
+
+    The solvers multiply elements of the residual with each other. In single
+    precision, these products lose digits for elements below about ``1e-19``,
+    and they vanish below ``1e-23``. The right-hand side of a derivative can
+    be that small, e.g. if an atom is far away from all others.
+
+    The factor is a power of two, so that multiplying by it does not round.
+
+    Parameters
+    ----------
+    rhs : Tensor
+        Right-hand side.
+    residual : Tensor
+        Residual of the initial guess.
+    atol : float
+        Absolute tolerance.
+    vdims : int
+        Number of trailing dimensions forming the vector.
+
+    Returns
+    -------
+    Tensor
+        Factor of each system, with the vector dimensions of size one.
+    """
+    dims = tuple(range(-vdims, 0))
+    info = torch.finfo(rhs.dtype)
+
+    with torch.no_grad():
+        size = torch.maximum(rhs.abs(), residual.abs()).sum(dims, True) + atol
+
+        # With the margin to the limits of the dtype, an initial guess that is
+        # much larger than the right-hand side does not overflow.
+        size = size.nan_to_num(nan=1.0).clamp(info.tiny**0.8, info.max**0.8)
+        return torch.exp2(-torch.floor(torch.log2(size)))
+
+
 def convergence_target(
-    rhs: Tensor, rtol: float, atol: float, vdims: int
+    rhs: Tensor, rtol: float, atol: float | Tensor, vdims: int
 ) -> Tensor:
     r"""
     Residual norm required for convergence.
@@ -371,8 +413,8 @@ def convergence_target(
         Right-hand side.
     rtol : float
         Relative tolerance.
-    atol : float
-        Absolute tolerance.
+    atol : float | Tensor
+        Absolute tolerance, or that of each system.
     vdims : int
         Number of trailing dimensions forming the vector.
 
@@ -444,6 +486,7 @@ def finalize(
     vdims: int,
     stagnation: Tensor,
     *,
+    scale: Tensor | None = None,
     converged: Tensor | None = None,
     finite: Tensor | None = None,
 ) -> LinearSolveResult:
@@ -472,6 +515,9 @@ def finalize(
         diagnostics.
     stagnation : Tensor
         Mask of the systems that made no more progress.
+    scale : Tensor | None, optional
+        Factor by which the solution, the residual and the target are divided
+        (see :func:`unit_scale`). Defaults to ``None``, i.e., one.
     converged : Tensor | None, optional
         Mask of the converged systems. Defaults to ``None``, i.e., decided by
         ``residual`` and ``target``.
@@ -505,6 +551,11 @@ def finalize(
     status = torch.where(breakdown, STATUS_BREAKDOWN, status)
     status = torch.where(converged, STATUS_CONVERGED, status)
     status = torch.where(~finite, STATUS_NONFINITE, status)
+
+    if scale is not None:
+        solution = solution / scale
+        scale = scale.squeeze(dims)
+        residual, target = residual / scale, target / scale
 
     return LinearSolveResult(
         solution=solution,
