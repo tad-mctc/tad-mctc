@@ -26,12 +26,13 @@ outside is covered by `test_ncoord/test_transforms.py`.
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from typing import Any
 
 import pytest
 import torch
 
+from tad_mctc._version import __tversion__
 from tad_mctc.autograd import jacrev_matches_finite_diff
 from tad_mctc.io.structure import Structure
 from tad_mctc.ncoord import cn_d3
@@ -277,12 +278,14 @@ def test_list_built_inside_fullgraph_compile_raises() -> None:
         torch.compile(f, fullgraph=True)(structure.positions)
 
 
-# Not `torch.compile(jacrev(f))`: before PyTorch 2.12, it returns an all-zero
-# gradient whenever `f` contains a graph break of any kind, build or not. `grad`
-# is unaffected.
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
-def test_list_built_inside_compiled_grad() -> None:
+@pytest.mark.parametrize("transform", [torch.func.grad, jacrev])
+def test_list_built_inside_compiled_gradient(
+    transform: Callable[..., Callable[[Tensor], Tensor]],
+) -> None:
+    """The build breaks the graph. PyTorch before 2.12 returns zeros for
+    ``jacrev`` in this case, so the build raises an error."""
     structure = _molecule()
     expected = build_neighborlist(structure, CUTOFF)
 
@@ -293,8 +296,13 @@ def test_list_built_inside_compiled_grad() -> None:
         assert torch.equal(built.idx_i, expected.idx_i)
         return (positions**2).sum()
 
-    out = torch.compile(torch.func.grad(f))(structure.positions)
-    assert torch.allclose(out, 2 * structure.positions)
+    compiled = torch.compile(transform(f))
+    if transform is jacrev and __tversion__ < (2, 12, 0):
+        with pytest.raises(RuntimeError, match="PyTorch before 2.12"):
+            compiled(structure.positions)
+    else:
+        out = compiled(structure.positions)
+        assert torch.allclose(out, 2 * structure.positions)
 
 
 @requires_compile

@@ -26,10 +26,11 @@ from typing import Any
 import pytest
 import torch
 from torch._C._dynamo.eval_frame import get_eval_frame_callback, set_eval_frame
-from torch.func import grad, jacfwd, jacrev, vmap
+from torch.func import grad, jacfwd, jacrev, vjp, vmap
 
 import tad_mctc.autograd._runtime as runtime
 import tad_mctc.autograd.unwrap as unwrap
+from tad_mctc._version import __tversion__
 from tad_mctc.autograd import (
     host_all,
     host_any,
@@ -342,6 +343,103 @@ def test_host_read_in_transform_of_compiled(
     x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.double)
     compiled = torch.compile(fn, backend="aot_eager")
     torch.testing.assert_close(transform(compiled)(x), transform(fn)(x))
+
+
+def _pullback(
+    fn: Callable[[torch.Tensor], torch.Tensor],
+) -> Callable[[torch.Tensor], torch.Tensor]:
+    """Gradient of the sum of ``fn`` with ``torch.func.vjp``."""
+
+    def gradient(x: torch.Tensor) -> torch.Tensor:
+        out, pull = vjp(fn, x)
+        (grad_x,) = pull(torch.ones_like(out))
+        return grad_x
+
+    return gradient
+
+
+@torch.compiler.disable
+def _disabled_read(flags: torch.Tensor) -> bool:
+    """Read values in a function that Dynamo does not compile."""
+    return host_all(flags)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("read", [host_all, _disabled_read])
+@pytest.mark.parametrize("transform", [jacrev, _pullback])
+def test_host_read_in_compiled_vjp(
+    transform: Callable[..., Any], read: Callable[[torch.Tensor], Any]
+) -> None:
+    """
+    A compiled ``vjp`` that reads a value runs in parts. PyTorch before 2.12
+    returns zeros, so the read raises an error.
+    """
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        return x.sin() if read(x > 0) else x.cos()
+
+    x = torch.tensor([1.0, 2.0], dtype=torch.double)
+    expected = transform(fn)(x)
+    compiled = torch.compile(transform(fn), backend="aot_eager")
+    if __tversion__ < (2, 12, 0):
+        with pytest.raises(RuntimeError, match="PyTorch before 2.12"):
+            compiled(x)
+    else:
+        torch.testing.assert_close(compiled(x), expected)
+
+    torch.testing.assert_close(transform(fn)(x), expected)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("transform", [jacrev, _pullback])
+def test_host_read_in_compiled_vjp_of_compiled(
+    transform: Callable[..., Any],
+) -> None:
+    """As above, for a function that calls an already compiled one."""
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        return x.sin() if host_all(x > 0) else x.cos()
+
+    inner = torch.compile(fn, backend="aot_eager")
+
+    def outer(x: torch.Tensor) -> torch.Tensor:
+        return 2.0 * inner(x)
+
+    x = torch.tensor([1.0, 2.0], dtype=torch.double)
+    expected = 2.0 * transform(fn)(x)
+    torch.testing.assert_close(transform(outer)(x), expected)
+
+    compiled = torch.compile(transform(outer), backend="aot_eager")
+    if __tversion__ < (2, 12, 0):
+        with pytest.raises(RuntimeError, match="PyTorch before 2.12"):
+            compiled(x)
+    else:
+        torch.testing.assert_close(compiled(x), expected)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("transform", [jacrev, _pullback])
+def test_host_read_in_disabled_vjp(transform: Callable[..., Any]) -> None:
+    """A ``vjp`` reads values if Dynamo does not compile any part of it."""
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        return x.sin() if host_all(x > 0) else x.cos()
+
+    x = torch.tensor([1.0, 2.0], dtype=torch.double)
+    gradient = torch.compiler.disable(transform(fn))
+
+    def shifted(x: torch.Tensor) -> torch.Tensor:
+        return gradient(x + 1.0).square()
+
+    compiled = torch.compile(shifted, backend="aot_eager")
+    torch.testing.assert_close(compiled(x), shifted(x))
+
+    compiled = torch.compile(transform(fn), backend="aot_eager")
+    with torch.compiler.set_stance("force_eager"):
+        torch.testing.assert_close(compiled(x), transform(fn)(x))
 
 
 def test_dynamo_disabled() -> None:
