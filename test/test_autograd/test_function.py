@@ -28,7 +28,7 @@ from typing import Any
 import pytest
 import torch
 from torch.autograd import forward_ad
-from torch.func import grad, jvp, vmap
+from torch.func import grad, jvp, vjp, vmap
 
 from tad_mctc._version import __tversion__
 from tad_mctc.autograd import _function, reject_forward_mode
@@ -389,11 +389,52 @@ def test_compile_opaque_with_graph_breaks() -> None:
     w = torch.tensor([0.5, 1.5, 0.2], **DD)
     gradient = torch.compile(jacrev(_weighted_square), backend="aot_eager")
 
-    if __tversion__ < (2, 13, 0):
+    if __tversion__ < (2, 12, 0):
         with pytest.raises(Exception, match="Nested derivatives"):
             gradient(x, w)
     else:
         torch.testing.assert_close(gradient(x, w), 2.0 * x * w)
+
+
+def _double_weighted_square(x: Tensor, w: Tensor) -> Tensor:
+    """The opaque Function of weights that are computed in the same function."""
+    return _weighted_square(x, 2.0 * w)
+
+
+def _pullback(fn: Callable[[Tensor], Tensor], x: Tensor) -> Tensor:
+    """Gradient of ``fn``, whose backward pass runs after the ``vjp``."""
+    out, pull = vjp(fn, x)
+    return pull(torch.ones_like(out))[0]
+
+
+def _first_derivative(fn: Callable[[Tensor], Tensor], x: Tensor) -> Tensor:
+    """Gradient of ``fn``, whose backward pass runs inside of ``jacrev``."""
+    return jacrev(fn)(x)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("backend", ["aot_eager", "eager"])
+@pytest.mark.parametrize("gradient", [_pullback, _first_derivative])
+def test_compile_opaque_keeps_outer_gradient(
+    gradient: Callable[[Callable[[Tensor], Tensor], Tensor], Tensor],
+    backend: str,
+) -> None:
+    """The gradient of a variable outside of the compiled function is either
+    complete or raises (a loss that depends on forces)."""
+    x = torch.tensor([1.0, 2.0, -0.5], **DD)
+    w = torch.tensor([0.5, 1.5, 0.2], **DD, requires_grad=True)
+
+    def force(x: Tensor, w: Tensor) -> Tensor:
+        return gradient(partial(_double_weighted_square, w=w), x)
+
+    compiled = torch.compile(force, backend=backend)
+    if backend == "eager" or __tversion__ < (2, 12, 0):
+        with pytest.raises(Exception, match="Nested derivatives"):
+            compiled(x, w)
+    else:
+        (grad_w,) = torch.autograd.grad(compiled(x, w).square().sum(), w)
+        torch.testing.assert_close(grad_w, 32.0 * x**2 * w)
 
 
 @requires_compile

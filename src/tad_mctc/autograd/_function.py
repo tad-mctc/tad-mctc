@@ -51,6 +51,9 @@ PyTorch (up to 2.16) requires several workarounds around
   includes the ``vmap`` of a Function, which PyTorch evaluates outside of the
   transforms. Compiled, it has no second derivatives, which PyTorch does not
   always detect. :meth:`CustomFunction.apply` keeps Dynamo out of the rules.
+  The same goes for a ``backward`` that runs after the end of
+  ``torch.func.vjp``: compiled, it loses the gradients of variables outside of
+  the compiled function. :func:`.never_compiled_alone` prevents this.
 - Without gradients, Dynamo prepends a :class:`~torch.autograd.function.FunctionCtx`
   as ``args[0]`` to a ``forward`` whose signature uses ``*args`` or default
   parameter values. :class:`CustomFunction` strips that leading context
@@ -67,13 +70,14 @@ import torch
 from torch.autograd.function import FunctionCtx
 from torch.utils import _pytree as pytree
 
-from .._version import __tversion__
 from ..tools.compile import is_compiling
 from ..typing import Tensor
 from ._runtime import (
+    _SPLIT_VJP_BUG,
     dynamo_disabled,
     has_forward_dual_tangent,
     in_eager_forward_ad,
+    never_compiled_alone,
     traced_derivatives,
 )
 from .nested import nested_jvp
@@ -156,7 +160,7 @@ def _build_functions(
         "setup_context": staticmethod(setup_context),
     }
     if backward is not None:
-        reverse_ns["backward"] = staticmethod(backward)
+        reverse_ns["backward"] = staticmethod(never_compiled_alone(backward))
     if vmap is not None:
         reverse_ns["vmap"] = staticmethod(vmap)
 
@@ -442,17 +446,15 @@ def reject_forward_mode(name: str, *values: Any) -> None:
             )
 
 
-def _raise_not_implemented(message: str) -> NoReturn:
-    """Raise ``NotImplementedError`` with ``message``."""
+def _raise_while_tracing(message: str) -> NoReturn:
+    """Raise ``NotImplementedError`` while Dynamo traces the caller."""
     raise NotImplementedError(message)
 
 
-# Before PyTorch 2.13, a graph break inside a compiled `jacrev` loses the
-# gradient of an input that also requires a gradient outside of it. Dynamo turns
-# a traced `raise` into such a break (without `fullgraph=True`). It calls a
-# function with this mark instead of tracing it, so the error reaches the user.
-if __tversion__ < "2.13.0":
-    setattr(_raise_not_implemented, "_dynamo_marked_constant", True)
+# Dynamo turns a traced `raise` into a graph break (without `fullgraph=True`). It
+# calls a function with this mark instead of tracing it, so the error reaches the
+# user.
+setattr(_raise_while_tracing, "_dynamo_marked_constant", True)
 
 
 def reject_nested_derivatives(name: str, *values: Any) -> None:
@@ -479,8 +481,9 @@ def reject_nested_derivatives(name: str, *values: Any) -> None:
       do not depend on the variables, since the tangents of outer transforms
       are not visible.
 
-    Without ``fullgraph=True``, Dynamo from PyTorch 2.13 on can fall back to
-    the (correct) eager derivatives instead of raising.
+    Without ``fullgraph=True``, Dynamo from PyTorch 2.12 on can fall back to
+    the (correct) eager derivatives instead of raising, except with the
+    debugging backend ``"eager"``.
 
     Not visible while tracing, and therefore still silently wrong, are
 
@@ -514,13 +517,18 @@ def reject_nested_derivatives(name: str, *values: Any) -> None:
     if outer_tangents or (
         traced.tracked and (traced.nested > 1 or transformed)
     ):
-        _raise_not_implemented(
+        message = (
             f"Nested derivatives (e.g. a Hessian) of '{name}' and derivatives "
             "under vmap are not supported inside torch.compile. Compile only "
             "a first derivative of inputs that do not require a gradient "
             "themselves, and use vmap and higher derivatives outside of "
             "compiled code."
         )
+        # A graph break loses the gradient of a compiled `jacrev` before PyTorch
+        # 2.12. With the backend "eager", the parts lose it on all versions.
+        if _SPLIT_VJP_BUG or traced.open_ended:
+            _raise_while_tracing(message)
+        raise NotImplementedError(message)
 
 
 def jvp_tangent(

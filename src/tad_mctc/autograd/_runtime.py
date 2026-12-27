@@ -33,13 +33,16 @@ from __future__ import annotations
 
 import contextlib
 import inspect
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from types import TracebackType
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeVar
 
 import torch
 from torch._C import _functorch as _ft  # pylint: disable=no-name-in-module
 from torch._C._dynamo.eval_frame import (  # pylint: disable=import-error
+    _FrameAction,
+    _FrameExecStrategy,
+    set_code_exec_strategy,
     set_eval_frame,
 )
 from torch._functorch.pyfunctorch import (
@@ -58,6 +61,8 @@ _VMAP_MODE_KEY = torch._C._parse_dispatch_key("VmapMode") or "VmapMode"
 # pylint: enable=protected-access
 
 __all__: list[str] = []
+
+_T = TypeVar("_T")
 
 # `torch.compile` of `vjp` or `jacrev` can return zeros if it cannot compile the
 # whole function.
@@ -823,6 +828,28 @@ def dynamo_disabled() -> Generator[None, None, None]:
         yield
     finally:
         set_eval_frame(compiler)
+
+
+def never_compiled_alone(fn: Callable[..., _T]) -> Callable[..., _T]:
+    """
+    Keep Dynamo from compiling ``fn`` on its own, with everything it calls.
+
+    Dynamo still traces ``fn`` as a part of other functions, unlike with
+    ``torch.compiler.disable``.
+
+    Parameters
+    ----------
+    fn : Callable[..., _T]
+        Python function, whose code object is marked in place.
+
+    Returns
+    -------
+    Callable[..., _T]
+        The same function.
+    """
+    strategy = _FrameExecStrategy(_FrameAction.SKIP, _FrameAction.SKIP)
+    set_code_exec_strategy(fn.__code__, strategy)
+    return fn
 
 
 @contextlib.contextmanager
