@@ -76,9 +76,10 @@ solution (shared with :func:`~tad_mctc.storch.implicit.implicit_root`).
   ``torch.compile(jacrev(jacrev(f)))``, ``torch.compile(jacrev(vmap(f)))``
   and a backward pass through ``torch.compile(jacrev(f))`` raise, see
   :func:`~tad_mctc.autograd.reject_nested_derivatives`, also for the
-  cases that remain silently wrong. With AOTAutograd backends, transforms of
-  a compiled function (``jacrev(torch.compile(f))``) run its solves in eager
-  mode, and double backward raises. Take higher derivatives in eager mode.
+  cases that remain silently wrong, as a second backward pass through compiled
+  code (``create_graph=True``). With AOTAutograd backends, transforms of a
+  compiled function (``jacrev(torch.compile(f))``) run its solves in eager
+  mode. Take higher derivatives in eager mode.
   Inputs of the compiled function are passed through a view, without which
   ``jacrev`` inside compiled code returns zero gradients for them.
 """

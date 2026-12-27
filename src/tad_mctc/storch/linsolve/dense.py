@@ -325,7 +325,8 @@ def dense_solve(
 
     The derivatives are also exact inside of ``torch.compile``, for every
     nesting that PyTorch can compile. A second backward pass through compiled
-    code raises, as usual, except with the debugging backend ``"eager"``: with
+    code (``create_graph=True``) can be wrong without an error, as for
+    ``torch.linalg.solve``, except with the debugging backend ``"eager"``: with
     it, derivatives outside of compiled code are exact through third order.
 
     Parameters

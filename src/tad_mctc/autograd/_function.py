@@ -491,8 +491,13 @@ def reject_nested_derivatives(name: str, *values: Any) -> None:
       enters the cotangent, e.g. ``s`` in ``torch.compile(grad(s * f(x)))``;
     - derivatives of a pullback by its cotangent, if ``torch.func.vjp`` has
       already returned: ``_, pull = vjp(f, x); jacrev(pull)(v)``;
-    - a second derivative of an already compiled function with the debugging
-      backend ``"eager"`` (AOTAutograd backends raise);
+    - a second backward pass through compiled code, as for a loss on forces
+      from ``torch.autograd.grad(energy, x, create_graph=True)``. PyTorch does
+      not support it, but raises an error only if the first pass uses a variable
+      of the second as it is, and not a value computed from it. Otherwise, the
+      result is wrong, also for functions such as ``exp(x)``: with
+      ``torch.autograd.grad`` up to PyTorch 2.16, with ``Tensor.backward``
+      before 2.13. ``torch.func.grad`` inside of the compiled function is right;
     - ``torch.autograd.grad(..., create_graph=True)`` inside of compiled code
       with the Dynamo option ``trace_autograd_ops`` (see
       :attr:`CustomFunction.series` for Functions that provide one).

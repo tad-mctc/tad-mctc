@@ -175,6 +175,12 @@ for derivatives by a single number with `jacfwd` (`torch.func.jvp` is right). Ou
 sums over pairs of atoms therefore raise an error in these cases. Your own code
 with such operations is not checked: use PyTorch 2.16, or `backend="aot_eager"`,
 which computes these operations correctly with all versions.
+
+PyTorch cannot differentiate compiled code twice, as for a loss on the forces
+from `torch.autograd.grad(energy, positions, create_graph=True)` of a compiled
+energy. It does not always raise an error: up to PyTorch 2.16, the gradient of
+the loss can be wrong, also for your own functions. Compute the forces with
+`torch.func.grad` inside of the compiled function instead.
 For compiled derivatives beyond a gradient, we recommend PyTorch 2.16 (Python
 3.11 or later): it compiles faster, and raises an error for some derivatives of
 user-defined functions that are silently wrong before.
