@@ -354,7 +354,7 @@ def guarded_divide(numerator: Tensor, denominator: Tensor) -> Tensor:
 
 
 def unit_scale(
-    rhs: Tensor, residual: Tensor, atol: float, vdims: int
+    rhs: Tensor, residual: Tensor, atol: float | Tensor, vdims: int
 ) -> Tensor:
     """
     Factor that brings the vectors of each system to a size of about one.
@@ -372,8 +372,8 @@ def unit_scale(
         Right-hand side.
     residual : Tensor
         Residual of the initial guess.
-    atol : float
-        Absolute tolerance.
+    atol : float | Tensor
+        Absolute tolerance, or that of each system.
     vdims : int
         Number of trailing dimensions forming the vector.
 

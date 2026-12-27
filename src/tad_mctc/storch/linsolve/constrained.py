@@ -263,7 +263,10 @@ def _projected_cg_core(
     ax0 = matvec(x, *params)
     check_image(ax0, b)
 
-    scale = unit_scale(b, ax0 - b, atol, 1)
+    # The residual of the start can be exactly zero. The size of `x` then limits
+    # the factor, because squares of the scaled `x` must not overflow.
+    x_floor = x.abs().sum(-1, True) * torch.finfo(x.dtype).max ** -0.4
+    scale = unit_scale(b, ax0 - b, atol + x_floor, 1)
     b, d, x, ax0 = b * scale, d * scale, x * scale, ax0 * scale
 
     roundoff_factor = EPS_MULTIPLIER * torch.finfo(b.dtype).eps

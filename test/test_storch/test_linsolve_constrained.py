@@ -703,6 +703,31 @@ def test_size_of_rhs(m: int, dtype: torch.dtype, factor: float) -> None:
     assert_close(tangent / factor, jvp(solution, (b,), (b,))[1], tol)
 
 
+@pytest.mark.parametrize("dtype", [torch.float, torch.double])
+def test_start_without_residual(dtype: torch.dtype) -> None:
+    """
+    The graph Laplacian of two rings maps the start to exactly zero if only the
+    sum of each ring is given. The start is the solution then, also that of a
+    derivative.
+    """
+    eye = torch.eye(4, dtype=dtype, device=DEVICE)
+    ring, row = 2.0 * eye - eye.roll(1, 0) - eye.roll(-1, 0), eye.new_ones(1, 4)
+    a, c = torch.block_diag(ring, ring), torch.block_diag(row, row)
+    b = eye.new_tensor([1.0, -1.0, 0.5, -0.5, 2.0, -1.0, -1.0, 0.0])
+    d = eye.new_tensor([1.0, 2.0])
+
+    def solve(rhs: Tensor, value: Tensor) -> ConstrainedSolveResult:
+        return constrained_solve(matvec, rhs, c, value, a, atol=0.0)
+
+    def solution(value: Tensor) -> Tensor:
+        return solve(b, value).solution
+
+    result = solve(torch.zeros_like(b), d)
+    assert result.status.item() == STATUS_CONVERGED
+    assert_close(result.solution, 0.25 * d @ c, 1e-6)
+    assert_close(jacfwd(solution)(d), 0.25 * c.mT, 1e-6)
+
+
 def test_projected_cg_single_preconditioner_call_per_step() -> None:
     """Reuse `z = M r` across multiplier update and projection (1 call/step)."""
     n = 10
