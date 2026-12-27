@@ -170,10 +170,11 @@ so that higher derivatives, as for fitting to forces, stay affordable.
 
 Before PyTorch 2.14, the default backend of `torch.compile` can silently
 generate wrong code for sums and lookups by an index (`index_add`, `scatter_add`,
-`x[index]`), also for energies and gradients. Our sums over pairs of atoms
-therefore raise an error if they are compiled with it. Your own code with such
-operations is not checked. Later versions and `backend="aot_eager"` have no such
-limit.
+`x[index]`), also for energies and gradients. PyTorch 2.14 and 2.15 still do so
+for derivatives by a single number with `jacfwd` (`torch.func.jvp` is right). Our
+sums over pairs of atoms therefore raise an error in these cases. Your own code
+with such operations is not checked: use PyTorch 2.16, or `backend="aot_eager"`,
+which computes these operations correctly with all versions.
 For compiled derivatives beyond a gradient, we recommend PyTorch 2.16 (Python
 3.11 or later): it compiles faster, and raises an error for some derivatives of
 user-defined functions that are silently wrong before.

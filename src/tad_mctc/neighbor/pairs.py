@@ -36,8 +36,8 @@ over a built :class:`.list.NeighborList`:
 Everything in this module is pure, fixed-shape tensor algebra with no
 ``.item()`` or data-dependent control flow, so it composes with autograd to
 any order, ``vmap``, ``jacrev``, ``jacfwd``, and ``torch.compile(fullgraph=True)``.
-The default backend of ``torch.compile`` needs PyTorch 2.14 (see
-:mod:`tad_mctc.autograd.native`).
+The default backend of ``torch.compile`` needs PyTorch 2.14, and 2.16 for
+derivatives by one number with ``jacfwd`` (see :mod:`tad_mctc.autograd.native`).
 """
 
 from __future__ import annotations
@@ -215,7 +215,7 @@ def gather_rows(table: Tensor, index: Tensor) -> Tensor:
     Raises
     ------
     RuntimeError
-        Native code before PyTorch 2.14 (see
+        Native code that can be wrong (see
         :func:`~tad_mctc.autograd.reject_native_code`).
     """
     reject_native_code("sums over a neighbour list")
@@ -230,12 +230,12 @@ def add_rows(total: Tensor, index: Tensor, rows: Tensor) -> Tensor:
     ``total.index_add(0, index, rows)``, but ``scatter_add`` for compiled
     forward-mode derivatives.
 
-    An ``index_add`` to zeros that have no memory of their own, which stand for
-    a missing tangent, adds up the wrong rows in native code (PyTorch 2.16
-    raises an error instead). ``index_select`` is affected, too, since its
-    derivative is such a sum. ``scatter_add`` and ``gather`` are the derivatives
-    of each other and not affected, but with several threads, a compiled
-    ``scatter_add`` is slower.
+    PyTorch 2.16 cannot compile an ``index_add`` to zeros that have no memory of
+    their own, which stand for a missing tangent (earlier versions add up the
+    wrong rows). ``index_select`` is affected, too, since its derivative is such
+    a sum. ``scatter_add`` and ``gather`` are the derivatives of each other and
+    not affected. For compiled values and gradients, they are slower with several
+    threads.
 
     Parameters
     ----------
@@ -255,7 +255,7 @@ def add_rows(total: Tensor, index: Tensor, rows: Tensor) -> Tensor:
     Raises
     ------
     RuntimeError
-        Native code before PyTorch 2.14 (see
+        Native code that can be wrong (see
         :func:`~tad_mctc.autograd.reject_native_code`).
     """
     reject_native_code("sums over a neighbour list")

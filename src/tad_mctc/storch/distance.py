@@ -156,8 +156,8 @@ def cdist(x: Tensor, y: Tensor | None = None, p: int = 2) -> Tensor:
     Raises
     ------
     RuntimeError
-        Native code before PyTorch 2.14, which can be wrong for sums over pairs
-        (see :func:`~tad_mctc.autograd.reject_native_code`).
+        Native code that can be wrong for sums over pairs (see
+        :func:`~tad_mctc.autograd.reject_native_code`).
     """
     reject_native_code("functions of pair distances")
 

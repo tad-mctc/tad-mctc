@@ -52,6 +52,7 @@ from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
 from ..utils import (
+    COMPILE_BACKEND,
     RELIABLE_BACKEND,
     compile_fullgraph,
     hydrogens,
@@ -555,7 +556,7 @@ def test_traces_forward_mode(modes: str, factor: float) -> None:
 def test_native_derivatives_of_rows(order: str) -> None:
     """Derivatives through lookups and sums of rows are right in native code, in
     which forward mode by one input is not for `index_select` and `index_add`.
-    Before PyTorch 2.14, native code is refused."""
+    Native code is refused before PyTorch 2.14, and by one input before 2.16."""
     index_in = torch.tensor([3, 0, 1, 3, 2, 3], device=DEVICE)
     index_out = torch.tensor([0, 1, 1, 2, 3, 0], device=DEVICE)
 
@@ -583,11 +584,14 @@ def test_native_derivatives_of_rows(order: str) -> None:
         "hessian_along_line": (jacfwd(stretched_gradient), factor),
     }[order]
 
-    compiled = run_compiled_or_skip(derivative, at, backend=RELIABLE_BACKEND)
+    needed = "2.16.0" if at is factor else "2.14.0"
+    refused = __tversion__ < needed
+    backend = COMPILE_BACKEND if refused else RELIABLE_BACKEND
+    compiled = run_compiled_or_skip(derivative, at, backend=backend)
     torch.testing.assert_close(compiled, derivative(at), rtol=1e-12, atol=1e-12)
 
-    if __tversion__ < (2, 14, 0):
-        with pytest.raises(Exception, match="Before PyTorch 2.14"):
+    if refused:
+        with pytest.raises(Exception, match="Before PyTorch 2.1[46]"):
             run_compiled_or_skip(derivative, at, backend="inductor")
 
 

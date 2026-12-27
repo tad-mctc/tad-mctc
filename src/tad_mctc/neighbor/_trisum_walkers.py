@@ -562,7 +562,7 @@ def prepare_index(
         A tensor is on another device or has the wrong leading shape, or
         ``chunk`` is smaller than one.
     RuntimeError
-        Native code before PyTorch 2.14 (see
+        Native code that can be wrong (see
         :func:`~tad_mctc.autograd.reject_native_code`).
     """
     reject_native_code("sums over a neighbour list")

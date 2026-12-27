@@ -539,7 +539,7 @@ def check_snapshot_compatible(
     ValueError
         The index does not match the structure or does not cover the cutoff.
     RuntimeError
-        Native code before PyTorch 2.14 (see
+        Native code that can be wrong (see
         :func:`~tad_mctc.autograd.reject_native_code`).
     """
     reject_native_code("sums over a neighbour list")

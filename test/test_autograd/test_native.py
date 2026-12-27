@@ -20,11 +20,12 @@ Test :mod:`tad_mctc.autograd.native`.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 import torch
-from torch.func import grad
+from torch.func import grad, jvp, vmap
 
 from tad_mctc._version import __tversion__
 from tad_mctc.autograd import native, reject_native_code
@@ -62,6 +63,16 @@ def test_reject_native_code(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(native, "_NATIVE_CODE_BUGS", False)
     torch.testing.assert_close(_cubes(x), x**3)
 
+    monkeypatch.setattr(native, "_SINGLE_JVP_BUG", True)
+    torch.testing.assert_close(_cubes(x), x**3)
+
+    monkeypatch.setattr(native, "compiles_single_jvp", _always_true)
+    with pytest.raises(RuntimeError, match="results for cubes in forward mode"):
+        _cubes(x)
+
+    monkeypatch.setattr(native, "_SINGLE_JVP_BUG", False)
+    torch.testing.assert_close(_cubes(x), x**3)
+
 
 def _energy(x: Tensor) -> Tensor:
     return _cubes(x).sum()
@@ -88,3 +99,52 @@ def test_reject_native_code_while_compiling(order: str) -> None:
     if __tversion__ < (2, 14, 0):
         with pytest.raises(Exception, match="Before PyTorch 2.14"):
             compile_fullgraph(fn, backend="inductor")(x)
+
+
+def _slope(x: Tensor) -> Tensor:
+    """The derivative of the cubes along all elements at once."""
+    return jvp(_cubes, (x,), (torch.ones_like(x),))[1]
+
+
+def _run_graph(graph: torch.fx.GraphModule, _inputs: list[Tensor]) -> Any:
+    """Backend that runs the traced graph as it is."""
+    return graph
+
+
+# Tracing sees the default backend, but no code has to be generated.
+_run_graph.__name__ = "inductor"
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize(
+    "fn, shape, refused",
+    [
+        pytest.param(jacfwd(_cubes), (), True, id="jacfwd_by_number"),
+        pytest.param(jacfwd(_cubes), (2,), False, id="jacfwd_by_two_numbers"),
+        pytest.param(_slope, (), False, id="jvp"),
+        pytest.param(vmap(_slope), (1,), True, id="one_jvp_in_vmap"),
+        pytest.param(vmap(_slope), (2,), False, id="two_jvps_in_vmap"),
+        pytest.param(vmap(jacfwd(_cubes)), (1,), True, id="one_lane"),
+        pytest.param(vmap(jacfwd(_cubes)), (2,), False, id="two_lanes"),
+        pytest.param(vmap(grad(_cubes)), (1,), False, id="reverse_mode"),
+    ],
+)
+def test_reject_single_jvp(
+    monkeypatch: pytest.MonkeyPatch,
+    fn: Callable[[Tensor], Tensor],
+    shape: tuple[int, ...],
+    refused: bool,
+) -> None:
+    """Before PyTorch 2.16, native code of forward mode is refused inside of
+    ``vmap`` with a single lane."""
+    monkeypatch.setattr(native, "_NATIVE_CODE_BUGS", False)
+    monkeypatch.setattr(native, "_SINGLE_JVP_BUG", True)
+    x = torch.full(shape, 1.2, **DD)
+    compiled = torch.compile(fn, backend=_run_graph, fullgraph=True)
+
+    if refused:
+        with pytest.raises(Exception, match="Before PyTorch 2.16"):
+            compiled(x)
+    else:
+        torch.testing.assert_close(compiled(x), fn(x))

@@ -413,6 +413,21 @@ def _traced_layers() -> tuple[tuple[str, int, bool], ...]:
     return tuple(layers)
 
 
+def _maps_single_jvp() -> bool:
+    """
+    Whether a forward-mode layer is inside of ``vmap`` layers that have a single
+    lane in total. A constant of the trace, like :func:`_traced_layers`.
+    """
+    lanes = 0
+    for layer in _ft.get_interpreter_stack() or ():
+        kind = layer.key()
+        if kind == _ft.TransformType.Vmap:
+            lanes = max(lanes, 1) * _ft.CVmapInterpreterPtr(layer).batchSize()
+        elif kind == _ft.TransformType.Jvp and lanes == 1:
+            return True
+    return False
+
+
 def _traces_autograd() -> bool:
     """Whether Dynamo traces ``torch.autograd.grad`` in compiled code (opt-in)."""
     config = torch._dynamo.config  # pylint: disable=protected-access
@@ -468,6 +483,7 @@ def raise_while_tracing(message: str) -> None:
 # The mark of `torch.compiler.assume_constant_result`, which would import Dynamo.
 for _constant in (
     _traced_layers,
+    _maps_single_jvp,
     _traces_autograd,
     _backend_name,
     _is_open_ended,
@@ -487,6 +503,24 @@ def compiles_natively() -> bool:
         ``True`` while tracing for the backend ``"inductor"``.
     """
     return is_compiling() and _backend_name() == "inductor"
+
+
+def compiles_single_jvp() -> bool:
+    """
+    Whether ``torch.compile`` generates native code for a forward-mode derivative
+    inside of ``vmap`` with a single lane, as in ``jacfwd`` by one number.
+
+    A missing tangent is zero there, and native code keeps it as a constant of
+    one element. Sums by an index that start from it are wrong before PyTorch
+    2.16, which raises an error instead. Several lanes and ``jvp`` alone are not
+    affected.
+
+    Returns
+    -------
+    bool
+        ``True`` while tracing such a derivative for the backend ``"inductor"``.
+    """
+    return compiles_natively() and _maps_single_jvp()
 
 
 class TracedDerivatives(NamedTuple):

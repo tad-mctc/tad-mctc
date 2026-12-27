@@ -34,6 +34,11 @@ and gradients. The errors come from sums and lookups by an index, such as
 - In forward mode, a missing tangent is a zero tensor without memory, which can
   crash the code.
 
+Before PyTorch 2.16, such sums are still wrong in forward mode inside of ``vmap``
+with a single lane, as in ``jacfwd`` by one number: the missing tangent is a
+constant of one element, to which all rows are added. PyTorch 2.16 raises an
+error if it cannot compile them. Several lanes and ``jvp`` alone are right.
+
 Whether a function is affected also depends on the code around it, and no
 choice of operations avoids all of these errors. Functions that add up or look
 up values of atoms or pairs by an index, as all sums over a neighbour list do,
@@ -48,19 +53,25 @@ passed as the backend and generates native code itself is not recognized.
 from __future__ import annotations
 
 from .._version import __tversion__
-from ._runtime import compiles_natively, raise_while_tracing
+from ._runtime import (
+    compiles_natively,
+    compiles_single_jvp,
+    raise_while_tracing,
+)
 
 __all__ = ["reject_native_code"]
 
 
-# A plain Python constant, which is read when a function runs.
+# Plain Python constants, which are read when a function runs.
 _NATIVE_CODE_BUGS = __tversion__ < "2.14.0"
+_SINGLE_JVP_BUG = __tversion__ < "2.16.0"
 
 
 def reject_native_code(name: str) -> None:
     """
     Raise if ``torch.compile`` traces the call with its default backend before
-    PyTorch 2.14.
+    PyTorch 2.14, or before PyTorch 2.16 for a derivative by one number with
+    ``jacfwd``.
 
     Call this in functions that add up or look up values by an index, since their
     native code can crash or be wrong (see the description of this module).
@@ -73,12 +84,21 @@ def reject_native_code(name: str) -> None:
     Raises
     ------
     RuntimeError
-        The default backend of ``torch.compile`` before PyTorch 2.14 traces the
-        call.
+        The default backend of ``torch.compile`` traces the call before PyTorch
+        2.14, or in forward mode inside of ``vmap`` with a single lane before
+        PyTorch 2.16.
     """
     if _NATIVE_CODE_BUGS and compiles_natively():
         raise_while_tracing(
             "Before PyTorch 2.14, the default backend of `torch.compile` can "
             f'return wrong results for {name}. Use `backend="aot_eager"` or a '
             "later version."
+        )
+
+    if _SINGLE_JVP_BUG and compiles_single_jvp():
+        raise_while_tracing(
+            "Before PyTorch 2.16, the default backend of `torch.compile` can "
+            f"return wrong results for {name} in forward mode inside of `vmap` "
+            "with a single lane, as in `jacfwd` by one number. Use "
+            '`torch.func.jvp`, `backend="aot_eager"` or a later version.'
         )
