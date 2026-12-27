@@ -100,6 +100,31 @@ def test_constant_and_unwrap_all_under_nested_transforms() -> None:
     assert seen_all == [True]
 
 
+def test_unwrap_all_of_vectorized_autograd() -> None:
+    """`unwrap_all` strips the nested levels of the legacy `vmap`, too."""
+    seen: list[tuple[bool, torch.Size]] = []
+
+    def record(grad: torch.Tensor) -> None:
+        raw = unwrap_all(grad)
+        seen.append((runtime.is_legacy_batched(raw), raw.shape))
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        y = x**3
+        y.register_hook(record)
+        return y
+
+    def jacobian(x: torch.Tensor) -> torch.Tensor:
+        return torch.autograd.functional.jacobian(
+            fn, x, vectorize=True, create_graph=True
+        )
+
+    x = torch.tensor([1.0, 2.0], dtype=torch.double)
+    torch.autograd.functional.jacobian(
+        jacobian, x, vectorize=True, strategy="forward-mode"
+    )
+    assert seen == [(False, torch.Size([2, 2]))]
+
+
 @pytest.mark.parametrize(
     "transform", [jacrev, jacfwd], ids=["jacrev", "jacfwd"]
 )

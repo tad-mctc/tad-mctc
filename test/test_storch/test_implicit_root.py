@@ -70,7 +70,9 @@ A = A @ A.mT + N * torch.eye(N, **DD)
 
 
 def residual(z: Tensor, p: Tensor) -> Tensor:
-    return z @ A.mT + z**3 - p
+    # PyTorch cannot vectorize the forward derivative of the gradient of
+    # `z @ A.mT` with `torch.autograd`.
+    return (A @ z.unsqueeze(-1)).squeeze(-1) + z**3 - p
 
 
 def newton(p: Tensor, steps: int = 30) -> Tensor:
@@ -120,6 +122,20 @@ def test_root_vmap(modes: str) -> None:
     batched = vmap(nest_jac(_root_sum, modes))(p)
     looped = torch.stack([nest_jac(_newton_sum, modes)(pi) for pi in p])
     assert_close(batched, looped)
+
+
+@pytest.mark.parametrize("strategy", ["reverse-mode", "forward-mode"])
+def test_root_vectorized_autograd(strategy: str) -> None:
+    """The vectorization of `torch.autograd` gives the same derivatives."""
+    jac = torch.autograd.functional.jacobian(
+        root_solution, P, vectorize=True, strategy=strategy
+    )
+    assert_close(jac, jacrev(newton)(P))
+
+    hess = torch.autograd.functional.hessian(
+        _root_sum, P, vectorize=True, outer_jacobian_strategy=strategy
+    )
+    assert_close(hess, nest_jac(_newton_sum, "rr")(P))
 
 
 def test_root_vdims_batch() -> None:

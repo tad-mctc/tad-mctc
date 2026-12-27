@@ -67,7 +67,8 @@ class without_transforms(_runtime.TransformStackGuard):
 def unwrap_all(x: Tensor) -> Tensor:
     """
     Remove every ``torch.func`` wrapper around ``x``, including ``vmap``
-    ``BatchedTensor`` layers.
+    ``BatchedTensor`` layers, and those of the legacy ``vmap`` of
+    ``torch.autograd`` (``is_grads_batched=True``, ``vectorize=True``).
 
     Intended for host-side reads over all lanes of a batch (such as early
     convergence checks in iterative solvers) inside :class:`without_transforms`.
@@ -89,7 +90,7 @@ def unwrap_all(x: Tensor) -> Tensor:
     while _runtime.is_wrapped(x):
         x = _runtime.unwrap_one(x)
 
-    return x
+    return _runtime.unwrap_legacy(x)
 
 
 def unwrap_primal(x: Tensor) -> Tensor:

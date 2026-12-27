@@ -100,6 +100,7 @@ from ...autograd._function import (
     reject_nested_derivatives,
     vmap_to_front,
 )
+from ...autograd._runtime import is_legacy_batched
 from ...autograd.checks import in_transform
 from ...tools.compile import is_compiling
 from ...typing import Tensor
@@ -277,8 +278,19 @@ def _batched_linearization(
 
 
 def _detach_value(value: Any) -> Any:
-    """Detach tensor arguments while leaving static non-tensor values intact."""
-    return value.detach() if isinstance(value, Tensor) else value
+    """
+    Detach tensor arguments while leaving static non-tensor values intact.
+
+    The legacy ``vmap`` of ``torch.autograd`` has no rule for ``detach``. Its
+    tensors are returned as they are, since all callers disable gradients.
+    """
+    if not isinstance(value, Tensor):
+        return value
+
+    if not is_compiling() and is_legacy_batched(value):
+        return value
+
+    return value.detach()
 
 
 def _detach_args(
@@ -286,7 +298,7 @@ def _detach_args(
 ) -> tuple[Tensor, tuple[Any, ...], Tensor | None]:
     """Detach ``rhs``, ``params``, and optional ``x0`` for primal solves."""
     return (
-        rhs.detach(),
+        _detach_value(rhs),
         tuple(_detach_value(p) for p in params),
         _detach_value(x0),
     )
@@ -1047,13 +1059,10 @@ def implicit_solve(
 
     The solution is differentiable with respect to ``rhs`` and every tensor
     in ``params`` in reverse and forward mode and to any order, under
-    ``torch.func.vmap``, ``jacrev`` and ``jacfwd``. The derivatives are
-    those of the exact solution (see module docstring); differentiating
-    through the iterations is avoided.
-
-    Several derivatives at once need ``torch.func`` (e.g. ``jacrev``). The
-    vectorization of ``torch.autograd`` (``is_grads_batched=True``,
-    ``vectorize=True``) raises an error.
+    ``torch.func.vmap``, ``jacrev`` and ``jacfwd``, and with the vectorization
+    of ``torch.autograd`` (``is_grads_batched=True``, ``vectorize=True``). The
+    derivatives are those of the exact solution (see module docstring);
+    differentiating through the iterations is avoided.
 
     Parameters
     ----------

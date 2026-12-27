@@ -364,9 +364,12 @@ def _orthogonalize(
         The remainder of ``w``, and its inner products with the basis vectors
         (with the vector dimensions of size one).
     """
-    # The basis vectors are the rows of `q`, shape: (..., k, n)
-    q = torch.stack(basis, dim=-vdims - 1).flatten(-vdims)
-    v = w.flatten(-vdims).unsqueeze(-1)
+    batch, k, n = w.shape[:-vdims], len(basis), math.prod(w.shape[-vdims:])
+
+    # The basis vectors are the rows of `q`. The legacy `vmap` of
+    # `torch.autograd` has a rule for `reshape`, but not for `flatten`.
+    q = torch.stack(basis, dim=-vdims - 1).reshape(*batch, k, n)
+    v = w.reshape(*batch, n, 1)
 
     first = q @ v
     v = v - q.mT @ first
@@ -375,7 +378,7 @@ def _orthogonalize(
     second = q @ v
     v = v - q.mT @ second
 
-    projections = (first + second).unflatten(-1, (1,) * vdims)
+    projections = (first + second).reshape(*batch, k, *(1,) * vdims)
     return v.reshape(w.shape), list(projections.unbind(-vdims - 1))
 
 

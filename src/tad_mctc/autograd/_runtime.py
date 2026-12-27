@@ -246,8 +246,44 @@ def is_legacy_batched(x: Tensor) -> bool:
     bool
         ``True`` for a tensor batched by the legacy ``vmap``.
     """
+    # Such a tensor only exists inside of its `vmap`, which is much faster to
+    # check than the keys of the tensor.
+    if not has_legacy_vmap():
+        return False
+
     # pylint: disable=protected-access
     return bool(torch._C._dispatch_keys(x).has("Batched"))
+
+
+def unwrap_legacy(x: Tensor) -> Tensor:
+    """
+    Remove all wrappers of the legacy ``vmap`` around ``x``.
+
+    Parameters
+    ----------
+    x : Tensor
+        Tensor to unwrap.
+
+    Returns
+    -------
+    Tensor
+        The tensor below, with the mapped dimensions in front (of size one for
+        an inner ``vmap`` that does not map ``x``), or ``x`` itself without
+        such a wrapper.
+    """
+    if not is_legacy_batched(x):
+        return x
+
+    # pylint: disable=protected-access
+    # Only starting a new level tells the current one.
+    level = torch._C._vmapmode_increment_nesting() - 1
+    torch._C._vmapmode_decrement_nesting()
+
+    while level > 0 and is_legacy_batched(x):
+        x = torch._remove_batch_dim(x, level, 1, 0)
+        level -= 1
+
+    return x
 
 
 def is_grad_tracking(x: Tensor) -> bool:
