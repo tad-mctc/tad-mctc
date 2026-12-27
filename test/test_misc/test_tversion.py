@@ -31,7 +31,7 @@ def test_tversion_compares_with_tuples() -> None:
 
 def test_tversion_orders_prereleases_first() -> None:
     """A pre-release sorts before its release, local labels are ignored."""
-    prerelease = type(__tversion__)("2.8.0a0+git7482eb2")
-    assert prerelease < (2, 8, 0)
-    assert prerelease >= (2, 7, 0)
-    assert type(__tversion__)("2.8.0+cu128") >= (2, 8, 0)
+    prerelease = type(__tversion__)("2.14.0a0+git7482eb2")
+    assert prerelease < (2, 14, 0)
+    assert prerelease >= (2, 9, 0)
+    assert type(__tversion__)("2.14.0+cu128") >= (2, 14, 0)

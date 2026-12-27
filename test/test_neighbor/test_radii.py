@@ -147,8 +147,7 @@ def test_transforms() -> None:
 
     jacobian = torch.func.jacrev(func)(structure.positions)
     assert jacobian.shape == structure.positions.shape
-    # read after `jacrev`: in older PyTorch (2.7), the values of tensors built
-    # outside the transforms cannot be read inside them
+    # read after `jacrev`: on PyTorch 2.9, `tolist` fails inside of transforms
     assert _pair_set(*pairs[0]) == expected
 
     batched = structure.positions.expand(2, -1, -1)

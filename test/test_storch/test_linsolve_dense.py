@@ -112,7 +112,7 @@ def test_vmap(modes: str) -> None:
 
 def test_value_and_shapes() -> None:
     a0, _, m = _system()
-    # bitwise equal in PyTorch 2.14, roundoff-level differences in 2.7
+    # Depending on the version of PyTorch, equal or different by rounding
     atol, rtol = 1e-15, 1e-13
     ref = torch.linalg.solve(a0, m)
     torch.testing.assert_close(dense_solve(a0, m), ref, atol=atol, rtol=rtol)

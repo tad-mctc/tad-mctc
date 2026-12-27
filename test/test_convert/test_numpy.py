@@ -30,7 +30,6 @@ from torch.autograd import forward_ad
 from torch.func import jacfwd, jacrev, vmap
 
 from tad_mctc import convert
-from tad_mctc._version import __tversion__
 from tad_mctc.typing import DD, Generator, Tensor, get_default_dtype
 
 from ..conftest import DEVICE
@@ -133,24 +132,6 @@ def test_torch_to_np_with_device(device_str: str) -> None:
     arr = convert.tensor_to_numpy(tensor)
 
     assert isinstance(arr, np.ndarray)
-
-
-@pytest.mark.skipif(__tversion__ > (2, 7, 1), reason="Requires torch<=2.7.1")
-def test_torch_to_np_with_transforms_fail() -> None:
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-
-    # Create a tensor with requires_grad=True
-    x = torch.tensor([3, 3], **dd, requires_grad=True)
-    y = torch.tensor([[3, 2], [1, 4]], dtype=torch.double)
-
-    def simple_function(x: Tensor, y: Tensor) -> Tensor:
-        _ = np.array(y.tolist())  # fails!
-        return x**2
-
-    jacobian_func = jacrev(simple_function)
-
-    with pytest.raises(RuntimeError):
-        jacobian_func(x, y)
 
 
 @pytest.mark.parametrize("npdtype", [np.float32, np.float64, np.int64])

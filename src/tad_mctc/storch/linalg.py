@@ -595,7 +595,7 @@ def eighb(
           eigenvalues and inaccurate for almost equal ones, as for
           `torch.linalg.eigh`. For distinct eigenvalues, they are also right in
           reverse mode over forward mode, in contrast to `torch.linalg.eigh`,
-          which returns NaN (PyTorch 2.7 to 2.16).
+          which returns NaN (up to PyTorch 2.16).
     factor : Tensor | float, optional
         The degree of broadening (broadening factor), either for all matrices
         or of shape ``(..., 1, 1)``. It also decides which eigenvalues are

@@ -100,7 +100,7 @@ def _lu_factor_op(a: Tensor, check_errors: bool) -> tuple[Tensor, Tensor]:
     the CPU one matrix at a time.
 
     With several threads, the CPU returns wrong pivots or hangs for a batch of
-    matrices with 150 or more rows (pytorch/pytorch#142815, PyTorch 2.7 to
+    matrices with 150 or more rows (pytorch/pytorch#142815, up to PyTorch
     2.16). The ``vmap`` rule is needed because a dimension that ``vmap`` hides
     belongs to the batch, too.
     """
@@ -157,7 +157,7 @@ def _solve(
     # LU factors must be row-major, so that `lu_solve` copies them. Otherwise,
     # it finds the matrices of a batch by the stride of the last batch dimension,
     # which is not the size of a matrix if `vmap` adds a dimension of size 1
-    # (PyTorch 2.7 to 2.16).
+    # (up to PyTorch 2.16).
     factor = factor.contiguous()
     if pivots is None:
         # `cholesky_solve` is slower for a single right-hand side, and PyTorch
@@ -401,7 +401,7 @@ def dense_solve(
     lead = b.shape[: max(b.ndim - a.ndim, 0)]
 
     # Equal batch shapes: under `vmap`, `torch.linalg.solve` mixes the
-    # `vmap` dimension into a broadcast batch dimension (PyTorch 2.7 to 2.16).
+    # `vmap` dimension into a broadcast batch dimension (up to PyTorch 2.16).
     batch = torch.broadcast_shapes(a.shape[:-2], b.shape[len(lead) : -2])
     a = a.expand(*batch, *a.shape[-2:])
     b = b.expand(*lead, *batch, *b.shape[-2:])

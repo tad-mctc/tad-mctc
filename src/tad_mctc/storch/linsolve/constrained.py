@@ -136,11 +136,10 @@ def _constraint_factors(
     ``(..., m, n)``.
 
     For ``m == 1``, exact scalar reciprocals avoid 1x1 LAPACK Cholesky
-    overhead, PyTorch 2.7 Inductor miscompilations, and matrix products in the
-    CG loop; for ``m > 1``, inverting the small triangular Cholesky factors
-    once keeps the unrolled loop on plain matrix-vector products. When
-    ``precondition`` is ``None``, ``M = I`` so ``mc`` and ``schur_factor``
-    alias ``c`` and ``gram_factor``.
+    overhead and matrix products in the CG loop; for ``m > 1``, inverting the
+    small triangular Cholesky factors once keeps the unrolled loop on plain
+    matrix-vector products. When ``precondition`` is ``None``, ``M = I`` so
+    ``mc`` and ``schur_factor`` alias ``c`` and ``gram_factor``.
     """
     m = c.shape[-2]
     mc = (

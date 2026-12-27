@@ -21,7 +21,7 @@ The derivatives are compared with dense direct solves differentiated by
 autograd. The dense oracles are `cholesky_solve` (SPD) and `lu_solve`
 (general), because the forward-mode rule of `torch.linalg.solve` is not
 differentiable: derivatives taken over it (`jacrev(jacfwd(f))`,
-`jacfwd(jacfwd(f))`) are wrong (PyTorch 2.7 to 2.14).
+`jacfwd(jacfwd(f))`) are wrong before PyTorch 2.15.
 
 SPD matrices are parametrized as ``A = S S^T + n I``, so that a perturbation
 of the parameters never leaves the domain of CG.
@@ -736,7 +736,7 @@ def test_compile_direct_inputs() -> None:
     """
     The matrix and the right-hand side as direct inputs of the compiled
     function: without a view in between, `jacrev` inside compiled code
-    returns zero gradients for them (PyTorch 2.7 to 2.14).
+    returns zero gradients for them before PyTorch 2.15.
     """
     s, b = data(2)
     a = build("cg", s)

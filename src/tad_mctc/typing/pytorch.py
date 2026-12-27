@@ -56,9 +56,9 @@ def get_default_device() -> torch.device:
     torch.device
         PyTorch `device` type.
     """
-    # `torch.get_default_device()` ignores `with torch.device(...)` on
-    # PyTorch < 2.8, fails after `torch.set_default_device(None)` on
-    # PyTorch < 2.9, and is unsupported under `torch.compile(fullgraph=True)`.
+    # `torch.get_default_device()` is not supported in compiled code
+    # (`fullgraph=True`), and fails after `torch.set_default_device(None)` on
+    # PyTorch 2.9.
     return torch.empty(0).device
 
 

@@ -753,14 +753,7 @@ class LinearSystem:
         else:
             solution = safe_solution
 
-        # Not `result._replace`, which Dynamo (PyTorch 2.7) does not trace
-        return LinearSolveResult(
-            solution=solution,
-            residual=result.residual,
-            target=result.target,
-            iterations=result.iterations,
-            status=result.status,
-        )
+        return result._replace(solution=solution)
 
     def solve_with(
         self,

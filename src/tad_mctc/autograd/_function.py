@@ -22,7 +22,8 @@ Internal :class:`CustomFunction` base and shared differentiation helpers for
 custom autograd rules that compose with ``torch.compile``, ``vmap``,
 ``jacrev``, ``jacfwd``, and ``torch.autograd.forward_ad``.
 
-PyTorch 2.7–2.16 require several workarounds around ``torch.autograd.Function``:
+PyTorch (up to 2.16) requires several workarounds around
+``torch.autograd.Function``:
 
 - Dynamo cannot trace a ``Function`` with a custom ``jvp`` while gradients are
   recorded ("Unsupported custom jvp"). :class:`CustomFunction` synthesizes a
@@ -299,9 +300,9 @@ class CustomFunction:
             reject_nested_derivatives(name, *args)
 
             # Without a view, Dynamo loses the gradients of inputs that are not
-            # used in `forward`. It also rejects a tensor that is passed twice.
-            # In a `backward`, which records no gradients, views are useless,
-            # and PyTorch 2.7 mixes them up with those of the forward pass.
+            # used in `forward` (before PyTorch 2.15). It also rejects a tensor
+            # that is passed twice.
+            # In a `backward`, which records no gradients, views are useless.
             if torch.is_grad_enabled():
                 args = tuple(
                     a.view_as(a) if isinstance(a, Tensor) else a for a in args
@@ -415,8 +416,8 @@ def reject_forward_mode(name: str, *values: Any) -> None:
     ``torch.autograd.Function`` under forward-mode transforms (``jacfwd``,
     ``jvp``) and ignores its ``jvp`` rule, so the tangents are those of the
     plain forward computation and silently wrong for Functions whose
-    ``forward`` does not express the dependence on their inputs (PyTorch 2.7
-    to 2.16; PyTorch 2.16 raises for a Function with a ``jvp`` rule). Call this
+    ``forward`` does not express the dependence on their inputs (up to
+    PyTorch 2.16, which raises for a Function with a ``jvp`` rule). Call this
     in the ``torch.compile`` branch of such Functions.
 
     Parameters

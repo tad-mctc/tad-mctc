@@ -104,13 +104,7 @@ class LinearSolveResult(NamedTuple):
 
     @property
     def converged(self) -> Tensor:
-        """
-        Whether each system converged (batch shape, ``bool``).
-
-        Under ``torch.compile`` with PyTorch < 2.8, compare
-        :attr:`status` with :data:`STATUS_CONVERGED` instead, since Dynamo
-        does not trace this property.
-        """
+        """Whether each system converged (batch shape, ``bool``)."""
         return self.status == STATUS_CONVERGED
 
 
@@ -189,8 +183,6 @@ def converged_mask(status: Tensor, vdims: int = 0) -> Tensor:
     Tensor
         Boolean mask, ``True`` for converged systems.
     """
-    # Avoid `LinearSolveResult.converged`, which Dynamo (PyTorch 2.7) does
-    # not trace.
     mask = status == STATUS_CONVERGED
     for _ in range(vdims):
         mask = mask.unsqueeze(-1)

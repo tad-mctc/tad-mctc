@@ -100,7 +100,7 @@ def unwrap_primal(x: Tensor) -> Tensor:
     detached batched tensor). Outside ``vmap``, any outer ``torch.func``
     grad-tracking wrappers and any active ``torch.autograd.forward_ad`` dual
     wrapper are removed, returning a plain detached primal tensor safe for
-    host reads and caching on PyTorch 2.7+.
+    host reads and caching.
 
     While ``torch.compile`` traces, ``x.detach()`` is returned without
     touching ``torch._C._functorch`` bindings.

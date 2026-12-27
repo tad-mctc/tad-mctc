@@ -28,7 +28,6 @@ import torch
 from torch import autograd, func
 from torch.utils import _pytree as pytree
 
-from tad_mctc._version import __tversion__
 from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.neighbor import _trisum_walkers
 from tad_mctc.neighbor.atm import atm_angular
@@ -630,13 +629,8 @@ def test_arguments_and_unmaterialized(kind: str) -> None:
             func.vmap(unmat)(torch.stack([u, u]))
         if is_compile_supported():
             torch._dynamo.reset()
-            compile_match = (
-                "materialize_triples"
-                if __tversion__ >= "2.9.0"
-                else "materialize_triples|Observed exception"
-            )
             try:
-                with pytest.raises(RuntimeError, match=compile_match):
+                with pytest.raises(RuntimeError, match="materialize_triples"):
                     torch.compile(unmat, backend="eager", fullgraph=True)(u)
             finally:
                 torch._dynamo.reset()

@@ -217,8 +217,8 @@ def _pairs_within_radii(
             f"{tuple(structure.numbers.shape)}, got {tuple(radii.shape)}."
         )
 
-    # Everything below runs outside the transforms: in older PyTorch (2.7),
-    # operations on plain tensors inside `jacrev` return wrapped ones.
+    # Everything below runs outside the transforms: inside of `jacrev`,
+    # operations on plain tensors return wrapped ones, too.
     with outside_transforms(
         (structure, radii), vmap_error=VMAP_BUILD_ERROR
     ) as (plain, plain_radii):

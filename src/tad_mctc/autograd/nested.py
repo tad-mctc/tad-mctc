@@ -22,7 +22,7 @@ PyTorch evaluates the ``jvp`` staticmethod of a ``torch.autograd.Function``
 with forward-mode AD disabled. An enclosing forward-mode transform therefore
 does not see the computation of the tangent: ``jacfwd(jacfwd(f))`` and
 ``jvp(jvp(f))`` silently miss every term from the dependence of the tangent
-on the inputs, typically returning zero (PyTorch 2.7 to 2.16). Reverse mode
+on the inputs, typically returning zero (up to PyTorch 2.16). Reverse mode
 is not affected, so ``jacfwd(jacrev(f))`` and ``jacrev(jacfwd(f))`` are
 correct.
 

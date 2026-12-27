@@ -302,7 +302,7 @@ def test_containers_with_their_own_keys() -> None:
 
 
 def test_forward_skips_a_leading_context() -> None:
-    """Dynamo may pass a FunctionCtx first (PyTorch 2.7–2.14, without gradients)."""
+    """Dynamo may pass a FunctionCtx first, without gradients."""
     from torch.autograd.function import FunctionCtx
 
     x, y, z = _values()

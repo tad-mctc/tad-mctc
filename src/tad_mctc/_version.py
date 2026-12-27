@@ -31,7 +31,7 @@ __version__ = "0.12.0"
 
 __tversion__ = TorchVersion(torch.__version__)
 """
-Version of PyTorch. Compares with tuples (``__tversion__ >= (2, 8, 0)``) and
-strings, and orders pre-releases before their release (``2.8.0a0`` is older
-than ``2.8.0``).
+Version of PyTorch. Compares with tuples (``__tversion__ >= (2, 14, 0)``) and
+strings, and orders pre-releases before their release (``2.14.0a0`` is older
+than ``2.14.0``).
 """
