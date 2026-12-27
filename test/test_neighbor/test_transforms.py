@@ -277,9 +277,9 @@ def test_list_built_inside_fullgraph_compile_raises() -> None:
         torch.compile(f, fullgraph=True)(structure.positions)
 
 
-# Not `torch.compile(jacrev(f))`: PyTorch (2.4 and 2.10 alike) returns an
-# all-zero gradient for it whenever `f` contains a graph break of any kind,
-# build or not. `grad` is unaffected.
+# Not `torch.compile(jacrev(f))`: before PyTorch 2.12, it returns an all-zero
+# gradient whenever `f` contains a graph break of any kind, build or not. `grad`
+# is unaffected.
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
 def test_list_built_inside_compiled_grad() -> None:

@@ -745,8 +745,9 @@ def build_neighborlists(
         and boolean data, so it is a constant to the transform. (``jacfwd``
         batches only the tangents, not the primal positions the build
         reads.) The build is a graph break under ``torch.compile``, and
-        PyTorch returns an all-zero gradient for ``torch.compile(jacrev(f))``
-        when ``f`` has any graph break; use ``grad``, or build outside.
+        PyTorch before 2.12 returns an all-zero gradient for
+        ``torch.compile(jacrev(f))`` when ``f`` has any graph break; use
+        ``grad``, or build outside.
     """
     cutoffs, skin = check_search_arguments(cutoffs, skin, tile)
     if capacity is not None and capacity < 0:

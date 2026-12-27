@@ -355,8 +355,9 @@ class TileTriangles(Node):
             so it is a constant to the transform. (``jacfwd`` batches only
             the tangents, not the primal positions the build reads.) The
             build is a graph break under ``torch.compile``, and PyTorch
-            returns an all-zero gradient for ``torch.compile(jacrev(f))``
-            when ``f`` has any graph break; use ``grad``, or build outside.
+            before 2.12 returns an all-zero gradient for
+            ``torch.compile(jacrev(f))`` when ``f`` has any graph break; use
+            ``grad``, or build outside.
         """
         cutoff = check_cutoff(cutoff)
         skin = check_cutoff(skin, "skin")
