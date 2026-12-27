@@ -36,7 +36,7 @@ from ..io.structure import Structure
 from ..neighbor import (
     NeighborListMode,
     PairGeometry,
-    gather_index_dtype,
+    gather_index,
     gather_rows,
     sum_over_neighborlist,
 )
@@ -159,7 +159,7 @@ class _PairTable:
         rc_mat = _materialize_lut(rc_sum)
 
         # Append the phantom atom (species 1) at index `total_atoms`.
-        atom_species = table_index(numbers.to(dtype=gather_index_dtype()))
+        atom_species = table_index(gather_index(numbers.to(torch.int32)))
         species = torch.cat([atom_species, atom_species.new_ones(1)])
 
         # An element beyond the tables must not reach the entry of another

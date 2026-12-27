@@ -160,10 +160,9 @@ class NeighborList(Node):
         the index one past the last atom (``nat``, or the flattened batch's
         atom count). Stored as ``int32`` to halve the memory of the list. A
         consumer slices it and passes the slice through :func:`.gather_index`
-        before any gather, ``index_select``, ``index_add`` or advanced
-        indexing: the backward pass of PyTorch before 2.8 needs ``int64``
-        indices there. ``.long()`` on the slice is always correct, but
-        copies on every version. Never widen the whole list.
+        before any ``index_select``, ``index_add`` or advanced indexing, which
+        are much slower with ``int32`` inside of transforms. ``.long()`` on the
+        slice is always correct, but always copies. Never widen the whole list.
     idx_j : Tensor
         ``(capacity,)``, dtype :data:`._index.IDX_DTYPE`, second
         atom of each pair. Widened per slice like ``idx_i``.

@@ -28,10 +28,10 @@ over a built :class:`.list.NeighborList`:
 - :func:`sum_over_neighborlist` walks a neighbour list in memory-bounded
   chunks (with ``mode="graph"`` or checkpointed ``mode="recompute"``) and
   accumulates per-pair contributions into one value per atom.
-- Low-level index helpers (:func:`gather_index`, :func:`gather_index_dtype`,
-  :func:`gather_rows`, :func:`add_rows`) hide PyTorch-version quirks (``int32``
-  backward support from 2.8 and compiled derivatives of ``index_select`` and
-  ``index_add``) behind one seam.
+- Low-level index helpers (:func:`gather_index`, :func:`gather_rows`,
+  :func:`add_rows`) hide what lookups and sums by an index need in PyTorch
+  (``int64`` indices under ``vmap``, and other operations for compiled
+  derivatives of ``index_select`` and ``index_add``) behind one seam.
 
 Everything in this module is pure, fixed-shape tensor algebra with no
 ``.item()`` or data-dependent control flow, so it composes with autograd to
@@ -49,7 +49,6 @@ from typing import TYPE_CHECKING, Literal
 import torch
 import torch.utils.checkpoint
 
-from .._version import __tversion__
 from ..autograd._runtime import traced_derivatives
 from ..autograd.checks import in_transform
 from ..autograd.native import reject_native_code
@@ -66,7 +65,6 @@ __all__ = [
     "PairGeometry",
     "add_rows",
     "gather_index",
-    "gather_index_dtype",
     "gather_rows",
     "sum_over_neighborlist",
 ]
@@ -163,18 +161,11 @@ def _chunk_size(
     )
 
 
-# Whether the backward pass of `index_select` and `index_add` (and the
-# batching rules of `vmap`, `jacrev` and `jacfwd`) accept an `int32` index.
-# Before PyTorch 2.8 they thread it through `gather`, which raises
-# `gather(): Expected dtype int64 for index`. A plain Python constant, read
-# when a consumer runs, so it never becomes part of a traced graph.
-_INT32_INDEX_BACKWARD = __tversion__ >= "2.8.0"
-
-
 def _row_index(index: Tensor, rows: Tensor) -> Tensor:
     """
     ``index`` as ``gather`` and ``scatter_add`` need it to address whole rows
-    of ``rows``.
+    of ``rows``: ``int64``, since ``gather`` reads wrong rows with an expanded
+    ``int32`` index before PyTorch 2.16.
     """
     index = index.long().reshape(-1, *[1] * (rows.ndim - 1))
     return index.expand(-1, *rows.shape[1:])
@@ -265,29 +256,18 @@ def add_rows(total: Tensor, index: Tensor, rows: Tensor) -> Tensor:
     return total.index_add(0, index, rows)
 
 
-def gather_index_dtype() -> torch.dtype:
-    """
-    Index dtype accepted by every gather and its backward pass.
-
-    Returns
-    -------
-    torch.dtype
-        ``torch.int32`` where its backward pass is supported, else
-        ``torch.int64``.
-    """
-    return torch.int32 if _INT32_INDEX_BACKWARD else torch.int64
-
-
 def gather_index(index: Tensor) -> Tensor:
     """
-    A slice of a neighbour list's (``int32``) atom indices, in a dtype
-    that every index operation and its backward pass accept.
+    A slice of a neighbour list's (``int32``) atom indices, in the dtype for
+    lookups and sums.
 
-    On PyTorch 2.8 and later this is ``index`` itself: an ``int32`` slice
-    of a list is a view, so autograd keeps it for the backward pass
-    without a copy. Before 2.8 it is ``index.long()``, a new ``int64``
-    tensor. ``.long()`` is always correct; this only avoids the copy where
-    PyTorch allows it. Call it on a chunk, never on a whole list.
+    Usually, this is ``index`` itself: a slice of a list is a view, so autograd
+    keeps it for the backward pass without a copy. Inside of ``torch.func``
+    transforms on the CPU, it is an ``int64`` copy. There, ``vmap`` (also that
+    of ``jacrev`` and ``jacfwd``) adds up rows with one column per direction,
+    which takes PyTorch several times as long with ``int32`` indices. Compiled
+    code does not need the copy. Call this function on a chunk, never on a
+    whole list.
 
     Parameters
     ----------
@@ -297,11 +277,11 @@ def gather_index(index: Tensor) -> Tensor:
     Returns
     -------
     Tensor
-        ``index`` itself, or an ``int64`` copy on PyTorch before 2.8.
+        ``index`` itself, or an ``int64`` copy.
     """
-    if _INT32_INDEX_BACKWARD:
-        return index
-    return index.long()
+    if index.device.type == "cpu" and in_transform() and not is_compiling():
+        return index.long()
+    return index
 
 
 @dataclass(frozen=True)
@@ -462,8 +442,7 @@ class PairGeometry:
         Tensor
             Squared distances of shape ``(n,)``.
         """
-        # A no-op on PyTorch 2.8 and later; before, it widens the chunk (or
-        # the real entries) it is handed, never a whole stored list.
+        # Changes nothing for the chunks of `sum_over_neighborlist`.
         idx_i = gather_index(idx_i)
         idx_j = gather_index(idx_j)
 
@@ -578,8 +557,8 @@ def sum_over_neighborlist(
         point at the phantom atom ``positions.shape[0]``: the function
         must give them zero, and may look the phantom atom up (e.g. via a
         :class:`PairGeometry` built with ``pad_phantom=True``). The indices
-        come as :func:`gather_index` returns them: the list's ``int32``
-        on PyTorch 2.8 and later, ``int64`` before.
+        come as :func:`gather_index` returns them: the list's ``int32``, or
+        ``int64`` inside of transforms.
     positions : Tensor
         Cartesian coordinates of the flattened batch, ``(total_atoms, 3)``.
         Sets the device, the dtype, ``total_atoms``, and the chunk size (the
@@ -631,11 +610,9 @@ def sum_over_neighborlist(
     for start in starts:
         stop = min(start + chunk, capacity)
 
-        # The list stores `int32`. From PyTorch 2.8 the slices are used as
-        # they are: views, so autograd keeps them for the backward pass at no
-        # cost. Before 2.8 the backward pass needs `int64` indices, and
-        # `gather_index` widens this slice (never the whole list); every
-        # node that uses it then keeps the copy until the backward pass.
+        # Views of the list, which autograd keeps for the backward pass at no
+        # cost. Inside of transforms, `gather_index` widens these slices (never
+        # the whole list), and all lookups and sums share the copies.
         chunk_i = gather_index(nbl.idx_i[start:stop])
         chunk_j = gather_index(nbl.idx_j[start:stop])
         chunk_mask = nbl.mask[start:stop]

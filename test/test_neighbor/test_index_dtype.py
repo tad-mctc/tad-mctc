@@ -18,10 +18,10 @@
 Test the ``int32`` storage of the neighbour list's atom indices.
 
 ``idx_i``/``idx_j`` are stored as ``int32`` (9 instead of 17 bytes per
-slot). From PyTorch 2.8 the consumers use ``int32`` slices directly; before,
-they widen them to ``int64`` one chunk at a time, because older PyTorch
-rejects a narrower index in the backward pass. Either way the results must
-not differ by a single bit from an ``int64`` list, under every transform.
+slot). The consumers use ``int32`` slices directly, but widen them to
+``int64`` one chunk at a time inside of transforms, where ``vmap`` is much
+faster with these. Either way, the results must not differ by a single bit
+from an ``int64`` list, under every transform.
 """
 
 from __future__ import annotations
@@ -31,16 +31,15 @@ import types
 import pytest
 import torch
 
-from tad_mctc._version import __tversion__
 from tad_mctc.io.structure import Structure, pack_structures
 from tad_mctc.ncoord import cn_d3
 from tad_mctc.neighbor import (
     PairGeometry,
     _index,
     gather_index,
-    sum_over_neighborlist,
 )
 from tad_mctc.neighbor import pairs as pairs_module
+from tad_mctc.neighbor import sum_over_neighborlist
 from tad_mctc.neighbor._backends import native as _native
 from tad_mctc.neighbor._index import (
     IDX_DTYPE,
@@ -84,6 +83,11 @@ def _molecule() -> Structure:
 
 def _cell() -> Structure:
     return load_structure("other", "periodic_triclinic", DD_DOUBLE)
+
+
+def _as_stored(index: Tensor) -> Tensor:
+    """A stand-in for :func:`gather_index` that never widens an index."""
+    return index
 
 
 def _int64_view(nbl: NeighborList) -> types.SimpleNamespace:
@@ -159,28 +163,36 @@ def test_bytes_per_slot_are_nine_and_fifteen() -> None:
 
 @pytest.mark.parametrize("structure", [_molecule, _cell])
 def test_pair_sum_matches_int64_indices_exactly(structure: object) -> None:
+    """Values and gradients outside of transforms, which use ``int32``."""
     st = structure()  # type: ignore[operator]
     nbl = build_neighborlist(st, cutoff=cn_d3.cutoff)
+    weights = torch.linspace(0.5, 1.5, st.numbers.shape[-1], **DD_DOUBLE)
 
-    with_int32 = _pair_sum_from(nbl, st, st.positions)
-    with_int64 = _pair_sum_from(_int64_view(nbl), st, st.positions)
+    def run(source: object) -> tuple[Tensor, Tensor]:
+        positions = st.positions.clone().requires_grad_(True)
+        value = _pair_sum_from(source, st, positions)
+        (gradient,) = torch.autograd.grad(value, positions, weights)
+        return value.detach(), gradient
 
-    _assert_same(with_int32, with_int64)
+    with_int32, with_int64 = run(nbl), run(_int64_view(nbl))
+
+    _assert_same(with_int32[0], with_int64[0])
+    _assert_same(with_int32[1], with_int64[1])
 
 
 @pytest.mark.parametrize("structure", [_molecule, _cell])
 @pytest.mark.parametrize("transform", ["jacrev", "jacfwd", "vmap"])
-def test_transforms_match_int64_indices_exactly(
-    structure: object, transform: str
+def test_transforms_do_not_depend_on_the_index_dtype(
+    structure: object, transform: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The widened indices give the same bits as the stored ones."""
     st = structure()  # type: ignore[operator]
     nbl = build_neighborlist(st, cutoff=cn_d3.cutoff)
-    view = _int64_view(nbl)
 
-    def run(source: object) -> Tensor:
-        def f(p: Tensor) -> Tensor:
-            return _pair_sum_from(source, st, p)
+    def f(p: Tensor) -> Tensor:
+        return _pair_sum_from(nbl, st, p)
 
+    def run() -> Tensor:
         if transform == "jacrev":
             return jacrev(f)(st.positions)
         if transform == "jacfwd":
@@ -188,7 +200,9 @@ def test_transforms_match_int64_indices_exactly(
         batch = torch.stack([st.positions, 1.01 * st.positions])
         return torch.func.vmap(f)(batch)
 
-    _assert_same(run(nbl), run(view))
+    widened = run()
+    monkeypatch.setattr(pairs_module, "gather_index", _as_stored)
+    _assert_same(widened, run())
 
 
 @requires_compile
@@ -212,22 +226,21 @@ def test_compiled_matches_int64_indices(
     assert torch.allclose(compiled, ref(st.positions), rtol=1e-12, atol=1e-12)
 
 
-def test_gradient_through_the_public_model_matches_int64(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The public ``cn_d3(structure, pairs=nbl)`` differentiates through
-    direct ``int32`` slices identically to ``int64`` widening."""
+def test_gradient_of_the_public_model_is_the_same_inside_of_a_transform() -> (
+    None
+):
+    """``cn_d3(structure, pairs=nbl)`` has the same gradient by plain autograd
+    (``int32``) and by ``torch.func`` (``int64``)."""
     st = _molecule()
     nbl = build_neighborlist(st, cutoff=cn_d3.cutoff)
 
     def public(p: Tensor) -> Tensor:
-        return cn_d3(st.replace(positions=p), pairs=nbl)
+        return cn_d3(st.replace(positions=p), pairs=nbl).square().sum()
 
-    direct = jacrev(public)(st.positions)
-    monkeypatch.setattr(pairs_module, "_INT32_INDEX_BACKWARD", False)
-    widened = jacrev(public)(st.positions)
+    positions = st.positions.clone().requires_grad_(True)
+    (direct,) = torch.autograd.grad(public(positions), positions)
 
-    _assert_same(direct, widened)
+    _assert_same(direct, torch.func.grad(public)(st.positions))
 
 
 def test_several_chunks_give_the_same_result(
@@ -245,58 +258,52 @@ def test_several_chunks_give_the_same_result(
     assert torch.allclose(one_chunk, many, rtol=1e-13, atol=1e-13)
 
 
-# ------------------------------------------------------- version gate
+# ------------------------------------------- where indices are widened
 
 
-def test_gather_index_passes_int32_through_when_the_backward_accepts_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(pairs_module, "_INT32_INDEX_BACKWARD", True)
+def test_gather_index_keeps_indices_outside_of_transforms() -> None:
+    """No copy, whatever the dtype."""
     index = torch.arange(5, dtype=torch.int32)
     assert gather_index(index) is index
 
-
-def test_gather_index_widens_when_the_backward_needs_int64(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(pairs_module, "_INT32_INDEX_BACKWARD", False)
-    index = torch.arange(5, dtype=torch.int32)
-    gathered = gather_index(index)
-    assert gathered.dtype == torch.int64
-    assert torch.equal(gathered, index.long())
+    wide = index.long()
+    assert gather_index(wide) is wide
 
 
-def test_gather_index_follows_the_pytorch_version() -> None:
-    index = torch.arange(5, dtype=torch.int32)
-
-    gathered = gather_index(index)
-
-    if __tversion__ >= (2, 8, 0):
-        assert gathered is index
-    else:
-        assert gathered.dtype == torch.int64
-        assert torch.equal(gathered, index.long())
-    assert gather_index(index.long()).dtype == torch.int64
-
-
-@pytest.mark.parametrize("structure", [_molecule, _cell])
-def test_forced_widening_gives_the_same_bits(
-    structure: object, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The pre-2.8 path (widen every chunk) and the 2.8+ path (``int32``
-    slices) agree exactly, value and gradient."""
-    st = structure()  # type: ignore[operator]
+@pytest.mark.parametrize(
+    "transform", ["none", "vmap", "grad", "jacrev", "jacfwd", "compile"]
+)
+def test_only_eager_transforms_widen_the_chunks(transform: str) -> None:
+    """The indices that the pair function gets. ``jacrev`` maps only its
+    backward pass, for which the forward pass already has to widen them."""
+    st = _molecule()
     nbl = build_neighborlist(st, cutoff=cn_d3.cutoff)
+    seen: set[torch.dtype] = set()
+
+    def contributions(
+        idx_i: Tensor, idx_j: Tensor, mask: Tensor, shift: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        del shift
+        seen.update((idx_i.dtype, idx_j.dtype))
+        value = mask.to(torch.double)
+        return value, value
 
     def f(p: Tensor) -> Tensor:
-        return cn_d3(st.replace(positions=p), pairs=nbl)
+        return sum_over_neighborlist(nbl, contributions, p).sum() + p.sum()
 
-    direct = f(st.positions), jacrev(f)(st.positions)
-    monkeypatch.setattr(pairs_module, "_INT32_INDEX_BACKWARD", False)
-    widened = f(st.positions), jacrev(f)(st.positions)
+    if transform == "none":
+        f(st.positions)
+    elif transform == "vmap":
+        torch.func.vmap(f)(torch.stack([st.positions, st.positions]))
+    elif transform == "compile":
+        run_compiled_or_skip(f, st.positions)
+    else:
+        getattr(torch.func, transform)(f)(st.positions)
 
-    _assert_same(direct[0], widened[0])
-    _assert_same(direct[1], widened[1])
+    eager = transform not in ("none", "compile")
+    if DEVICE is not None and DEVICE.type != "cpu":
+        eager = False
+    assert seen == {torch.int64 if eager else torch.int32}
 
 
 def _saved_index_copies(nbl: NeighborList, st: Structure, mode: str) -> int:
@@ -320,9 +327,6 @@ def _saved_index_copies(nbl: NeighborList, st: Structure, mode: str) -> int:
     return sum(copies.values())
 
 
-@pytest.mark.skipif(
-    __tversion__ < (2, 8, 0), reason="Before 2.8 the chunks are widened"
-)
 @pytest.mark.parametrize("mode", ["graph", "recompute"])
 def test_the_backward_pass_keeps_no_index_copies(mode: str) -> None:
     """The memory regression of widening: every widened chunk was kept
@@ -338,7 +342,7 @@ def test_widening_keeps_one_int64_copy_of_the_list(
     mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The accounting above sees the copies when there are some."""
-    monkeypatch.setattr(pairs_module, "_INT32_INDEX_BACKWARD", False)
+    monkeypatch.setattr(pairs_module, "gather_index", Tensor.long)
     st = _molecule()
     nbl = build_neighborlist(st, cutoff=cn_d3.cutoff)
 

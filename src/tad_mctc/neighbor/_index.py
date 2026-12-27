@@ -98,7 +98,7 @@ SEARCH_KERNELS: tuple[SearchKernelName, ...] = (
 
 # Dtype in which atom and pair indices are stored (`int32`, 4 B per index
 # instead of 8, taking a molecular list from 17 to 9 bytes per capacity slot).
-# Consumers widen slices lazily via `gather_index` on PyTorch < 2.8.
+# Consumers pass slices through `gather_index`, which widens them in transforms.
 IDX_DTYPE = torch.int32
 
 # Largest value stored in `IDX_DTYPE`: the phantom atom index (flattened atom

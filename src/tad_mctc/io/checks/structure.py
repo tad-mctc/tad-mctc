@@ -205,9 +205,8 @@ def coldfusion_check(
     geometry = PairGeometry.from_structure(structure)
     threshold_sq = threshold * threshold
 
-    # In blocks, so that the pair-sized temporaries of the distances (and,
-    # before PyTorch 2.8, the widening to `int64`) stay bounded for a large
-    # list.
+    # In blocks, so that the pair-sized temporaries of the distances stay
+    # bounded for a large list.
     for start in range(0, idx_i.shape[0], _COLDFUSION_PAIR_BLOCK):
         stop = start + _COLDFUSION_PAIR_BLOCK
         distance_squared = geometry.distance_squared(

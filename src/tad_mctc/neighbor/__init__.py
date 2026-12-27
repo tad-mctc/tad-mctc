@@ -81,7 +81,6 @@ if TYPE_CHECKING:
         PairGeometry,
         add_rows,
         gather_index,
-        gather_index_dtype,
         gather_rows,
         sum_over_neighborlist,
     )
@@ -122,7 +121,6 @@ _EXPORTS: dict[str, tuple[str, ...]] = {
         "PairGeometry",
         "add_rows",
         "gather_index",
-        "gather_index_dtype",
         "gather_rows",
         "sum_over_neighborlist",
     ),
