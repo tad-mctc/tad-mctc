@@ -325,6 +325,25 @@ def test_in_eager_forward_ad() -> None:
     assert seen == [(True, True), (True, True), (True, False)]
 
 
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("transform", [vmap, jacrev, jacfwd])
+def test_host_read_in_transform_of_compiled(
+    transform: Callable[..., Any],
+) -> None:
+    """
+    Dynamo compiles nothing while the transforms are set aside, where it would
+    fail.
+    """
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        return x.sin() if host_all(x > 0) else x.cos()
+
+    x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.double)
+    compiled = torch.compile(fn, backend="aot_eager")
+    torch.testing.assert_close(transform(compiled)(x), transform(fn)(x))
+
+
 def test_dynamo_disabled() -> None:
     """The previous setting returns after the context, also with an error."""
     # With `False`, Dynamo only runs what is already compiled.

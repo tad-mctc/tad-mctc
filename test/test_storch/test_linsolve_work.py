@@ -232,6 +232,34 @@ def test_vectorized_autograd(method: str, mode: str) -> None:
     torch.testing.assert_close(hessian, expected, rtol=1e-11, atol=1e-11)
 
 
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("method", ["cg", "gmres", "projected_cg"])
+def test_transforms_of_compiled(method: str) -> None:
+    """Transforms of a compiled function run its solves in eager mode."""
+    rhs = torch.tensor([4.0, -3.0, 2.0], device=DEVICE, dtype=torch.double)
+
+    def matvec(vector: Tensor, values: Tensor) -> Tensor:
+        return values * vector
+
+    def solve(values: Tensor) -> Tensor:
+        if method == "projected_cg":
+            constraint, total = values.new_ones(1, 3), values.new_tensor([0.3])
+            return constrained_solve(
+                matvec, rhs, constraint, total, values
+            ).solution
+
+        return implicit_solve(matvec, rhs, values, method=method).solution
+
+    lanes = torch.stack((rhs.abs(), rhs.abs() + 1.0))
+    compiled = torch.compile(solve, backend="aot_eager")
+    cases = ((vmap, lanes), (jacrev, lanes[0]), (jacfwd, lanes[0]))
+    for transform, values in cases:
+        torch.testing.assert_close(
+            transform(compiled)(values), transform(solve)(values)
+        )
+
+
 @pytest.mark.parametrize(
     "failure", ["indefinite", "singular", "limit", "nonfinite"]
 )

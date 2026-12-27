@@ -70,11 +70,15 @@ class TransformStackGuard:
     * ``pop_on_enter=False``: enters without popping; the caller pops
       incrementally via :meth:`pop_above`.
 
+    While layers are popped, Dynamo does not compile the functions that are
+    called. For ``vmap`` or ``jacrev`` of a compiled function, it would compile
+    them one by one, and fail because of the missing layers.
+
     Outside any transform, entering and exiting is a single pointer check with
     no allocations.
     """
 
-    __slots__ = ("_above_level", "_pop_on_enter", "_popped")
+    __slots__ = ("_above_level", "_compiler", "_pop_on_enter", "_popped")
 
     def __init__(
         self,
@@ -85,6 +89,7 @@ class TransformStackGuard:
         self._pop_on_enter = pop_on_enter
         self._above_level = above_level
         self._popped: list[Any] | None = None
+        self._compiler: Any = None
 
     def pop_above(self, level: int | None = None) -> Any:
         """
@@ -111,6 +116,7 @@ class TransformStackGuard:
         while top is not None and (level is None or top.level() > level):
             if self._popped is None:
                 self._popped = []
+                self._compiler = set_eval_frame(None)
             self._popped.append(_ft.pop_dynamic_layer_stack())
             top = _ft.peek_interpreter_stack()
         return top
@@ -131,6 +137,7 @@ class TransformStackGuard:
         for layer in reversed(self._popped):
             _ft.push_dynamic_layer_stack(layer)
         self._popped = None
+        set_eval_frame(self._compiler)
 
 
 def has_functorch_stack() -> bool:
