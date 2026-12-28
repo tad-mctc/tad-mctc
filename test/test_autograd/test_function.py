@@ -30,7 +30,6 @@ import torch
 from torch.autograd import forward_ad
 from torch.func import grad, jvp, vjp, vmap
 
-from tad_mctc._version import __tversion__
 from tad_mctc.autograd import _function, reject_forward_mode
 from tad_mctc.autograd._function import CustomFunction, jvp_tangent
 from tad_mctc.autograd._runtime import compiles_natively, traced_derivatives
@@ -260,21 +259,16 @@ def test_compile_opaque_backward_jacrev_and_reject_jacfwd() -> None:
     (gx,) = torch.autograd.grad(compiled_val(xl), xl)
     torch.testing.assert_close(gx, 4.0 * x * w)
 
-    if __tversion__ >= "2.11.0":
-        compiled_rev = compile_fullgraph(
-            jacrev(partial(apply_scaled, scale=2.0), argnums=(0, 1)),
-            backend="aot_eager",
-        )
-        dx, dw = compiled_rev(x, w)
-        torch.testing.assert_close(dx, 4.0 * x * w)
-        torch.testing.assert_close(dw, 2.0 * x**2)
+    compiled_rev = compile_fullgraph(
+        jacrev(partial(apply_scaled, scale=2.0), argnums=(0, 1)),
+        backend="aot_eager",
+    )
+    dx, dw = compiled_rev(x, w)
+    torch.testing.assert_close(dx, 4.0 * x * w)
+    torch.testing.assert_close(dw, 2.0 * x**2)
 
     compiled_fwd = compile_fullgraph(jacfwd(apply_w_fixed), backend="aot_eager")
-    pattern = (
-        "Forward-mode derivatives.*'weighted_square'"
-        if __tversion__ >= "2.10.0"
-        else "Forward-mode derivatives|NotImplementedError"
-    )
+    pattern = "Forward-mode derivatives.*'weighted_square'"
     with pytest.raises(Exception, match=pattern):
         compiled_fwd(x)
 
@@ -371,11 +365,7 @@ def test_compile_opaque_rejects_nested_derivatives(
     and derivatives of a `vmap` raise instead of missing terms."""
     x = torch.tensor([1.0, 2.0, -0.5], **DD)
     w = torch.tensor([0.5, 1.5, 0.2], **DD)
-    pattern = (
-        "Nested derivatives.*'weighted_square'"
-        if __tversion__ >= "2.10.0"
-        else "Nested derivatives|NotImplementedError"
-    )
+    pattern = "Nested derivatives.*'weighted_square'"
     with pytest.raises(Exception, match=pattern):
         evaluate(x, w)
 
@@ -383,17 +373,13 @@ def test_compile_opaque_rejects_nested_derivatives(
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
 def test_compile_opaque_with_graph_breaks() -> None:
-    """Without `fullgraph=True`, a rejected derivative is either evaluated in
-    eager mode or raises, but never loses the gradient."""
+    """Without `fullgraph=True`, a rejected derivative is evaluated in eager
+    mode and does not lose the gradient."""
     x = torch.tensor([1.0, 2.0, -0.5], **DD, requires_grad=True)
     w = torch.tensor([0.5, 1.5, 0.2], **DD)
     gradient = torch.compile(jacrev(_weighted_square), backend="aot_eager")
 
-    if __tversion__ < (2, 12, 0):
-        with pytest.raises(Exception, match="Nested derivatives"):
-            gradient(x, w)
-    else:
-        torch.testing.assert_close(gradient(x, w), 2.0 * x * w)
+    torch.testing.assert_close(gradient(x, w), 2.0 * x * w)
 
 
 def _double_weighted_square(x: Tensor, w: Tensor) -> Tensor:
@@ -429,7 +415,7 @@ def test_compile_opaque_keeps_outer_gradient(
         return gradient(partial(_double_weighted_square, w=w), x)
 
     compiled = torch.compile(force, backend=backend)
-    if backend == "eager" or __tversion__ < (2, 12, 0):
+    if backend == "eager":
         with pytest.raises(Exception, match="Nested derivatives"):
             compiled(x, w)
     else:
@@ -460,9 +446,8 @@ def test_compile_opaque_accepts_a_single_derivative() -> None:
         values = compile_fullgraph(vmap(_weighted_square))(x[None], w[None])
         torch.testing.assert_close(values, _weighted_square(x, w)[None])
 
-        if __tversion__ >= "2.11.0":
-            gradient = compile_fullgraph(jacrev(_weighted_square))(x, w)
-            torch.testing.assert_close(gradient, 2.0 * x * w)
+        gradient = compile_fullgraph(jacrev(_weighted_square))(x, w)
+        torch.testing.assert_close(gradient, 2.0 * x * w)
 
 
 @requires_compile
@@ -658,9 +643,6 @@ def test_compiled_gradient_with_dual_numbers() -> None:
 
 
 @requires_compile
-@pytest.mark.skipif(
-    __tversion__ < (2, 11, 0), reason="Dynamo cannot trace `autograd.grad`"
-)
 @pytest.mark.usefixtures("reset_dynamo")
 def test_compile_series_with_traced_autograd(
     monkeypatch: pytest.MonkeyPatch,

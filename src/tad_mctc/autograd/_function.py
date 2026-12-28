@@ -41,10 +41,9 @@ PyTorch (up to 2.16) requires several workarounds around
 - Under ``torch.compile``, the ``backward`` of a Function sees its saved
   tensors and cotangents without their dependence on an enclosing derivative,
   and is ignored under ``vmap``. Nested derivatives and derivatives of a
-  ``vmap`` are therefore silently wrong (PyTorch 2.11 to 2.16; earlier
-  versions mostly raise). :meth:`CustomFunction.apply` traces a differentiable
-  ``forward`` itself inside transforms, or a ``series`` with the same
-  derivatives, and rejects these derivatives of the others via
+  ``vmap`` are therefore silently wrong. :meth:`CustomFunction.apply` traces a
+  differentiable ``forward`` itself inside transforms, or a ``series`` with the
+  same derivatives, and rejects these derivatives of the others via
   :func:`reject_nested_derivatives`, which lists what it cannot see.
 - With most backends, Dynamo does not compile a function that is called under
   transforms, but tries again for every Python function that it calls. This
@@ -73,7 +72,6 @@ from torch.utils import _pytree as pytree
 from ..tools.compile import is_compiling
 from ..typing import Tensor
 from ._runtime import (
-    _SPLIT_VJP_BUG,
     dynamo_disabled,
     has_forward_dual_tangent,
     in_eager_forward_ad,
@@ -465,11 +463,10 @@ def reject_nested_derivatives(name: str, *values: Any) -> None:
     ``torch.autograd.Function`` sees its saved tensors and cotangents without
     their dependence on an enclosing derivative, so nested derivatives (e.g.
     compiled ``jacrev(jacrev(f))``, or a backward pass through a compiled
-    ``grad(f)``) miss terms and are silently wrong (PyTorch 2.11 to 2.16;
-    earlier versions mostly raise). Under ``vmap``, Dynamo ignores the rules of
-    the Function, so already first derivatives are wrong. Call this in the
-    ``torch.compile`` branch of such Functions, together with
-    :func:`reject_forward_mode`.
+    ``grad(f)``) miss terms and are silently wrong (up to PyTorch 2.16). Under
+    ``vmap``, Dynamo ignores the rules of the Function, so already first
+    derivatives are wrong. Call this in the ``torch.compile`` branch of such
+    Functions, together with :func:`reject_forward_mode`.
 
     The check knows the active transforms, but not which derivatives are used.
     It therefore also rejects some calls without a wrong result:
@@ -481,9 +478,9 @@ def reject_nested_derivatives(name: str, *values: Any) -> None:
       do not depend on the variables, since the tangents of outer transforms
       are not visible.
 
-    Without ``fullgraph=True``, Dynamo from PyTorch 2.12 on can fall back to
-    the (correct) eager derivatives instead of raising, except with the
-    debugging backend ``"eager"``.
+    Without ``fullgraph=True``, Dynamo can fall back to the (correct) eager
+    derivatives instead of raising, except with the debugging backend
+    ``"eager"``.
 
     Not visible while tracing, and therefore still silently wrong, are
 
@@ -529,9 +526,8 @@ def reject_nested_derivatives(name: str, *values: Any) -> None:
             "themselves, and use vmap and higher derivatives outside of "
             "compiled code."
         )
-        # A graph break loses the gradient of a compiled `jacrev` before PyTorch
-        # 2.12. With the backend "eager", the parts lose it on all versions.
-        if _SPLIT_VJP_BUG or traced.open_ended:
+        # With the backend "eager", a graph break loses the gradient.
+        if traced.open_ended:
             _raise_while_tracing(message)
         raise NotImplementedError(message)
 

@@ -27,7 +27,6 @@ import torch
 from torch.autograd import forward_ad
 from torch.func import jacfwd, jacrev, vmap
 
-from tad_mctc._version import __tversion__
 from tad_mctc.autograd import attach_gradient
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import Tensor
@@ -145,9 +144,6 @@ def test_compile_backward() -> None:
 
 
 @requires_compile
-@pytest.mark.skipif(
-    __tversion__ < (2, 11, 0), reason="jacrev under compile needs >= 2.11"
-)
 def test_compile_jacrev() -> None:
     x = _point()
     compiled = torch.compile(

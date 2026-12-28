@@ -65,7 +65,7 @@ solution (shared with :func:`~tad_mctc.storch.implicit.implicit_root`).
 - ``torch.compile``: only first derivatives in reverse mode are supported:
 
   - ``torch.compile(f)`` with ``Tensor.backward`` / ``torch.autograd.grad``;
-  - ``torch.compile(jacrev(f))`` (PyTorch >= 2.11; earlier versions raise).
+  - ``torch.compile(jacrev(f))``.
 
   Forward mode inside compiled code (``torch.compile(jacfwd(f))``) raises:
   Dynamo would ignore the ``jvp`` rule and return wrong tangents, see

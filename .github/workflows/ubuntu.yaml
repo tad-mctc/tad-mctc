@@ -46,8 +46,7 @@ jobs:
         # Only the newest PyTorch release is tested against every Python
         # version. All other releases run on a single Python version each
         # (see the `include` block below). This is sufficient because released
-        # wheels never change, and no code path depends on both versions, except
-        # that PyTorch 2.9 cannot compile with Python 3.14.
+        # wheels never change, and no code path depends on both versions.
         #
         # To restore the full (dense) matrix: swap in the commented-out
         # lists, delete the `include` block and uncomment the `exclude` block.
@@ -57,9 +56,6 @@ jobs:
         # python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
         # torch-version:
         #   [
-        #     "2.9.1",
-        #     "2.10.0",
-        #     "2.11.0",
         #     "2.12.1",
         #     "2.13.0",
         #     "2.14.1",
@@ -73,11 +69,7 @@ jobs:
 
           # Every other PyTorch release runs on the newest Python version it
           # supports (check the registry for the supported range:
-          # https://download.pytorch.org/whl/torch/). For PyTorch 2.9, it is
-          # the newest one with `torch.compile`.
-          - { os: ubuntu-latest, python-version: "3.13", torch-version: "2.9.1" }
-          - { os: ubuntu-latest, python-version: "3.14", torch-version: "2.10.0" }
-          - { os: ubuntu-latest, python-version: "3.14", torch-version: "2.11.0" }
+          # https://download.pytorch.org/whl/torch/).
           - { os: ubuntu-latest, python-version: "3.14", torch-version: "2.12.1" }
           - { os: ubuntu-latest, python-version: "3.14", torch-version: "2.13.0" }
           - { os: ubuntu-latest, python-version: "3.14", torch-version: "2.14.1" }

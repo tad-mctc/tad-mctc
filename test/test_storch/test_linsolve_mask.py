@@ -22,7 +22,6 @@ import pytest
 import torch
 from torch.func import jacfwd, jacrev, vmap
 
-from tad_mctc._version import __tversion__
 from tad_mctc.autograd import no_vmap_fallback
 from tad_mctc.storch.linsolve import (
     STATUS_CONVERGED,
@@ -283,10 +282,6 @@ def test_implicit_convergence_mask_derivatives() -> None:
 
 
 @requires_compile
-@pytest.mark.skipif(
-    __tversion__ < (2, 11, 0),
-    reason="Compiled jacrev of custom Functions needs PyTorch >= 2.11",
-)
 @pytest.mark.usefixtures("reset_dynamo")
 def test_convergence_mask_compile_jacrev() -> None:
     """Compiled reverse-mode masking invalidates the failed Jacobian block."""

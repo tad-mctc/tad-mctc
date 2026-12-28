@@ -28,7 +28,6 @@ import torch
 from torch.func import grad, jacfwd, jacrev, vmap
 from torch.utils import _pytree as pytree
 
-from tad_mctc._version import __tversion__
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.tree import Node, NodeFunction, child, context
 
@@ -431,11 +430,9 @@ def test_compile_primal_backward_and_vmap() -> None:
         _pair(x2, y), z
     ).backward()
     assert x2.grad is not None and torch.allclose(x2.grad, expected)
-    if __tversion__ >= "2.11.0":
-        assert torch.allclose(
-            compile_fullgraph(jacrev(sum_of_x), backend="aot_eager")(x),
-            expected,
-        )
+    assert torch.allclose(
+        compile_fullgraph(jacrev(sum_of_x), backend="aot_eager")(x), expected
+    )
 
     # Explicit `differentiable_forward = True` enables compiled `jacfwd`
     assert torch.allclose(
@@ -510,30 +507,20 @@ def test_compile_fail_closed_forward_mode_default() -> None:
     def detached_sum(t: torch.Tensor) -> torch.Tensor:
         return DetachedProduct.apply(_pair(t, y), z).sum()
 
-    # Eager jacrev works on all PyTorch versions
     assert torch.allclose(jacrev(detached_sum)(x), expected)
 
-    # Compiled backward works on all PyTorch versions
     xl = x.clone().requires_grad_()
     compiled_sum = compile_fullgraph(detached_sum, backend="aot_eager")
     (gx,) = torch.autograd.grad(compiled_sum(xl), xl)
     assert torch.allclose(gx, expected)
 
-    # Compiled jacrev over an opaque Function requires PyTorch >= 2.11
-    # (earlier Dynamo lowers autograd.Function via an ApplyTemplate without
-    # `setup_context`).
-    if __tversion__ >= "2.11.0":
-        assert torch.allclose(
-            compile_fullgraph(jacrev(detached_sum), backend="aot_eager")(x),
-            expected,
-        )
+    assert torch.allclose(
+        compile_fullgraph(jacrev(detached_sum), backend="aot_eager")(x),
+        expected,
+    )
 
     # Compiled forward mode fails closed
     compiled_fwd = compile_fullgraph(jacfwd(detached_sum), backend="aot_eager")
-    pattern = (
-        "Forward-mode derivatives.*DetachedProduct"
-        if __tversion__ >= "2.10.0"
-        else "Forward-mode derivatives|NotImplementedError"
-    )
+    pattern = "Forward-mode derivatives.*DetachedProduct"
     with pytest.raises(Exception, match=pattern):
         compiled_fwd(x)

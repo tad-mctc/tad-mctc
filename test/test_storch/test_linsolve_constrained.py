@@ -33,7 +33,6 @@ import pytest
 import torch
 from torch.func import jacfwd, jacrev, jvp, vmap
 
-from tad_mctc._version import __tversion__
 from tad_mctc.exceptions import DtypeError
 from tad_mctc.storch.linsolve import (
     STATUS_BREAKDOWN,
@@ -582,11 +581,7 @@ def test_compile_constrained_solve(m: int) -> None:
     if m == 1:
         assert_compiled_matches_eager(fn, a, b, c, d, backend="aot_eager")
 
-        pattern = (
-            "Forward-mode derivatives.*'constrained_solve'"
-            if __tversion__ >= "2.10.0"
-            else "Forward-mode derivatives|NotImplementedError"
-        )
+        pattern = "Forward-mode derivatives.*'constrained_solve'"
         with pytest.raises(Exception, match=pattern):
             compile_fullgraph(jacfwd(fn, argnums=1), backend="aot_eager")(
                 a, b, c, d

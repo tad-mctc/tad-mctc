@@ -32,7 +32,6 @@ autograd dispatch (:mod:`._function`), and gradcheck helpers
 from __future__ import annotations
 
 import contextlib
-import inspect
 from collections.abc import Callable, Generator
 from types import TracebackType
 from typing import Any, NamedTuple, TypeVar
@@ -52,7 +51,6 @@ from torch.autograd.forward_ad import (
     _set_fwd_grad_enabled,  # pylint: disable=protected-access
 )
 
-from .._version import __tversion__
 from ..tools.compile import is_compiling
 from ..typing import Tensor
 
@@ -63,46 +61,6 @@ _VMAP_MODE_KEY = torch._C._parse_dispatch_key("VmapMode") or "VmapMode"
 __all__: list[str] = []
 
 _T = TypeVar("_T")
-
-# `torch.compile` of `vjp` or `jacrev` can return zeros if it cannot compile the
-# whole function.
-_SPLIT_VJP_BUG = __tversion__ < "2.12.0"
-
-# Functions of PyTorch 2.9 to 2.11 that run the transforms (`jacrev` uses `vjp`).
-_TRANSFORMS = (
-    "_vjp_with_argnums",
-    "_jvp_with_argnums",
-    "grad_and_value_impl",
-    "vmap_impl",
-)
-
-
-def _in_compiled_vjp() -> bool:
-    """
-    Whether ``vjp`` is the outermost transform inside of a compiled function,
-    also if that function calls other compiled functions.
-
-    Only for code that runs in eager mode, i.e., if Dynamo could not compile the
-    function as a whole. Transforms do not count where Dynamo compiles nothing:
-    inside of a function with ``torch.compiler.disable``, and with
-    ``torch.compiler.set_stance("force_eager")``.
-    """
-    outermost = None
-    frame = inspect.currentframe()
-    while frame is not None:
-        name = frame.f_code.co_name
-        if name in _TRANSFORMS:
-            outermost = name
-        elif frame.f_globals.get("__name__") == "torch._dynamo.eval_frame":
-            if name == "_fn":  # from `torch.compiler.disable`
-                outermost = None
-            elif name == "compile_wrapper":
-                if frame.f_globals["_stance"].stance == "force_eager":
-                    return False
-                if outermost == "_vjp_with_argnums":
-                    return True
-        frame = frame.f_back
-    return False
 
 
 class TransformStackGuard:
@@ -119,9 +77,7 @@ class TransformStackGuard:
 
     While layers are popped, Dynamo does not compile the functions that are
     called. For ``vmap`` or ``jacrev`` of a compiled function, it would compile
-    them one by one, and fail because of the missing layers. Popping a layer
-    raises an error where PyTorch before 2.12 can return zeros: in a compiled
-    ``vjp`` or ``jacrev`` whose function Dynamo cannot compile as a whole.
+    them one by one, and fail because of the missing layers.
 
     Outside any transform, entering and exiting is a single pointer check with
     no allocations.
@@ -158,29 +114,14 @@ class TransformStackGuard:
         -------
         Any
             The new top interpreter, or ``None`` if the stack is empty.
-
-        Raises
-        ------
-        RuntimeError
-            In a compiled ``vjp`` or ``jacrev`` that can return zeros (before
-            PyTorch 2.12).
         """
         top = _ft.peek_interpreter_stack()
         if level is not None and level < 0:
             return top
         while top is not None and (level is None or top.level() > level):
             if self._popped is None:
-                compiler = set_eval_frame(None)
-                if _SPLIT_VJP_BUG and _in_compiled_vjp():
-                    set_eval_frame(compiler)
-                    raise RuntimeError(
-                        "PyTorch before 2.12 can return zeros for a `vjp` or "
-                        "`jacrev` inside of a compiled function that it cannot "
-                        "compile as a whole, as here. Use `grad` or `jacfwd`, "
-                        "run it without `torch.compile`, or use PyTorch 2.12 "
-                        "or later."
-                    )
-                self._popped, self._compiler = [], compiler
+                self._popped = []
+                self._compiler = set_eval_frame(None)
             self._popped.append(_ft.pop_dynamic_layer_stack())
             top = _ft.peek_interpreter_stack()
         return top

@@ -195,7 +195,6 @@ def test_inside_jacrev() -> None:
         return positions.sum()
 
     jacrev(f)(structure.positions)
-    # read after `jacrev`: on PyTorch 2.9, `tolist` fails inside of transforms
     assert [_pair_set(*pairs) for pairs in found] == [expected]
 
 

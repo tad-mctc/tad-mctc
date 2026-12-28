@@ -30,7 +30,6 @@ from torch.func import grad, jacfwd, jacrev, vjp, vmap
 
 import tad_mctc.autograd._runtime as runtime
 import tad_mctc.autograd.unwrap as unwrap
-from tad_mctc._version import __tversion__
 from tad_mctc.autograd import (
     host_all,
     host_any,
@@ -371,24 +370,15 @@ def _disabled_read(flags: torch.Tensor) -> bool:
 def test_host_read_in_compiled_vjp(
     transform: Callable[..., Any], read: Callable[[torch.Tensor], Any]
 ) -> None:
-    """
-    A compiled ``vjp`` that reads a value runs in parts. PyTorch before 2.12
-    returns zeros, so the read raises an error.
-    """
+    """A compiled ``vjp`` that reads a value runs in parts, but keeps the
+    gradient."""
 
     def fn(x: torch.Tensor) -> torch.Tensor:
         return x.sin() if read(x > 0) else x.cos()
 
     x = torch.tensor([1.0, 2.0], dtype=torch.double)
-    expected = transform(fn)(x)
     compiled = torch.compile(transform(fn), backend="aot_eager")
-    if __tversion__ < (2, 12, 0):
-        with pytest.raises(RuntimeError, match="PyTorch before 2.12"):
-            compiled(x)
-    else:
-        torch.testing.assert_close(compiled(x), expected)
-
-    torch.testing.assert_close(transform(fn)(x), expected)
+    torch.testing.assert_close(compiled(x), transform(fn)(x))
 
 
 @requires_compile
@@ -408,38 +398,10 @@ def test_host_read_in_compiled_vjp_of_compiled(
         return 2.0 * inner(x)
 
     x = torch.tensor([1.0, 2.0], dtype=torch.double)
-    expected = 2.0 * transform(fn)(x)
-    torch.testing.assert_close(transform(outer)(x), expected)
+    torch.testing.assert_close(transform(outer)(x), 2.0 * transform(fn)(x))
 
     compiled = torch.compile(transform(outer), backend="aot_eager")
-    if __tversion__ < (2, 12, 0):
-        with pytest.raises(RuntimeError, match="PyTorch before 2.12"):
-            compiled(x)
-    else:
-        torch.testing.assert_close(compiled(x), expected)
-
-
-@requires_compile
-@pytest.mark.usefixtures("reset_dynamo")
-@pytest.mark.parametrize("transform", [jacrev, _pullback])
-def test_host_read_in_disabled_vjp(transform: Callable[..., Any]) -> None:
-    """A ``vjp`` reads values if Dynamo does not compile any part of it."""
-
-    def fn(x: torch.Tensor) -> torch.Tensor:
-        return x.sin() if host_all(x > 0) else x.cos()
-
-    x = torch.tensor([1.0, 2.0], dtype=torch.double)
-    gradient = torch.compiler.disable(transform(fn))
-
-    def shifted(x: torch.Tensor) -> torch.Tensor:
-        return gradient(x + 1.0).square()
-
-    compiled = torch.compile(shifted, backend="aot_eager")
-    torch.testing.assert_close(compiled(x), shifted(x))
-
-    compiled = torch.compile(transform(fn), backend="aot_eager")
-    with torch.compiler.set_stance("force_eager"):
-        torch.testing.assert_close(compiled(x), transform(fn)(x))
+    torch.testing.assert_close(compiled(x), 2.0 * transform(fn)(x))
 
 
 def test_dynamo_disabled() -> None:

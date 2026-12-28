@@ -32,7 +32,6 @@ import os
 import subprocess
 import sys
 import types
-import warnings
 from typing import Any
 
 import pytest
@@ -134,29 +133,23 @@ def test_compiler_is_the_one_cxx_names(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_only_the_wrong_compiler_warning_is_silenced() -> None:
-    """PyTorch's warning about a compiler other than its own is dropped
-    while the extension loads, whether PyTorch logs it or warns it; other
-    warnings still come through."""
+    """PyTorch does not log its warning about a compiler other than its own
+    while the extension loads. Other warnings still come through."""
     from torch.utils import cpp_extension
 
     logger = logging.getLogger(cpp_extension.__name__)
+    wrong_compiler = cpp_extension.WRONG_COMPILER_WARNING
 
     def log_record(message: str) -> logging.LogRecord:
         return logging.LogRecord(
             logger.name, logging.WARNING, __file__, 0, message, None, None
         )
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        with _native._without_wrong_compiler_warning():
-            warnings.warn("Your compiler (icpx) is not compatible with g++")
-            warnings.warn("something else")
-            assert logger.filter(log_record("something else"))
-            if hasattr(cpp_extension, "WRONG_COMPILER_WARNING"):
-                wrong_compiler = cpp_extension.WRONG_COMPILER_WARNING
-                assert not logger.filter(log_record(wrong_compiler))
+    with _native._without_wrong_compiler_warning():
+        assert logger.filter(log_record("something else"))
+        assert not logger.filter(log_record(wrong_compiler))
 
-    assert [str(w.message) for w in caught] == ["something else"]
+    assert logger.filter(log_record(wrong_compiler))
 
 
 def test_error_summary_prefers_the_compiler_error() -> None:

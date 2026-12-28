@@ -27,7 +27,6 @@ import numpy as np
 import pytest
 import torch
 
-from tad_mctc._version import __tversion__
 from tad_mctc.batch import pack
 from tad_mctc.convert import numpy_to_tensor, symmetrizef
 from tad_mctc.data.structures import get_structure
@@ -220,7 +219,7 @@ def assert_compiled_matches_eager(
         assert t_cmp.grad is not None and t_ref.grad is not None
         torch.testing.assert_close(t_cmp.grad, t_ref.grad, atol=tol, rtol=tol)
 
-    if check_jacrev and __tversion__ >= (2, 11, 0):
+    if check_jacrev:
         grad_fn = jacrev(fn, argnums=tuple(range(len(args))))
         got = compile_fullgraph(grad_fn, backend=TRACE_BACKEND)(*args)
         ref = grad_fn(*args)

@@ -142,10 +142,10 @@ same output as GCC's, but three things differ:
 
 Two failures of a JIT build
 -----------------------------
-PyTorch builds extensions with its own C++ standard, ``-std=c++20`` from
-PyTorch 2.13 on, which an older default compiler (``c++`` of GCC 7, say)
-rejects. The warning of such a build then says so, and names a newer
-versioned GCC on ``PATH`` to set as ``CXX`` if there is one.
+PyTorch builds extensions with its own C++ standard, ``-std=c++20``, which
+an older default compiler (``c++`` of GCC 7, say) rejects. The warning of
+such a build then says so, and names a newer versioned GCC on ``PATH`` to
+set as ``CXX`` if there is one.
 
 Before PyTorch 2.14, :func:`torch.utils.cpp_extension.load` takes the
 lock of the build directory by creating a file in it and waits, without a
@@ -431,11 +431,9 @@ def _jit_requested() -> bool:
 def _without_wrong_compiler_warning() -> Generator[None, None, None]:
     """
     Silence PyTorch's warning that the compiler is not the one PyTorch was
-    built with. It comes on every load of a build by a compiler such as
-    Intel's ``icpx``, which is compatible (see the module docstring), and
-    recent PyTorch versions garble it into a logging traceback.
-    :func:`build_info` names the compiler instead. Older PyTorch versions
-    raise the warning with :func:`warnings.warn`, newer ones log it.
+    built with. PyTorch logs it on every load of a build by a compiler such
+    as Intel's ``icpx``, which is compatible (see the module docstring).
+    :func:`build_info` names the compiler instead.
     """
     from torch.utils import cpp_extension
 
@@ -447,11 +445,7 @@ def _without_wrong_compiler_warning() -> Generator[None, None, None]:
     logger = logging.getLogger(cpp_extension.__name__)
     logger.addFilter(is_not_the_warning)
     try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore", message=r"(?s).*Your compiler .* is not compatible"
-            )
-            yield
+        yield
     finally:
         logger.removeFilter(is_not_the_warning)
 

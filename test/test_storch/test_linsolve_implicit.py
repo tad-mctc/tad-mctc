@@ -39,7 +39,6 @@ import torch
 from torch.autograd import gradcheck, gradgradcheck
 from torch.func import jacfwd, jacrev, jvp, vmap
 
-from tad_mctc._version import __tversion__
 from tad_mctc.exceptions import DtypeError
 from tad_mctc.storch.linsolve import (
     STATUS_BREAKDOWN,
@@ -540,8 +539,7 @@ def test_compile(method: str) -> None:
         return f(s)[0]
 
     grad = jacrev(loss_only)
-    if __tversion__ >= (2, 11, 0):
-        assert_close(compile_fullgraph(grad, backend=TRACE_BACKEND)(s), grad(s))
+    assert_close(compile_fullgraph(grad, backend=TRACE_BACKEND)(s), grad(s))
 
     _s = s.clone().requires_grad_(True)
     loss, status = compile_fullgraph(f)(_s)
@@ -562,11 +560,7 @@ def test_compile_forward_mode_raises() -> None:
         a = build("cg", s)
         return (implicit_solve(matvec, b, a, maxiter=8).solution ** 2).sum()
 
-    pattern = (
-        "Forward-mode derivatives.*'implicit_solve'"
-        if __tversion__ >= "2.10.0"
-        else "Forward-mode derivatives|NotImplementedError"
-    )
+    pattern = "Forward-mode derivatives.*'implicit_solve'"
     with pytest.raises(Exception, match=pattern):
         compile_fullgraph(jacfwd(f))(s)
 
@@ -590,11 +584,7 @@ def test_compile_forward_mode_raises() -> None:
         sol = rhs_val.detach().clone()
         return attach_implicit(sol, custom_spec, (build("cg", s),), rhs=rhs_val)
 
-    custom_pattern = (
-        "Forward-mode derivatives.*'custom_implicit_op'"
-        if __tversion__ >= "2.10.0"
-        else "Forward-mode derivatives|NotImplementedError"
-    )
+    custom_pattern = "Forward-mode derivatives.*'custom_implicit_op'"
     with pytest.raises(Exception, match=custom_pattern):
         compile_fullgraph(jacfwd(f_custom_name))(b)
 
@@ -729,9 +719,6 @@ def test_linearize() -> None:
 
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
-@pytest.mark.skipif(
-    __tversion__ < (2, 11, 0), reason="Dynamo rejects `jacrev` before 2.11"
-)
 def test_compile_direct_inputs() -> None:
     """
     The matrix and the right-hand side as direct inputs of the compiled

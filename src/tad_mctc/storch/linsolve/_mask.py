@@ -167,9 +167,9 @@ def mask_converged(solution: Tensor, converged: Tensor) -> Tensor:
     Notes
     -----
     Eager ``vmap``, ``jacrev``, ``jacfwd`` and their tested nested
-    compositions are supported. Compiled first reverse derivatives with
-    ordinary batch dimensions are supported on PyTorch >= 2.11. Compiled
-    forward mode, higher derivatives and derivatives of a ``vmap`` raise.
+    compositions are supported, and so are compiled first reverse derivatives
+    with ordinary batch dimensions. Compiled forward mode, higher derivatives
+    and derivatives of a ``vmap`` raise.
 
     Select accepted systems *before* applying nonlinear operations to a
     masked result. For example, ``masked[0].square()`` is safe when entry 0

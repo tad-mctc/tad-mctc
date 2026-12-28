@@ -31,7 +31,6 @@ import pytest
 import torch
 from torch.func import jacfwd, jacrev, vmap
 
-from tad_mctc._version import __tversion__
 from tad_mctc.exceptions import DtypeError
 from tad_mctc.storch.implicit import (
     implicit_argmin,
@@ -399,8 +398,8 @@ def test_argmin_vmap() -> None:
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
 def test_compile_jacrev_backward_and_forward_reject() -> None:
-    """Compiled `jacrev` (>=2.11) and backward match eager; compiled `jacfwd`
-    fails closed."""
+    """Compiled `jacrev` and backward match eager; compiled `jacfwd` fails
+    closed."""
     # solved outside, so that only `implicit_root` is compiled
     root = newton(P)
 
@@ -413,11 +412,7 @@ def test_compile_jacrev_backward_and_forward_reject() -> None:
     compiled_rev = torch.compile(
         jacrev(root_of_p), fullgraph=True, backend="aot_eager"
     )
-    if __tversion__ < (2, 11, 0):
-        with pytest.raises(Exception):
-            compiled_rev(P)
-    else:
-        assert_close(compiled_rev(P), jacrev(newton)(P))
+    assert_close(compiled_rev(P), jacrev(newton)(P))
 
     p = P.clone().requires_grad_(True)
     (grad,) = torch.autograd.grad(
@@ -425,11 +420,7 @@ def test_compile_jacrev_backward_and_forward_reject() -> None:
     )
     assert_close(grad, jacrev(_newton_sum)(P))
 
-    pattern = (
-        "Forward-mode derivatives.*'implicit_root'"
-        if __tversion__ >= "2.10.0"
-        else "Forward-mode derivatives|NotImplementedError"
-    )
+    pattern = "Forward-mode derivatives.*'implicit_root'"
     with pytest.raises(Exception, match=pattern):
         compile_fullgraph(jacfwd(root_sum), backend="aot_eager")(P)
 
