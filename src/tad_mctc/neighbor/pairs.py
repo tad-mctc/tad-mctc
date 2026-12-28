@@ -28,10 +28,9 @@ over a built :class:`.list.NeighborList`:
 - :func:`sum_over_neighborlist` walks a neighbour list in memory-bounded
   chunks (with ``mode="graph"`` or checkpointed ``mode="recompute"``) and
   accumulates per-pair contributions into one value per atom.
-- Low-level index helpers (:func:`gather_index`, :func:`gather_rows`,
-  :func:`add_rows`) hide what lookups and sums by an index need in PyTorch
-  (``int64`` indices under ``vmap``, and other operations for compiled
-  derivatives of ``index_select`` and ``index_add``) behind one seam.
+- Low-level index helpers (:func:`gather_rows`, :func:`add_rows`) hide which
+  operations PyTorch needs for compiled derivatives of lookups and sums by an
+  index behind one seam.
 
 Everything in this module is pure, fixed-shape tensor algebra with no
 ``.item()`` or data-dependent control flow, so it composes with autograd to
@@ -196,7 +195,7 @@ def gather_rows(table: Tensor, index: Tensor) -> Tensor:
     table : Tensor
         The values to gather from, indexed along dimension 0.
     index : Tensor
-        One-dimensional indices, as :func:`gather_index` returns them.
+        One-dimensional indices, ``int32`` or ``int64``.
 
     Returns
     -------
@@ -233,8 +232,7 @@ def add_rows(total: Tensor, index: Tensor, rows: Tensor) -> Tensor:
     total : Tensor
         Start value of the sums. Not changed.
     index : Tensor
-        Row of ``total`` that each row is added to, as :func:`gather_index`
-        returns them.
+        Row of ``total`` that each row is added to, ``int32`` or ``int64``.
     rows : Tensor
         Rows to add, shape ``(len(index), *total.shape[1:])``.
 
@@ -258,16 +256,11 @@ def add_rows(total: Tensor, index: Tensor, rows: Tensor) -> Tensor:
 
 def gather_index(index: Tensor) -> Tensor:
     """
-    A slice of a neighbour list's (``int32``) atom indices, in the dtype for
-    lookups and sums.
+    Return ``index`` unchanged.
 
-    Usually, this is ``index`` itself: a slice of a list is a view, so autograd
-    keeps it for the backward pass without a copy. Inside of ``torch.func``
-    transforms on the CPU, it is an ``int64`` copy. There, ``vmap`` (also that
-    of ``jacrev`` and ``jacfwd``) adds up rows with one column per direction,
-    which takes PyTorch several times as long with ``int32`` indices. Compiled
-    code does not need the copy. Call this function on a chunk, never on a
-    whole list.
+    Lookups, sums and their derivatives take the ``int32`` indices of a
+    neighbour list as they are. This function only remains for packages that
+    still call it.
 
     Parameters
     ----------
@@ -277,10 +270,8 @@ def gather_index(index: Tensor) -> Tensor:
     Returns
     -------
     Tensor
-        ``index`` itself, or an ``int64`` copy.
+        ``index`` itself.
     """
-    if index.device.type == "cpu" and in_transform() and not is_compiling():
-        return index.long()
     return index
 
 
@@ -442,10 +433,6 @@ class PairGeometry:
         Tensor
             Squared distances of shape ``(n,)``.
         """
-        # Changes nothing for the chunks of `sum_over_neighborlist`.
-        idx_i = gather_index(idx_i)
-        idx_j = gather_index(idx_j)
-
         # Reuse freshly gathered chunk buffers in place during eager execution
         # outside transforms; `torch.compile` fuses out-of-place ops on its
         # own, and functorch / forward-AD can fail or alias on in-place ops.
@@ -557,8 +544,7 @@ def sum_over_neighborlist(
         point at the phantom atom ``positions.shape[0]``: the function
         must give them zero, and may look the phantom atom up (e.g. via a
         :class:`PairGeometry` built with ``pad_phantom=True``). The indices
-        come as :func:`gather_index` returns them: the list's ``int32``, or
-        ``int64`` inside of transforms.
+        have the ``int32`` dtype of the list.
     positions : Tensor
         Cartesian coordinates of the flattened batch, ``(total_atoms, 3)``.
         Sets the device, the dtype, ``total_atoms``, and the chunk size (the
@@ -611,10 +597,9 @@ def sum_over_neighborlist(
         stop = min(start + chunk, capacity)
 
         # Views of the list, which autograd keeps for the backward pass at no
-        # cost. Inside of transforms, `gather_index` widens these slices (never
-        # the whole list), and all lookups and sums share the copies.
-        chunk_i = gather_index(nbl.idx_i[start:stop])
-        chunk_j = gather_index(nbl.idx_j[start:stop])
+        # cost.
+        chunk_i = nbl.idx_i[start:stop]
+        chunk_j = nbl.idx_j[start:stop]
         chunk_mask = nbl.mask[start:stop]
         chunk_shift = nbl.shift[start:stop]
 

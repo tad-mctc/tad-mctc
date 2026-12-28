@@ -86,7 +86,7 @@ from ._tile_search import (
     search_tile_pairs,
 )
 from .cell import active_lattice, check_cutoff
-from .pairs import gather_index, gather_rows
+from .pairs import gather_rows
 
 __all__ = ["TILE_SIZE", "TileTriangles"]
 
@@ -530,9 +530,7 @@ class TileTriangles(Node):
             if a_eff.shape[0] == 1:
                 trans = shift_f @ a_eff[0]
             else:
-                tp_sys = gather_index(
-                    gather_rows(self.tile_system, gather_index(self.tp_a))
-                )
+                tp_sys = gather_rows(self.tile_system, self.tp_a)
                 lat_tp = gather_rows(a_eff, tp_sys)
                 trans = torch.bmm(shift_f.unsqueeze(1), lat_tp).squeeze(1)
             pos_b = pos_b + trans[:, None, None, :]
@@ -589,10 +587,8 @@ class TileTriangles(Node):
             ``A``) and ``idx_j`` of shape ``(n_tile_pairs, 8, 1)`` (column atom
             in cluster ``B``).
         """
-        idx_a = gather_index(self.tp_a)
-        idx_b = gather_index(self.tp_b)
-        atoms_a = gather_rows(self.cluster_atoms, idx_a)  # (n_tp, 8)
-        atoms_b = gather_rows(self.cluster_atoms, idx_b)  # (n_tp, 8)
+        atoms_a = gather_rows(self.cluster_atoms, self.tp_a)  # (n_tp, 8)
+        atoms_b = gather_rows(self.cluster_atoms, self.tp_b)  # (n_tp, 8)
         return atoms_a.unsqueeze(1), atoms_b.unsqueeze(2)
 
     def pair_values(
@@ -622,14 +618,12 @@ class TileTriangles(Node):
         pad_row = flat.new_full((1, *tail), fill)
         padded = torch.cat([flat, pad_row], dim=0)
 
-        catoms = gather_index(self.cluster_atoms.reshape(-1))
+        catoms = self.cluster_atoms.reshape(-1)
         cvals = gather_rows(padded, catoms).reshape(
             self.n_tiles, TILE_SIZE, *tail
         )
-        idx_a = gather_index(self.tp_a)
-        idx_b = gather_index(self.tp_b)
-        val_i = gather_rows(cvals, idx_a).unsqueeze(1)
-        val_j = gather_rows(cvals, idx_b).unsqueeze(2)
+        val_i = gather_rows(cvals, self.tp_a).unsqueeze(1)
+        val_j = gather_rows(cvals, self.tp_b).unsqueeze(2)
         return val_i, val_j
 
     def check_compatible(self, structure: Structure, cutoff: float) -> None:

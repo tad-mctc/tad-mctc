@@ -36,7 +36,7 @@ import torch
 from ..autograd.native import reject_native_code
 from ..tools import is_compiling
 from ..typing import Tensor
-from .pairs import add_rows, gather_index, gather_rows
+from .pairs import add_rows, gather_rows
 from .tile_triangles import TILE_SIZE, TileTriangles
 from .triangles import Triangles, decode_candidates, native_decode_available
 
@@ -379,9 +379,9 @@ def _walk_tiles(
     starts = range(0, limit, spec.chunk) if limit > spec.chunk else [0]
     for start in starts:
         stop = min(start + spec.chunk, limit)
-        ab_i = gather_index(index.ab[start:stop])
-        ac_i = gather_index(index.ac[start:stop])
-        bc_i = gather_index(index.bc[start:stop])
+        ab_i = index.ab[start:stop]
+        ac_i = index.ac[start:stop]
+        bc_i = index.bc[start:stop]
         k = int(ab_i.shape[0])
         n_flat = k * _TILE_TRIPLE_VOLUME
 
@@ -409,12 +409,12 @@ def _walk_tiles(
             for idx, udim in ((ab_i, 1), (ac_i, 2), (bc_i, 3))
         )
 
-        a_tile = gather_index(gather_rows(index.tp_a, ab_i))
-        b_tile = gather_index(gather_rows(index.tp_b, ab_i))
-        c_tile = gather_index(gather_rows(index.tp_b, ac_i))
-        a_atoms = gather_index(gather_rows(index.cluster_atoms, a_tile))
-        b_atoms = gather_index(gather_rows(index.cluster_atoms, b_tile))
-        c_atoms = gather_index(gather_rows(index.cluster_atoms, c_tile))
+        a_tile = gather_rows(index.tp_a, ab_i)
+        b_tile = gather_rows(index.tp_b, ab_i)
+        c_tile = gather_rows(index.tp_b, ac_i)
+        a_atoms = gather_rows(index.cluster_atoms, a_tile)
+        b_atoms = gather_rows(index.cluster_atoms, b_tile)
+        c_atoms = gather_rows(index.cluster_atoms, c_tile)
 
         def _gather_vertex(
             v_pad: Tensor, atoms: Tensor, view_shape: tuple[int, ...]

@@ -86,7 +86,7 @@ _COLDFUSION_THRESHOLD = 0.5
 _COLDFUSION_BROADCAST_MAX_ATOMS = 256
 
 # Pairs checked at once when evaluating squared distances: bounds the
-# `int64` widening of the stored indices and the pair-sized temporaries.
+# pair-sized temporaries.
 _COLDFUSION_PAIR_BLOCK = 4_000_000
 
 

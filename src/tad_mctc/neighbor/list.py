@@ -158,22 +158,20 @@ class NeighborList(Node):
         ``(capacity,)``, dtype :data:`._index.IDX_DTYPE`
         (``torch.int32``), first atom of each pair. Padding is routed to
         the index one past the last atom (``nat``, or the flattened batch's
-        atom count). Stored as ``int32`` to halve the memory of the list. A
-        consumer slices it and passes the slice through :func:`.gather_index`
-        before any ``index_select``, ``index_add`` or advanced indexing, which
-        are much slower with ``int32`` inside of transforms. ``.long()`` on the
-        slice is always correct, but always copies. Never widen the whole list.
+        atom count). Stored as ``int32`` to halve the memory of the list.
+        ``index_select``, ``index_add`` and advanced indexing take slices of it
+        as they are; for ``gather`` and ``scatter_add``, convert a slice with
+        ``.long()``. Never convert the whole list.
     idx_j : Tensor
         ``(capacity,)``, dtype :data:`._index.IDX_DTYPE`, second
-        atom of each pair. Widened per slice like ``idx_i``.
+        atom of each pair.
     shift : Tensor
         ``(capacity, 3)``, dtype :data:`._index.SHIFT_DTYPE`
         (``torch.int16``), integer image shift. For a molecular list it is
         all zeros, stored as a zero-stride view of a single row (see
-        :func:`_molecular_shift`), so it takes no memory per pair. Never
-        reaches ``gather``/``index_add`` (it is read, not used as an
-        index), so it is not widened like ``idx_i``/``idx_j`` and carries
-        none of their ``int64`` constraint.
+        :func:`_molecular_shift`), so it takes no memory per pair. It is
+        read, not used as an index, for which PyTorch does not take
+        ``int16``.
     mask : Tensor
         ``(capacity,)``, ``True`` for a real pair.
     periodic : bool
@@ -447,9 +445,7 @@ class NeighborList(Node):
         -------
         tuple[Tensor, Tensor, Tensor]
             ``idx_i`` and ``idx_j``, both ``(n_real,)`` and in the stored
-            ``int32`` dtype (:data:`._index.IDX_DTYPE`; pass them
-            through :func:`.gather_index` before indexing with them, see
-            :class:`NeighborList`), and ``shift``,
+            ``int32`` dtype (:data:`._index.IDX_DTYPE`), and ``shift``,
             ``(n_real, 3)``. A molecular list's shift is again a zero-stride
             view of one zero row.
         """
