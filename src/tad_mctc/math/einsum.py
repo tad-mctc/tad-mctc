@@ -24,12 +24,13 @@ package. If `opt_einsum` is not installed, it falls back to the `torch.einsum`.
 
 from __future__ import annotations
 
+from functools import partial, wraps
 from typing import Any
 
 import torch
 
 from ..tools import is_compiling
-from ..typing import Tensor, _wraps
+from ..typing import Tensor
 
 __all__ = [
     "einsum",
@@ -39,11 +40,9 @@ __all__ = [
 
 
 try:
-    from functools import partial
-
     from opt_einsum import contract  # type: ignore[import-untyped]
 
-    @_wraps(contract)
+    @wraps(contract)
     def _torch_einsum(
         *args: Any, optimize: Any = "greedy"
     ) -> Tensor:  # pragma: no cover
@@ -60,15 +59,15 @@ try:
         f = partial(contract, backend="torch", optimize=optimize)
         return f(*args)
 
-    @_wraps(contract)
+    @wraps(contract)
     def einsum_greedy(*args: Any) -> Tensor:
         return _torch_einsum(*args, optimize="greedy")
 
-    @_wraps(contract)
+    @wraps(contract)
     def einsum_optimal(*args: Any) -> Tensor:
         return _torch_einsum(*args, optimize="optimal")
 
-    @_wraps(contract)
+    @wraps(contract)
     def einsum(*args: Any, optimize: Any = "greedy") -> Tensor:
         if optimize == "greedy":
             return einsum_greedy(*args)
@@ -80,7 +79,7 @@ try:
 
 except ImportError:  # pragma: no cover
 
-    @_wraps(torch.einsum)
+    @wraps(torch.einsum)
     def einsum(*args: Any, optimize: Any = None) -> Tensor:
         if optimize is not None:
             # pylint: disable=import-outside-toplevel

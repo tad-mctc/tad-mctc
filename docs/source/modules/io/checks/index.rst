@@ -4,5 +4,4 @@
 
 .. toctree::
 
-   shape
    structure

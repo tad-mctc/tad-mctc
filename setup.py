@@ -23,7 +23,7 @@ from setuptools import setup
 
 # Building the optional native CPU neighbour-list extension ahead of time
 # (rather than compiling it just-in-time with `TAD_MCTC_NATIVE=1`, see
-# `tad_mctc.neighbor._native`) is opt-in via this environment variable, not
+# `tad_mctc.neighbor._backends.native`) is opt-in via this environment variable, not
 # a `pip install` extra: `extras_require` only changes which *dependencies*
 # get pulled in, it cannot change what a build step does, and this changes
 # `ext_modules`/`cmdclass` -- so it has to be an env var, checked before
@@ -33,7 +33,7 @@ from setuptools import setup
 ext_modules = []
 cmdclass: dict[str, type] = {}
 
-if os.environ.get("TAD_MCTC_BUILD_NATIVE"):
+if os.environ.get("TAD_MCTC_BUILD_NATIVE", "") not in ("", "0"):
     # The extension must be built against the torch it will run with, so
     # it is not a build requirement (pip would install a fresh, possibly
     # different torch into an isolated build environment). The build has
@@ -54,21 +54,22 @@ if os.environ.get("TAD_MCTC_BUILD_NATIVE"):
             "src",
             "tad_mctc",
             "neighbor",
-            "_native_flags.py",
+            "_backends",
+            "native_flags.py",
         )
     )
     compile_args = native_flags["cflags"](native_flags["extra_cflags"]())
 
     # The module records the digest of the source it was built from, so
-    # that `_native` can tell when the source has changed since, as after
+    # that `native` can tell when the source has changed since, as after
     # editing it in an editable install, and compile it just-in-time.
-    source = "src/tad_mctc/neighbor/_native_pairs.cpp"
+    source = "src/tad_mctc/neighbor/_backends/native_pairs.cpp"
     with open(source, "rb") as f:
         digest = native_flags["source_digest"](f.read())
 
     ext_modules = [
         CppExtension(
-            name="tad_mctc.neighbor._native_pairs_ext",
+            name="tad_mctc.neighbor._backends._native_pairs_ext",
             sources=[source],
             define_macros=[("TAD_MCTC_SOURCE_DIGEST", digest)],
             extra_compile_args=list(compile_args),

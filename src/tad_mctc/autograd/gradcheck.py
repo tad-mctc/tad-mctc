@@ -26,14 +26,17 @@ from __future__ import annotations
 import contextlib
 import itertools
 from collections.abc import Generator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.autograd.gradcheck import gradcheck, gradgradcheck
 from torch.func import jacfwd, jacrev, vmap
 
-from ..io.structure import Structure
 from ..typing import Callable, Tensor, TensorOrTensors
+from . import _runtime
+
+if TYPE_CHECKING:
+    from ..io.structure import Structure
 
 __all__ = [
     "dgradcheck",
@@ -60,16 +63,14 @@ def _wrap_gradcheck(
 ) -> bool:
     fast_mode = kwargs.pop("fast_mode", FAST_MODE)
     try:
-        assert gradcheck_func(func, diffvars, fast_mode=fast_mode, **kwargs)
+        return gradcheck_func(func, diffvars, fast_mode=fast_mode, **kwargs)
     finally:
         if isinstance(diffvars, Tensor):
             diffvars.detach_()
-        elif isinstance(diffvars, (list, tuple)):
+        else:
             for diffvar in diffvars:
                 if isinstance(diffvar, Tensor):
                     diffvar.detach_()
-
-    return True
 
 
 def dgradcheck(
@@ -87,6 +88,8 @@ def dgradcheck(
         Forward function.
     diffvars : TensorOrTensors
         Variables w.r.t. which we differentiate.
+    **kwargs : Any
+        Additional arguments of :func:`torch.autograd.gradcheck`.
 
     Returns
     -------
@@ -111,6 +114,8 @@ def dgradgradcheck(
         Forward function.
     diffvars : TensorOrTensors
         Variables w.r.t. which we differentiate.
+    **kwargs : Any
+        Additional arguments of :func:`torch.autograd.gradgradcheck`.
 
     Returns
     -------
@@ -199,13 +204,8 @@ def no_vmap_fallback() -> Generator[None, None, None]:
     None
         Within the context, the vmap fallback is disabled.
     """
-    functorch = torch._C._functorch  # pylint: disable=protected-access
-    previous = functorch._is_vmap_fallback_enabled()
-    functorch._set_vmap_fallback_enabled(False)
-    try:
+    with _runtime.disable_vmap_fallback():
         yield
-    finally:
-        functorch._set_vmap_fallback_enabled(previous)
 
 
 def jacrev_matches_finite_diff(
@@ -245,12 +245,11 @@ def jacrev_matches_finite_diff(
     numeric = torch.zeros_like(jacobian)
 
     for idx in itertools.product(*(range(s) for s in x.shape)):
-        shifted = x.clone()
-        shifted[idx] += eps
-        plus = f(shifted)
-        shifted[idx] -= 2 * eps
-        minus = f(shifted)
-        numeric[(..., *idx)] = (plus - minus) / (2 * eps)  # type: ignore[index]
+        # Two copies, since `f` may return a view of its argument
+        right, left = x.clone(), x.clone()
+        right[idx] += eps
+        left[idx] -= eps
+        numeric[(...,) + idx] = (f(right) - f(left)) / (2 * eps)
 
     return torch.allclose(jacobian, numeric, atol=atol)
 
@@ -282,7 +281,7 @@ def numgrad(
     """
     numbers = structure.numbers
     nat = numbers.shape[-1]
-    pos = structure.positions.clone()
+    pos = structure.positions
 
     gradient = torch.zeros(
         (*numbers.shape[:-1], nat, nat, 3), dtype=pos.dtype, device=pos.device
@@ -299,13 +298,13 @@ def numgrad(
 
     for i in range(nat):
         for j in range(3):
-            pos[..., i, j] += step
-            cnr = function(structure.replace(positions=pos))
+            # Two copies, since `function` may return a view of the positions
+            right, left = pos.clone(), pos.clone()
+            right[..., i, j] += step
+            left[..., i, j] -= step
 
-            pos[..., i, j] -= 2 * step
-            cnl = function(structure.replace(positions=pos))
-
-            pos[..., i, j] += step
+            cnr = function(structure.replace(positions=right))
+            cnl = function(structure.replace(positions=left))
             gradient[..., :, i, j] = 0.5 * (cnr - cnl) / step
 
     return gradient

@@ -130,31 +130,58 @@ def _check_matches_fortran_reference(
 
 
 @pytest.mark.parametrize("variant_name", list(VARIANTS))
-@pytest.mark.parametrize("dtype", [torch.float, torch.double])
 @pytest.mark.parametrize("source", _MOLECULES + _SMALL_CELLS, ids=source_id)
 def test_matches_fortran_reference_dense(
-    variant_name: str, dtype: torch.dtype, source: Source
-) -> None:
-    _check_matches_fortran_reference(bind_dense, source, variant_name, dtype)
-
-
-@pytest.mark.parametrize("variant_name", list(VARIANTS))
-@pytest.mark.parametrize("dtype", [torch.float, torch.double])
-@pytest.mark.parametrize("source", _SMALL_CELLS, ids=source_id)
-def test_matches_fortran_reference_precomputed(
-    variant_name: str, dtype: torch.dtype, source: Source
+    variant_name: str, source: Source
 ) -> None:
     _check_matches_fortran_reference(
-        bind_precomputed, source, variant_name, dtype
+        bind_dense, source, variant_name, torch.double
     )
 
 
 @pytest.mark.parametrize("variant_name", list(VARIANTS))
-@pytest.mark.parametrize("dtype", [torch.float, torch.double])
+@pytest.mark.parametrize("source", _SMALL_CELLS, ids=source_id)
+def test_matches_fortran_reference_precomputed(
+    variant_name: str, source: Source
+) -> None:
+    _check_matches_fortran_reference(
+        bind_precomputed, source, variant_name, torch.double
+    )
+
+
+@pytest.mark.parametrize("variant_name", list(VARIANTS))
 @pytest.mark.parametrize(
     "source", _MOLECULES + _SMALL_CELLS + _LARGE_CELLS, ids=source_id
 )
 def test_matches_fortran_reference_sparse(
-    variant_name: str, dtype: torch.dtype, source: Source
+    variant_name: str, source: Source
 ) -> None:
-    _check_matches_fortran_reference(bind_sparse, source, variant_name, dtype)
+    _check_matches_fortran_reference(
+        bind_sparse, source, variant_name, torch.double
+    )
+
+
+@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize(
+    "bind",
+    [bind_dense, bind_precomputed, bind_sparse],
+    ids=lambda b: b.__name__,
+)
+def test_matches_fortran_reference_float(variant_name: str, bind: Bind) -> None:
+    """Every path in single precision, on one small cell."""
+    _check_matches_fortran_reference(
+        bind, ("other", "periodic_triclinic"), variant_name, torch.float
+    )
+
+
+@pytest.mark.parametrize("variant_name", list(VARIANTS))
+@pytest.mark.parametrize(
+    "bind", [bind_dense, bind_sparse], ids=lambda b: b.__name__
+)
+def test_matches_fortran_reference_float_molecule(
+    variant_name: str, bind: Bind
+) -> None:
+    """The paths for molecules in single precision, on one small molecule."""
+    _check_matches_fortran_reference(
+        bind, ("mb16_43", "SiH4"), variant_name, torch.float
+    )

@@ -26,7 +26,7 @@ outside is covered by `test_ncoord/test_transforms.py`.
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from typing import Any
 
 import pytest
@@ -277,12 +277,13 @@ def test_list_built_inside_fullgraph_compile_raises() -> None:
         torch.compile(f, fullgraph=True)(structure.positions)
 
 
-# Not `torch.compile(jacrev(f))`: PyTorch (2.4 and 2.10 alike) returns an
-# all-zero gradient for it whenever `f` contains a graph break of any kind,
-# build or not. `grad` is unaffected.
 @requires_compile
 @pytest.mark.usefixtures("reset_dynamo")
-def test_list_built_inside_compiled_grad() -> None:
+@pytest.mark.parametrize("transform", [torch.func.grad, jacrev])
+def test_list_built_inside_compiled_gradient(
+    transform: Callable[..., Callable[[Tensor], Tensor]],
+) -> None:
+    """The build breaks the graph, but the gradient is complete."""
     structure = _molecule()
     expected = build_neighborlist(structure, CUTOFF)
 
@@ -293,7 +294,7 @@ def test_list_built_inside_compiled_grad() -> None:
         assert torch.equal(built.idx_i, expected.idx_i)
         return (positions**2).sum()
 
-    out = torch.compile(torch.func.grad(f))(structure.positions)
+    out = torch.compile(transform(f))(structure.positions)
     assert torch.allclose(out, 2 * structure.positions)
 
 
@@ -486,7 +487,7 @@ def test_layers_come_back_after_a_failed_build(
     def broken(*args: object, **kwargs: object) -> object:
         raise ValueError("search failed")
 
-    monkeypatch.setattr(nblist, "_build_single_neighborlists", broken)
+    monkeypatch.setattr(nblist, "search_structure", broken)
 
     def f(positions: Tensor) -> Tensor:
         build_neighborlist(structure.replace(positions=positions), CUTOFF)

@@ -184,6 +184,82 @@ def test_derivative_operator_work(
     assert calls["operator"] < 20
 
 
+@pytest.mark.parametrize("mode", ["reverse-mode", "forward-mode"])
+@pytest.mark.parametrize("method", ["cg", "gmres", "projected_cg"])
+def test_vectorized_autograd(method: str, mode: str) -> None:
+    """
+    The vectorization of `torch.autograd` gives the same derivatives as
+    `torch.func`, with the same operator work.
+    """
+    dd = {"device": DEVICE, "dtype": torch.double}
+    rhs = torch.tensor([4.0, -3.0, 2.0, 1.0], **dd)
+    diagonal = torch.tensor([1.0, 2.0, 3.0, 4.0], **dd)
+    calls: Counter[str] = Counter()
+
+    def matvec(vector: Tensor, values: Tensor) -> Tensor:
+        calls["operator"] += 1
+        return values * vector + values.mean() * vector.mean(-1, keepdim=True)
+
+    def solve(values: Tensor) -> Tensor:
+        if method == "projected_cg":
+            constraint, total = values.new_ones(1, 4), values.new_tensor([0.3])
+            return constrained_solve(
+                matvec, rhs, constraint, total, values, rtol=1e-13
+            ).solution
+
+        return implicit_solve(
+            matvec, rhs, values, method=method, rtol=1e-13
+        ).solution
+
+    def loss(values: Tensor) -> Tensor:
+        return solve(values).square().sum()
+
+    transform = jacrev if mode == "reverse-mode" else jacfwd
+    expected = transform(solve)(diagonal)
+    expected_calls = calls.copy()
+    calls.clear()
+
+    actual = torch.autograd.functional.jacobian(
+        solve, diagonal, vectorize=True, strategy=mode
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-11, atol=1e-11)
+    assert calls == expected_calls
+
+    hessian = torch.autograd.functional.hessian(
+        loss, diagonal, vectorize=True, outer_jacobian_strategy=mode
+    )
+    expected = transform(jacrev(loss))(diagonal)
+    torch.testing.assert_close(hessian, expected, rtol=1e-11, atol=1e-11)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("method", ["cg", "gmres", "projected_cg"])
+def test_transforms_of_compiled(method: str) -> None:
+    """Transforms of a compiled function run its solves in eager mode."""
+    rhs = torch.tensor([4.0, -3.0, 2.0], device=DEVICE, dtype=torch.double)
+
+    def matvec(vector: Tensor, values: Tensor) -> Tensor:
+        return values * vector
+
+    def solve(values: Tensor) -> Tensor:
+        if method == "projected_cg":
+            constraint, total = values.new_ones(1, 3), values.new_tensor([0.3])
+            return constrained_solve(
+                matvec, rhs, constraint, total, values
+            ).solution
+
+        return implicit_solve(matvec, rhs, values, method=method).solution
+
+    lanes = torch.stack((rhs.abs(), rhs.abs() + 1.0))
+    compiled = torch.compile(solve, backend="aot_eager")
+    cases = ((vmap, lanes), (jacrev, lanes[0]), (jacfwd, lanes[0]))
+    for transform, values in cases:
+        torch.testing.assert_close(
+            transform(compiled)(values), transform(solve)(values)
+        )
+
+
 @pytest.mark.parametrize(
     "failure", ["indefinite", "singular", "limit", "nonfinite"]
 )

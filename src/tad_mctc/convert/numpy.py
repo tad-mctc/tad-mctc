@@ -29,13 +29,15 @@ import numpy as np
 import torch
 from numpy.typing import DTypeLike, NDArray
 
-from ..autograd.unwrap import unwrap_primal, without_transforms
+from ..autograd.checks import is_zerotensor
+from ..autograd.unwrap import outside_transforms
 from ..typing import Tensor, get_default_dtype
 
 __all__ = ["numpy_to_tensor", "tensor_to_numpy"]
 
 
 numpy_to_torch_dtype_dict = {
+    np.dtype(np.bool_).type: torch.bool,
     np.dtype(np.float16).type: torch.float16,
     np.dtype(np.float32).type: torch.float32,
     np.dtype(np.float64).type: torch.float64,
@@ -44,6 +46,11 @@ numpy_to_torch_dtype_dict = {
     np.dtype(np.int32).type: torch.int32,
     np.dtype(np.int64).type: torch.int64,
     np.dtype(np.uint8).type: torch.uint8,
+    np.dtype(np.uint16).type: torch.uint16,
+    np.dtype(np.uint32).type: torch.uint32,
+    np.dtype(np.uint64).type: torch.uint64,
+    np.dtype(np.complex64).type: torch.complex64,
+    np.dtype(np.complex128).type: torch.complex128,
 }
 """Dict of NumPy dtype -> torch dtype (when the correspondence exists)"""
 
@@ -98,10 +105,19 @@ def tensor_to_numpy(x: Tensor, dtype: DTypeLike | None = None) -> NDArray[Any]:
     NDArray[Any]
         Converted numpy array.
     """
-    with without_transforms():
-        primal = unwrap_primal(x)
+    with outside_transforms(x) as primal:
+        if is_zerotensor(primal):
+            np_dtype = (
+                np.dtype(dtype)
+                if dtype is not None
+                else torch.empty((), dtype=primal.dtype, device="cpu")
+                .numpy()
+                .dtype
+            )
+            return np.zeros(tuple(primal.shape), dtype=np_dtype)
+
         on_cpu = primal.device.type == "cpu"
-        arr: NDArray[Any] = primal.cpu().numpy()
+        arr: NDArray[Any] = primal.cpu().numpy(force=True)
 
     if dtype is None:
         return arr.copy() if on_cpu else arr

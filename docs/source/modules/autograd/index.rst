@@ -7,5 +7,6 @@
    attach
    checks
    gradcheck
+   native
    nested
    unwrap

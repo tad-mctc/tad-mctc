@@ -33,28 +33,285 @@ For a wire or slab, each non-periodic axis gets a 1 bohr placeholder
 lattice vector, so the cell always has a non-zero volume. For ``$cell``
 this is what mctc-lib does too; for ``$lattice`` mctc-lib leaves those
 rows zero.
+
+As in mctc-lib, the charge and number of unpaired electrons come from an
+``$eht charge=<int> unpaired=<int>`` line, if there is one.
 """
 
 from __future__ import annotations
 
-import math
+import re
+from dataclasses import dataclass, field
 from typing import IO, Any
 
 import torch
 
-from ...convert import symbol_to_number
 from ...exceptions import EmptyFileError, FormatErrorTM
-from ...typing import Tensor
+from ...typing import DD, Tensor
 from ...units import length
 from ..structure import Structure
-from ._cell import cell_to_lattice
-from ._finalize import finalize_geometry, resolve_dd
+from ._cell import cell_to_lattice, periodic_mask
+from ._finalize import finalize_structure, resolve_dd
+from ._parse import parse_symbol
 from .frompath import create_path_reader
 
 __all__ = ["read_coord", "read_turbomole", "read_turbomole_energy"]
 
 # number of real values needed for $cell / $lattice at each periodicity
 _CELLPAR_COUNT = {1: 1, 2: 3, 3: 6}
+
+
+@dataclass
+class _DataGroups:
+    """Raw content of the data groups of a coord file."""
+
+    symbols: list[str] = field(default_factory=list)
+    coords: list[list[float]] = field(default_factory=list)
+    cartesian: bool = True
+    coord_in_bohr: bool = True
+
+    periodic_dims: int = 0
+    """Number of periodic axes; zero without a ``$periodic`` group."""
+
+    lattice_in_bohr: bool = True
+    """Unit of the ``$lattice`` or ``$cell`` group."""
+
+    lattice_lines: list[list[str]] | None = None
+    """Tokens per line of the ``$lattice`` group, if there is one."""
+
+    cell_tokens: list[str] | None = None
+    """Tokens of the ``$cell`` group, if there is one."""
+
+    charge: int | None = None
+    """Total charge, if there is an ``$eht`` group with one."""
+
+    unpaired: int | None = None
+    """Unpaired electrons, if there is an ``$eht`` group with them."""
+
+
+def _read_data_groups(fileobj: IO[Any]) -> _DataGroups:
+    """Collect the known data groups of a coord file, skipping all others."""
+    groups = _DataGroups()
+    seen: set[str] = set()
+    lines: list[str] = fileobj.readlines()
+
+    i = 0
+    while i < len(lines):
+        if not lines[i].startswith("$"):
+            i += 1
+            continue
+
+        tag, *options = lines[i].split()
+        if tag == "$end":
+            break
+
+        # The lines of a group reach up to the next tag.
+        start = i = i + 1
+        while i < len(lines) and not lines[i].startswith("$"):
+            i += 1
+        body = lines[start:i]
+
+        # unknown tag (e.g. $redundant, $user-defined, ...): skip its group
+        if tag not in ("$coord", "$eht", "$periodic", "$lattice", "$cell"):
+            continue
+        if tag in seen:
+            raise FormatErrorTM(f"Duplicated {tag} data group in '{fileobj}'.")
+        seen.add(tag)
+
+        if tag == "$coord":
+            groups.cartesian = "frac" not in options
+            groups.coord_in_bohr = "angs" not in options
+            groups.symbols, groups.coords = _parse_coordinates(body, fileobj)
+        elif tag == "$eht":
+            line = lines[start - 1]
+            groups.charge = _parse_eht_entry(line, "charge", fileobj)
+            groups.unpaired = _parse_eht_entry(line, "unpaired", fileobj)
+        elif tag == "$periodic":
+            groups.periodic_dims = _parse_periodicity(options, fileobj)
+        elif tag == "$lattice":
+            groups.lattice_in_bohr = "angs" not in options
+            groups.lattice_lines = [line.split() for line in body]
+        else:
+            groups.lattice_in_bohr = "angs" not in options
+            groups.cell_tokens = body[0].split() if body else []
+
+    if "$coord" not in seen:
+        raise FormatErrorTM(f"No $coord section found in file '{fileobj}'.")
+    if not groups.coords:
+        raise EmptyFileError(f"No valid data found in the file '{fileobj}'.")
+
+    return groups
+
+
+def _parse_coordinates(
+    lines: list[str], fileobj: IO[Any]
+) -> tuple[list[str], list[list[float]]]:
+    """Element symbols and coordinates from the lines of ``$coord``."""
+    symbols: list[str] = []
+    coords: list[list[float]] = []
+    for line in lines:
+        try:
+            x, y, z, symbol = line.split()[:4]
+            coords.append([float(x), float(y), float(z)])
+        except Exception as e:
+            raise FormatErrorTM(
+                f"Cannot read coordinates from '{fileobj}'."
+            ) from e
+        symbols.append(symbol.title().replace("Q", "X"))
+
+    return symbols, coords
+
+
+def _parse_eht_entry(line: str, key: str, fileobj: IO[Any]) -> int | None:
+    """Value of ``key=<int>`` in the ``$eht`` line, if it has this key."""
+    # a comma may separate the entries
+    entry = re.search(rf"\b{key}=\s*([^\s,]*)", line)
+    if entry is None:
+        return None
+
+    try:
+        value = int(entry.group(1))
+        if key == "unpaired" and value < 0:
+            raise ValueError("negative number of electrons")
+    except ValueError as e:
+        raise FormatErrorTM(
+            f"Cannot read '{key}' of the $eht data group from '{fileobj}': "
+            f"{line.strip()!r}."
+        ) from e
+
+    return value
+
+
+def _parse_periodicity(options: list[str], fileobj: IO[Any]) -> int:
+    """Number of periodic axes from the options of ``$periodic``."""
+    try:
+        periodic_dims = int(options[0])
+        if periodic_dims not in (0, 1, 2, 3):
+            raise ValueError("periodicity out of range")
+    except (IndexError, ValueError) as e:
+        raise FormatErrorTM(
+            f"Cannot read periodicity of system from '{fileobj}': "
+            "expected an integer (0 to 3)."
+        ) from e
+
+    return periodic_dims
+
+
+def _check_data_groups(groups: _DataGroups, fileobj: IO[Any]) -> None:
+    """Reject data groups that contradict each other."""
+    has_cell = groups.cell_tokens is not None
+    has_lattice = groups.lattice_lines is not None
+
+    if has_cell and has_lattice:
+        raise FormatErrorTM(
+            f"Conflicting $cell and $lattice data groups in '{fileobj}'."
+        )
+
+    if groups.periodic_dims == 0:
+        if has_cell or has_lattice:
+            raise FormatErrorTM(
+                "$cell/$lattice parameters given without a periodic "
+                f"($periodic > 0) system in '{fileobj}'."
+            )
+
+        if not groups.cartesian:
+            raise FormatErrorTM(
+                f"Molecular (non-periodic) systems in '{fileobj}' cannot have "
+                "fractional coordinates."
+            )
+    elif not (has_cell or has_lattice):
+        raise FormatErrorTM(
+            f"Periodic system without $cell/$lattice data in '{fileobj}'."
+        )
+
+
+def _parse_reals(
+    tokens: list[str], count: int, what: str, fileobj: IO[Any]
+) -> list[float]:
+    """The first `count` tokens as floats. A comment may follow them."""
+    try:
+        values = [float(token) for token in tokens[:count]]
+        if len(values) < count:
+            raise ValueError("not enough values")
+    except ValueError as e:
+        raise FormatErrorTM(
+            f"Cannot read {what} from '{fileobj}': expected {count} real "
+            "value(s)."
+        ) from e
+
+    return values
+
+
+def _is_nonzero(token: str) -> bool:
+    """Whether a token is a number other than zero."""
+    try:
+        return float(token) != 0.0
+    except ValueError:
+        return False
+
+
+def _resolve_lattice(groups: _DataGroups, fileobj: IO[Any], dd: DD) -> Tensor:
+    """
+    Lattice vectors in bohr as rows, from ``$cell`` or ``$lattice``.
+
+    A non-periodic axis keeps a 1 bohr unit vector as a placeholder, as the
+    ``$cell`` path gets from mctc-lib's ``cell_to_dlat``. ``$lattice`` only
+    gives the periodic block, and mctc-lib leaves the rest zero; that
+    singular cell cannot be inverted to fold atoms into the central cell.
+    """
+    dims = groups.periodic_dims
+    conv = 1.0 if groups.lattice_in_bohr else length.AA2AU
+
+    if groups.cell_tokens is not None:
+        values = _parse_reals(
+            groups.cell_tokens, _CELLPAR_COUNT[dims], "cell parameters", fileobj
+        )
+        lengths = [1.0, 1.0, 1.0]
+        lengths[:dims] = [value * conv for value in values[:dims]]
+        angles = [90.0, 90.0, 90.0]
+        if dims == 2:
+            angles[2] = values[2]
+        elif dims == 3:
+            angles = values[3:6]
+
+        a, b, c = lengths
+        alpha, beta, gamma = angles
+        return cell_to_lattice((a, b, c, alpha, beta, gamma), dd)
+
+    # Unit vectors stay in place for the non-periodic axes.
+    lattice = torch.eye(3, **dd)
+    if groups.lattice_lines is not None:
+        n_vectors = len(groups.lattice_lines)
+        if n_vectors != dims:
+            raise FormatErrorTM(
+                f"Number of $lattice vectors ({n_vectors}) does "
+                f"not match periodicity ({dims}) in '{fileobj}'."
+            )
+
+        for i, tokens in enumerate(groups.lattice_lines):
+            values = _parse_reals(tokens, dims, "$lattice vectors", fileobj)
+
+            # Components along the non-periodic axes may be given as zeros.
+            if any(_is_nonzero(token) for token in tokens[dims:3]):
+                raise FormatErrorTM(
+                    f"The $lattice vectors in '{fileobj}' must have {dims} "
+                    f"component(s) for periodicity {dims}: {tokens[:3]}."
+                )
+            lattice[i, :dims] = torch.tensor(values, **dd) * conv
+
+    return lattice
+
+
+def _resolve_number(symbol: str, fileobj: IO[Any]) -> int:
+    """
+    Atomic number of an element symbol.
+
+    "X" is this package's own dummy/padding-atom convention (not from
+    mctc-lib, see the docstring of ``convert.pse._resolve_symbol``). It is
+    resolved here rather than through the lookup, which treats a 0 result as
+    unresolved.
+    """
+    return 0 if symbol == "X" else parse_symbol(symbol, fileobj, FormatErrorTM)
 
 
 def read_turbomole_fileobj(
@@ -67,7 +324,8 @@ def read_turbomole_fileobj(
     """
     Reads a Turbomole coord file into a structure, with lattice vectors and
     a periodicity mask if the file declares one or more periodic axes via
-    ``$periodic``.
+    ``$periodic``, and charge and unpaired electrons if it has an ``$eht``
+    group.
 
     Parameters
     ----------
@@ -76,16 +334,21 @@ def read_turbomole_fileobj(
     device : :class:`torch.device` | None, optional
         Device to store the tensor on. Defaults to `None`.
     dtype : :class:`torch.dtype` | None, optional
-        Floating point data type of the tensor. Defaults to `None`.
+        Floating point data type of the tensor. Defaults to `None`, which
+        resolves to ``torch.double``.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------
     Structure
         Atomic numbers and positions (shape ``(nat, 3)``, bohr). If the
         file declares a periodic axis, also the lattice (rows are lattice
-        vectors, bohr) and the periodicity mask.
+        vectors, bohr) and the periodicity mask. If it has an ``$eht`` group,
+        also the charge and the number of unpaired electrons.
 
     Raises
     ------
@@ -97,246 +360,44 @@ def read_turbomole_fileobj(
     """
     dd, ddi = resolve_dd(device, dtype, dtype_int)
 
-    lines: list[str] = fileobj.readlines()
+    groups = _read_data_groups(fileobj)
+    _check_data_groups(groups, fileobj)
 
-    has_coord = has_periodic = has_lattice = has_cell = False
-    cartesian = True
-    coord_in_bohr = True
-    lattice_in_bohr = True
-    periodic_dims = 0
-    symbols: list[str] = []
-    coords: list[list[float]] = []
-    lattice_tokens: list[str] = []
-    lattice_line_count = 0
-    cell_tokens: list[str] = []
+    numbers = torch.tensor(
+        [_resolve_number(symbol, fileobj) for symbol in groups.symbols], **ddi
+    )
+    positions = torch.tensor(groups.coords, **dd)
+    periodic_dims = groups.periodic_dims
+    lattice = _resolve_lattice(groups, fileobj, dd)
 
-    i = 0
-    n = len(lines)
-    while i < n:
-        line = lines[i]
-        if not line.startswith("$"):
-            i += 1
-            continue
-
-        tag_tokens = line.split()
-        tag = tag_tokens[0]
-
-        if tag == "$end":
-            break
-
-        if tag == "$coord":
-            if has_coord:
-                raise FormatErrorTM(
-                    f"Duplicated $coord data group in '{fileobj}'."
-                )
-            has_coord = True
-            cartesian = "frac" not in tag_tokens
-            coord_in_bohr = "angs" not in tag_tokens
-            i += 1
-            while i < n and not lines[i].startswith("$"):
-                try:
-                    x, y, z, symbol = lines[i].split()[:4]
-                    coords.append([float(x), float(y), float(z)])
-                except Exception as e:
-                    raise FormatErrorTM(
-                        f"Cannot read coordinates from '{fileobj}'."
-                    ) from e
-                symbols.append(symbol.title().replace("Q", "X"))
-                i += 1
-            continue
-
-        if tag == "$periodic":
-            if has_periodic:
-                raise FormatErrorTM(
-                    f"Duplicated $periodic data group in '{fileobj}'."
-                )
-            has_periodic = True
-            try:
-                periodic_dims = int(tag_tokens[1])
-                if periodic_dims not in (0, 1, 2, 3):
-                    raise ValueError("periodicity out of range")
-            except (IndexError, ValueError) as e:
-                raise FormatErrorTM(
-                    f"Cannot read periodicity of system from '{fileobj}': "
-                    "expected an integer (0 to 3)."
-                ) from e
-            i += 1
-            continue
-
-        if tag == "$lattice":
-            if has_lattice:
-                raise FormatErrorTM(
-                    f"Duplicated $lattice data group in '{fileobj}'."
-                )
-            has_lattice = True
-            lattice_in_bohr = "angs" not in tag_tokens
-            i += 1
-            lattice_line_count = 0
-            while i < n and not lines[i].startswith("$"):
-                lattice_tokens.extend(lines[i].split())
-                lattice_line_count += 1
-                i += 1
-            continue
-
-        if tag == "$cell":
-            if has_cell:
-                raise FormatErrorTM(
-                    f"Duplicated $cell data group in '{fileobj}'."
-                )
-            has_cell = True
-            lattice_in_bohr = "angs" not in tag_tokens
-            i += 1
-            if i < n and not lines[i].startswith("$"):
-                cell_tokens = lines[i].split()
-                i += 1
-            continue
-
-        # unknown tag (e.g. $eht, $redundant, ...): skip its whole group
-        i += 1
-        while i < n and not lines[i].startswith("$"):
-            i += 1
-
-    if not has_coord:
-        raise FormatErrorTM(f"No $coord section found in file '{fileobj}'.")
-    if not coords:
-        raise EmptyFileError(f"No valid data found in the file '{fileobj}'.")
-
-    if has_cell and has_lattice:
-        raise FormatErrorTM(
-            f"Conflicting $cell and $lattice data groups in '{fileobj}'."
-        )
-    if not has_periodic or periodic_dims == 0:
-        if has_cell or has_lattice:
-            raise FormatErrorTM(
-                "$cell/$lattice parameters given without a periodic "
-                f"($periodic > 0) system in '{fileobj}'."
-            )
-    elif not (has_cell or has_lattice):
-        raise FormatErrorTM(
-            f"Periodic system without $cell/$lattice data in '{fileobj}'."
-        )
-    if not cartesian and periodic_dims == 0:
-        raise FormatErrorTM(
-            f"Molecular (non-periodic) systems in '{fileobj}' cannot have "
-            "fractional coordinates."
-        )
-
-    numbers_list = []
-    for s in symbols:
-        # "X" is this package's own dummy/padding-atom convention (not
-        # from mctc-lib, see `convert.pse._resolve_symbol`'s docstring) --
-        # resolve it directly rather than through the quirky lookup, which
-        # treats a 0 result as unresolved.
-        if s == "X":
-            numbers_list.append(0)
-            continue
-        number = symbol_to_number(s)
-        if number is None:
-            raise FormatErrorTM(f"Unknown element symbol {s!r} in '{fileobj}'.")
-        numbers_list.append(number)
-    numbers = torch.tensor(numbers_list, **ddi)
-    coords_t = torch.tensor(coords, **dd)
-
-    # A non-periodic axis keeps a 1 bohr unit vector as a placeholder, as
-    # the `$cell` path below gets from mctc-lib's `cell_to_dlat`. `$lattice`
-    # only gives the periodic block, and mctc-lib leaves the rest zero; that
-    # singular cell cannot be inverted to fold atoms into the central cell.
-    lattice = torch.eye(3, **dd)
-    if has_cell:
-        conv = 1.0 if lattice_in_bohr else length.AA2AU
-        needed = _CELLPAR_COUNT[periodic_dims]
-        try:
-            values = [float(v) for v in cell_tokens]
-            if len(values) < needed:
-                raise ValueError("not enough values")
-        except ValueError as e:
-            raise FormatErrorTM(
-                f"Cannot read cell parameters from '{fileobj}': expected "
-                f"{needed} real value(s)."
-            ) from e
-
-        if periodic_dims == 1:
-            cellpar = (values[0] * conv, 1.0, 1.0, 90.0, 90.0, 90.0)
-        elif periodic_dims == 2:
-            cellpar = (
-                values[0] * conv,
-                values[1] * conv,
-                1.0,
-                90.0,
-                90.0,
-                values[2],
-            )
-        else:
-            cellpar = (
-                values[0] * conv,
-                values[1] * conv,
-                values[2] * conv,
-                values[3],
-                values[4],
-                values[5],
-            )
-        a, b, c, alpha, beta, gamma = cellpar
-        lattice = cell_to_lattice(
-            (
-                a,
-                b,
-                c,
-                math.radians(alpha),
-                math.radians(beta),
-                math.radians(gamma),
-            ),
-            dd,
-        )
-    elif has_lattice:
-        if lattice_line_count != periodic_dims:
-            raise FormatErrorTM(
-                f"Number of $lattice vectors ({lattice_line_count}) does "
-                f"not match periodicity ({periodic_dims}) in '{fileobj}'."
-            )
-        needed = periodic_dims * periodic_dims
-        try:
-            values = [float(v) for v in lattice_tokens[:needed]]
-            if len(values) < needed:
-                raise ValueError("not enough values")
-        except ValueError as e:
-            raise FormatErrorTM(
-                f"Cannot read $lattice vectors from '{fileobj}': expected "
-                f"{needed} real value(s)."
-            ) from e
-        conv = 1.0 if lattice_in_bohr else length.AA2AU
-        sub = (
-            torch.tensor(values, **dd).reshape(periodic_dims, periodic_dims)
-            * conv
-        )
-        lattice[:periodic_dims, :periodic_dims] = sub
-
-    if cartesian:
-        conv = 1.0 if coord_in_bohr else length.AA2AU
-        positions = coords_t * conv
+    if groups.cartesian:
+        positions = positions * (1.0 if groups.coord_in_bohr else length.AA2AU)
     else:
-        positions = coords_t.clone()
+        # Fractional along the periodic axes only.
         positions[:, :periodic_dims] = (
-            coords_t[:, :periodic_dims]
+            positions[:, :periodic_dims]
             @ lattice[:periodic_dims, :periodic_dims]
         )
 
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
+    # a molecule has no lattice
+    is_periodic = periodic_dims > 0
 
-    if periodic_dims == 0:
-        return Structure(numbers=numbers, positions=positions)
-
-    periodic = torch.zeros(3, dtype=torch.bool, device=device)
-    periodic[:periodic_dims] = True
-
-    return Structure(
-        numbers=numbers, positions=positions, lattice=lattice, periodic=periodic
+    return finalize_structure(
+        numbers,
+        positions,
+        fileobj,
+        kwargs,
+        charge=groups.charge,
+        uhf=groups.unpaired,
+        lattice=lattice if is_periodic else None,
+        periodic=periodic_mask(periodic_dims, device) if is_periodic else None,
     )
 
 
 read_turbomole = create_path_reader(read_turbomole_fileobj)
 
 
-read_coord = create_path_reader(read_turbomole_fileobj)
+read_coord = read_turbomole
 
 
 ################################################################################
@@ -357,7 +418,8 @@ def read_turbomole_energy_fileobj(
     device : :class:`torch.device` | None, optional
         Device to store the tensor on. Defaults to `None`.
     dtype : :class:`torch.dtype` | None, optional
-        Floating point data type of the tensor. Defaults to `None`.
+        Floating point data type of the tensor. Defaults to `None`, which
+        resolves to ``torch.double``.
 
     Returns
     -------
@@ -381,7 +443,8 @@ def read_turbomole_energy_fileobj(
     if len(energy_line) != 4:
         raise FormatErrorTM(f"File '{fileobj}' is not in Turbomole format.")
 
-    return torch.tensor(float(energy_line[1]), device=device, dtype=dtype)
+    dd, _ = resolve_dd(device, dtype, torch.long)
+    return torch.tensor(float(energy_line[1]), **dd)
 
 
 read_turbomole_energy = create_path_reader(read_turbomole_energy_fileobj)

@@ -23,7 +23,7 @@ Calculation of coordination number for the EEQ model.
 
 from __future__ import annotations
 
-from typing import ClassVar, Literal
+from typing import Literal
 
 from ..tree import Node
 from ..typing import Tensor
@@ -40,9 +40,9 @@ class ENDifference(Node):
     EN-weighted EEQ and EEQBC coordination numbers.
     """
 
-    _lut_symmetry: ClassVar[Literal["symmetric", "antisymmetric"]] = (
-        "antisymmetric"
-    )
+    def _lut_sign(self) -> Literal[1, -1] | None:
+        """Antisymmetric LUT tag unless a subclass overrides :meth:`__call__`."""
+        return -1 if type(self).__call__ is ENDifference.__call__ else None
 
     def __call__(self, en_i: Tensor, en_j: Tensor) -> Tensor:
         """

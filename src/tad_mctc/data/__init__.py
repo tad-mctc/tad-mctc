@@ -25,7 +25,8 @@ This module contains various arrays with atomic data:
  - effective nuclear charges
  - periodic table
 
-as well as :func:`resolve_table` for building such tables.
+as well as :func:`resolve_table` and :func:`lookup_table` for building and
+querying cached tables.
 
 Note that the first element of all tensors is a dummy to allow indexing by the
 atomic numbers.
@@ -36,6 +37,7 @@ from .getters import *
 from .hardness import *
 from .mass import *
 from .pse import *
+from .r4r2 import *
 from .radii import *
 from .table import *
 from .zeff import *

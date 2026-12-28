@@ -60,10 +60,10 @@ def test_read_atom() -> None:
     numbers, positions = structure.numbers, structure.positions
 
     ref_numbers = torch.tensor([1])
-    ref_positions = torch.tensor([[1.0, 1.0, 1.0]])
+    ref_positions = torch.tensor([[1.0, 1.0, 1.0]], dtype=torch.double)
 
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_atom2() -> None:
@@ -75,10 +75,10 @@ def test_read_atom2() -> None:
     numbers, positions = structure.numbers, structure.positions
 
     ref_numbers = torch.tensor([2])
-    ref_positions = torch.tensor([[0.3, 0.3, 0.3]]) * AA2AU
+    ref_positions = torch.tensor([[0.3, 0.3, 0.3]], dtype=torch.double) * AA2AU
 
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_fail_last_zero() -> None:

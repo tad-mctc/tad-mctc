@@ -31,14 +31,9 @@ column (77-78) is tried first; if that is blank or unrecognized, mctc-lib
 falls back to the first ``H``/``C``/``N``/``O``/``S``/``P``/``F``
 character found in the atom-name column (13-16), which this mirrors.
 
-Per-atom formal charges (column 79-80, e.g. ``"1+"``/``"2-"``) are what
-mctc-lib sums into ``struc%charge`` -- unlike Gaussian's/Q-Chem's embedded
-charge/multiplicity, mctc-lib's own parsing of this field can never fail
-(a missing/malformed charge silently defaults to 0, no error raised), so
-there is no validation to faithfully replicate here. Like those other
-formats' embedded charge, the value is not propagated: this reader's
-tuple API carries no charge field, and ``Structure.charge`` comes from a
-separate ``.CHRG`` sidecar file (see ``tad_mctc.io.read.dotfiles``).
+The total charge is the sum of the per-atom formal charges (column 79-80,
+e.g. ``"1+"``/``"2-"``). As in mctc-lib, a missing or malformed charge counts
+as 0 instead of raising an error.
 """
 
 from __future__ import annotations
@@ -51,7 +46,7 @@ from ...convert import symbol_to_number
 from ...exceptions import FormatErrorPDB
 from ...units import length
 from ..structure import Structure
-from ._finalize import finalize_geometry, resolve_dd
+from ._finalize import finalize_structure, resolve_dd
 from .frompath import create_path_reader
 
 __all__ = ["read_pdb"]
@@ -60,30 +55,40 @@ _FALLBACK_ELEMENTS = "HCNOSPF"
 
 
 def _read_fixed_float(line: str, start: int, end: int) -> float:
-    """Parse a fixed-column numeric field the way Fortran formatted I/O
+    """
+    Parse a fixed-column numeric field the way Fortran formatted I/O
     does: embedded blanks within the field are ignored (not just leading
     /trailing whitespace), which real PDB files rely on -- mctc-lib's own
     ``token_type(60, 66)`` for the temperature factor overlaps the
     occupancy field by one column, so the field it reads often looks like
-    ``"0 39.42"``."""
+    ``"0 39.42"``.
+    """
     return float(line[start:end].replace(" ", ""))
 
 
-def _resolve_pdb_symbol(
-    element_field: str, name_field: str, fileobj: IO[Any]
-) -> int:
+def _parse_element_and_charge(line: str, fileobj: IO[Any]) -> tuple[int, int]:
+    """Atomic number and formal charge of an atom record."""
+    element_field, charge_field = line[76:78], line[78:80]
+
     number = symbol_to_number(element_field)
-    if number is None:
-        for char in name_field:
-            if char in _FALLBACK_ELEMENTS:
-                number = symbol_to_number(char)
-                break
+    if number is not None:
+        digit, sign = charge_field[:1], charge_field[1:]
+        charge = int(digit) if digit.isdigit() else 0
+        return number, -charge if sign == "-" else charge
+
+    # Without an element, the columns behind it do not hold a charge either
+    # (old files have the number of the line there).
+    for char in line[12:16]:
+        if char in _FALLBACK_ELEMENTS:
+            number = symbol_to_number(char)
+            break
     if number is None:
         raise FormatErrorPDB(
             f"Cannot map symbol {element_field!r} to an atomic number in "
             f"'{fileobj}'."
         )
-    return number
+
+    return number, 0
 
 
 def read_pdb_fileobj(
@@ -94,7 +99,8 @@ def read_pdb_fileobj(
     **kwargs: Any,
 ) -> Structure:
     """
-    Reads a PDB file and returns atomic numbers and positions as tensors.
+    Reads a PDB file and returns atomic numbers, positions and the total
+    charge as tensors.
 
     Parameters
     ----------
@@ -106,11 +112,15 @@ def read_pdb_fileobj(
         Floating point data type of the tensor. Defaults to `None`.
     dtype_int : torch.dtype, optional
         Integer data type of the tensor. Defaults to `torch.long`.
+    **kwargs : Any
+        Further reader options, forwarded to the validation of the parsed
+        structure (see :func:`~tad_mctc.io.checks.deflatable_check`).
 
     Returns
     -------
     Structure
-        Atomic numbers and positions (shape ``(nat, 3)``, bohr).
+        Atomic numbers, positions (shape ``(nat, 3)``, bohr) and the sum of
+        the formal charges.
 
     Raises
     ------
@@ -120,6 +130,7 @@ def read_pdb_fileobj(
     dd, ddi = resolve_dd(device, dtype, dtype_int)
 
     numbers_list: list[int] = []
+    charges: list[int] = []
     coords: list[list[float]] = []
 
     for raw_line in fileobj:
@@ -135,9 +146,6 @@ def read_pdb_fileobj(
                 f"{line!r}."
             )
 
-        name_field = line[12:16]
-        element_field = line[76:78]
-
         try:
             x = _read_fixed_float(line, 30, 38)
             y = _read_fixed_float(line, 38, 46)
@@ -152,9 +160,9 @@ def read_pdb_fileobj(
                 f"{line!r}."
             ) from e
 
-        numbers_list.append(
-            _resolve_pdb_symbol(element_field, name_field, fileobj)
-        )
+        number, charge = _parse_element_and_charge(line, fileobj)
+        numbers_list.append(number)
+        charges.append(charge)
         coords.append([x, y, z])
 
     if not numbers_list:
@@ -163,9 +171,9 @@ def read_pdb_fileobj(
     numbers = torch.tensor(numbers_list, **ddi)
     positions = torch.tensor(coords, **dd) * length.AA2AU
 
-    positions = finalize_geometry(numbers, positions, fileobj, **kwargs)
-
-    return Structure(numbers=numbers, positions=positions)
+    return finalize_structure(
+        numbers, positions, fileobj, kwargs, charge=sum(charges)
+    )
 
 
 read_pdb = create_path_reader(read_pdb_fileobj)

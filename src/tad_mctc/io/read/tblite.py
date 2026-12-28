@@ -27,15 +27,18 @@ from typing import IO, Any
 
 import torch
 
-from ...typing import DD, Tensor, get_default_dtype
+from ...exceptions import FormatError
+from ...typing import Tensor
+from ._finalize import resolve_dd
+from ._parse import is_json_number, load_json
 from .frompath import create_path_reader
 
 __all__ = ["read_tblite_engrad"]
 
 
-def _read_tblite_gfn(fileobj: IO[Any]) -> dict[str, str | float | list[float]]:
+def _read_tblite_gfn(fileobj: IO[Any]) -> dict[str, Any]:
     """
-    Read energy file from tblite json output.
+    Read energy file from tblite JSON output.
 
     Parameters
     ----------
@@ -44,15 +47,22 @@ def _read_tblite_gfn(fileobj: IO[Any]) -> dict[str, str | float | list[float]]:
 
     Returns
     -------
-    dict[str, str | float | list[float]]
+    dict[str, Any]
         Full tblite JSON output: scalar entries (``version``, ``energy``)
         alongside the list-valued ones (``energies``, ``gradient``,
         ``virial``).
-    """
-    # pylint: disable=import-outside-toplevel
-    from json import loads as json_load
 
-    return json_load(fileobj.read())
+    Raises
+    ------
+    FormatError
+        If the file is not valid JSON or does not contain a JSON object.
+    """
+    data = load_json(fileobj, FormatError)
+    if not isinstance(data, dict):
+        raise FormatError(
+            f"Expected a JSON object in tblite output '{fileobj}'."
+        )
+    return data
 
 
 def read_tblite_engrad_fileobj(
@@ -70,23 +80,52 @@ def read_tblite_engrad_fileobj(
     device : :class:`torch.device` | None, optional
         Device to store the tensor on. Defaults to `None`.
     dtype : :class:`torch.dtype` | None, optional
-        Floating point data type of the tensor. Defaults to `None`.
+        Floating point data type of the tensor. Defaults to `None`
+        (``torch.double``).
 
     Returns
     -------
     (Tensor, Tensor)
         Tensors of atomic energies and nuclear gradients.
+
+    Raises
+    ------
+    FormatError
+        If the file is not valid JSON or lacks valid ``energies``/``gradient``
+        arrays.
     """
-    dd: DD = {
-        "device": device,
-        "dtype": dtype if dtype is not None else get_default_dtype(),
-    }
+    dd, _ = resolve_dd(device, dtype, torch.long)
 
     data = _read_tblite_gfn(fileobj)
 
-    energies = torch.tensor(data.get("energies", False), **dd)
-    gradient = torch.tensor(data.get("gradient", False), **dd)
-    return energies, gradient.reshape(-1, 3)
+    raw_energies = data.get("energies")
+    if not isinstance(raw_energies, list) or not all(
+        is_json_number(v) for v in raw_energies
+    ):
+        raise FormatError(
+            f"Missing or invalid 'energies' list in tblite output '{fileobj}'."
+        )
+
+    raw_gradient = data.get("gradient")
+    if (
+        not isinstance(raw_gradient, list)
+        or len(raw_gradient) % 3 != 0
+        or not all(is_json_number(v) for v in raw_gradient)
+    ):
+        raise FormatError(
+            f"Missing or invalid 'gradient' list in tblite output '{fileobj}'."
+        )
+
+    if len(raw_gradient) != 3 * len(raw_energies):
+        raise FormatError(
+            f"Gradient length ({len(raw_gradient)}) does not match "
+            f"3 * len(energies) ({3 * len(raw_energies)}) in tblite output "
+            f"'{fileobj}'."
+        )
+
+    energies = torch.tensor(raw_energies, **dd)
+    gradient = torch.tensor(raw_gradient, **dd).reshape(-1, 3)
+    return energies, gradient
 
 
 read_tblite_engrad = create_path_reader(read_tblite_engrad_fileobj)

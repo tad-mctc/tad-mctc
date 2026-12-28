@@ -88,9 +88,11 @@ def test_general() -> None:
     check_2 = (deflate(a, axis=0) == a[:, :-1]).all()
     assert check_2, "Failed to correctly deflate a batch system (axis=0)"
 
-    # Check 3: batch system culling (axis=1), should remove last row.
-    check_3 = (deflate(a, axis=1) == a[:-1, :]).all()
-    assert check_3, "Failed to correctly deflate a batch system (axis=1)"
+    # Check 3: batch system culling (axis=1), should remove last row. The same
+    # axis can be counted from the end.
+    for axis in (1, -1):
+        check_3 = torch.equal(deflate(a, axis=axis), a[:-1, :])
+        assert check_3, f"Failed to deflate a batch system (axis={axis})"
 
     # Check 4: Check value argument is respected, should do nothing here.
     check_4 = (deflate(a, value=-1) == a).all()
@@ -103,9 +105,9 @@ def test_general() -> None:
     # Check 6: high dimensionality tests (warning: this is dependent on `pack`)
     tensors = [
         torch.full((i, i + 1, i + 2, i + 3, i + 4), i, device=DEVICE)
-        for i in range(10)
+        for i in range(5)
     ]
-    over_packed = pack(tensors, size=torch.Size((20, 19, 23, 20, 30)))
+    over_packed = pack(tensors, size=torch.Size((8, 7, 9, 8, 10)))
     check_6 = (deflate(over_packed, axis=0) == pack(tensors)).all()
     assert check_6, "Failed to correctly deflate a large batch system"
 

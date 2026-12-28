@@ -24,7 +24,7 @@ dependent term.
 
 from __future__ import annotations
 
-from typing import ClassVar, Literal
+from typing import Literal
 
 import torch
 
@@ -55,10 +55,13 @@ class D4ENWeight(Node):
         :data:`tad_mctc.ncoord.defaults.D4_K6`.
     """
 
-    _lut_symmetry: ClassVar[Literal["symmetric", "antisymmetric"]] = "symmetric"
     k4: Tensor | float | int = child(default=defaults.D4_K4)
     k5: Tensor | float | int = child(default=defaults.D4_K5)
     k6: Tensor | float | int = child(default=defaults.D4_K6)
+
+    def _lut_sign(self) -> Literal[1, -1] | None:
+        """Symmetric LUT tag unless a subclass overrides :meth:`__call__`."""
+        return 1 if type(self).__call__ is D4ENWeight.__call__ else None
 
     def __call__(self, en_i: Tensor, en_j: Tensor) -> Tensor:
         """

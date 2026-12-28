@@ -83,7 +83,7 @@ def test_distance_kernel() -> None:
     """A forced distance kernel gives the same pairs."""
     structure, radii = _molecule(100, seed=1)
     expected = _pair_set(*pairs_within_radii(structure, radii))
-    pairs = pairs_within_radii(structure, radii, distance_kernel="baddbmm")
+    pairs = pairs_within_radii(structure, radii, distance_kernel="broadcast")
     assert _pair_set(*pairs) == expected
 
 
@@ -136,20 +136,16 @@ def test_transforms() -> None:
     """Inside `jacrev`, the pairs are the same; `vmap` is refused."""
     structure, radii = _molecule(50, seed=6)
     expected = _pair_set(*pairs_within_radii(structure, radii))
-    pairs = []
 
     def func(positions: Tensor) -> Tensor:
         moved = structure.replace(positions=positions)
         tracked_radii = radii + 0.0 * positions.sum()  # wrapped by jacrev
         i, j = pairs_within_radii(moved, tracked_radii)
-        pairs.append((i, j))
+        assert _pair_set(i, j) == expected
         return (positions[i] - positions[j]).pow(2).sum()
 
     jacobian = torch.func.jacrev(func)(structure.positions)
     assert jacobian.shape == structure.positions.shape
-    # read after `jacrev`: in older PyTorch (2.7), the values of tensors built
-    # outside the transforms cannot be read inside them
-    assert _pair_set(*pairs[0]) == expected
 
     batched = structure.positions.expand(2, -1, -1)
     with pytest.raises(RuntimeError, match="vmap"):

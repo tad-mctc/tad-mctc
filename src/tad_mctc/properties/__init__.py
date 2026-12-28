@@ -21,6 +21,26 @@ Properties
 Collection of utility functions for calculations related to a molecule.
 """
 
-from .bond import *
-from .general import *
-from .geometry import *
+from .bond import guess_bond_length, guess_bond_order
+from .general import (
+    center_of_mass,
+    enn,
+    inertia_moment,
+    positions_rel_com,
+    rot_consts,
+    sum_formula,
+)
+from .geometry import bond_angles, is_linear
+
+__all__ = [
+    "bond_angles",
+    "center_of_mass",
+    "enn",
+    "guess_bond_length",
+    "guess_bond_order",
+    "inertia_moment",
+    "is_linear",
+    "positions_rel_com",
+    "rot_consts",
+    "sum_formula",
+]

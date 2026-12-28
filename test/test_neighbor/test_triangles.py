@@ -23,6 +23,7 @@ shape over rebuilds and decodes under ``torch.compile`` and ``vmap``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import cast
 
 import pytest
@@ -30,12 +31,18 @@ import torch
 from torch.utils import _pytree as pytree
 
 from tad_mctc.io.structure import Structure, pack_structures
+from tad_mctc.neighbor._backends import native as _native
 from tad_mctc.neighbor.list import (
     NeighborList,
     build_neighborlist,
     split_by_system,
 )
-from tad_mctc.neighbor.triangles import Triangles
+from tad_mctc.neighbor.triangles import (
+    TriangleChunk,
+    Triangles,
+    _triangle_candidates,
+    _triangles_native,
+)
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD, Tensor
 
@@ -215,6 +222,12 @@ def _small_and_larger_cell(dd: DD) -> tuple[Structure, Structure]:
 DD64: DD = {"device": DEVICE, "dtype": torch.double}
 
 
+# the native extension decodes on a CPU only
+cpu_only = pytest.mark.skipif(
+    DEVICE is not None, reason="The native extension is CPU-only."
+)
+
+
 def test_molecule_matches_brute_force() -> None:
     """A molecular triangle of atoms ``a < b < c`` once, with ``a`` as the
     centre."""
@@ -387,15 +400,26 @@ def test_molecule_in_a_batch_of_cells() -> None:
     assert set(got) == molecule | periodic
 
 
-def _index() -> tuple[NeighborList, Triangles]:
+def _index(cutoff: float = 9.0) -> tuple[NeighborList, Triangles]:
     """Two atoms in a small, skewed cell: many candidates, most of images
     of one atom, also of the centre itself."""
     positions = torch.tensor([[0.0, 0.0, 0.0], [1.1, 0.3, 0.2]], **DD64)
     lattice = torch.tensor(
         [[2.5, 0.0, 0.0], [0.7, 2.6, 0.0], [0.4, 0.5, 2.9]], **DD64
     )
-    nbl = build_neighborlist(hydrogens(positions, lattice=lattice), 9.0)
+    nbl = build_neighborlist(hydrogens(positions, lattice=lattice), cutoff)
     return nbl, Triangles.build(nbl)
+
+
+def _chunk_ranges(index: Triangles) -> list[tuple[int, int]]:
+    """Boundary-spanning `(start, size)` ranges for chunk parity tests."""
+    total = int(index.first[-1])
+    return [(0, 0)] + [
+        (start, size)
+        for size in (1, 7, 100, index.capacity + 10)
+        for start in (0, 5, total // 2 + 1, total - 3, total, total + 4)
+        if total > 0 and start >= 0
+    ]
 
 
 def test_chunks_cover_the_candidates() -> None:
@@ -475,14 +499,27 @@ def test_given_capacity() -> None:
 def test_from_bare_pairs() -> None:
     """From the real pairs of a list, without it, in the list's own narrow
     integer types, the index has the same triangles; its slots number the
-    given pairs."""
+    given pairs, padded as given, or rounded up, and fewer slots than pairs
+    raise."""
     nbl, triangles = _index()
     i, j, shift = nbl.real_entries()
     assert i.dtype == torch.int32 and shift.dtype == torch.int16
-    bare = Triangles.from_pairs(i, j, shift, n_point=nbl.numbers_shape[-1])
+    n_point = nbl.numbers_shape[-1]
+    bare = Triangles.from_pairs(i, j, shift, n_point=n_point)
     assert bare.pairs is None
-    assert bare.slot.shape[0] == i.shape[0]
+    assert bare.slot.shape[0] >= i.shape[0]
     assert sorted(_triangles(bare)) == sorted(_triangles(triangles))
+    assert sorted(bare.slot[: i.shape[0]].tolist()) == list(range(len(i)))
+
+    wider = Triangles.from_pairs(
+        i, j, shift, n_point=n_point, n_slot=i.shape[0] + 7
+    )
+    assert wider.slot.shape[0] == i.shape[0] + 7
+    assert sorted(_triangles(wider)) == sorted(_triangles(triangles))
+    with pytest.raises(ValueError, match="slots"):
+        Triangles.from_pairs(
+            i, j, shift, n_point=n_point, n_slot=i.shape[0] - 1
+        )
     with pytest.raises(TypeError, match="bare pairs"):
         bare.stale(hydrogens(torch.zeros(2, 3, **DD64)))
 
@@ -507,13 +544,20 @@ def test_reversed_pairs() -> None:
 
 def test_bare_pairs_are_checked() -> None:
     """Points outside ``[0, n_point)`` raise: the key of ``(0, 5)`` of
-    three points is that of ``(1, 2)``, a false closing side. So do points
-    that are not integers."""
+    three points is that of ``(1, 2)``, a false closing side. So do systems
+    outside ``[0, n_system)``, and points that are not integers."""
     i = torch.tensor([0, 0, 0], device=DEVICE)
     for j in ([1, 2, 5], [1, 2, -1]):
         with pytest.raises(ValueError, match=r"in \[0, 3\)"):
             Triangles.from_pairs(
                 i, torch.tensor(j, device=DEVICE), None, n_point=3
+            )
+    # Without `n_system`, all pairs are expected in one system.
+    for first, given in ((0, {}), (1, {"n_system": 3}), (-1, {"n_system": 3})):
+        system = torch.arange(first, first + 3, device=DEVICE)
+        with pytest.raises(ValueError, match="The systems of the pairs"):
+            Triangles.from_pairs(
+                i, i + 1, None, n_point=3, n_slot=4, system=system, **given
             )
     with pytest.raises(TypeError, match="'idx_j' must be integers"):
         Triangles.from_pairs(i, i + 1.5, None, n_point=3)
@@ -566,6 +610,104 @@ def test_chunk_bounds() -> None:
     for start, size in ((-1, 4), (0, -1)):
         with pytest.raises(ValueError, match="non-negative"):
             triangles.chunk(start, size)
+
+
+def _compact_index(name: str) -> Triangles:
+    if name == "cell":
+        return _index()[1]
+    if name == "bare pairs":
+        nbl, _ = _index()
+        i, j, shift = nbl.real_entries()
+        return Triangles.from_pairs(i, j, shift, n_point=nbl.numbers_shape[-1])
+    if name == "no pairs":
+        empty = torch.empty(0, dtype=torch.int32, device=DEVICE)
+        return Triangles.from_pairs(empty, empty, None, n_point=3)
+    positions = _random_positions(30, density=0.05, seed=1, dd=DD64)
+    nbl = build_neighborlist(hydrogens(positions), cutoff=8.0, tile=16)
+    return Triangles.build(nbl)
+
+
+@pytest.mark.parametrize(
+    "native", [False, pytest.param(True, marks=pytest.mark.native)]
+)
+@pytest.mark.parametrize("name", ["cell", "molecule", "bare pairs", "no pairs"])
+def test_compact_chunks(name: str, native: bool) -> None:
+    """
+    A compact chunk holds the valid candidates of the chunk, in their
+    order, on the Python path and decoded by the native extension: for
+    chunks from the start, from within the candidates of an entry, and at
+    and beyond the end. The cell has many entries of an atom with its own
+    images, and a closing side of such an entry for most candidates.
+    """
+    index = _compact_index(name)
+    for start, size in _chunk_ranges(index):
+        candidates = index.chunk(start, size)
+        keep = candidates.valid.nonzero().squeeze(-1)
+        got = index.chunk(start, size, compact=True)
+        assert bool(got.valid.all())
+        for field, value in zip(TriangleChunk._fields, candidates):
+            assert torch.equal(getattr(got, field), value.index_select(0, keep))
+
+
+@cpu_only
+@pytest.mark.native
+@pytest.mark.parametrize("name", ["cell", "molecule", "bare pairs"])
+def test_native_chunks(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Decoded by the native extension, the candidates of a chunk, triangles
+    or not, are those of the Python path, value for value: from the start,
+    from within the candidates of an entry, and at and beyond the end.
+    """
+    index = _compact_index(name)
+    ranges = _chunk_ranges(index)
+    assert _native.is_available()
+    native = [index.chunk(start, size) for start, size in ranges]
+    monkeypatch.setenv("TAD_MCTC_DISABLE_NATIVE", "1")
+    assert not _native.is_available()
+    for (start, size), got in zip(ranges, native):
+        want = index.chunk(start, size)
+        for field in TriangleChunk._fields:
+            assert torch.equal(getattr(got, field), getattr(want, field))
+
+
+@cpu_only
+@pytest.mark.native
+@pytest.mark.usefixtures("restore_torch_state")
+def test_native_compact_chunk_on_threads() -> None:
+    """Decoded by the native extension on several threads, each writing a
+    part of the candidates, a compact chunk is the same as on one."""
+    _, index = _index(cutoff=11.0)
+    assert int(index.first[-1]) > 4 * 16384, "too few for four threads"
+
+    torch.set_num_threads(1)
+    one = index.chunk(0, index.capacity, compact=True)
+    torch.set_num_threads(4)
+    several = index.chunk(0, index.capacity, compact=True)
+    for field in TriangleChunk._fields:
+        assert torch.equal(getattr(several, field), getattr(one, field))
+
+
+@cpu_only
+@pytest.mark.native
+def test_native_compact_chunk_under_jacrev() -> None:
+    """Built under ``torch.func.jacrev``, the index is wrapped like the
+    transform's tensors; the native extension decodes the triangles of the
+    plain index underneath, the same as outside the transform."""
+    nbl, index = _index()
+    expected = index.chunk(0, index.capacity, compact=True)
+    chunks = []
+
+    def f(x: Tensor) -> Tensor:
+        inner = Triangles.build(nbl)
+        assert torch._C._functorch.is_gradtrackingtensor(inner.first)
+        chunk = inner.chunk(0, inner.capacity, compact=True)
+        chunks.append(chunk)
+        return x * chunk.idx_c.sum()
+
+    x = torch.ones((), **DD64)
+    assert float(torch.func.jacrev(f)(x)) == float(expected.idx_c.sum())
+    for field in TriangleChunk._fields:
+        assert torch.equal(getattr(chunks[0], field), getattr(expected, field))
 
 
 def _sides_contract(nbl: NeighborList, index: Triangles) -> None:
@@ -668,6 +810,162 @@ def test_chunk_compiles() -> None:
         assert torch.equal(want, got)
 
 
+def _assert_native_chunk_compiles(
+    fn: Callable[[Triangles], tuple[Tensor, ...]],
+    triangles: Triangles,
+    expected: tuple[Tensor, ...],
+) -> None:
+    """Assert `fn(triangles)` compiles with `tad_mctc.triangle_candidates` in
+    the FX graph and matches `expected` exactly."""
+    graphs: list[str] = []
+
+    def backend(gm: torch.fx.GraphModule, _: list[Tensor]) -> object:
+        graphs.append(str(gm.graph))
+        return gm.forward
+
+    got = torch.compile(fn, backend=backend, fullgraph=True)(triangles)
+    assert any("tad_mctc.triangle_candidates" in graph for graph in graphs)
+    for value, want in zip(got, expected):
+        assert torch.equal(value, want)
+
+
+@cpu_only
+@requires_compile
+@pytest.mark.native
+@pytest.mark.usefixtures("reset_dynamo")
+def test_native_chunk_compiles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under ``torch.compile(fullgraph=True)``, chunk decoding emits the
+    native custom operator and matches the Python path."""
+    _, triangles = _index()
+
+    def decode(index: Triangles) -> tuple[Tensor, ...]:
+        return tuple(index.chunk(0, index.capacity))
+
+    with monkeypatch.context() as mp:
+        mp.setenv("TAD_MCTC_DISABLE_NATIVE", "1")
+        want = decode(triangles)
+
+    _assert_native_chunk_compiles(decode, triangles, want)
+
+
+@cpu_only
+@requires_compile
+@pytest.mark.native
+@pytest.mark.parametrize("kind", ["molecules", "cells"])
+@pytest.mark.usefixtures("reset_dynamo")
+def test_native_stacked_chunk_compiles(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under ``torch.compile(vmap(...), fullgraph=True)``, a stacked index
+    uses the custom operator's ``vmap`` rule and matches the Python path."""
+    split = split_by_system(build_neighborlist(_stacked_batch(kind), 7.1))
+    stacked = Triangles.build(split)
+
+    def decode(index: Triangles) -> tuple[Tensor, ...]:
+        return tuple(index.chunk(0, stacked.capacity))
+
+    batched_decode = torch.func.vmap(decode)
+    with monkeypatch.context() as mp:
+        mp.setenv("TAD_MCTC_DISABLE_NATIVE", "1")
+        want = batched_decode(stacked)
+
+    _assert_native_chunk_compiles(batched_decode, stacked, want)
+
+
+@cpu_only
+@pytest.mark.native
+@pytest.mark.parametrize("kind", ["molecules", "cells"])
+def test_native_triangle_candidates_vmap(kind: str) -> None:
+    """Eager ``vmap`` over :func:`_triangle_candidates` matches
+    per-system decoding and handles empty batches."""
+    assert _native.is_available()
+    split = split_by_system(build_neighborlist(_stacked_batch(kind), 7.1))
+    stacked = Triangles.build(split)
+    code = stacked.code if stacked.periodic else None
+
+    def call_candidates(
+        first: Tensor,
+        centre: Tensor,
+        other: Tensor,
+        code_i: Tensor | None,
+        key: Tensor,
+        base: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        return _triangle_candidates(
+            first, centre, other, code_i, key, base, stacked.n_point, 0, 8
+        )
+
+    in_dims = (0, 0, 0, 0 if code is not None else None, 0, 0)
+    rows, valid = torch.func.vmap(call_candidates, in_dims=in_dims)(
+        stacked.first,
+        stacked.centre,
+        stacked.other,
+        code,
+        stacked.key,
+        stacked.base,
+    )
+    for b in range(stacked.first.shape[0]):
+        mine = pytree.tree_map(lambda t, idx=b: t[idx], stacked)
+        chunk = mine.chunk(0, 8)
+        assert torch.equal(rows[b], torch.stack(chunk[:6]))
+        assert torch.equal(valid[b], chunk.valid)
+
+    empty_code = None if code is None else code[:0]
+    empty_rows, empty_valid = torch.func.vmap(call_candidates, in_dims=in_dims)(
+        stacked.first[:0],
+        stacked.centre[:0],
+        stacked.other[:0],
+        empty_code,
+        stacked.key[:0],
+        stacked.base[:0],
+    )
+    assert empty_rows.shape == (0, 6, 8)
+    assert empty_valid.shape == (0, 8)
+
+
+@pytest.mark.native
+def test_non_cpu_device_skips_native() -> None:
+    """Non-CPU indices skip the native triangle decoders and fall back to the
+    PyTorch path."""
+    _, triangles = _index()
+    meta = triangles.to(device=torch.device("meta"))
+
+    chunk = meta.chunk(0, 4)
+    assert chunk.idx_c.device.type == "meta"
+    assert chunk.idx_c.shape == (4,)
+
+    assert (
+        _triangles_native(
+            meta.first,
+            meta.centre,
+            meta.other,
+            meta.code if meta.periodic else None,
+            meta.key,
+            meta.base,
+            n_point=meta.n_point,
+            start=0,
+            size=4,
+        )
+        is None
+    )
+
+
+@pytest.mark.native
+def test_compact_under_vmap_skips_native() -> None:
+    """Compact decoding under ``vmap`` skips the native decoder and fails in
+    the data-dependent PyTorch fallback."""
+    split = split_by_system(
+        build_neighborlist(_stacked_batch("molecules"), 7.1)
+    )
+    stacked = Triangles.build(split)
+
+    def compact_chunk(index: Triangles) -> Tensor:
+        return index.chunk(0, 4, compact=True).idx_c
+
+    with pytest.raises(RuntimeError):
+        torch.func.vmap(compact_chunk)(stacked)
+
+
 def _stacked_batch(kind: str) -> Structure:
     if kind == "cells":
         return pack_structures(list(_small_and_larger_cell(DD64)))
@@ -705,6 +1003,34 @@ def test_stacked_lists(kind: str) -> None:
         Triangles.build(split, capacity=most - 1)
 
 
+@pytest.mark.parametrize("kind", ["molecules", "cells"])
+def test_stacked_bare_pairs(kind: str) -> None:
+    """From bare pairs with the system of each, given out of order, the
+    index of each system holds the triangles of its own list; its slots
+    number the pairs of the system in the given order."""
+    split = split_by_system(build_neighborlist(_stacked_batch(kind), 7.1))
+    n_system, n_point = split.idx_i.shape[0], split.numbers_shape[-1]
+    real = split.mask.nonzero()
+    system = real[:, 0].flip(0)
+    i, j = (t[split.mask].flip(0) for t in (split.idx_i, split.idx_j))
+    shift = split.shift[split.mask].flip(0) if split.periodic else None
+    stacked = Triangles.from_pairs(
+        i, j, shift, n_point=n_point, system=system, n_system=n_system
+    )
+    for b in range(n_system):
+        alone = Triangles.build(pytree.tree_map(lambda t: t[b], split))
+        mine = pytree.tree_map(lambda t: t[b], stacked)
+        assert sorted(_triangles(mine)) == sorted(_triangles(alone))
+
+        # the real entries come first, each the pair its slot names
+        given = (system == b).nonzero().squeeze(-1)
+        n = given.shape[0]
+        pair = given[mine.slot[:n].long()]
+        ends = torch.stack([i[pair], j[pair]]).sort(0).values.to(mine.centre)
+        assert torch.equal(ends[0], mine.centre[:n])
+        assert torch.equal(ends[1], mine.other[:n])
+
+
 def test_stacked_with_a_system_without_pairs() -> None:
     """A system without pairs next to a dense cell: no triangles of its
     own, the cell's all."""
@@ -738,3 +1064,62 @@ def test_cuda_matches_cpu() -> None:
     on_cuda = _triangles(Triangles.build(build_neighborlist(cuda, 8.1)))
     assert len(on_cpu) > 0
     assert sorted(on_cuda) == sorted(on_cpu)
+
+
+@pytest.mark.parametrize("name", ["cell", "molecule", "no pairs"])
+def test_centre_offsets(name: str) -> None:
+    """CSR offsets and max degree match real entries per centre, cache on the
+    same index, and recompute on :meth:`Triangles.replace` /
+    :meth:`Triangles.to`."""
+    index = _compact_index(name)
+    begin, max_degree = index.centre_offsets
+
+    # Verify exact CSR slices against real entries (padding excluded).
+    real = index.key != torch.iinfo(torch.int64).max
+    assert begin.shape == (index.n_point + 1,)
+    assert int(begin[0]) == 0
+    assert int(begin[-1]) == int(real.sum())
+    max_deg = 0
+    for c in range(index.n_point):
+        start, end = int(begin[c]), int(begin[c + 1])
+        deg = end - start
+        max_deg = max(max_deg, deg)
+        expected = int(((index.centre == c) & real).sum())
+        assert deg == expected
+        if deg > 0:
+            assert bool((index.centre[start:end] == c).all())
+            assert bool(real[start:end].all())
+    assert max_degree == max_deg
+
+    # Cached on the same instance, invalidated on replace().
+    begin_again, max_degree_again = index.centre_offsets
+    assert begin_again is begin and max_degree_again == max_degree
+
+    copied = index.replace(key=index.key.clone())
+    begin_copy, max_degree_copy = copied.centre_offsets
+    assert begin_copy is not begin
+    assert torch.equal(begin_copy, begin)
+    assert max_degree_copy == max_degree
+
+    if torch.cuda.is_available():
+        gpu_index = index.to(device=torch.device("cuda"))
+        gpu_begin, gpu_max_degree = gpu_index.centre_offsets
+        assert gpu_begin.device.type == "cuda"
+        assert torch.equal(gpu_begin.cpu(), begin.cpu())
+        assert gpu_max_degree == max_degree
+
+
+def test_centre_offsets_empty_and_stacked() -> None:
+    """Empty 0-point index gives ``([0], 0)``; stacked index raises."""
+    empty_structure = hydrogens(torch.empty((0, 3), **DD64))
+    empty = Triangles.build(build_neighborlist(empty_structure, 5.0))
+    begin, max_degree = empty.centre_offsets
+    assert begin.tolist() == [0]
+    assert max_degree == 0
+
+    split = split_by_system(
+        build_neighborlist(_stacked_batch("molecules"), 7.1)
+    )
+    stacked = Triangles.build(split)
+    with pytest.raises(ValueError, match="single Triangles index"):
+        _ = stacked.centre_offsets

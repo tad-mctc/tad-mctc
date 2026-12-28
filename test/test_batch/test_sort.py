@@ -23,7 +23,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from tad_mctc.batch import pack, pargsort, psort
+from tad_mctc.batch import pack, pargsort, psort, rank_in_groups
 from tad_mctc.convert import normalize_device
 
 from ..conftest import DEVICE
@@ -56,12 +56,17 @@ def test_sort() -> None:
         check_2 = pred.device == normalize_device(DEVICE)
         assert check_2, "Device persistence check failed"
 
+        # The same values along the first instead of the last dimension
+        pred = psort(packed.movedim(-1, 0), mask.movedim(-1, 0), dim=0).values
+        check_3 = torch.equal(pred.movedim(0, -1), ref)
+        assert check_3, "Values were incorrectly sorted along another axis"
+
     # standard sorting
     t = torch.tensor([[1.0, 4.0, 2.0, 3.0], [1.0, 4.0, 2.0, 0.0]])
     ref = torch.tensor([[1.0, 2.0, 3.0, 4.0], [0.0, 1.0, 2.0, 4.0]])
     pred = psort(t).values
-    check_3 = (pred == ref).all()
-    assert check_3, "Values were incorrectly sorted"
+    check_4 = (pred == ref).all()
+    assert check_4, "Values were incorrectly sorted"
 
 
 def test_pargsort() -> None:
@@ -84,3 +89,20 @@ def test_pargsort() -> None:
     pred = pargsort(t)
     check_1 = (pred == ref).all()
     assert check_1, "Values were incorrectly sorted"
+
+
+def test_rank_in_groups() -> None:
+    """Rank entries within each contiguous sorted group, including empty gaps."""
+    group = torch.tensor([0, 0, 0, 2, 2, 4], device=DEVICE)
+    counts = torch.bincount(group)
+    ranks = rank_in_groups(group, counts)
+    expected = torch.tensor([0, 1, 2, 0, 1, 0], device=DEVICE)
+    assert torch.equal(ranks, expected)
+
+    empty = torch.empty(0, dtype=torch.long, device=DEVICE)
+    assert (
+        rank_in_groups(
+            empty, torch.zeros(3, dtype=torch.long, device=DEVICE)
+        ).numel()
+        == 0
+    )

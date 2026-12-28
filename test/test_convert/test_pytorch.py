@@ -27,6 +27,9 @@ import pytest
 import torch
 
 from tad_mctc import convert
+from tad_mctc.tools.testing import requires_compile
+
+from ..utils import compile_fullgraph
 
 
 def test_fail() -> None:
@@ -67,7 +70,27 @@ def test_str_to_device_with_cuda() -> None:
 def test_normalize_device() -> None:
     assert convert.normalize_device("cpu").type == "cpu"
     assert convert.normalize_device(torch.device("cpu")).type == "cpu"
-    assert convert.normalize_device(None) == torch.tensor(1).device
+    assert convert.normalize_device("meta") == torch.device("meta")
+    assert convert.normalize_device(None) == torch.get_default_device()
+
+    with patch("torch.cuda.is_available", return_value=True):
+        with patch("torch.cuda.current_device", return_value=2):
+            assert convert.normalize_device(
+                torch.device("cuda")
+            ) == torch.device("cuda", 2)
+            assert convert.normalize_device("cuda:1") == torch.device("cuda", 1)
+
+
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+def test_normalize_device_under_compile() -> None:
+    """The default device is found under ``torch.compile(fullgraph=True)``."""
+
+    def to_default_device(x: torch.Tensor) -> torch.Tensor:
+        return x.to(convert.normalize_device(None))
+
+    x = torch.ones(2)
+    assert torch.equal(compile_fullgraph(to_default_device)(x), x)
 
 
 ###############################################################################
@@ -80,7 +103,7 @@ def test_any_to_tensor_with_tensor(dtype: torch.dtype) -> None:
 
     assert torch.is_tensor(result)
     assert result.dtype == dtype
-    assert pytest.approx(ref.cpu()) == result.cpu()
+    torch.testing.assert_close(result, ref, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -90,7 +113,7 @@ def test_any_to_tensor_with_list(dtype: torch.dtype) -> None:
 
     assert torch.is_tensor(result)
     assert result.dtype == dtype
-    assert pytest.approx(ref.cpu()) == result.cpu()
+    torch.testing.assert_close(result, ref, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -100,7 +123,7 @@ def test_any_to_tensor_with_list_2(dtype: torch.dtype) -> None:
 
     assert torch.is_tensor(result)
     assert result.dtype == dtype
-    assert pytest.approx(ref.cpu()) == result.cpu()
+    torch.testing.assert_close(result, ref, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -108,7 +131,7 @@ def test_any_to_tensor_with_float(dtype: torch.dtype) -> None:
     result = convert.any_to_tensor(3.14, dtype=dtype)
     assert torch.is_tensor(result)
     assert result.dtype == dtype
-    assert pytest.approx(3.14) == result.cpu().item()
+    torch.testing.assert_close(result.item(), 3.14, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [torch.int64, torch.double])
@@ -116,7 +139,9 @@ def test_any_to_tensor_with_int(dtype: torch.dtype) -> None:
     result = convert.any_to_tensor(42, dtype=dtype)
     assert torch.is_tensor(result)
     assert result.dtype == dtype
-    assert pytest.approx(42.0) == result.cpu().item()
+    torch.testing.assert_close(
+        result, torch.tensor(42, dtype=dtype), atol=1e-12, rtol=1e-6
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.float, torch.double])
@@ -134,23 +159,23 @@ def test_any_to_tensor_with_string(dtype: torch.dtype) -> None:
     result = convert.any_to_tensor("2.718", dtype=dtype)
     assert torch.is_tensor(result)
     assert result.dtype == dtype
-    assert pytest.approx(2.718) == result.cpu().item()
+    torch.testing.assert_close(result.item(), 2.718, atol=1e-12, rtol=1e-6)
 
 
 def test_any_to_tensor_with_invalid_string() -> None:
     with pytest.raises(ValueError) as exc_info:
         convert.any_to_tensor("not_a_number")
 
-        err_msg = "Cannot convert string 'not_a_number' to float"
-        assert err_msg in str(exc_info.value)
+    err_msg = "Cannot convert string 'not_a_number' to float"
+    assert err_msg in str(exc_info.value)
 
 
 def test_any_to_tensor_with_incompatible_type() -> None:
     with pytest.raises(TypeError) as exc_info:
         convert.any_to_tensor({"key": "value"})
 
-        err_msg = "Tensor-incompatible type"
-        assert err_msg in str(exc_info.value)
+    err_msg = "Tensor-incompatible type"
+    assert err_msg in str(exc_info.value)
 
 
 @pytest.mark.parametrize("invalid", [[1, "2"], [None, 1], [{"key": "value"}]])
@@ -158,5 +183,5 @@ def test_any_to_tensor_with_invalid_list(invalid: list[Any]) -> None:
     with pytest.raises(ValueError) as exc_info:
         convert.any_to_tensor(invalid)
 
-        err_msg = "List items must be float, int, or bool types."
-        assert err_msg in str(exc_info.value)
+    err_msg = "List must contain only float, int, or bool types."
+    assert err_msg in str(exc_info.value)

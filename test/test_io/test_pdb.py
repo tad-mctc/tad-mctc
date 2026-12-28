@@ -294,9 +294,7 @@ def test_read_valid2_heme_two_letter_element() -> None:
 def test_read_valid4_anisou_skipped() -> None:
     """mctc-lib's ``valid4``: 10 atoms across 4 species (N, C, O, H), with
     ANISOU records interspersed between ATOM records that must be skipped
-    unconditionally. mctc-lib also asserts a total charge of 1.0 from the
-    ``N1+`` ion notation, but ``read_pdb`` does not expose per-atom/total
-    charge, so only atom count and species count are checked here."""
+    unconditionally, and a total charge of 1 from the ``N1+`` ion notation."""
     tmpdir, filepath = _write(_VALID4)
     with tmpdir:
         structure = read.read_pdb(filepath)
@@ -305,6 +303,8 @@ def test_read_valid4_anisou_skipped() -> None:
     assert numbers.shape == (10,)
     assert positions.shape == (10, 3)
     assert len(torch.unique(numbers)) == 4
+    assert structure.charge is not None
+    assert structure.charge.item() == 1
 
 
 def test_read_fail_notfound() -> None:

@@ -22,14 +22,20 @@ from __future__ import annotations
 
 import functools
 import gc
+from typing import Protocol
 
 import pytest
 import torch
 
 from tad_mctc.convert import normalize_device
-from tad_mctc.data import en, radii
-from tad_mctc.data.table import _TABLE_CACHE, resolve_table
-from tad_mctc.typing import TableFunction
+from tad_mctc.data import en, hardness, mass, r4r2, radii, zeff
+from tad_mctc.data.table import (
+    _TABLE_CACHE,
+    TableFunction,
+    lookup_table,
+    resolve_table,
+    table_max_z,
+)
 
 from ..conftest import DEVICE
 
@@ -183,36 +189,174 @@ def test_compiling_bypasses_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     assert table not in _TABLE_CACHE
 
 
+class _BuiltinTable(Protocol):
+    def __call__(
+        self,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """The table on `device` with `dtype`."""
+
+
+_ALL_TABLES: list[tuple[_BuiltinTable, torch.dtype, str]] = [
+    (en.PAULING, torch.double, "pauling"),
+    (en.EEQBC2025_EN, torch.double, "eeqbc2025_en"),
+    (hardness.GAM, torch.double, "gam"),
+    (mass.ATOMIC_MASS, torch.double, "atomic_mass"),
+    (r4r2.R4_OVER_R2, torch.double, "r4_over_r2"),
+    (r4r2.R4R2, torch.double, "r4r2"),
+    (radii.ATOMIC_RADII, torch.double, "atomic_radii"),
+    (radii.COV_D3, torch.double, "cov_d3"),
+    (radii.EEQBC2025_COV_RADII, torch.double, "eeqbc2025_radii"),
+    (radii.EEQBC_GXTB_COV_RADII, torch.double, "eeqbc_gxtb_radii"),
+    (radii.VDW_D3, torch.double, "vdw_d3"),
+    (radii.VDW_PAIRWISE, torch.double, "vdw_pairwise"),
+    (zeff.ECORE, torch.int8, "ecore"),
+    (zeff.ZEFF, torch.int8, "zeff"),
+    (zeff.ZVALENCE, torch.int8, "zvalence"),
+]
+
+
 @pytest.mark.parametrize(
-    "table_fn",
-    [
-        en.PAULING,
-        en.EEQBC2025_EN,
-        radii.EEQBC2025_COV_RADII,
-        radii.EEQBC_GXTB_COV_RADII,
-    ],
-    ids=[
-        "pauling",
-        "eeqbc2025_en",
-        "eeqbc2025_radii",
-        "eeqbc_gxtb_radii",
-    ],
+    "table_fn, default_dtype",
+    [(fn, dt) for fn, dt, _ in _ALL_TABLES],
+    ids=[name for _, _, name in _ALL_TABLES],
 )
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_table_function_dtype_device_and_fresh_tensor(
-    table_fn: TableFunction, dtype: torch.dtype
+@pytest.mark.parametrize("dtype", [None, torch.float32, torch.float64])
+def test_all_table_functions_uniform_contract(
+    table_fn: _BuiltinTable,
+    default_dtype: torch.dtype,
+    dtype: torch.dtype | None,
 ) -> None:
-    """Each table function respects requested dtype/device and returns a
-    fresh non-grad tensor on every call."""
-    first = table_fn(device=DEVICE, dtype=dtype)
+    """Every atomic table accepts ``(device, dtype)`` positionally and by
+    keyword, resolves ``dtype=None`` to its default dtype, and returns a fresh
+    non-grad tensor on every call."""
+    # Every built-in table also satisfies the public `TableFunction` protocol.
+    as_protocol: TableFunction = table_fn
+    assert callable(as_protocol)
+
+    expected_dtype = default_dtype if dtype is None else dtype
+    # Both positional `(device, dtype)` and keyword forms must agree
+    # (guards against swapped `(dtype, device)` signatures such as `GAM`).
+    first = table_fn(DEVICE, dtype)
     second = table_fn(device=DEVICE, dtype=dtype)
 
-    assert first.dtype == dtype
+    assert first.dtype == expected_dtype
+    assert second.dtype == expected_dtype
     assert first.device == normalize_device(DEVICE)
     assert not first.requires_grad
     assert first is not second
+    assert torch.equal(first, second)
 
     # Mutating one returned tensor must not affect subsequent calls.
-    original = second[1].item()
-    first[1] = -1.0
-    assert table_fn(device=DEVICE, dtype=dtype)[1].item() == original
+    idx = (1, 1) if first.ndim == 2 else 1
+    original = second[idx].item()
+    first[idx] = -1
+    assert table_fn(device=DEVICE, dtype=dtype)[idx].item() == original
+
+
+def test_lookup_table_caches_and_supports_tensor_and_2d() -> None:
+    """``lookup_table`` caches ``TableFunction``s, accepts prebuilt tensors,
+    and handles both 1D and 2D tables."""
+    calls = 0
+
+    def spy_1d(
+        device: torch.device | None = None,
+        dtype: torch.dtype = torch.double,
+    ) -> torch.Tensor:
+        nonlocal calls
+        calls += 1
+        return torch.arange(10, device=device, dtype=dtype)
+
+    numbers = torch.tensor([1, 3, 5], dtype=torch.long, device=DEVICE)
+    out1 = lookup_table(spy_1d, numbers)
+    out2 = lookup_table(spy_1d, numbers)
+    assert calls == 1
+    assert torch.equal(out1, out2)
+    assert out1.dtype == torch.double
+
+    # Tensor table input preserves its own dtype when `dtype` is omitted and
+    # converts when an explicit dtype is requested.
+    raw_1d = torch.arange(10, dtype=torch.float32)
+    got_1d_default = lookup_table(raw_1d, numbers)
+    assert got_1d_default.device == numbers.device
+    assert got_1d_default.dtype == torch.float32
+    assert torch.equal(got_1d_default, numbers.to(dtype=torch.float32))
+
+    got_1d = lookup_table(raw_1d, numbers, dtype=torch.float64)
+    assert got_1d.device == numbers.device
+    assert got_1d.dtype == torch.float64
+    assert torch.equal(got_1d, numbers.to(dtype=torch.float64))
+
+    # Built-in integer tables default to their own `torch.int8` dtype without
+    # requiring the caller to pass a separate default dtype.
+    for int_table in (zeff.ECORE, zeff.ZEFF, zeff.ZVALENCE):
+        got_int = lookup_table(int_table, numbers)
+        assert got_int.dtype == torch.int8
+        assert got_int.device == numbers.device
+
+    raw_2d = torch.arange(100, dtype=torch.float64).reshape(10, 10)
+    got_2d = lookup_table(raw_2d, numbers)
+    assert got_2d.shape == (3, 3)
+    assert torch.equal(
+        got_2d,
+        raw_2d.to(numbers.device)[numbers.unsqueeze(-1), numbers.unsqueeze(-2)],
+    )
+
+    # Multi-column row gather with `pairwise=False`.
+    multi = torch.arange(30, dtype=torch.float64).reshape(10, 3)
+    got_multi = lookup_table(multi, numbers, pairwise=False)
+    assert got_multi.shape == (3, 3)
+    assert torch.equal(got_multi, multi.to(numbers.device)[numbers])
+
+
+def test_table_max_z_and_bounds_check() -> None:
+    """``table_max_z`` reports domain ceilings and ``lookup_table`` rejects
+    out-of-range or negative atomic numbers explicitly."""
+    assert table_max_z(hardness.GAM) == 103
+    assert table_max_z(_table()) == 9
+    assert table_max_z(mass.ATOMIC_MASS) == 86
+    assert table_max_z(radii.VDW_D3) == 94
+
+    for bad in (104, -1):
+        with pytest.raises(IndexError, match="GAM"):
+            lookup_table(
+                hardness.GAM,
+                torch.tensor([bad], dtype=torch.long, device=DEVICE),
+            )
+
+
+@pytest.mark.parametrize("table", [radii.COV_D3, radii.VDW_PAIRWISE, r4r2.R4R2])
+def test_tables_follow_the_default_device(table: TableFunction) -> None:
+    """Without a `device`, a table is on PyTorch's default device, whether it
+    is built from a list or from a tensor made at import time."""
+    with torch.device("meta"):
+        assert table(dtype=torch.double).device.type == "meta"
+
+
+def test_vdw_table_is_read_on_the_cpu() -> None:
+    """Another default device at import time does not reach the table, which
+    is read from a file and extended on the CPU."""
+    with torch.device("meta"):
+        table = radii._read_vdw_rad_pairwise()
+
+    assert torch.equal(table, radii._VDW_PAIRWISE_TABLE)
+
+
+def test_lookup_table_and_bond_length_on_meta_device() -> None:
+    """``lookup_table`` and ``guess_bond_length`` skip eager host-sync bounds
+    checks on ``meta`` tensors."""
+    from tad_mctc.properties.bond import guess_bond_length
+
+    meta_nums = torch.empty(4, dtype=torch.long, device="meta")
+    meta_cn = torch.empty(4, dtype=torch.double, device="meta")
+
+    rcov = lookup_table(radii.COV_D3, meta_nums)
+    assert rcov.device.type == "meta"
+    assert rcov.shape == (4,)
+    assert rcov.dtype == torch.double
+
+    bl = guess_bond_length(meta_nums, meta_cn)
+    assert bl.device.type == "meta"
+    assert bl.shape == (4, 4)
+    assert bl.dtype == torch.double

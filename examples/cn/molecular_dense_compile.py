@@ -106,7 +106,15 @@ cn_call(positions_dev)
 # `cn_eeq` cannot masquerade as the "already compiled" case below. No public
 # equivalent exists.
 torch._dynamo.reset()  # pylint: disable=protected-access
-compiled_cn_call = torch.compile(cn_call, fullgraph=True, dynamic=False)
+
+# The default backend generates native code, which needs PyTorch 2.14 and a C++
+# compiler. Otherwise, this is "aot_eager", which runs the traced operations.
+compiled_cn_call = torch.compile(
+    cn_call,
+    backend=mctc.tools.get_compile_backend(),
+    fullgraph=True,
+    dynamic=False,
+)
 
 eager_value, eager_time = timed_call(cn_call, positions_dev)
 

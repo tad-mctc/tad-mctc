@@ -25,15 +25,19 @@ agreement (equality as a set of atom-pair indices) against an explicit
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from tad_mctc.data.structures import get_structure
 from tad_mctc.neighbor._tiles import Tiles, tile_pairs
+from tad_mctc.neighbor.list import build_neighborlist
 from tad_mctc.typing import DD, Tensor
 
 from ..conftest import DEVICE
+from ..utils import hydrogens
 
 
 def dense_pair_set(positions: Tensor, cutoff: float) -> set[tuple[int, int]]:
@@ -425,10 +429,23 @@ def test_anchored_primary_split_tiles_match_dense(
     assert got == want
 
 
+def test_thin_layer_keeps_its_in_plane_bins() -> None:
+    """The images above and below a thin, corrugated layer do not merge all
+    bins within it."""
+    dd: DD = {"device": DEVICE, "dtype": torch.double}
+    layer = torch.rand(400, 3, **dd) * torch.tensor([60.0, 60.0, 0.01], **dd)
+    height = torch.tensor([0.0, 0.0, 40.0], **dd)
+    positions = torch.cat([layer, layer - height, layer + height])
+    is_primary = torch.arange(1200, device=DEVICE) < 400
+
+    tiles = Tiles(positions, tile=8, is_primary=is_primary)
+    assert bool((tiles.n_axis[:2] > 1).all())
+
+
 def test_max_bin_width_coarsens_unconstrained_axes() -> None:
     """
-    When ``max_bin_width`` forces many bins on one axis, the coarsening loop
-    halves the unconstrained axes while respecting the constrained floor.
+    When ``max_bin_width`` forces many bins on one axis, the unconstrained
+    axes are left with a single bin.
     """
     torch.manual_seed(9)
     dd: DD = {"device": DEVICE, "dtype": torch.double}
@@ -508,3 +525,103 @@ def test_tiles_empty_system_stays_on_input_device() -> None:
     empty_a, empty_b = tile_pairs(tiles, cutoff=5.0)
     assert empty_a.device.type == "cuda"
     assert empty_b.device.type == "cuda"
+
+
+def test_tiles_coalesced_host_syncs_and_non_prefix_primary() -> None:
+    """`Tiles(..., is_primary=...)` handles non-prefix primary masks and flat
+    primary sheets, and `tile_pairs` reads its 3-axis stencil span without
+    per-element `_local_scalar_dense` syncs."""
+    torch.manual_seed(11)
+    positions = torch.rand(12, 3, dtype=torch.double) * 6.0
+    # Flat z-axis on primary atoms (indices 1, 3, 4, 7) with non-zero ghost z.
+    is_primary = torch.tensor(
+        [
+            False,
+            True,
+            False,
+            True,
+            True,
+            False,
+            False,
+            True,
+            False,
+            False,
+            False,
+            False,
+        ]
+    )
+    positions[is_primary, 2] = 0.0
+
+    tiles = Tiles(positions, tile=4, is_primary=is_primary)
+    anchors = is_primary[tiles.index[:, 0]]
+    matches_tile = is_primary[tiles.index] == anchors.unsqueeze(-1)
+    assert bool((matches_tile | ~tiles.valid).all())
+
+    cutoff = 3.0
+    scalar_syncs = 0
+
+    class _SyncCount(TorchDispatchMode):
+        def __torch_dispatch__(
+            self,
+            func: Any,
+            types: Any,
+            args: tuple[Any, ...] = (),
+            kwargs: dict[str, Any] | None = None,
+        ) -> Any:
+            nonlocal scalar_syncs
+            if str(func) == "aten._local_scalar_dense.default":
+                scalar_syncs += 1
+            return func(*args, **(kwargs or {}))
+
+    with _SyncCount():
+        tile_a, tile_b = tile_pairs(tiles, cutoff, anchors=anchors)
+    assert scalar_syncs == 0
+
+    got = _expand_tile_pairs(positions, tiles, tile_a, tile_b, cutoff)
+    want = {
+        (i, j)
+        for i, j in dense_pair_set(positions, cutoff)
+        if bool(is_primary[i]) or bool(is_primary[j])
+    }
+    assert got == want
+
+
+def test_tile_pairs_ignores_ambient_default_device() -> None:
+    """`tile_pairs` on CPU tiles ignores ambient `torch.device` contexts."""
+    torch.manual_seed(7)
+    positions = torch.rand(12, 3, dtype=torch.double, device="cpu") * 6.0
+    cpu_tiles = Tiles(positions, tile=4)
+    ref_a, ref_b = tile_pairs(cpu_tiles, cutoff=5.0)
+
+    devices = ["meta"]
+    if torch.cuda.is_available():
+        devices.append("cuda")
+    for dev in devices:
+        with torch.device(dev):
+            got_a, got_b = tile_pairs(cpu_tiles, cutoff=5.0)
+        assert got_a.device.type == "cpu" and got_b.device.type == "cpu"
+        assert torch.equal(got_a, ref_a) and torch.equal(got_b, ref_b)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_tile_pairs_planar_huge_cutoff_no_int64_overflow(
+    dtype: torch.dtype,
+) -> None:
+    """Planar coordinates with huge `cutoff` clamp stencil span before
+    `.long()` instead of wrapping negative."""
+    torch.manual_seed(13)
+    positions = torch.rand(10, 3, dtype=dtype) * 5.0
+    positions[:, 2] = 0.0
+
+    for dev in (
+        (torch.device("cpu"), torch.device("cuda"))
+        if torch.cuda.is_available()
+        else (torch.device("cpu"),)
+    ):
+        pos = positions.to(dev)
+        tiles = Tiles(pos, tile=4)
+        a, b = tile_pairs(tiles, cutoff=1e13)
+        assert a.numel() > 0 and b.numel() == a.numel()
+
+        nbl = build_neighborlist(hydrogens(pos), cutoff=1e13)
+        assert int(nbl.mask.sum()) == 10 * 9 // 2

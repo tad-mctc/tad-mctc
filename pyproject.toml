@@ -44,9 +44,8 @@ warn_redundant_casts = true
 warn_unreachable = true
 warn_unused_ignores = true
 exclude = '''(?x)
-  ^src/tad_mctc/autograd/gradcheck\.py$
-  | ^src/tad_mctc/data/structures/
-  | ^src/tad_mctc/typing/
+  ^src/tad_mctc/data/structures/mstore/
+  | ^src/tad_mctc/data/structures/other/
   | ^src/tad_mctc/units/
   | ^test/conftest.py$
   | ^build/
@@ -67,6 +66,10 @@ ignore_missing_imports = true
 module = "triton.*"
 ignore_missing_imports = true
 
+[[tool.mypy.overrides]]
+module = "torch._C._dynamo.*"
+ignore_missing_imports = true
+
 
 [tool.pyright]
 extraPaths = ["src"]
@@ -76,9 +79,8 @@ exclude = [
   "**/node_modules",
   "**/.venv*",
   "**/.*",
-  "src/tad_mctc/autograd/gradcheck.py",
-  "src/tad_mctc/data/structures",
-  "src/tad_mctc/typing",
+  "src/tad_mctc/data/structures/mstore",
+  "src/tad_mctc/data/structures/other",
   "src/tad_mctc/units",
   "test/conftest.py",
   "examples",
@@ -98,9 +100,8 @@ reportPrivateImportUsage = false
 plugins = ["covdefaults"]
 source = ["./src"]
 omit = [
-  "./src/tad_mctc/autograd/gradcheck.py",
-  "./src/tad_mctc/data/structures/*",
-  "./src/tad_mctc/typing/*",
+  "./src/tad_mctc/data/structures/mstore/*",
+  "./src/tad_mctc/data/structures/other/*",
   "./src/tad_mctc/units/*",
 ]
 

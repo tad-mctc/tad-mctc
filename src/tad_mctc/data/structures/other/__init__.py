@@ -32,29 +32,47 @@ Unlike :mod:`tad_mctc.data.structures.mstore` (one file per verified
 upstream source, matching mstore's own Fortran file boundaries), `other`
 has no per-record sources to split along -- this grouping is by shape, not
 provenance, purely for file-level navigability while editing. `other`
-merges all three into one flat dict, keyed by record name; callers reach
-a record the same way regardless of which sibling module backs its name,
-and nothing outside this package should import `atoms`, `molecules` or
+merges all three lazily into one flat mapping, keyed by record name; callers
+reach a record the same way regardless of which sibling module backs its
+name, and nothing outside this package should import `atoms`, `molecules` or
 `periodic` directly.
-
-Molecules that mstore also provides (e.g. `mb16_43/CH4`, `heavy28/h2o`,
-`heavy28/nh3`) are not duplicated here; get them through
-:func:`tad_mctc.data.structures.get_structure`.
-
-Structures with a verified upstream origin in mstore
-(https://github.com/grimme-lab/mstore) live in
-:mod:`tad_mctc.data.structures.mstore` instead, organized per dataset.
 """
 
 from __future__ import annotations
 
-from torch import Tensor
+import importlib
+from collections.abc import Iterator, Mapping
 
-from .atoms import atoms
-from .molecules import molecules
-from .periodic import periodic
+from torch import Tensor
 
 __all__ = ["other"]
 
+_SUBMODULES: tuple[str, ...] = ("atoms", "molecules", "periodic")
 
-other: dict[str, dict[str, Tensor]] = {**atoms, **molecules, **periodic}
+
+class _LazyOther(Mapping[str, dict[str, Tensor]]):
+    """Read-only lazy mapping merging ``atoms``, ``molecules``, and ``periodic``."""
+
+    def __init__(self) -> None:
+        self._records: dict[str, dict[str, Tensor]] | None = None
+
+    def _load(self) -> dict[str, dict[str, Tensor]]:
+        if self._records is None:
+            merged: dict[str, dict[str, Tensor]] = {}
+            for name in _SUBMODULES:
+                mod = importlib.import_module(f".{name}", __name__)
+                merged.update(getattr(mod, name))
+            self._records = merged
+        return self._records
+
+    def __getitem__(self, record: str) -> dict[str, Tensor]:
+        return self._load()[record]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._load())
+
+    def __len__(self) -> int:
+        return len(self._load())
+
+
+other: Mapping[str, dict[str, Tensor]] = _LazyOther()

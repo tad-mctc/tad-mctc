@@ -195,8 +195,6 @@ def test_inside_jacrev() -> None:
         return positions.sum()
 
     jacrev(f)(structure.positions)
-    # read after `jacrev`: in older PyTorch (2.7), the values of tensors built
-    # inside it cannot be read there
     assert [_pair_set(*pairs) for pairs in found] == [expected]
 
 

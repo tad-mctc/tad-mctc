@@ -55,6 +55,9 @@ from collections.abc import Sequence
 
 import torch
 
+from ..autograd.checks import is_vmapped
+from ..autograd.unwrap import host_all, outside_transforms
+from ..tools.compile import is_compiling
 from ..typing import DD, Tensor
 from .points import KPoints, to_cartesian
 
@@ -85,9 +88,10 @@ def make_kpoints(
         batch, ``(batch, 3)``. The mesh must have one point along a
         non-periodic axis, and ``scaled_center`` no component; in a batch,
         which shares the mesh, along an axis that is not periodic in any one
-        of the structures. Its values are read, so pass it only outside
-        transforms and compiled code. Defaults to every axis periodic (no
-        check).
+        of the structures. When given as a tensor, its values are unwrapped
+        for host validation across ``torch.func`` transforms and the host
+        check is skipped while ``torch.compile`` traces. Defaults to every
+        axis periodic (no check).
     with_gamma_point : bool, optional
         Γ-centred grid (``i/n``), or the original Monkhorst-Pack grid
         (``(2i + 1 - n)/(2n)``). Defaults to ``True``, as in PySCF.
@@ -124,17 +128,33 @@ def make_kpoints(
             f"Expected a `scaled_center` of three entries, got {center}."
         )
 
+    periodic_mask: Tensor | None = None
     if periodic is not None:
+        axes: list[bool] | None = None
         if isinstance(periodic, Tensor):
-            axes = periodic.reshape(-1, 3).all(0).tolist()
+            periodic_mask = periodic.to(device=lattice.device, dtype=torch.bool)
+            if not is_compiling():
+                if is_vmapped(periodic_mask):
+                    pm_3 = periodic_mask.reshape(-1, 3)
+                    axes = [host_all(pm_3[..., i]) for i in range(3)]
+                else:
+                    with outside_transforms(
+                        periodic_mask, all_layers=True
+                    ) as mask:
+                        axes = mask.reshape(-1, 3).all(0).tolist()
         else:
             axes = [bool(p) for p in periodic]
-        for axis, (n, c, p) in enumerate(zip(mesh, center, axes)):
-            if not p and (n != 1 or c != 0.0):
-                raise ValueError(
-                    f"Axis {axis} is not periodic, but has {n} points and a "
-                    f"shift of {c}. Use one point and no shift."
-                )
+            periodic_mask = torch.tensor(
+                axes, dtype=torch.bool, device=lattice.device
+            )
+
+        if axes is not None:
+            for axis, (n, c, p) in enumerate(zip(mesh, center, axes)):
+                if not p and (n != 1 or c != 0.0):
+                    raise ValueError(
+                        f"Axis {axis} is not periodic, but has {n} points and "
+                        f"a shift of {c}. Use one point and no shift."
+                    )
 
     dd: DD = {"device": lattice.device, "dtype": lattice.dtype}
     axes_points = []
@@ -152,4 +172,6 @@ def make_kpoints(
     fractional = fractional + torch.tensor(center, **dd)
     if lattice.ndim == 3:
         fractional = fractional.expand(lattice.shape[0], -1, -1)
-    return KPoints(points=to_cartesian(fractional, lattice))
+    return KPoints(
+        points=to_cartesian(fractional, lattice, periodic=periodic_mask)
+    )

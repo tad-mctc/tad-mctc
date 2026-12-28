@@ -345,7 +345,7 @@ def test_read_molecule_with_bonds() -> None:
     ref_first = (
         torch.tensor([1.185080, -0.003838, 0.987524], **dd) * length.AA2AU
     )
-    assert pytest.approx(ref_first.cpu()) == positions[0].cpu()
+    torch.testing.assert_close(positions[0], ref_first, atol=1e-12, rtol=1e-6)
 
 
 def test_read_periodic_fractional() -> None:
@@ -418,7 +418,7 @@ def test_read_periodic_fractional_no_double_aatoau_scaling() -> None:
     # the (dimensionless) fractional coordinate 1.0 just selects that
     # lattice vector, with no additional Angstrom->bohr scaling.
     ref_positions = lattice[0].unsqueeze(0)
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_molecule_bonds_without_order() -> None:
@@ -514,15 +514,15 @@ def test_read_molecule_varied_bond_orders() -> None:
         ],
         **dd,
     )
-    assert pytest.approx(ref_orders.cpu()) == bond_orders.cpu()
+    torch.testing.assert_close(bond_orders, ref_orders, atol=1e-12, rtol=1e-6)
     assert (bonds[1] == torch.tensor([1, 2])).all()
 
 
 def test_read_molecule_chemicaljson_alias() -> None:
     """mctc-lib's ``valid5``: the ``chemicalJson`` (no space) alias for the
     schema-version key, exercised here on a *successful* parse rather than
-    only via the invalid-value/invalid-type tests -- ``formalCharges`` is
-    parsed for the (dropped) total charge but otherwise unused here."""
+    only via the invalid-value/invalid-type tests -- the total charge is the
+    sum of ``formalCharges``."""
     dd: DD = {"device": None, "dtype": torch.double}
 
     data: dict[str, Any] = {
@@ -556,6 +556,8 @@ def test_read_molecule_chemicaljson_alias() -> None:
     assert numbers.shape == (2,)
     assert positions.shape == (2, 3)
     assert (numbers == torch.tensor([8, 1])).all()
+    assert result.charge is not None
+    assert result.charge.item() == -1
 
 
 def test_read_periodic_camelcase_aliases_match_spaced_keys() -> None:
@@ -586,8 +588,8 @@ def test_read_periodic_camelcase_aliases_match_spaced_keys() -> None:
 
     assert lattice_s is not None and lattice_c is not None
     assert (numbers_s == numbers_c).all()
-    assert pytest.approx(lattice_s.cpu()) == lattice_c.cpu()
-    assert pytest.approx(positions_s.cpu()) == positions_c.cpu()
+    torch.testing.assert_close(lattice_c, lattice_s, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions_c, positions_s, atol=1e-12, rtol=1e-6)
     assert periodic_s is not None and periodic_c is not None
     assert (periodic_s == periodic_c).all()
 
@@ -765,6 +767,9 @@ _DELETE = object()
                 "coords": {"3d fractional": {}},
             },
         ),
+        _mutated(bonds={"connections": {"index": [0, 99]}}),
+        _mutated(properties={"totalCharge": "zero"}),
+        _mutated(properties={"totalSpinMultiplicity": 1.5}),
     ],
     ids=[
         "missing-schema",
@@ -786,6 +791,9 @@ _DELETE = object()
         "unit-cell-param-not-numeric",
         "atoms-not-a-dict",
         "fractional-coords-not-array",
+        "bond-to-unknown-atom",
+        "charge-not-numeric",
+        "multiplicity-not-integer",
     ],
 )
 def test_read_fail_format(data: dict[str, Any]) -> None:

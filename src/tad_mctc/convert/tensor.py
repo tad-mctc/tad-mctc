@@ -64,7 +64,7 @@ def symmetrize(x: Tensor, force: bool = False) -> Tensor:
     ----------
     x : Tensor
         Tensor to check and symmetrize.
-    force : bool
+    force : bool, optional
         Whether symmetry should be forced. This allows switching between actual
         symmetrizing and only cleaning up numerical noise. Defaults to `False`.
 

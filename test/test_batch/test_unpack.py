@@ -57,6 +57,11 @@ def test_1d_tensor() -> None:
     assert len(unpacked_empty) == 1
     assert torch.equal(unpacked_empty[0], torch.tensor([1]))
 
+    # Interior padding values must be preserved while only trailing padding is stripped.
+    interior = torch.tensor([0, 1, 2, 0])
+    (unpacked_interior,) = unpack(interior, value=0, axis=0)
+    assert torch.equal(unpacked_interior, torch.tensor([0, 1, 2]))
+
 
 def test_2d_tensor() -> None:
     packed_empty = torch.tensor([[1, 0]])

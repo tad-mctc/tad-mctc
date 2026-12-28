@@ -30,7 +30,6 @@ from torch.autograd import forward_ad
 from torch.func import jacfwd, jacrev, vmap
 
 from tad_mctc import convert
-from tad_mctc._version import __tversion__
 from tad_mctc.typing import DD, Generator, Tensor, get_default_dtype
 
 from ..conftest import DEVICE
@@ -92,6 +91,17 @@ def test_np_to_torch_with_dtype(dtype: torch.dtype) -> None:
     assert tensor.dtype == dtype
 
 
+@pytest.mark.parametrize("dtype", [np.bool_, np.uint16, np.complex128])
+def test_np_to_torch_keeps_dtype(dtype: type[np.generic]) -> None:
+    """Without `dtype`, that of the array is kept: a complex array would lose
+    its imaginary part otherwise."""
+    arr = np.array([0, 1, 1j if dtype is np.complex128 else 1], dtype=dtype)
+    back = convert.tensor_to_numpy(convert.numpy_to_tensor(arr))
+
+    assert back.dtype == arr.dtype
+    np.testing.assert_array_equal(back, arr)
+
+
 @pytest.mark.parametrize("device_str", ["cpu"])
 def test_np_to_torch_with_device(device_str: str) -> None:
     device = convert.str_to_device(device_str)
@@ -122,24 +132,6 @@ def test_torch_to_np_with_device(device_str: str) -> None:
     arr = convert.tensor_to_numpy(tensor)
 
     assert isinstance(arr, np.ndarray)
-
-
-@pytest.mark.skipif(__tversion__ > (2, 7, 1), reason="Requires torch<=2.7.1")
-def test_torch_to_np_with_transforms_fail() -> None:
-    dd: DD = {"device": DEVICE, "dtype": torch.double}
-
-    # Create a tensor with requires_grad=True
-    x = torch.tensor([3, 3], **dd, requires_grad=True)
-    y = torch.tensor([[3, 2], [1, 4]], dtype=torch.double)
-
-    def simple_function(x: Tensor, y: Tensor) -> Tensor:
-        _ = np.array(y.tolist())  # fails!
-        return x**2
-
-    jacobian_func = jacrev(simple_function)
-
-    with pytest.raises(RuntimeError):
-        jacobian_func(x, y)
 
 
 @pytest.mark.parametrize("npdtype", [np.float32, np.float64, np.int64])
@@ -208,3 +200,21 @@ def test_torch_to_np_vmap() -> None:
 
     with pytest.raises(RuntimeError):
         vmap(read_batched)(batch)
+
+
+def test_torch_to_np_zerotensor() -> None:
+    """Convert a PyTorch symbolic ZeroTensor to a writable numpy zero array,
+    whatever the default device is."""
+    zero = (
+        torch.ops.aten._efficientzerotensor(  # pylint: disable=protected-access
+            (2, 3), dtype=torch.double
+        )
+    )
+    with torch.device("meta"):
+        arr = convert.tensor_to_numpy(zero)
+
+    assert arr.shape == (2, 3)
+    assert arr.dtype == np.float64
+    np.testing.assert_array_equal(arr, np.zeros((2, 3), dtype=np.float64))
+    arr[0, 0] = 1.0
+    assert arr[0, 0] == 1.0

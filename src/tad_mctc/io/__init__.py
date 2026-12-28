@@ -21,4 +21,15 @@ I/O
 This module contains functions for reading and writing files.
 """
 
-from . import read, structure, write
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from .._lazy import lazy_exports
+
+if TYPE_CHECKING:
+    from . import checks, read, structure, write
+
+__all__ = ["checks", "read", "structure", "write"]
+
+__getattr__, __dir__ = lazy_exports(globals(), submodules=__all__)

@@ -20,14 +20,21 @@ Test the general file reader.
 
 from __future__ import annotations
 
+import dataclasses
+import inspect
+import io
+import json
+import pickle
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
 
 from tad_mctc.exceptions import StructureWarning
-from tad_mctc.io import read
+from tad_mctc.io import read, write
 from tad_mctc.io.structure import Structure
 from tad_mctc.typing import DD
 from tad_mctc.units import length
@@ -331,7 +338,7 @@ def test_types(dtype: torch.dtype, file: str) -> None:
     numbers, positions = structure.numbers, structure.positions
 
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 ################################################################################
@@ -345,12 +352,15 @@ def _poscar_reference() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
                 [0.5, 0.5, 0.0],
                 [0.0, 0.5, 0.5],
                 [0.5, 0.0, 0.5],
-            ]
+            ],
+            dtype=torch.double,
         )
         * 3.7
         * length.AA2AU
     )
-    frac = torch.tensor([[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]])
+    frac = torch.tensor(
+        [[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]], dtype=torch.double
+    )
     ref_positions = frac @ ref_lattice
     return ref_numbers, ref_positions, ref_lattice
 
@@ -368,8 +378,8 @@ def test_read_poscar_dispatch_by_filename(ftype: str | None) -> None:
 
     ref_numbers, ref_positions, ref_lattice = _poscar_reference()
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 @pytest.mark.parametrize("suffix", ["poscar", "vasp", "contcar"])
@@ -392,8 +402,8 @@ def test_read_poscar_dispatch_by_extension(suffix: str) -> None:
 
     ref_numbers, ref_positions, ref_lattice = _poscar_reference()
     assert (ref_numbers == numbers).all()
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_structure_poscar_lattice() -> None:
@@ -439,10 +449,10 @@ def test_read_aims_dispatch_by_filename(ftype: str | None) -> None:
     numbers, positions = result.numbers, result.positions
 
     assert (numbers == torch.tensor([6, 1])).all()
-    ref_positions = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]) * (
-        length.AA2AU
-    )
-    assert pytest.approx(ref_positions.cpu()) == positions.cpu()
+    ref_positions = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=torch.double
+    ) * (length.AA2AU)
+    torch.testing.assert_close(positions, ref_positions, atol=1e-12, rtol=1e-6)
 
 
 def test_read_structure_aims_periodic() -> None:
@@ -539,7 +549,339 @@ def test_read_structure_chrg_uhf_sidecars() -> None:
         structure = read.read_structure(filepath)
 
     assert isinstance(structure, Structure)
+    assert structure.positions.dtype == torch.double
     assert structure.charge is not None
+    assert structure.charge.dtype == torch.double
     assert structure.charge.item() == pytest.approx(1.0)
     assert structure.uhf is not None
+    assert structure.uhf.dtype == torch.long
     assert structure.uhf.item() == 2
+
+
+@pytest.mark.parametrize(
+    "ftype, content, uhf",
+    [
+        (
+            "cjson",
+            json.dumps(
+                {
+                    "chemicalJson": 1,
+                    "atoms": {
+                        "elements": {"number": [8, 8]},
+                        "coords": {"3d": [0.0, 0.0, 0.0, 0.0, 0.0, 1.33]},
+                        # only used without a total charge
+                        "formalCharges": [1, 0],
+                    },
+                    "properties": {
+                        "totalCharge": -1,
+                        "totalSpinMultiplicity": 2,
+                    },
+                }
+            ),
+            1,
+        ),
+        (
+            "gaussian",
+            "         2         1        -1         2\n"
+            "         8      0.000000000000      0.000000000000"
+            "      0.000000000000      0.000000000000\n"
+            "         8      0.000000000000      0.000000000000"
+            "      2.513000000000      0.000000000000\n",
+            1,
+        ),
+        (
+            "mol",
+            "\n\n\n"
+            "  2  1  0  0  0  0            999 V2000\n"
+            "    0.0000    0.0000    0.0000 O   0  0  0\n"
+            "    0.0000    0.0000    1.3300 O   0  5  0\n"
+            "  1  2  1  0\n"
+            "M  END\n",
+            None,
+        ),
+        (
+            "mol",
+            "\n\n\n"
+            "  0  0  0     0  0            999 V3000\n"
+            "M  V30 BEGIN CTAB\n"
+            "M  V30 COUNTS 2 0 0 0 0\n"
+            "M  V30 BEGIN ATOM\n"
+            "M  V30 1 O 0.0 0.0 0.0 0\n"
+            "M  V30 2 O 0.0 0.0 1.33 0 CHG=-1\n"
+            "M  V30 END ATOM\n"
+            "M  V30 END CTAB\n"
+            "M  END\n",
+            None,
+        ),
+        (
+            "pdb",
+            "HETATM    1  O1  OXY A   1       0.000   0.000   0.000"
+            "  1.00  0.00           O\n"
+            "HETATM    2  O2  OXY A   1       0.000   0.000   1.330"
+            "  1.00  0.00           O1-\n",
+            None,
+        ),
+        (
+            "pymatgen",
+            json.dumps(
+                {
+                    "@module": "pymatgen.core.structure",
+                    "@class": "Molecule",
+                    "charge": -1,
+                    "spin_multiplicity": 2,
+                    "sites": [
+                        {"label": "O", "xyz": [0.0, 0.0, 0.0]},
+                        {"label": "O", "xyz": [0.0, 0.0, 1.33]},
+                    ],
+                }
+            ),
+            1,
+        ),
+        (
+            "qchem",
+            "$molecule\n-1 2\nO 0.0 0.0 0.0\nO 0.0 0.0 1.33\n$end\n",
+            1,
+        ),
+        (
+            "qcschema",
+            json.dumps(
+                {
+                    "symbols": ["O", "O"],
+                    "geometry": [0.0, 0.0, 0.0, 0.0, 0.0, 2.513],
+                    "molecular_charge": -1,
+                    # Some programs write every number as a float.
+                    "molecular_multiplicity": 2.0,
+                }
+            ),
+            1,
+        ),
+        (
+            "tmol",
+            "$coord\n0.0 0.0 0.0 o\n0.0 0.0 2.513 o\n"
+            "$eht charge=-1, unpaired=1\n$end\n",
+            1,
+        ),
+    ],
+    ids=[
+        "cjson",
+        "gaussian",
+        "mol-v2000",
+        "mol-v3000",
+        "pdb",
+        "pymatgen",
+        "qchem",
+        "qcschema",
+        "tmol",
+    ],
+)
+def test_read_charge_and_unpaired_electrons(
+    ftype: str, content: str, uhf: int | None
+) -> None:
+    """A superoxide ion keeps its charge in every format that stores it, and
+    its unpaired electron if the format stores the multiplicity."""
+    structure = read.read_from_fileobj(io.StringIO(content), ftype)
+
+    assert structure.numbers.tolist() == [8, 8]
+    assert structure.charge is not None
+    assert structure.charge.item() == -1
+    unpaired = None if structure.uhf is None else structure.uhf.item()
+    assert unpaired == uhf
+
+
+@pytest.mark.parametrize(
+    "sidecar, charge, uhf", [(".CHRG", 3, 1), (".UHF", -1, 3)]
+)
+def test_read_structure_prefers_sidecars_over_the_file(
+    tmp_path: Path, sidecar: str, charge: int, uhf: int
+) -> None:
+    """A ``.CHRG`` or ``.UHF`` file overrides its value in the structure file,
+    which keeps the other one."""
+    filepath = tmp_path / "coord"
+    filepath.write_text(
+        "$coord\n0.0 0.0 1.0 o\n$eht charge=-1 unpaired=1\n$end\n",
+        encoding="utf-8",
+    )
+    (tmp_path / sidecar).write_text("3\n", encoding="utf-8")
+
+    structure = read.read_structure(filepath)
+    assert structure.charge is not None
+    assert structure.charge.item() == charge
+    assert structure.uhf is not None
+    assert structure.uhf.item() == uhf
+
+
+def test_read_structure_multiframe_vmap_safe_sidecars(tmp_path: Path) -> None:
+    """``read_structure`` attaches batched floating ``charge`` and integer
+    ``uhf`` on multi-frame XYZ so ``torch.func.vmap`` works directly."""
+    from torch.func import vmap
+
+    traj = tmp_path / "traj.xyz"
+    traj.write_text(
+        "2\nf1\nH 0.0 0.0 0.0\nH 1.0 0.0 0.0\n"
+        "2\nf2\nH 0.0 0.0 0.0\nH 1.5 0.0 0.0\n",
+        encoding="utf-8",
+    )
+
+    structure = read.read_structure(traj)
+
+    assert structure.charge is not None
+    assert structure.charge.dtype == structure.positions.dtype
+    assert structure.charge.shape == (2,)
+    assert structure.uhf is not None
+    assert structure.uhf.shape == (2,)
+
+    def frame_total(frame: Structure) -> torch.Tensor:
+        assert frame.charge is not None
+        return frame.positions.sum() + frame.charge
+
+    totals = vmap(frame_total)(structure)
+    assert totals.shape == (2,)
+
+
+################################################################################
+
+
+@pytest.mark.parametrize(
+    "name, function",
+    [("read_xyz", read.read_xyz), ("write_xyz", write.write_xyz)],
+)
+def test_path_function_describes_itself(
+    name: str, function: Callable[..., Any]
+) -> None:
+    """A function that takes a path has its own name and signature, and its
+    docstring lists its own parameters instead of the open file."""
+    assert function.__name__ == name
+    assert pickle.loads(pickle.dumps(function)) is function
+
+    assert "filepath" in inspect.signature(function, eval_str=True).parameters
+    assert "filepath : PathLike" in str(function.__doc__)
+    assert "fileobj" not in str(function.__doc__)
+
+
+def test_read_fail_mode(tmp_path: Path) -> None:
+    """A mode for writing raises before it can truncate the file."""
+    filepath = tmp_path / "he.xyz"
+    filepath.write_text("1\n\nHe 0.0 0.0 1.0\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="read in mode 'r'"):
+        read.read(filepath, mode="w")
+
+    assert filepath.stat().st_size > 0
+
+
+def test_read_from_fileobj_nameless_stream() -> None:
+    """``read_from_fileobj`` works on nameless in-memory streams such as
+    ``io.StringIO`` when ``ftype`` is supplied (case-insensitively), and
+    raises ``ValueError`` (not ``AttributeError``) when ``ftype`` is omitted."""
+    xyz_text = "2\n\nO 0.0 0.0 0.0\nH 1.0 0.0 0.0\n"
+
+    for ftype in ("xyz", "XYZ"):
+        structure = read.read_from_fileobj(io.StringIO(xyz_text), ftype)
+        assert (structure.numbers == torch.tensor([8, 1])).all()
+        assert structure.positions.shape == (2, 3)
+
+    with pytest.raises(ValueError, match="Cannot infer filetype"):
+        read.read_from_fileobj(io.StringIO(xyz_text))
+
+
+def test_read_explicit_ftype_overrides_bare_filename(tmp_path: Path) -> None:
+    """An explicit ``ftype`` takes precedence over bare filenames like
+    ``coord`` rather than being silently overridden by them."""
+    coord_named = tmp_path / "coord"
+    coord_named.write_text(
+        "2\n\nO 0.0 0.0 0.0\nH 1.0 0.0 0.0\n", encoding="utf-8"
+    )
+
+    structure = read.read(coord_named, ftype="xyz")
+    assert (structure.numbers == torch.tensor([8, 1])).all()
+
+    with pytest.raises(ValueError, match="Unknown filetype"):
+        read.read(coord_named, ftype="something")
+
+
+def test_format_registry_lazy_entries_resolve() -> None:
+    """Every lazy reader/writer reference in ``_formats`` resolves cleanly."""
+    from tad_mctc.io import _formats
+
+    for spec in _formats._FORMAT_SPECS:
+        if spec.reader is not None:
+            assert callable(_formats.resolve_reader(spec.extensions[0]))
+        if spec.writer is not None:
+            assert callable(_formats.resolve_writer(spec.extensions[0]))
+
+
+def test_finalize_structure_validates_before_deflatable_check() -> None:
+    """``finalize_structure`` validates ``Structure`` shape and dtype before
+    ``deflatable_check`` and clones positions on ``shift_for_last=True``."""
+    import warnings
+
+    from tad_mctc.exceptions import DtypeError
+    from tad_mctc.io.read._finalize import finalize_structure
+
+    stream = io.StringIO("")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(RuntimeError, match="Cartesian directions"):
+            finalize_structure(
+                torch.tensor([1, 1], dtype=torch.long),
+                torch.zeros((2, 2), dtype=torch.double),
+                stream,
+                {"raise_padding_exception": True},
+            )
+    assert caught == []
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(DtypeError):
+            finalize_structure(
+                torch.tensor([1, 1], dtype=torch.uint8),
+                torch.zeros((2, 3), dtype=torch.double),
+                stream,
+                {"raise_padding_exception": True},
+            )
+    assert caught == []
+
+    origin = torch.zeros((1, 3), dtype=torch.double)
+    shifted = finalize_structure(
+        torch.tensor([1], dtype=torch.long),
+        origin,
+        stream,
+        {"shift_for_last": True, "shift_value": 1.0},
+    )
+    assert torch.equal(origin, torch.zeros((1, 3), dtype=torch.double))
+    assert torch.equal(
+        shifted.positions, torch.ones((1, 3), dtype=torch.double)
+    )
+
+
+@pytest.mark.parametrize("field", ["extensions", "filenames"])
+def test_format_registry_rejects_duplicates(
+    field: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two formats must not claim the same extension or filename."""
+    from tad_mctc.io import _formats
+
+    first = _formats.FormatSpec(
+        name="first", label="First", extensions=("a",), filenames=("same",)
+    )
+    second = dataclasses.replace(first, extensions=("b",))
+    if field == "extensions":
+        second = dataclasses.replace(first, filenames=("other",))
+    monkeypatch.setattr(_formats, "_FORMAT_SPECS", (first, second))
+
+    # `__wrapped__` leaves the cached registry of the package alone.
+    with pytest.raises(RuntimeError, match="Duplicate format"):
+        _formats._registry.__wrapped__()
+
+
+def test_finalize_structure_rejects_a_batch() -> None:
+    """A single-structure reader must not hand over batched ``numbers``."""
+    from tad_mctc.io.read._finalize import finalize_structure
+
+    with pytest.raises(RuntimeError, match="unbatched 1D"):
+        finalize_structure(
+            torch.ones((2, 1), dtype=torch.long),
+            torch.zeros((2, 1, 3), dtype=torch.double),
+            io.StringIO(""),
+            {},
+        )

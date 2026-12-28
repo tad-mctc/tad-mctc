@@ -23,19 +23,17 @@ The additional tests below port ``mctc-lib``'s
 mctc-lib's own ``schema_name``/``schema_version`` dispatch (see the
 ``read_qcschema.qcschema`` module docstring): the ``qcschema_input``
 envelope, both the wrapped (``schema_version: 1``) and flat
-(``schema_version: 2``) ``qcschema_molecule`` layouts, and periodicity via
-``extras.periodic.lattice`` are all supported. ``molecular_charge``,
-``molecular_multiplicity`` and ``connectivity`` are read by mctc-lib but
-are simply never looked at by the Python reader (this codebase reads
-charge/UHF from separate ``.CHRG``/``.UHF`` dotfiles instead, see
-``tad_mctc.io.read.dotfiles``), so mctc-lib's malformed-charge/
-multiplicity/connectivity/comment/schema-version/schema-name tests have no
-Python equivalent to port: the reader never parses those keys, so no
-error can occur for them.
+(``schema_version: 2``) ``qcschema_molecule`` layouts, periodicity via
+``extras.periodic.lattice``, ``molecular_charge`` and
+``molecular_multiplicity`` are all supported. ``connectivity`` and
+``comment`` are read by mctc-lib but are simply never looked at by the
+Python reader, so mctc-lib's tests of malformed ones have no Python
+equivalent to port: no error can occur for them.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 from pathlib import Path
@@ -44,6 +42,7 @@ from typing import Any
 import pytest
 import torch
 
+from tad_mctc.exceptions import FormatError
 from tad_mctc.io import read
 from tad_mctc.typing import DD
 
@@ -68,20 +67,16 @@ def test_read_fail() -> None:
 
 
 def test_read_fail_empty() -> None:
-    # Create a temporary directory to save the file
-    with tempfile.TemporaryDirectory() as tmpdirname:
-        filepath = Path(tmpdirname) / "mol.json"
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write("")
-
-        with pytest.raises(ValueError):
-            read.read_qcschema(filepath)
+    """Empty QCSchema files raise ``FormatError``."""
+    with pytest.raises(FormatError):
+        read.qcschema.read_qcschema_fileobj(io.StringIO(""))
 
 
 @pytest.mark.parametrize("file", ["mol1.json", "mol2.json", "mol3.json"])
 def test_json(file: str) -> None:
+    """Malformed QCSchema fixture files raise ``FormatError``."""
     p = Path(__file__).parent.resolve() / "fail" / file
-    with pytest.raises(KeyError):
+    with pytest.raises(FormatError):
         read.read_qcschema(p)
 
 
@@ -109,7 +104,7 @@ def test_read(dtype: torch.dtype) -> None:
     assert read_numbers.dtype == numbers.dtype
     assert read_numbers.shape == numbers.shape
     assert (numbers == read_numbers).all()
-    assert pytest.approx(positions.cpu()) == read_positions.cpu()
+    torch.testing.assert_close(read_positions, positions, atol=1e-12, rtol=1e-6)
 
 
 def test_valid1_qcschema() -> None:
@@ -149,8 +144,9 @@ def test_valid1_qcschema() -> None:
             [0.0, 1.4941, 1.0274],
         ],
         device=DEVICE,
+        dtype=torch.double,
     )
-    assert pytest.approx(ref.cpu()) == positions.cpu()
+    torch.testing.assert_close(positions, ref, atol=1e-12, rtol=1e-6)
 
 
 def test_valid2_qcschema() -> None:
@@ -160,11 +156,10 @@ def test_valid2_qcschema() -> None:
     ``qcschema_molecule`` (``schema_version: 2``) with ``provenance``,
     ``molecular_charge`` and ``connectivity`` alongside ``symbols``/
     ``geometry``. The Python reader has no schema dispatch, so it just
-    reads ``data["molecule"]["symbols"]``/``["geometry"]`` directly and
-    silently ignores the other keys -- this happens to work here because
-    the inner ``molecule`` object holds ``symbols``/``geometry`` directly
-    (unlike ``test_valid4_qcschema`` below, where they sit one level
-    deeper).
+    reads ``data["molecule"]["symbols"]``/``["geometry"]`` directly -- this
+    happens to work here because the inner ``molecule`` object holds
+    ``symbols``/``geometry`` directly (unlike ``test_valid4_qcschema``
+    below, where they sit one level deeper).
     """
     data = {
         "schema_version": 1,
@@ -542,9 +537,10 @@ def test_extras1_qcschema() -> None:
             ],
         ],
         device=DEVICE,
+        dtype=torch.double,
     )
     assert lattice.shape == (3, 3)
-    assert pytest.approx(ref_lattice.cpu()) == lattice.cpu()
+    torch.testing.assert_close(lattice, ref_lattice, atol=1e-12, rtol=1e-6)
     assert periodic.dtype == torch.bool
     assert periodic.all()
 
@@ -577,412 +573,202 @@ def test_extras_periodic_without_lattice_qcschema() -> None:
     assert result.lattice is None
 
 
-def test_invalid_lattice_length_qcschema() -> None:
-    """``extras.periodic.lattice`` must have exactly 9 elements."""
-    data = {
-        "schema_version": 2,
-        "schema_name": "qcschema_molecule",
-        "symbols": ["O", "H", "H"],
-        "geometry": [
-            0.0,
-            0.0,
-            -0.1294,
-            0.0,
-            -1.4941,
-            1.0274,
-            0.0,
-            1.4941,
-            1.0274,
-        ],
-        "extras": {"periodic": {"lattice": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]}},
-    }
-    tmpdir, filepath = _write(data)
-    with tmpdir:
-        with pytest.raises(ValueError):
-            read.read_qcschema(filepath)
+_WATER_GEO = [0.0, 0.0, -0.1294, 0.0, -1.4941, 1.0274, 0.0, 1.4941, 1.0274]
+_WATER_SYM = ["O", "H", "H"]
 
 
-def test_invalid_schema_name_qcschema() -> None:
-    """A ``schema_name`` that is neither ``qcschema_molecule`` nor
-    ``qcschema_input`` is rejected outright."""
-    data = {
-        "schema_name": "not_a_qcschema",
-        "symbols": ["O", "H", "H"],
-        "geometry": [
-            0.0,
-            0.0,
-            -0.1294,
-            0.0,
-            -1.4941,
-            1.0274,
-            0.0,
-            1.4941,
-            1.0274,
-        ],
-    }
-    tmpdir, filepath = _write(data)
-    with tmpdir:
-        with pytest.raises(KeyError):
-            read.read_qcschema(filepath)
-
-
-def test_invalid_root_schema_version_qcschema() -> None:
-    """A ``qcschema_molecule`` document's own ``schema_version`` must be 1
-    or 2 (unlike ``test_invalid_root_data_qcschema``, the root here really
-    is a JSON object, so this reaches the schema-version check itself)."""
-    data = {
-        "schema_version": 3,
-        "schema_name": "qcschema_molecule",
-        "symbols": ["O", "H", "H"],
-        "geometry": [
-            0.0,
-            0.0,
-            -0.1294,
-            0.0,
-            -1.4941,
-            1.0274,
-            0.0,
-            1.4941,
-            1.0274,
-        ],
-    }
-    tmpdir, filepath = _write(data)
-    with tmpdir:
-        with pytest.raises(KeyError):
-            read.read_qcschema(filepath)
-
-
-def test_qcschema_input_invalid_schema_version_qcschema() -> None:
-    """A ``qcschema_input`` document's own ``schema_version`` must be 1."""
-    data = {
-        "schema_version": 2,
-        "schema_name": "qcschema_input",
-        "molecule": {
-            "schema_name": "qcschema_molecule",
-            "symbols": ["O", "H", "H"],
-            "geometry": [
-                0.0,
-                0.0,
-                -0.1294,
-                0.0,
-                -1.4941,
-                1.0274,
-                0.0,
-                1.4941,
-                1.0274,
-            ],
-        },
-    }
-    tmpdir, filepath = _write(data)
-    with tmpdir:
-        with pytest.raises(KeyError):
-            read.read_qcschema(filepath)
-
-
-def test_qcschema_input_missing_molecule_qcschema() -> None:
-    """A ``qcschema_input`` document with no ``molecule`` key at all has
-    nothing to resolve down to."""
-    data = {
-        "schema_version": 1,
-        "schema_name": "qcschema_input",
-        "driver": "gradient",
-    }
-    tmpdir, filepath = _write(data)
-    with tmpdir:
-        with pytest.raises(KeyError):
-            read.read_qcschema(filepath)
-
-
-def test_qcschema_input_child_wrong_schema_name_qcschema() -> None:
-    """The nested ``molecule`` a ``qcschema_input`` wraps must itself
-    declare ``qcschema_molecule`` (or omit ``schema_name``, defaulted to
-    it) -- anything else is rejected."""
-    data = {
-        "schema_version": 1,
-        "schema_name": "qcschema_input",
-        "molecule": {
-            "schema_name": "not_a_qcschema_molecule",
-            "symbols": ["O", "H", "H"],
-            "geometry": [
-                0.0,
-                0.0,
-                -0.1294,
-                0.0,
-                -1.4941,
-                1.0274,
-                0.0,
-                1.4941,
-                1.0274,
-            ],
-        },
-    }
-    tmpdir, filepath = _write(data)
-    with tmpdir:
-        with pytest.raises(KeyError):
-            read.read_qcschema(filepath)
-
-
-def test_schema_version_1_missing_molecule_qcschema() -> None:
-    """A plain (not ``qcschema_input``-wrapped) ``schema_version: 1``
-    document must itself carry a ``molecule`` key."""
-    data = {
-        "schema_version": 1,
-        "schema_name": "qcschema_molecule",
-        "symbols": ["O", "H", "H"],
-        "geometry": [
-            0.0,
-            0.0,
-            -0.1294,
-            0.0,
-            -1.4941,
-            1.0274,
-            0.0,
-            1.4941,
-            1.0274,
-        ],
-    }
-    tmpdir, filepath = _write(data)
-    with tmpdir:
-        with pytest.raises(KeyError):
-            read.read_qcschema(filepath)
-
-
-def test_missing_geometry_qcschema() -> None:
-    """``geometry`` is required alongside ``symbols``."""
-    data = {
-        "schema_version": 2,
-        "schema_name": "qcschema_molecule",
-        "symbols": ["O", "H", "H"],
-    }
-    tmpdir, filepath = _write(data)
-    with tmpdir:
-        with pytest.raises(KeyError):
-            read.read_qcschema(filepath)
-
-
-def test_missing_symbols_qcschema() -> None:
-    """
-    Port of mctc-lib's ``test_missing_symbols``: only ``atomic_numbers`` is
-    given, not ``symbols``. mctc-lib requires ``symbols`` unconditionally
-    (no ``atomic_numbers`` fallback), and so does the Python reader.
-    """
-    data = {
-        "schema_version": 1,
-        "schema_name": "qcschema_molecule",
-        "molecule": {
-            "geometry": [
-                0.0,
-                0.0000,
-                -0.1294,
-                0.0,
-                -1.4941,
-                1.0274,
-                0.0,
-                1.4941,
-                1.0274,
-            ],
-            "atomic_numbers": [8, 1, 1],
-        },
-    }
-    tmpdir, filepath = _write(data)
-    with tmpdir:
-        with pytest.raises(KeyError):
-            read.read_qcschema(filepath)
-
-
-def test_invalid_symbols_qcschema() -> None:
-    """
-    Port of mctc-lib's ``test_invalid_symbols``: ``symbols`` given as
-    integers instead of element-symbol strings.
-    """
-    data = {
-        "schema_version": 1,
-        "schema_name": "qcschema_molecule",
-        "molecule": {
-            "geometry": [
-                0.0,
-                0.0000,
-                -0.1294,
-                0.0,
-                -1.4941,
-                1.0274,
-                0.0,
-                1.4941,
-                1.0274,
-            ],
-            "symbols": [8, 1, 1],
-            "comment": "Water molecule",
-        },
-    }
-    tmpdir, filepath = _write(data)
-    with tmpdir:
-        with pytest.raises(KeyError):
-            read.read_qcschema(filepath)
-
-
-def test_invalid_geometry_qcschema() -> None:
-    """
-    Port of mctc-lib's ``test_invalid_geometry``: ``geometry`` given as a
-    list of 3-element lists instead of a flat list of 3*nat floats.
-    """
-    data = {
-        "schema_version": 1,
-        "schema_name": "qcschema_molecule",
-        "molecule": {
-            "geometry": [
-                [0.0, 0.0000, -0.1294],
-                [0.0, -1.4941, 1.0274],
-                [0.0, 1.4941, 1.0274],
-            ],
-            "symbols": ["O", "H", "H"],
-            "comment": "Water molecule",
-        },
-    }
-    tmpdir, filepath = _write(data)
-    with tmpdir:
-        with pytest.raises(TypeError):
-            read.read_qcschema(filepath)
-
-
-def test_mismatch_geometry_symbols_qcschema() -> None:
-    """
-    Port of mctc-lib's ``test_mismatch_geometry_symbols``: number of
-    ``symbols`` does not match the number of coordinate triples in
-    ``geometry``.
-    """
-    data = {
-        "schema_version": 1,
-        "schema_name": "qcschema_molecule",
-        "molecule": {
-            "geometry": [
-                0.0,
-                0.0000,
-                -0.1294,
-                0.0,
-                -1.4941,
-                1.0274,
-                0.0,
-                1.4941,
-                1.0274,
-            ],
-            "symbols": ["O", "H", "H", "H"],
-        },
-    }
-    tmpdir, filepath = _write(data)
-    with tmpdir:
-        with pytest.raises(ValueError):
-            read.read_qcschema(filepath)
-
-
-def test_invalid_root_data_qcschema() -> None:
-    """
-    Port of mctc-lib's ``test_invalid_root_data``: the JSON document's
-    root is an array, not an object.
-    """
-    data = [
-        {
-            "schema_version": 0,
-            "schema_name": "qcschema_molecule",
-            "molecule": {
-                "geometry": [
-                    0.0,
-                    0.0000,
-                    -0.1294,
-                    0.0,
-                    -1.4941,
-                    1.0274,
-                    0.0,
-                    1.4941,
-                    1.0274,
-                ],
-                "symbols": ["O", "H", "H"],
-                "comment": "Water molecule",
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(
+            {
+                "schema_version": 2,
+                "schema_name": "qcschema_molecule",
+                "symbols": _WATER_SYM,
+                "geometry": _WATER_GEO,
+                "extras": {"periodic": {"lattice": [1.0] * 6}},
             },
-        }
-    ]
-    tmpdir = tempfile.TemporaryDirectory()
-    filepath = Path(tmpdir.name) / "mol.json"
-    filepath.write_text(json.dumps(data), encoding="utf-8")
-    with tmpdir:
-        with pytest.raises(KeyError):
-            read.read_qcschema(filepath)
+            id="invalid_lattice_length",
+        ),
+        pytest.param(
+            {
+                "schema_name": "not_a_qcschema",
+                "symbols": _WATER_SYM,
+                "geometry": _WATER_GEO,
+            },
+            id="invalid_schema_name",
+        ),
+        pytest.param(
+            {
+                "schema_version": 3,
+                "schema_name": "qcschema_molecule",
+                "symbols": _WATER_SYM,
+                "geometry": _WATER_GEO,
+            },
+            id="invalid_root_schema_version",
+        ),
+        pytest.param(
+            {
+                "schema_version": 2,
+                "schema_name": "qcschema_input",
+                "molecule": {
+                    "schema_name": "qcschema_molecule",
+                    "symbols": _WATER_SYM,
+                    "geometry": _WATER_GEO,
+                },
+            },
+            id="qcschema_input_invalid_schema_version",
+        ),
+        pytest.param(
+            {
+                "schema_version": 1,
+                "schema_name": "qcschema_input",
+                "driver": "gradient",
+            },
+            id="qcschema_input_missing_molecule",
+        ),
+        pytest.param(
+            {
+                "schema_version": 1,
+                "schema_name": "qcschema_input",
+                "molecule": {
+                    "schema_name": "not_a_qcschema_molecule",
+                    "symbols": _WATER_SYM,
+                    "geometry": _WATER_GEO,
+                },
+            },
+            id="qcschema_input_child_wrong_schema_name",
+        ),
+        pytest.param(
+            {
+                "schema_version": 1,
+                "schema_name": "qcschema_molecule",
+                "symbols": _WATER_SYM,
+                "geometry": _WATER_GEO,
+            },
+            id="schema_version_1_missing_molecule",
+        ),
+        pytest.param(
+            {
+                "schema_version": 2,
+                "schema_name": "qcschema_molecule",
+                "symbols": _WATER_SYM,
+            },
+            id="missing_geometry",
+        ),
+        pytest.param(
+            {
+                "schema_version": 1,
+                "schema_name": "qcschema_molecule",
+                "molecule": {
+                    "geometry": _WATER_GEO,
+                    "atomic_numbers": [8, 1, 1],
+                },
+            },
+            id="missing_symbols",
+        ),
+        pytest.param(
+            {
+                "schema_version": 1,
+                "schema_name": "qcschema_molecule",
+                "molecule": {"geometry": _WATER_GEO, "symbols": [8, 1, 1]},
+            },
+            id="invalid_symbols",
+        ),
+        pytest.param(
+            {
+                "schema_version": 1,
+                "schema_name": "qcschema_molecule",
+                "molecule": {
+                    "geometry": [[0.0, 0.0, -0.1294], [0.0, -1.4941, 1.0274]],
+                    "symbols": ["O", "H"],
+                },
+            },
+            id="nested_geometry",
+        ),
+        pytest.param(
+            {
+                "schema_version": 2,
+                "symbols": _WATER_SYM,
+                "geometry": [0.0, 0.0, 0.0, 1.0],
+            },
+            id="non_multiple_of_3_geometry",
+        ),
+        pytest.param(
+            {
+                "schema_version": 1,
+                "schema_name": "qcschema_molecule",
+                "molecule": {
+                    "geometry": _WATER_GEO,
+                    "symbols": ["O", "H", "H", "H"],
+                },
+            },
+            id="mismatch_geometry_symbols",
+        ),
+        pytest.param(
+            [
+                {
+                    "schema_version": 0,
+                    "schema_name": "qcschema_molecule",
+                    "molecule": {
+                        "geometry": _WATER_GEO,
+                        "symbols": _WATER_SYM,
+                    },
+                }
+            ],
+            id="invalid_root_array",
+        ),
+        pytest.param(
+            {
+                "symbols": _WATER_SYM,
+                "geometry": _WATER_GEO,
+                "real": [True, True, False],
+            },
+            id="ghost_atom",
+        ),
+        pytest.param(
+            {
+                "symbols": _WATER_SYM,
+                "geometry": _WATER_GEO,
+                "molecular_charge": "zero",
+            },
+            id="invalid_charge",
+        ),
+        pytest.param(
+            {
+                "symbols": _WATER_SYM,
+                "geometry": _WATER_GEO,
+                "molecular_multiplicity": 0,
+            },
+            id="unphysical_multiplicity",
+        ),
+        pytest.param(
+            {"symbols": "H", "geometry": [0.0, 0.0, 0.0]},
+            id="symbols_no_list",
+        ),
+        pytest.param(
+            {"symbols": [], "geometry": []},
+            id="empty_atoms",
+        ),
+        pytest.param(
+            {
+                "chemical json": 0,
+                "atoms": {"elements": {"number": [1, 1]}},
+            },
+            id="cjson_rejected_by_qcschema",
+        ),
+    ],
+)
+def test_invalid_qcschema_raises_format_error(payload: Any) -> None:
+    """Malformed QCSchema documents raise ``FormatError`` uniformly."""
+    with pytest.raises(FormatError):
+        read.qcschema.read_qcschema_fileobj(io.StringIO(json.dumps(payload)))
 
 
 def test_incomplete_qcschema() -> None:
-    """
-    Port of mctc-lib's ``test_incomplete``: the JSON text is truncated
-    mid-array (syntactically invalid JSON), distinct from
-    ``test_read_fail_empty``'s fully-empty file.
-    """
-    with tempfile.TemporaryDirectory() as tmpdirname:
-        filepath = Path(tmpdirname) / "mol.json"
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write(
-                "{\n"
-                '  "schema_version": 1,\n'
-                '  "schema_name": "qcschema_molecule",\n'
-                '  "molecule": {\n'
-                '    "geometry": [\n'
-                "      0.0,  0.0000, -0.1294,\n"
-                "      0.0, -1.4941,  1.0274,\n"
-            )
-
-        with pytest.raises(ValueError):
-            read.read_qcschema(filepath)
-
-
-def test_cjson_qcschema() -> None:
-    """
-    Port of mctc-lib's ``test_cjson_qcschema``: feeding a Chemical JSON
-    (cjson) document directly to the *qcschema* reader (not the generic
-    ``.json`` sniff-and-dispatch reader, which would correctly route this
-    to the cjson reader instead) must fail, since cjson has no top-level
-    ``molecule`` key.
-    """
-    data = {
-        "chemical json": 0,
-        "name": "ethane",
-        "inchi": "1/C2H6/c1-2/h1-2H3",
-        "formula": "C 2 H 6",
-        "atoms": {
-            "elements": {"number": [1, 6, 1, 1, 6, 1, 1, 1]},
-            "coords": {
-                "3d": [
-                    1.185080,
-                    -0.003838,
-                    0.987524,
-                    0.751621,
-                    -0.022441,
-                    -0.020839,
-                    1.166929,
-                    0.833015,
-                    -0.569312,
-                    1.115519,
-                    -0.932892,
-                    -0.514525,
-                    -0.751587,
-                    0.022496,
-                    0.020891,
-                    -1.166882,
-                    -0.833372,
-                    0.568699,
-                    -1.115691,
-                    0.932608,
-                    0.515082,
-                    -1.184988,
-                    0.004424,
-                    -0.987522,
-                ]
-            },
-        },
-        "bonds": {
-            "connections": {
-                "index": [0, 1, 1, 2, 1, 3, 1, 4, 4, 5, 4, 6, 4, 7]
-            },
-            "order": [1, 1, 1, 1, 1, 1, 1],
-        },
-    }
-    tmpdir, filepath = _write(data)
-    with tmpdir:
-        with pytest.raises(KeyError):
-            read.read_qcschema(filepath)
+    """Truncated QCSchema JSON raises ``FormatError``."""
+    truncated = (
+        '{"schema_version": 1, "molecule": {"geometry": [0.0, 0.0, -0.1294,'
+    )
+    with pytest.raises(FormatError):
+        read.qcschema.read_qcschema_fileobj(io.StringIO(truncated))

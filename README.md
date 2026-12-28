@@ -5,7 +5,7 @@
     <td>Compatibility:</td>
     <td>
       <img src="https://img.shields.io/badge/Python-3.10%20|%203.11%20|%203.12|%203.13%20|%203.14%20-blue.svg" alt="Python Versions"/>
-      <img src="https://img.shields.io/badge/PyTorch-%3E=2.7.0-blue.svg" alt="PyTorch Versions"/>
+      <img src="https://img.shields.io/badge/PyTorch-%3E=2.12.0-blue.svg" alt="PyTorch Versions"/>
     </td>
   </tr>
   <tr>
@@ -75,7 +75,7 @@ In particular, the _tad-mctc_ library provides:
 
 - safeops (autograd-safe implementations of common functions)
 
-- typing (base class for tensor-like behavior of arbitrary classes)
+- typing (PyTorch type aliases and Python-version compatibility shims)
 
 - units
 
@@ -133,18 +133,56 @@ pip install .
 ```
 
 An optional, OpenMP-parallel C++ extension accelerates the CPU neighbour
-list for very large systems. It is opt-in; by default, the neighbour search
-runs in pure Python and nothing is compiled. Set `TAD_MCTC_NATIVE=1` to
-compile it just-in-time on first use (a C++ compiler with OpenMP is
-needed), or set `TAD_MCTC_BUILD_NATIVE=1` before `pip install .` to build
-it ahead of time instead, so no run pays that one-off compile cost; such an
-install uses the extension without `TAD_MCTC_NATIVE`. The extension is
-built against the installed torch, so turn off pip's isolated build
+list for very large systems, the decoding of the triangles of a list for
+a three-body term (`Triangles.chunk`, also under `torch.compile`), and the
+sum of the Axilrod-Teller-Muto term over them, with a damping
+`1 / (1 + b z z z)` such as D3's and D4's or none
+(`tad_mctc.neighbor.atm.atm_energy`, forward and backward). It is
+opt-in; by default, all of them run in pure Python and nothing is
+compiled. Set `TAD_MCTC_NATIVE=1` to compile it just-in-time on first
+use (a C++ compiler with OpenMP and C++20 is needed; name it with `CXX`,
+e.g. `CXX=g++-13`, if the default `c++` is older), or set
+`TAD_MCTC_BUILD_NATIVE=1` before `pip install .` to build it ahead of
+time instead, so no run pays that one-off compile cost; such an install
+uses the extension without `TAD_MCTC_NATIVE`. The extension is built
+against the installed torch, so turn off pip's isolated build
 environment:
 
 ```sh
 TAD_MCTC_BUILD_NATIVE=1 pip install --no-build-isolation .
 ```
+
+On a CUDA device, the neighbour search and the Axilrod-Teller-Muto sum
+use Triton kernels where `triton` is installed (it comes with the CUDA
+wheels of PyTorch): the exact pair filter writes each list once, into its
+final buffer, and `atm_energy` walks the triangles without storing them,
+also for the forces. Without `triton` (or with deterministic algorithms,
+for `atm_energy`), they fall back to PyTorch.
+
+These fast kernels cover energies and forces. Everything else goes through
+`tad_mctc.neighbor.trisum.triangle_sum`, which sums any three-body formula
+(e.g. ATM with another damping) over the triangles of a list: it is
+differentiable to any order, in reverse and forward mode, under `vmap`
+(also over the stacked systems of a batch) and `torch.compile` (energies
+and forces), and its memory does not grow with the number of triangles,
+so that higher derivatives, as for fitting to forces, stay affordable.
+
+Before PyTorch 2.14, the default backend of `torch.compile` can silently
+generate wrong code for sums and lookups by an index (`index_add`, `scatter_add`,
+`x[index]`), also for energies and gradients. PyTorch 2.14 and 2.15 still do so
+for derivatives by a single number with `jacfwd` (`torch.func.jvp` is right). Our
+sums over pairs of atoms therefore raise an error in these cases. Your own code
+with such operations is not checked: use PyTorch 2.16, or `backend="aot_eager"`,
+which computes these operations correctly with all versions.
+
+PyTorch cannot differentiate compiled code twice, as for a loss on the forces
+from `torch.autograd.grad(energy, positions, create_graph=True)` of a compiled
+energy. It does not always raise an error: up to PyTorch 2.16, the gradient of
+the loss can be wrong, also for your own functions. Compute the forces with
+`torch.func.grad` inside of the compiled function instead.
+For compiled derivatives beyond a gradient, we recommend PyTorch 2.16 (Python
+3.11 or later): it compiles faster, and raises an error for some derivatives of
+user-defined functions that are silently wrong before.
 
 The following dependencies are required
 
@@ -159,19 +197,16 @@ The following dependencies are required
 
 | PyTorch \ Python | 3.10               | 3.11               | 3.12               | 3.13               | 3.14               |
 | ---------------- | ------------------ | ------------------ | ------------------ | ------------------ | ------------------ |
-| 2.7.1            | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :white_check_mark: | :x:                |
-| 2.8.0            | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :white_check_mark: | :x:                |
-| 2.9.1            | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :white_check_mark: |
-| 2.10.0           | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :white_check_mark: |
-| 2.11.0           | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :white_check_mark: |
 | 2.12.1           | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :white_check_mark: |
 | 2.13.0           | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :white_check_mark: |
-| 2.14.1           | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
+| 2.14.1           | :white_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :white_check_mark: |
+| 2.15.0           | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :white_check_mark: |
+| 2.16.0           | :x:                | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 
 :white_check_mark: tested in CI &nbsp;&nbsp; :heavy_check_mark: supported, but not tested in CI (should still work) &nbsp;&nbsp; :x: not supported
 
 Note that only the latest bug fix version is listed, but all preceding bug fix minor versions are supported.
-For example, although only version 2.7.1 is listed, version 2.7.0 is also supported.
+For example, although only version 2.12.1 is listed, version 2.12.0 is also supported.
 
 
 
@@ -194,6 +229,18 @@ The pre-commit hooks are initialized by running the following command in the roo
 
 ```sh
 pre-commit install
+```
+
+The tests run in parallel with `pytest-xdist`. Four workers need about 3.5 GB of memory.
+
+```sh
+pytest -n 4 --dist worksteal
+```
+
+The tests of `torch.compile` take about half of the time. To leave them out while working on something else, deselect their marker.
+
+```sh
+pytest -n 4 --dist worksteal -m "not compile"
 ```
 
 For testing all Python environments, simply run `tox`.

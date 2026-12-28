@@ -58,7 +58,7 @@ def cn_of_positions(p: torch.Tensor) -> torch.Tensor:
     return mctc.ncoord.cn_eeq(structure.replace(positions=p))
 
 
-analytical_jacobian = mctc.autograd.jacrev(cn_of_positions)(positions)
+analytical_jacobian = torch.func.jacrev(cn_of_positions)(positions)
 print(
     "\nd(CN)/d(positions) via jacrev, shape (nat, nat, 3):",
     tuple(analytical_jacobian.shape),

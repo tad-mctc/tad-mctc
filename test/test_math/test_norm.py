@@ -45,6 +45,7 @@ def test_squared_norm_matches_sum(dim: int) -> None:
     assert torch.allclose(
         squared_norm(vec), (vec * vec).sum(-1), atol=1e-13, rtol=0
     )
+    assert squared_norm(vec.int()).dtype == torch.int32
 
 
 @pytest.mark.parametrize("dim", [2, 3])

@@ -392,7 +392,8 @@ def test_dtype_device_without_tensors() -> None:
 
 
 def test_conversion_of_containers() -> None:
-    from collections import namedtuple
+    """Containers keep their type, a `defaultdict` also its factory."""
+    from collections import defaultdict, namedtuple
 
     Pair = namedtuple("Pair", ["a", "b"])  # noqa: PYI024
     t = torch.rand(2, dtype=torch.float64)
@@ -403,6 +404,12 @@ def test_conversion_of_containers() -> None:
     converted = same.to(dtype=torch.float32)
     assert isinstance(converted.extra, dict)
     assert converted.extra["a"].dtype == torch.float32
+
+    default = Holder(system=_sub(), extra=defaultdict(list, a=t))
+    new_default = default.to(dtype=torch.float32).extra
+    assert isinstance(new_default, defaultdict)
+    assert new_default.default_factory is list
+    assert new_default["a"].dtype == torch.float32
 
     as_list = Holder(system=_sub(), extra=[t])  # type: ignore[arg-type]
     new_list = as_list.to(dtype=torch.float32)
