@@ -74,6 +74,7 @@ from ..typing import Tensor
 from ._runtime import (
     dynamo_disabled,
     has_forward_dual_tangent,
+    hides_forward_tangents,
     in_eager_forward_ad,
     never_compiled_alone,
     traced_derivatives,
@@ -426,6 +427,13 @@ def reject_forward_mode(name: str, *values: Any) -> None:
     derivatives instead of raising, except with the debugging backend
     ``"eager"``.
 
+    Before PyTorch 2.14, traced code does not see tangents that
+    ``torch.autograd.forward_ad`` attaches outside of the compiled function, so
+    all calls inside of such a level raise, with or without a tangent. Newer
+    versions do not trace code with such inputs. Not visible, and therefore still
+    silently wrong, are transforms outside of a function that is compiled with
+    the backend ``"eager"``, as in ``jacfwd(torch.compile(f, backend="eager"))``.
+
     Parameters
     ----------
     name : str
@@ -437,14 +445,18 @@ def reject_forward_mode(name: str, *values: Any) -> None:
     Raises
     ------
     NotImplementedError
-        A tensor carries a forward-mode tangent.
+        A tensor carries a forward-mode tangent, or may carry a hidden one.
     """
+    hidden = hides_forward_tangents()
     for value in values:
-        if is_differentiable(value) and has_forward_dual_tangent(value):
+        if is_differentiable(value) and (
+            hidden or has_forward_dual_tangent(value)
+        ):
             message = (
-                f"Forward-mode derivatives (jacfwd, jvp) of '{name}' inside "
-                "torch.compile are not supported. Use reverse mode (jacrev) "
-                "inside compiled code, or differentiate outside of it."
+                "Forward-mode derivatives (jacfwd, jvp, or a level of "
+                f"torch.autograd.forward_ad) of '{name}' inside torch.compile "
+                "are not supported. Use reverse mode (jacrev) inside compiled "
+                "code, or differentiate outside of it."
             )
             # With the backend "eager", a graph break loses the tangent.
             if traced_derivatives(value).open_ended:

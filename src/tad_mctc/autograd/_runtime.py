@@ -51,12 +51,20 @@ from torch.autograd.forward_ad import (
     _set_fwd_grad_enabled,  # pylint: disable=protected-access
 )
 
+from .._version import __tversion__
 from ..tools.compile import is_compiling
 from ..typing import Tensor
 
 # pylint: disable=protected-access
 _VMAP_MODE_KEY = torch._C._parse_dispatch_key("VmapMode") or "VmapMode"
 # pylint: enable=protected-access
+
+_HIDES_TANGENTS = __tversion__ < "2.14.1"
+"""
+Whether traced code does not see the tangents that inputs of the compiled
+function carry from ``torch.autograd.forward_ad``. PyTorch 2.14.1 does not trace
+code with such inputs (2.13.0 does, 2.14.0 is not tested).
+"""
 
 __all__: list[str] = []
 
@@ -439,6 +447,24 @@ def has_forward_dual_tangent(x: Tensor) -> bool:
         ``True`` if the tangent is not ``None``.
     """
     return torch.autograd.forward_ad.unpack_dual(x).tangent is not None
+
+
+def hides_forward_tangents() -> bool:
+    """
+    Whether inputs of compiled code may carry tangents that are not visible
+    while it is traced.
+
+    Returns
+    -------
+    bool
+        ``True`` if ``torch.compile`` traces code inside of a level of
+        ``torch.autograd.forward_ad`` with an affected version of PyTorch.
+    """
+    if not (_HIDES_TANGENTS and is_compiling() and has_eager_forward_ad()):
+        return False
+
+    # The levels of `torch.func` transforms in traced code are not affected.
+    return "Jvp" not in [kind for kind, *_ in _traced_layers()]
 
 
 def _traced_layers() -> tuple[tuple[str, int, bool], ...]:

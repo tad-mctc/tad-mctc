@@ -399,6 +399,29 @@ def test_compile_opaque_forward_mode_with_graph_breaks(backend: str) -> None:
         torch.testing.assert_close(tangent(x, w), 2.0 * x * w)
 
 
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("fullgraph", [False, True])
+def test_compile_opaque_rejects_outer_forward_ad(fullgraph: bool) -> None:
+    """A tangent from `forward_ad` outside of the compiled function raises
+    instead of getting lost, also if the function was compiled before."""
+    x = torch.tensor([1.0, 2.0, -0.5], **DD)
+    w = torch.tensor([0.5, 1.5, 0.2], **DD)
+    compiled = torch.compile(
+        _weighted_square, backend="aot_eager", fullgraph=fullgraph
+    )
+    ref = _weighted_square(x, w)
+    torch.testing.assert_close(compiled(x, w), ref)
+
+    with forward_ad.dual_level():
+        dual = forward_ad.make_dual(x, torch.ones_like(x))
+        pattern = "Forward-mode derivatives|forward-mode AD tangent"
+        with pytest.raises(Exception, match=pattern):
+            compiled(dual, w)
+
+    torch.testing.assert_close(compiled(x, w), ref)
+
+
 def _double_weighted_square(x: Tensor, w: Tensor) -> Tensor:
     """The opaque Function of weights that are computed in the same function."""
     return _weighted_square(x, 2.0 * w)
