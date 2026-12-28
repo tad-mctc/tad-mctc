@@ -564,6 +564,10 @@ def test_compile_forward_mode_raises() -> None:
     with pytest.raises(Exception, match=pattern):
         compile_fullgraph(jacfwd(f))(s)
 
+    # This backend loses the tangent where Dynamo falls back to eager mode.
+    with pytest.raises(Exception, match=pattern):
+        torch.compile(jacfwd(f), backend="eager")(s)
+
     # Arbitrary custom `compile_name` on a spec is reported without a registry.
     from dataclasses import replace
 

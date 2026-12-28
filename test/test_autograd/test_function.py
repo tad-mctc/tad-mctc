@@ -382,6 +382,23 @@ def test_compile_opaque_with_graph_breaks() -> None:
     torch.testing.assert_close(gradient(x, w), 2.0 * x * w)
 
 
+@requires_compile
+@pytest.mark.usefixtures("reset_dynamo")
+@pytest.mark.parametrize("backend", ["aot_eager", "eager"])
+def test_compile_opaque_forward_mode_with_graph_breaks(backend: str) -> None:
+    """Without `fullgraph=True`, forward mode is evaluated in eager mode, or
+    raises for the backend that would lose the tangent."""
+    x = torch.tensor([1.0, 2.0, -0.5], **DD)
+    w = torch.tensor([0.5, 1.5, 0.2], **DD)
+    tangent = torch.compile(jacfwd(_weighted_square), backend=backend)
+
+    if backend == "eager":
+        with pytest.raises(Exception, match="Forward-mode derivatives"):
+            tangent(x, w)
+    else:
+        torch.testing.assert_close(tangent(x, w), 2.0 * x * w)
+
+
 def _double_weighted_square(x: Tensor, w: Tensor) -> Tensor:
     """The opaque Function of weights that are computed in the same function."""
     return _weighted_square(x, 2.0 * w)

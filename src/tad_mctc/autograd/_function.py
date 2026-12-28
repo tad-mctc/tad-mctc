@@ -422,6 +422,10 @@ def reject_forward_mode(name: str, *values: Any) -> None:
     PyTorch 2.16, which raises for a Function with a ``jvp`` rule). Call this
     in the ``torch.compile`` branch of such Functions.
 
+    Without ``fullgraph=True``, Dynamo can fall back to the (correct) eager
+    derivatives instead of raising, except with the debugging backend
+    ``"eager"``.
+
     Parameters
     ----------
     name : str
@@ -437,11 +441,15 @@ def reject_forward_mode(name: str, *values: Any) -> None:
     """
     for value in values:
         if is_differentiable(value) and has_forward_dual_tangent(value):
-            raise NotImplementedError(
+            message = (
                 f"Forward-mode derivatives (jacfwd, jvp) of '{name}' inside "
                 "torch.compile are not supported. Use reverse mode (jacrev) "
                 "inside compiled code, or differentiate outside of it."
             )
+            # With the backend "eager", a graph break loses the tangent.
+            if traced_derivatives(value).open_ended:
+                _raise_while_tracing(message)
+            raise NotImplementedError(message)
 
 
 def _raise_while_tracing(message: str) -> NoReturn:
