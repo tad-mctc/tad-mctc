@@ -161,7 +161,7 @@ def test_compile_hessian_raises() -> None:
     compiled = torch.compile(
         jacrev(jacrev(_attached)), fullgraph=True, backend="aot_eager"
     )
-    with pytest.raises(Exception, match="Nested derivatives|NotImplemented"):
+    with pytest.raises(Exception, match="Nested derivatives"):
         compiled(x)
 
 
@@ -187,7 +187,5 @@ def test_compile_forward_mode_raises() -> None:
     torch.testing.assert_close(jacfwd(f)(x), (2 * x), atol=1e-12, rtol=1e-6)
 
     compiled = torch.compile(jacfwd(f), fullgraph=True, backend="aot_eager")
-    with pytest.raises(
-        Exception, match="Forward-mode derivatives|NotImplemented"
-    ):
+    with pytest.raises(Exception, match="Forward-mode derivatives"):
         compiled(x)

@@ -390,7 +390,7 @@ def test_eighb_compile() -> None:
     _assert_compile(f, a)
     _assert_compile(g, a)
 
-    # Compiled backward works on all PyTorch versions
+    # Backward pass outside of the compiled function
     for fn in (f, g):
         torch._dynamo.reset()
         al = a.clone().requires_grad_(True)

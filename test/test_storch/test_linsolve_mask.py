@@ -324,5 +324,5 @@ def test_compiled_vmap_mask_derivatives_raise() -> None:
         )
 
     jacobian = torch.compile(jacrev(batch), backend="eager", fullgraph=True)
-    with pytest.raises(Exception, match="under vmap|NotImplemented"):
+    with pytest.raises(Exception, match="under vmap"):
         jacobian(values)

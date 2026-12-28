@@ -512,8 +512,8 @@ def raise_while_tracing(message: str) -> None:
     """
     Raise a ``RuntimeError`` from code that ``torch.compile`` traces.
 
-    With a plain ``raise`` in traced code, users do not see the message on all
-    versions of PyTorch and only with ``fullgraph=True``.
+    A plain ``raise`` in traced code is an error with ``fullgraph=True`` only.
+    Otherwise, Dynamo runs the code eagerly instead.
 
     Parameters
     ----------

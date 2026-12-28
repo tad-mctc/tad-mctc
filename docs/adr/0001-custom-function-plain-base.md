@@ -5,7 +5,7 @@
 ## Considered Options
 
 - **Subclass `torch.autograd.Function` and override `apply`**: rejected because Dynamo bypasses the Python override and still fails on custom `jvp` methods while gradients are recorded.
-- **Standalone wrapper object (`adapt_function` → `AdaptedFunction`)**: rejected because it introduces a second abstraction and an extra `UserDefinedObjectVariable.__call__` indirection for Dynamo to trace on older PyTorch versions without improving caller readability over a single plain base class.
+- **Standalone wrapper object (`adapt_function` → `AdaptedFunction`)**: rejected because it introduces a second abstraction and an extra `UserDefinedObjectVariable.__call__` indirection for Dynamo to trace without improving caller readability over a single plain base class.
 
 ## Consequences
 

@@ -120,7 +120,7 @@ def test_sqrt_torch_compile_fullgraph_python_negative_eps_raises() -> None:
 
     from torch._dynamo.exc import Unsupported
 
-    with pytest.raises((ValueError, Unsupported)):
+    with pytest.raises(Unsupported, match="Value for clamping must be"):
         compiled(x)
 
 
@@ -241,8 +241,7 @@ def test_pow_torch_compile_fullgraph_python_eps_zero_raises() -> None:
     A Python ``eps`` is a constant to Dynamo, so its check is no
     data-dependent control flow and must still reject ``eps=0`` under
     ``torch.compile(fullgraph=True)``. Dynamo reports a ``raise`` in a
-    fullgraph trace as ``Unsupported``, whose message carries the
-    ``ValueError`` text only on newer torch versions.
+    fullgraph trace as ``Unsupported`` with the text of the ``ValueError``.
     """
     x = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64, device=DEVICE)
 
@@ -253,7 +252,7 @@ def test_pow_torch_compile_fullgraph_python_eps_zero_raises() -> None:
 
     from torch._dynamo.exc import Unsupported
 
-    with pytest.raises((ValueError, Unsupported)):
+    with pytest.raises(Unsupported, match="Value for clamping must be"):
         compiled(x)
 
 

@@ -754,7 +754,7 @@ def test_compile_hessian_raises() -> None:
         return (x**2).sum()
 
     hessian = compile_fullgraph(jacrev(jacrev(f)), backend=TRACE_BACKEND)
-    with pytest.raises(Exception, match="Nested derivatives|NotImplemented"):
+    with pytest.raises(Exception, match="Nested derivatives"):
         hessian(s)
 
 
