@@ -43,9 +43,9 @@ from tad_mctc.neighbor import (
     add_rows,
     build_neighborlist,
     gather_rows,
+    sum_over_neighborlist,
 )
 from tad_mctc.neighbor import pairs as pairs_module
-from tad_mctc.neighbor import sum_over_neighborlist
 from tad_mctc.neighbor.trisum import triangle_sum
 from tad_mctc.tools.testing import requires_compile
 from tad_mctc.typing import DD, Tensor
